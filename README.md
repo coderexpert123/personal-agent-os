@@ -38,7 +38,7 @@ It is free and open source. You only pay for the AI tools you use, and their own
 Personal agents such as Meta's Muse and Instinct run as a service. The company chooses the AI and runs the agent for you. Here, both are in your hands.
 
 - **You choose the AI.** Use Claude Code, Codex or another AI tool, with any model that tool offers. Change your mind whenever you like.
-- **It runs on your own computer.** It works with the files and programs you already have there. Your conversations are stored there too.
+- **It runs on your own laptop.** You do not need to rent a computer in the cloud or upload your folders to a new service first. It works with the files and programs you already have, and your conversations are stored there too.
 - **You can open it up.** All the code is here, under the MIT license. Read it, change it, or build on it.
 - **It uses what you already pay for.** There is no extra subscription for this app.
 - **The inbox is made for handing work over.** Speak or type, follow several jobs at once, and answer questions with a tap. It works the same on your laptop and your phone.
@@ -50,9 +50,11 @@ Personal agents such as Meta's Muse and Instinct run as a service. The company c
 | **To start** | Install it yourself | Sign up | Sign up |
 | **With your laptop off** | Waits | Keeps working | Keeps working |
 
+**What about Perplexity?** Perplexity Computer runs in the cloud. Its desktop app, Personal Computer, can also work with the files and apps on your own machine, and on powerful machines it can run a whole task there. You need a Perplexity plan, and the code is Perplexity's own. Here, you use the AI tools you already have, and all the code is open.
+
 **When one of those suits you better:** you want nothing to install, or you mainly want help with shopping and bookings. This project suits you if you want to own the setup and pick the AI yourself.
 
-<sub>Checked in December 2026 on the [Muse](https://about.fb.com/news/2026/09/introducing-muse-personal-ai-agent/) and [Instinct](https://www.instinct.com/) sites. Both change quickly.</sub>
+<sub>Checked in December 2026 on the [Muse](https://about.fb.com/news/2026/09/introducing-muse-personal-ai-agent/) and [Instinct](https://www.instinct.com/) sites, and in [Perplexity's help center](https://www.perplexity.ai/help-center/en/articles/14659663-what-is-personal-computer). All three change quickly.</sub>
 
 ## What using it looks like
 
