@@ -4041,4 +4041,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == '__main__':
+    # A Windows pipe defaults to cp1252; one rupee sign in a message crashed
+    # area-input there (2026-12-16).
+    for _stream in (sys.stdout, sys.stderr):
+        _stream.reconfigure(encoding='utf-8', errors='replace')
     sys.exit(main())
