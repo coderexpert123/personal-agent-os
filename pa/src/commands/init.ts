@@ -443,7 +443,8 @@ export async function initCommand(opts?: {
     await access(sp);
     console.log(`[skip] secrets.env already exists.`);
   } catch {
-    await writeFile(sp, DEFAULT_SECRETS, 'utf8');
+    // The final newline matters: people add their first key with `>>`, and without it the key lands on the comment line.
+    await writeFile(sp, DEFAULT_SECRETS + '\n', 'utf8');
     console.log(`[+] Created secrets.env`);
   }
 
@@ -559,23 +560,19 @@ export async function initCommand(opts?: {
   console.log('');
   console.log('Next steps:');
   console.log('');
-  console.log('  Important — read first: docs/CONVENTIONS.md covers file-placement rules.');
-  console.log('  Personal docs go OUTSIDE the repo (~/Documents/personal-imports/),');
-  console.log('  not at the repo root. For deployment patterns, see docs/DEPLOYMENT.md.');
+  console.log('  1. Add this line to', sp);
+  console.log('     It is your name inside the app; any short name works.');
+  console.log('       PA_OPERATOR_USER_ID=me');
   console.log('');
-  console.log('  0. Set PA_OPERATOR_USER_ID in', sp);
-  console.log('     — the operator principal; set this before pairing (`pa pair`');
-  console.log('     or the app\'s pair flow needs it).');
+  console.log('  2. Start the app, and leave it running:');
+  console.log('       node projects/voice-inbox/dist/server.js');
   console.log('');
-  console.log('  1. Adjust worker `command` paths in', cp);
-  console.log("     if your LLM CLIs aren't in PATH. See docs/WORKERS_GUIDE.md.");
+  console.log('  3. In a second window, get a sign-in code:');
+  console.log('       node pa/dist/bin/pa.js pair');
+  console.log('     Then open http://127.0.0.1:8787 and enter it.');
   console.log('');
-  console.log('  2. Copy a sample skill:');
-  console.log('       Bash:       cp -r examples/skills/reminders ~/.pa/skills/');
-  console.log('       PowerShell: Copy-Item -Recurse examples/skills/reminders ~/.pa/skills/');
-  console.log('     See docs/SKILLS_GUIDE.md.');
-  console.log('');
-  console.log('  3. Verify: `pa health` should report every check as PASS or WARN.');
+  console.log('  To check the setup at any time: node pa/dist/bin/pa.js health');
+  console.log('  Full guide, including use from your phone: docs/QUICKSTART.md');
   // The init "alive message" arm (a Telegram verification send, D8) died with
   // the bot at WP-12 — `pa health` is the install's delivery probe now.
 }

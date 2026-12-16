@@ -41,6 +41,10 @@ export interface FollowupEvidence {
    *  additions to the running work's result. Absent/false = the earlier
    *  request, byte for byte, with the 0.75 ask gate. */
   widened?: boolean;
+  /** A quick answer already failed this message (the operator tapped "Act on
+   *  this instead", or the Ask found nothing): Ask is not on offer, the brain
+   *  picks between acting now and acting after the running work. */
+  actOnly?: boolean;
 }
 
 export interface FollowupDecision {
@@ -86,6 +90,14 @@ export const FOLLOWUP_INSTRUCTIONS_WIDENED =
   'If you are torn between redirect and queue, choose redirect: the operator is usually watching the running work and wants the message acted on now. ' +
   'Choose queue only when the message clearly stands apart from the running work or says to do it afterwards.';
 
+export const FOLLOWUP_INSTRUCTIONS_ACT =
+  'The operator sent STATE.new_message into a conversation while its work (STATE.running_work) is running. ' +
+  'A quick answer to it has already fallen short, so the message must now be acted on, even when it is worded as a question. ' +
+  'Decide when to act on it. You must choose exactly one option. ' +
+  'It is "redirect" when it is about what the running work is doing or has just produced, or when the running work should take it into account. ' +
+  'It is "queue" when it clearly stands apart from the running work or says to do it afterwards. ' +
+  'If you are torn between redirect and queue, choose redirect: the operator is usually watching the running work and wants the message acted on now.';
+
 /** A fresh widened criteria object per call (the caller adds `answer`). */
 export function followupCriteriaWidened(): Record<string, { what: string; not_for?: string; examples?: string[] }> {
   return {
@@ -127,6 +139,10 @@ export function buildFollowupRequest(ev: FollowupEvidence): TypeSafeRequest {
       examples: ['how far along is it?', 'btw did you already change the schema?', 'is it stuck?', 'thanks'],
     },
   };
+  if (ev.actOnly === true) {
+    delete criteria.ask;
+    criteria.redirect!.not_for = 'Separate work that can wait until the current work is done; anything the message itself says to do afterwards.';
+  }
   if (answerOffered) {
     criteria.answer = {
       what: 'Answers the question the worker is waiting on (STATE.waiting_question).',
@@ -151,7 +167,7 @@ export function buildFollowupRequest(ev: FollowupEvidence): TypeSafeRequest {
     questions: {
       [FOLLOWUP_QUESTION_ID]: {
         type: 'choice',
-        instructions: ev.widened === true ? FOLLOWUP_INSTRUCTIONS_WIDENED :
+        instructions: ev.actOnly === true ? FOLLOWUP_INSTRUCTIONS_ACT : ev.widened === true ? FOLLOWUP_INSTRUCTIONS_WIDENED :
           'The operator sent STATE.new_message into a conversation while its work (STATE.running_work) is running. ' +
           'Decide what the new message is. You must choose exactly one option. ' +
           'Crucial distinction: "ask" is STRICTLY for quick progress/ETA checks on the in-flight run itself. Any substantive question, factual question, or research question (even about the same topic) belongs in queue, not ask. ' +

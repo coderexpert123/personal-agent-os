@@ -440,3 +440,96 @@ def test_summary_age_hours_infinite_on_bad_stamps():
     assert task_complete.summary_age_hours("", T0) == float("inf")
     assert task_complete.summary_age_hours("not-a-date", T0) == float("inf")
     assert task_complete.summary_age_hours("2026-10-19T11:00:00.000Z", T0) == 1.0
+
+# ---------------------------------------------------------------------------
+# Dropped recap -> summary-line refresh marker (2026-12-15). Drives the real
+# close (subprocess, the test_worker_scripts pattern): a recap the sticky gate
+# refuses as a genuine change arms conversation_meta.recap_refresh_at.
+# ---------------------------------------------------------------------------
+
+import test_worker_scripts as tws  # noqa: E402
+
+STALE_RECAP = ("Library form passed and the member details are stored; choosing a branch is "
+               "the next step and has not been done.")
+NEW_RECAP = ("Garden plot number seven was picked this morning; the website now shows "
+             "Order your seeds.")
+
+
+def _ago(minutes: float) -> str:
+    from datetime import datetime, timedelta, timezone
+    return ((datetime.now(timezone.utc) - timedelta(minutes=minutes))
+            .isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+
+
+def _close_case(tmp_path, monkeypatch, stored_recap, age_minutes, drop_column=False):
+    db_path = tws.make_case(tmp_path, monkeypatch, task_state="running")
+    conn = sqlite3.connect(db_path)
+    with conn:
+        if drop_column:  # pre-v32 shape: the real table minus recap_refresh_at
+            conn.execute("DROP TABLE conversation_meta")
+            conn.execute(
+                "CREATE TABLE conversation_meta (conversation_id TEXT PRIMARY KEY,"
+                " tenant_id TEXT NOT NULL, title TEXT, recap TEXT, next_action TEXT,"
+                " updated_at TEXT NOT NULL, viewed_at TEXT, title_updated_at TEXT,"
+                " recap_updated_at TEXT, manual_select TEXT, pinned_at TEXT, forked_from TEXT)")
+        conn.execute(
+            "INSERT INTO conversation_meta (conversation_id, tenant_id, title, recap,"
+            " updated_at, recap_updated_at) VALUES (?, ?, 'Example request', ?, ?, ?)",
+            (tws.TASK_ID, tws.TENANT_ID, stored_recap, _ago(age_minutes), _ago(age_minutes)),
+        )
+    conn.close()
+    return db_path
+
+
+def _meta(db_path):
+    return tws.fetch_one(
+        db_path, "SELECT * FROM conversation_meta WHERE conversation_id = ?", (tws.TASK_ID,))
+
+
+def _close(tmp_path, *extra):
+    return tws.run_script("task_complete.py", "--task", tws.TASK_ID, "--summary", "done",
+                          *extra, pa_home=tmp_path)
+
+
+def test_dropped_recap_arms_refresh_marker(tmp_path, monkeypatch):
+    db_path = _close_case(tmp_path, monkeypatch, STALE_RECAP, 28)
+    before = _meta(db_path)
+    proc = _close(tmp_path, "--recap", NEW_RECAP)
+    assert proc.returncode == 0, proc.stderr
+    meta = _meta(db_path)
+    assert meta["recap"] == STALE_RECAP
+    assert meta["recap_updated_at"] == before["recap_updated_at"]
+    marker = meta["recap_refresh_at"]
+    assert marker and marker.endswith("Z") and len(marker) == 24
+
+
+def test_paraphrase_recap_sets_no_refresh_marker(tmp_path, monkeypatch):
+    db_path = _close_case(tmp_path, monkeypatch, STORED_RECAP, 28)
+    proc = _close(tmp_path, "--recap", RECAP_PARAPHRASE)
+    assert proc.returncode == 0, proc.stderr
+    assert _meta(db_path)["recap_refresh_at"] is None
+
+
+def test_accepted_recap_sets_no_refresh_marker(tmp_path, monkeypatch):
+    db_path = _close_case(tmp_path, monkeypatch, STALE_RECAP, 120)
+    proc = _close(tmp_path, "--recap", NEW_RECAP)
+    assert proc.returncode == 0, proc.stderr
+    meta = _meta(db_path)
+    assert meta["recap"] == NEW_RECAP
+    assert meta["recap_refresh_at"] is None
+
+
+def test_close_without_recap_sets_no_refresh_marker(tmp_path, monkeypatch):
+    db_path = _close_case(tmp_path, monkeypatch, STALE_RECAP, 28)
+    proc = _close(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert _meta(db_path)["recap_refresh_at"] is None
+
+
+def test_close_survives_ledger_without_refresh_column(tmp_path, monkeypatch):
+    db_path = _close_case(tmp_path, monkeypatch, STALE_RECAP, 28, drop_column=True)
+    proc = _close(tmp_path, "--recap", NEW_RECAP)
+    assert proc.returncode == 0, proc.stderr
+    meta = _meta(db_path)
+    assert "recap_refresh_at" not in meta
+    assert meta["recap"] == STALE_RECAP

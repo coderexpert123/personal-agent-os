@@ -1133,6 +1133,12 @@ export async function runGlancePreCheck(input: GlanceInput, deps: { writer?: Gla
           return null;
         }
       }
+      // "Act on this instead": a quick answer was already refused.
+      if ((db.prepare('PRAGMA table_info(followups)').all() as unknown[]).length > 0
+        && db.prepare("SELECT 1 FROM followups WHERE task_id = ? AND requested = 'work'").get(input.taskId) !== undefined) {
+        log('info', 'glance', `skipped ${input.taskId}: the operator wants it acted on`, {});
+        return null;
+      }
       const evCols = (db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).map(c => c.name);
       // Machine-written turns are skipped whatever the chase rule says: by the
       // origin stamp when there is one, else by the prompt's own opening words.

@@ -156,7 +156,9 @@ Something not working? See [the step-by-step guide](docs/QUICKSTART.md) or [comm
 
 ## Use it from your phone
 
-The app starts on your laptop only. To reach it from anywhere, you give it its own web address through your free Cloudflare account. Only people with a sign-in code can get in. One command sets this up: [use it from your phone](docs/QUICKSTART.md#6-use-it-from-your-phone).
+It works on iPhone and Android, in the phone's browser. Put it on your home screen and it opens like an app.
+
+The simplest way uses [Tailscale](https://tailscale.com/download), a free app that privately links your phone and your laptop. You can also give the inbox its own web address on Cloudflare. Both are in the guide: [use it from your phone](docs/QUICKSTART.md#6-use-it-from-your-phone).
 
 Your laptop must be on and awake, because that is where the work happens.
 

@@ -292,7 +292,7 @@ describe('PWA_WORKER_RULES_MEMBER (member-tenant variant)', () => {
     const dropped = operatorLines.filter((l) => !memberSet.has(l));
     for (const l of dropped) {
       assert.ok(
-        /\bpa [a-z]/.test(l) || /screencast_bridge|launch-lane|lane\.sh|Playwright|npm (run|test)|^- Shared working tree/.test(l) || l.startsWith('- Named people') || l.startsWith('- Machine actions ride') || l.startsWith('- You-tag scoping:') || l.startsWith('- If a page blocks'),
+        /\bpa [a-z]/.test(l) || /screencast_bridge|launch-lane|lane\.sh|Playwright|npm (run|test)|^- Shared working tree/.test(l) || l.startsWith('- Named people') || l.startsWith('- Machine actions ride') || l.startsWith('- You-tag scoping:') || l.startsWith('- If a page blocks') || l.startsWith('- The operator\u2019s phone:'),
         `a dropped bullet must teach a dead command: ${l.slice(0, 60)}`,
       );
     }
@@ -446,14 +446,20 @@ describe('PWA_WORKER_RULES_MEMBER seam: every taught command line is runnable by
 describe('PWA_WORKER_RULES operator byte-identity (member capabilities wave)', () => {
   it('has the pinned sha256 hash', () => {
     const hash = createHash('sha256').update(PWA_WORKER_RULES, 'utf8').digest('hex');
-    assert.equal(hash, '1ea2d9d546a266ae380ff70ce2651b391e8e75cd08899e23f3682421aec5a6a1');
+    assert.equal(hash, 'c3d948ff03f4657a307ec7cd25711451e23376906280d4ab7c0013f73b84f123');
   });
 
-  it('prompt dedupe: no bullet contains " || python " and length is at most 16500', () => {
+  it('phone steps are done with permission, never listed as taps; members never get it', () => {
+    assert.ok(PWA_WORKER_RULES.includes('phone_control.py ask'));
+    assert.ok(!PWA_WORKER_RULES.includes('form filings, taps'));
+    assert.ok(!PWA_WORKER_RULES_MEMBER!.includes('phone_control'));
+  });
+
+  it('prompt dedupe: no bullet contains " || python " and length is at most 17200', () => {
     for (const bullet of PWA_WORKER_RULES.split('\n')) {
       assert.ok(!bullet.includes(' || python '), `bullet must not contain a doubled python command: ${bullet.slice(0, 80)}`);
     }
-    assert.ok(PWA_WORKER_RULES.length <= 16500, `PWA_WORKER_RULES.length ${PWA_WORKER_RULES.length} exceeds 16500`);
+    assert.ok(PWA_WORKER_RULES.length <= 17200, `PWA_WORKER_RULES.length ${PWA_WORKER_RULES.length} exceeds 17200`);
   });
 });
 

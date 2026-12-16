@@ -543,6 +543,16 @@ describe('follow-ups v2: classify + answer', () => {
     assert.equal(askOld.kind, 'queue');
   });
 
+  it('actOnly: Ask is off the table, a torn pick acts now, and an "ask" reply is no valid pick', async () => {
+    const q = buildFollowupRequest({ message: 'why is the total wrong?', running: { request: 'r' }, widened: true, actOnly: true }).questions[FOLLOWUP_QUESTION_ID] as { instructions: string; criteria: Record<string, unknown> };
+    assert.deepEqual(Object.keys(q.criteria), ['queue', 'redirect']);
+    assert.match(q.instructions, /must now be acted on, even when it is worded as a question/);
+    const waiting = buildFollowupRequest({ message: 'x', actOnly: true, waitingQuestion: { prompt: 'Which?', answerable: true } }).questions[FOLLOWUP_QUESTION_ID] as { criteria: Record<string, unknown> };
+    assert.deepEqual(Object.keys(waiting.criteria), ['queue', 'redirect', 'answer']);
+    const d = await classifyFollowup({ message: 'x', widened: true, actOnly: true }, {}, { askFn: async () => typesafeChoice('ask'), modelFn: async () => ({ ok: false }), groqFn: async () => null });
+    assert.deepEqual([d.kind, d.by], ['queue', 'fallback']);
+  });
+
   it('answers: ACK for thanks, a shaped model answer, or the template floor', async () => {
     const ev = { question: 'how far along?', running: { request: 'migrate', state: 'running', elapsedMinutes: 4, steps: ['ran the tests'] } };
     const ack = await answerFollowupQuestion({ ...ev, question: 'thanks' }, {}, { modelFn: async () => ({ ok: true, text: 'ACK', model: 'm' }) });

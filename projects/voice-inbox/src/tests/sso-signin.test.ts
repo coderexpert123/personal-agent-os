@@ -114,7 +114,7 @@ describe('sso sign-in sheet (WP-02)', () => {
     const login = sliceFn('showLogin');
     assert.ok(login.includes("'/pair/exchange'"), 'the code-entry exchange endpoint must stay');
     assert.ok(login.includes("'8-character code'"), 'the pairing-code field must stay');
-    assert.ok(login.includes('Type /pair in your assistant chat to get a code.'),
+    assert.ok(login.includes('To get a code, run this on your computer'),
       'the code-entry hint must stay');
   });
 });

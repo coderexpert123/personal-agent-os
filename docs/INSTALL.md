@@ -156,24 +156,26 @@ wants the assistant to use it, they paste the key to you once. Write it as
 only that worker sees it. Never print the key back in your report.
 
 **S5a — Start the inbox and pair it.** The web inbox server is
-required. It serves the app and delivers the answers.
+required. It serves the app and delivers the answers. Start it as a background
+service, not from this session: a server started here stops when the session ends.
 
 ```powershell
 node projects/voice-inbox/dist/server.js --check   # config+ledger probe
 # then serve in the background; Windows supervised path:
 powershell -File projects/voice-inbox/scripts/run_server.ps1
-# (POSIX: node projects/voice-inbox/dist/server.js &)
 node pa/dist/bin/pa.js pair                        # mint a pairing code
 ```
 
 ```bash
 node projects/voice-inbox/dist/server.js --check
-node projects/voice-inbox/dist/server.js &
+node pa/dist/bin/pa.js svc start voice-inbox       # Mac: keeps running after this session ends
+# (Linux: nohup node projects/voice-inbox/dist/server.js >/dev/null 2>&1 &)
 node pa/dist/bin/pa.js pair
 ```
 
 Expected: `--check` prints `voice-inbox: config ok, ledger ok (schema v<N>)`,
-the server answers on `http://127.0.0.1:8787`, and `pa pair` prints
+the server answers on `http://127.0.0.1:8787` (after `svc start`, allow a few
+seconds), and `pa pair` prints
 `Pairing code: <8 chars>` — the operator opens the app and exchanges it
 (`POST /api/v1/pair/exchange` on the served origin; on the same box
 `POST /api/v1/pair` also mints, gated to loopback). If `pa pair` exits 2
@@ -195,6 +197,16 @@ the last scheduled run read `WARN` until there is something to report. If a row
 fails:
 **"The self-check found something it does not like. The report names the
 exact row — I will read it to you and we fix that one thing."**
+
+**S6a — Phone (ask first).** Ask: "Do you want to use this from your phone? It
+works on iPhone and Android." On a yes, follow "The simple way: Tailscale" in
+[`QUICKSTART.md`](QUICKSTART.md#6-use-it-from-your-phone) with the user. They
+install Tailscale and sign in on both devices; you run the `serve` command
+and give them the address. Tell them to add the page to the home screen
+**first** and sign in from the new icon, then mint a fresh code with `pa pair`.
+Expected: the address answers from this computer and the user sees their inbox
+on the phone. If it fails: **"Your phone cannot reach this computer yet. Please
+check that Tailscale is switched on and signed in to the same account on both."**
 
 **S7 — Machine profile.** `node pa/dist/bin/pa.js doctor` — expected: the
 report includes a `coexistence` block listing every setting PA wrote into

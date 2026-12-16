@@ -28,7 +28,7 @@ import { loadConfig, type VoiceInboxConfig } from '../config.js';
 import { writeFileSync } from 'node:fs';
 import { createSession } from '../identity.js';
 import { createFollowupEngine, type FollowupEngineDeps } from '../followup-engine.js';
-import { findFollowupAction, getFollowup, recordFollowupAction } from '../followups.js';
+import { findFollowupAction, getFollowup, recordFollowupAction, transitionFollowup } from '../followups.js';
 
 const HOME = process.env.PA_HOME as string;
 
@@ -209,6 +209,49 @@ describe('follow-ups v2 — routes', () => {
     assert.equal(out.status, 409, JSON.stringify(out.body));
     assert.equal((out.body as { error: string }).error, 'already answered with the reply above');
     assert.equal(getTask(db, TENANT, R)!.state, 'running', 'the work it waited behind is untouched');
+  });
+
+  /** An Ask the quick answer closed, in a conversation that is busy or not. */
+  const answeredAsk = (conv: string, text: string): string => {
+    const A = createTask(db, TENANT, { source: 'text', requestText: text, conversationId: conv, supersedeAtJoin: false }).task_id;
+    engine.register({ tenantId: TENANT, taskId: A, conversationId: conv, requested: 'ask' });
+    transitionFollowup(db, TENANT, A, ['new'], { state: 'answered', kind: 'ask', decided_by: 'brain' });
+    transitionTask(db, TENANT, A, 'routed', { eventKind: 'task.routed', routedTo: '0_5' });
+    transitionTask(db, TENANT, A, 'running', { eventKind: 'task.progress' });
+    transitionTask(db, TENANT, A, 'done', { eventKind: 'task.completed', resultSummary: 'a quick answer' });
+    return A;
+  };
+
+  it('R8 "Act on this instead" while work runs: ONE new follow-up marked as work, with the files, however often the tap is retried', async () => {
+    const R = running('Build the report');
+    const A = answeredAsk(R, 'why is the total wrong?');
+    mkdirSync(join(HOME, 'files', A), { recursive: true });
+    writeFileSync(join(HOME, 'files', A, 'total.png'), 'png');
+    const tap = () => handle(request('POST', `/api/v1/followups/${A}/actions`, { action_id: 'act-work-0001', action: 'make', to: 'queue' }));
+    const first = await tap();
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const N = (first.body as { task_id: string }).task_id;
+    assert.notEqual(N, A);
+    const row = getFollowup(db, TENANT, N)!;
+    assert.equal(row.requested, 'work');
+    assert.notEqual(row.state, 'released');
+    assert.equal(getTask(db, TENANT, N)!.request_text, 'why is the total wrong?');
+    assert.ok(existsSync(join(HOME, 'files', N, 'total.png')));
+    assert.equal(getFollowup(db, TENANT, A)!.state, 'answered', 'the quick answer stays');
+    assert.equal(((await tap()).body as { task_id: string }).task_id, N, 'a retried tap sends nothing twice');
+  });
+
+  it('R9 "Act on this instead" with nothing running: an ordinary next turn, still marked as work; a composer can never send that mark', async () => {
+    const R = running('Build the other report');
+    const A = answeredAsk(R, 'why is the date wrong?');
+    transitionTask(db, TENANT, R, 'done', { eventKind: 'task.completed', resultSummary: 'ok' });
+    const res = await handle(request('POST', `/api/v1/followups/${A}/actions`, { action_id: 'act-work-0002', action: 'make', to: 'queue' }));
+    const N = (res.body as { task_id: string }).task_id;
+    assert.equal(getFollowup(db, TENANT, N)!.state, 'released');
+    assert.equal(getFollowup(db, TENANT, N)!.requested, 'work');
+    assert.equal(queueLinesFor(N).length, 1);
+    const busy = running('More work');
+    assert.equal((await handle(request('POST', '/api/v1/tasks', { text: 'x', continues: busy, intent: 'work' }))).status, 400);
   });
 
   it('R6 a conversation that is not busy, or a Telegram-lane conversation, takes the ordinary path', async () => {

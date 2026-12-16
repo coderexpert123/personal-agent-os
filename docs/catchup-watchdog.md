@@ -38,10 +38,15 @@ The generated POSIX script also pins `PATH` (the node directory the sync ran und
 | A live PID whose heartbeat or any lane file is older than that threshold, running the catchup loop's command line | Appends kill evidence, kills that PID only, waits for it to exit, starts a new loop and pages |
 | The same stale files, but the PID now belongs to another process | Appends evidence, starts a new loop, kills nothing and pages once under its own key |
 | A dead PID and the loop's store-stall marker | Starts a new loop and pages |
+| A dead PID, a launch in the last 15 minutes and a loop process of this account still alive (Windows) | Nothing: that copy is still starting |
 
 Before any kill the launcher reads the process's command line, so a process that merely reused the loop's old PID is never killed. After a kill the launcher waits for the process to exit before it starts a new loop, because a process with unfinished disk writes stays alive until they complete. It checks every 2 seconds, for up to `PA_CATCHUP_KILL_EXIT_WAIT_S` seconds (120 by default). If the process is still running after that, the launcher starts a new loop anyway and says so on the page.
 
 The wait keeps the launcher running, so Windows skips the next trigger; under cron a second run can overlap, and its extra launch exits on the loop's lock. The launch is never awaited. An awaited launch keeps the launcher running for the loop's whole life, and the task's one-instance policy then refuses every later trigger. The only awaited children are the sub-second `tasklist` liveness check and the `taskkill` of a proven-stuck PID.
+
+On Windows every launch also stamps `~/.pa/catchup-loop.lock.starting`. A start can take minutes on a swamped hard disk, and before 2026-12-16 the launcher added another copy every minute, 17 at the peak. After 15 minutes the launcher may start one more copy, so a hung start never blocks the service for good. The POSIX launcher has no such check.
+
+`pa schedules sync` registers its Windows tasks at priority 5, and `arm-background-tasks.ps1` sets the same for tasks with a stored password. Task Scheduler's default of 7 gives a task and everything it starts low disk priority.
 
 While a killed loop waits to exit, it still holds the files it had open. Other sessions writing those stores, such as `~/.pa/reservations.json`, can see `EPERM` for up to that wait. Those failures clear once the old loop exits, so retry them rather than treating the store as corrupt.
 

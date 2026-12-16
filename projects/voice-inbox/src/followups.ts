@@ -9,7 +9,10 @@
 
 import type Database from 'better-sqlite3';
 
-export type FollowupRequested = 'auto' | 'queue' | 'redirect' | 'ask' | 'answer';
+/** `work` (2026-12-16) is never a composer pick (POST /tasks refuses it): the
+ *  operator got a quick answer and tapped "Act on this instead". The brain
+ *  picks between Redirect, After this and Answer; Ask is not on offer. */
+export type FollowupRequested = 'auto' | 'queue' | 'redirect' | 'ask' | 'answer' | 'work';
 export type FollowupKind = 'queue' | 'redirect' | 'ask' | 'answer';
 export type FollowupState =
   | 'new'

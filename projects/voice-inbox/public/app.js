@@ -174,7 +174,8 @@ const INPUT_KINDS = ['secret', 'text', 'choice', 'oauth', 'file', 'confirm', 'fo
 // v327: Fork conversation now goes straight to the message box (no naming step), the fork is named from your first message, and a forked conversation shows a Fork mark in the list (app.js, sw.js, styles.css).
 // v328: picking a model now carries into the next message of that conversation (it is tried first unless the work needs a stronger model), and the Devin model list shows each model once instead of once per effort level (app.js, sw.js).
 // v330: you can pin a model to a conversation from the model picker, so every message there uses it until you unpin it; the model button shows a pin mark while one is pinned (app.js, sw.js, styles.css).
-const SHELL_VERSION = 'v330';
+// v331: "Act on this instead" on a quick answer makes the assistant do something about the message, now or after the current work, and never just answers again; a question with no quick answer goes to the assistant by itself (app.js, sw.js).
+const SHELL_VERSION = 'v332';
 /** WP-5 recap pagination: folded earlier turns render in pages of this size. */
 const RECAP_PAGE = 10;
 
@@ -9181,7 +9182,7 @@ function settingsAboutPane() {
         ' - pre-dictation-rework build; use if a newer build crashes on open'),
       h('li', {}, h('a', { href: origin + '/releases.html' }, 'Releases page'),
         ' - all versions, hashes and install steps (opens outside the app)')),
-    h('p', { class: 'meta' }, 'iPhone: no app - Tailscale from the App Store, then open this site in Safari and use Add to Home Screen.'));
+    h('p', { class: 'meta' }, 'iPhone: there is no app to install. Open this site in Safari, tap Share, then Add to Home Screen.'));
 }
 
 /** The Models page: summary line, search, filter, CLI cards list, footnote. */
@@ -18244,8 +18245,9 @@ function followupStatusNodes(task) {
     case 'queued':
       // Turn parts slice C (2026-11-30): an Ask the reading agent found needs
       // new work waits as After this — say so, with one tap to do it now.
-      return f.reason === 'needs work' && f.decided_by !== 'operator'
-        ? [fuLine('fu-pending', 'Needs new work', '· waits for the current work',
+      // 2026-12-16: so does one whose quick answer found nothing.
+      return (f.reason === 'needs work' || f.reason === 'no quick answer') && f.decided_by !== 'operator'
+        ? [fuLine('fu-pending', f.reason === 'needs work' ? 'Needs new work' : 'No quick answer found', '· waits for the current work',
             h('button', { class: 'fu-act', type: 'button', onclick: (e) => { e.stopPropagation(); followupAction(task, 'redirect_now'); } }, 'Do it now'))]
         : [];
     case 'redirect_waiting': {
@@ -18354,7 +18356,7 @@ function openFollowupSheet(task, conv) {
   // openFollowupEditSheet — so the old words never go out mid-edit.)
   if (['new', 'deciding', 'decided', 'queued', 'redirect_waiting'].includes(f.state)) row('Remove', () => followupAction(task, 'remove'));
   if (f.state === 'failed' && f.kind) row('Retry', () => followupAction(task, 'retry'));
-  if (f.state === 'answered') row('Ask the worker instead', () => followupAction(task, 'make', { to: 'queue' }));
+  if (f.state === 'answered') row('Act on this instead', () => followupAction(task, 'make', { to: 'queue' }));
   rows.push(h('button', {
     class: 'menu-row', type: 'button',
     onclick: closeThen(() => openFeedbackSheet({ about: task.task_id, title: turnRequestLabel(task) })),
@@ -21143,7 +21145,7 @@ function showLogin(message, opts) {
     h('div', { class: 'act-row' },
       h('button', { class: 'act act-primary', type: 'submit' }, 'Sign in with code')),
     h('p', { class: 'login-hint' },
-      'Type /pair in your assistant chat to get a code. It works once and expires in 10 minutes.'));
+      'To get a code, run this on your computer, in the project folder: node pa/dist/bin/pa.js pair. It works once and expires in 10 minutes.'));
   if (codeOpen) codeSlot.replaceChildren(codeBlock);
   let primaryRow;
   if (nativeMode) {
@@ -21196,11 +21198,12 @@ function showLogin(message, opts) {
         onclick: () => { nativeBridgeCall('signIn', []); },
       }, 'Sign in with Google')) : (gatewayOnly ? null : codeInput),
     primaryRow,
-    nativeMode ? null : (gatewayOnly ? null : h('div', { class: 'act-row' },
+    // A server with no Google sign-in of its own (every new install) has nothing behind this button.
+    nativeMode || (state.authOptions && state.authOptions.directSso === false) ? null : h('div', { class: 'act-row' },
       h('button', { class: 'act act-google', type: 'button', onclick: googleSignInStart },
         state.authOptions && state.authOptions.gatewayUrl
           ? 'Sign in with Google on this server'
-          : 'Sign in with Google'))),
+          : 'Sign in with Google')),
     nativeMode ? h('p', { class: 'login-hint' }, 'Use your Google account to open your inbox.') : null,
     nativeMode ? h('div', { class: 'act-row' },
       h('button', {
@@ -21219,7 +21222,7 @@ function showLogin(message, opts) {
       }, 'Use a pairing code instead')) : null),
     (nativeMode || gatewayOnly) ? codeSlot : null,
     nativeMode ? null : (gatewayOnly ? null : h('p', { class: 'login-hint' },
-      'Type /pair in your assistant chat to get a code. It works once and expires in 10 minutes.')),
+      'To get a code, run this on your computer, in the project folder: node pa/dist/bin/pa.js pair. It works once and expires in 10 minutes.')),
   );
   viewRoot().replaceChildren(h('div', { class: 'login' },
     h('div', { class: 'brand' },

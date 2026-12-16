@@ -53,7 +53,9 @@ $sources = @(
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\ReturnPolicy.java'),  # android namespace com/personalagentos/voiceinbox
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\SwitchSafetyShim.java'),  # android namespace com/personalagentos/voiceinbox
   # back guard: back never crosses into another profile's pages (2026-12-09)
-  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\ProfileHistoryPolicy.java')
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\ProfileHistoryPolicy.java'),
+  # phone control banner (2026-12-16): the pure session rules
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\PhoneControlSession.java')
 )
 $sources += @(Get-ChildItem -Recurse -Filter *.java (Join-Path $root 'test\java') | ForEach-Object FullName)
 
@@ -102,7 +104,9 @@ $testClasses = @(
   'ProfileHistoryPolicyTest',
   'ProfileHistoryWiringTest',
   # 2026-12-15: question alerts while the app is open / in a new conversation
-  'QuestionAlertWiringTest'
+  'QuestionAlertWiringTest',
+  # 2026-12-16: phone control with permission - session rules + banner pins
+  'PhoneControlTest'
 )
 # GatewayContractPinTest reads <vi package>/relay/gateway-protocol.js (the WP-04
 # codec) through this property; the other suites ignore it.

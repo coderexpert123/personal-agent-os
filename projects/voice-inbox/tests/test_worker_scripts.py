@@ -7062,6 +7062,22 @@ def test_fork_framing_text_max():
     assert route_task.work_contract_for_framing(framing) == route_task.ORIGINAL_WORK_CONTRACT
 
 
+def test_wants_action(tmp_path):
+    """Only a followups row marked `work` (the "Act on this instead" tap) gets
+    the act framing; a ledger without the table reads False."""
+    conn = sqlite3.connect(":memory:")
+    task = {"tenant_id": "t-1", "task_id": "vi-aaaaaaaaaaaa"}
+    assert route_task.wants_action(conn, task) is False
+    conn.execute("CREATE TABLE followups (tenant_id TEXT, task_id TEXT, requested TEXT)")
+    conn.execute("INSERT INTO followups VALUES ('t-1', 'vi-aaaaaaaaaaaa', 'ask')")
+    assert route_task.wants_action(conn, task) is False
+    conn.execute("UPDATE followups SET requested = 'work'")
+    assert route_task.wants_action(conn, task) is True
+    framing = route_task.ACT_NOT_ANSWER_FRAMING
+    assert route_task.route_text_max_for_framing(framing) == route_task.ROUTE_TEXT_MAX + len(framing)
+    assert route_task.work_contract_for_framing(framing) == route_task.ORIGINAL_WORK_CONTRACT
+
+
 def test_forked_from_of(tmp_path):
     """forked_from_of: the fork lineage reads only on a fork conversation's
     ROOT task and fail-opens to '' on a ledger without the column."""

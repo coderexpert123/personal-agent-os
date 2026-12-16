@@ -4,6 +4,7 @@
 // Every read is fault-tolerant: a missing/corrupt store never throws, it
 // degrades to shipped-only. Profiles never feed the TypeSafe ask.
 
+import { readFileSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { join } from 'path';
 import { paHome } from '../../paths.js';
@@ -35,6 +36,8 @@ export interface ProfileStoreFile {
       workers?: string[];
       strengths?: Partial<Record<StrengthKey, { value: number; asOf: string; sources: string[] }>>;
       context_window?: { value: number; asOf: string; sources: string[] };
+      /** The level the model's provider recommends starting at. */
+      recommended_effort?: { value: string; asOf: string; sources: string[] };
     }>;
     clis: Record<string, { capabilities: Record<string, { value: boolean | string; asOf: string; sources: string[] }> }>;
   };
@@ -74,6 +77,23 @@ export async function readProfileStore(path?: string): Promise<ProfileStoreFile 
   } catch {
     return undefined;
   }
+}
+
+/** Model id -> researched starting effort. Sync (it rides the per-dispatch
+ *  model-resolution read) and fail-open: any fault reads as {}. */
+export function readResearchedEffort(home?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    const parsed = JSON.parse(readFileSync(home ? join(home, 'model-profiles.json') : profileStorePath(), 'utf8')) as ProfileStoreFile;
+    if (parsed?.schemaVersion !== 1) return {};
+    for (const [id, m] of Object.entries(parsed.researched?.models ?? {})) {
+      const v = m?.recommended_effort?.value;
+      if (typeof v === 'string') out[id] = v;
+    }
+  } catch {
+    return {};
+  }
+  return out;
 }
 
 /** writeFileAtomic, 2-space JSON. */

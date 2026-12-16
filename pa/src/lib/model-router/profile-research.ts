@@ -28,6 +28,7 @@ import { paHome } from '../../paths.js';
 import { writeFileAtomic } from '../atomic-write.js';
 import { repoRootFromModule } from '../git-root.js';
 import { SHIPPED_PROFILES, type StrengthKey } from './profiles-shipped.js';
+import { isRecommendedLevel } from './effort-projection.js';
 import { STRENGTH_KEYS, resolveShippedModelId, type MeasuredStats, type MergedProfiles, type ProfileStoreFile } from './profiles.js';
 import { catalogStatus, workersForModel, type ModelCatalogFile } from '../model-catalog.js';
 import type { WorkerTelemetryRecord } from './telemetry.js';
@@ -138,6 +139,10 @@ function isRetiredModel(id: string, catalog: ModelCatalogFile | null | undefined
  * pin-only rows stay out of `table` by design). Each is appended to `clis` so
  * the roster still covers the whole fleet, and its shipped default model is
  * resolved into `models` the same way an implicit-model row would be.
+ *
+ * `extraModels` names the models a worker switches to by difficulty (the
+ * overlay's scoreBand ids): the table resolves only each worker's default, so
+ * without them those models would never get a researched value.
  */
 export function buildResearchInput(
   cfg: ModelRouterConfig | undefined,
@@ -145,6 +150,7 @@ export function buildResearchInput(
   store?: ProfileStoreFile,
   extraWorkers: readonly string[] = [],
   catalog?: ModelCatalogFile | null,
+  extraModels: readonly string[] = [],
 ): ResearchInput {
   const rows = Array.isArray(cfg?.table) ? cfg.table : [];
   const models: string[] = [];
@@ -173,6 +179,9 @@ export function buildResearchInput(
         models.push(id);
       }
     }
+  }
+  for (const id of extraModels) {
+    if (!models.includes(id) && !isRetiredModel(id, catalog)) models.push(id);
   }
   return { models, clis, current: store?.researched ?? { models: {}, clis: {} }, retiredSkipped };
 }
@@ -357,6 +366,18 @@ export function ingestResearchOutput(
             model.context_window = { value: f.value, asOf: f.asOf as string, sources: [...(f.sources as string[])] };
             accepted += 1;
           }
+        }
+      }
+      const effort = (entry as { recommended_effort?: unknown }).recommended_effort;
+      if (effort !== undefined) {
+        const path = `models.${modelId}.recommended_effort`;
+        const f = (effort ?? {}) as EvidenceField;
+        const why = isRecommendedLevel(f.value) ? checkEvidence(f, { nowMs }) : 'shape';
+        if (why) rejected.push({ path, why });
+        else {
+          const model = (next.researched.models[modelId] ??= {});
+          model.recommended_effort = { value: f.value as string, asOf: f.asOf as string, sources: [...(f.sources as string[])] };
+          accepted += 1;
         }
       }
     }

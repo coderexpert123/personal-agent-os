@@ -14,7 +14,9 @@ outcome: one task.progress marker {"steer_outcome": <word>} on --task
 writes nothing. 'redirected' also cancels every --redirected task of the
 same conversation that is still live ({"redirected_by": --task}).
 'redirected' and 'started' are landings: they supersede the
-conversation's other awaiting_input tasks ({"superseded_by": --task}).
+conversation's other awaiting_input tasks ({"superseded_by": --task}) —
+UNLESS the task is chase-shaped or a machine-origin turn (its newest
+task.received payload has origin == "system"): neither supersedes.
 
 land: the tasks a drain or lane just released. Two or more live tasks get
 {"landed": true, "batch_head", "batch"} + BATCH_LANDED_SUMMARY each; one live
@@ -22,8 +24,12 @@ task that was WAITING gets SINGLE_LANDED_SUMMARY; one live task that was not
 waiting gets no marker; a task whose newest marker is already a landing is
 skipped. The landing supersedes the conversation's
 awaiting_input tasks outside the landed set — UNLESS every landed task is
-chase-shaped (is_status_chase_text, WP-3): a status chase joins and forces a
-progress report, it never cancels the parked sibling.
+chase-shaped (is_status_chase_text, WP-3) or a machine-origin turn: a status
+chase joins and forces a progress report, it never cancels the parked
+sibling, and a machine-origin landing supersedes nothing, like a status
+chase. While a sibling in the same conversation is running or awaiting_input,
+each received/routed machine task is marked queued instead of landed, so the
+list reads as waiting on the live sibling.
 
 turn: record a turn-group marker for tasks answered together in one reply.
 All --task ids must share one conversation (else fail). Live = state in
@@ -115,6 +121,21 @@ def newest_pending_ask_created_at(conn, task_id: str) -> str | None:
         " ORDER BY created_at DESC, request_id DESC LIMIT 1",
         (task_id,)).fetchone()
     return row["created_at"] if row is not None else None
+
+
+def is_machine_turn(conn, task_id: str) -> bool:
+    """True when the task's newest task.received payload is a JSON object
+    with origin == "system". Missing, malformed, or non-object -> False."""
+    row = conn.execute(
+        "SELECT payload_json FROM events WHERE task_id = ? AND kind = 'task.received'"
+        " ORDER BY event_id DESC LIMIT 1", (task_id,)).fetchone()
+    if row is None:
+        return False
+    try:
+        payload = json.loads(row[0])
+    except (TypeError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("origin") == "system"
 
 
 def task_id_arg(value: str) -> str:
@@ -229,8 +250,10 @@ def cmd_outcome(args) -> dict:
             # awaiting_input run it was waiting ON. An explicit redirect with
             # non-chase text keeps the supersede (the deliberate bypass); the
             # named --redirected cancels above stay ungated — naming a task id
-            # is an explicit operator designation, not a sweep.
-            chase_shaped = is_status_chase_text(task["request_text"])
+            # is an explicit operator designation, not a sweep. A
+            # machine-origin turn supersedes nothing here either, like a chase.
+            chase_shaped = (is_status_chase_text(task["request_text"])
+                            or is_machine_turn(conn, args.task))
             if args.outcome in ("redirected", "started") and not chase_shaped:
                 superseded = supersede_awaiting(conn, task["conversation_id"], task["tenant_id"],
                                                 {args.task, *cancelled}, args.task)
@@ -253,29 +276,62 @@ def cmd_land(args) -> dict:
                 fail("every landed task must belong to one conversation")
             live = [r for r in rows if r["state"] not in TERMINAL_TASK_STATES]
             batch_ids = [r["task_id"] for r in live]
+            machine_flags = [is_machine_turn(conn, r["task_id"]) for r in rows]
+            all_machine = all(machine_flags)
+            # A machine landing behind a live sibling is marked queued, not
+            # landed: contracts/app treat a received/routed task whose newest
+            # marker says queued as WAITING, so the running/asking sibling
+            # owns the list status instead of a stale "Routed".
+            machine_waiting = False
+            if all_machine:
+                placeholders = ", ".join("?" for _ in ids)
+                machine_waiting = conn.execute(
+                    "SELECT 1 FROM tasks WHERE conversation_id = ? AND tenant_id = ?"
+                    f" AND task_id NOT IN ({placeholders})"
+                    " AND state IN ('running', 'awaiting_input') LIMIT 1",
+                    (rows[0]["conversation_id"], rows[0]["tenant_id"],
+                     *ids)).fetchone() is not None
             marked = []
-            for row in live:
-                tid = row["task_id"]
-                prior = newest_marker(conn, tid)
-                if prior is not None and prior.get("landed") is True:
-                    continue
-                if len(live) > 1:
-                    insert_marker(conn, row["tenant_id"], tid, BATCH_LANDED_SUMMARY,
-                                  {"landed": True, "batch_head": batch_ids[0], "batch": batch_ids})
+            if machine_waiting:
+                for row in live:
+                    if row["state"] not in ("received", "routed"):
+                        continue
+                    tid = row["task_id"]
+                    prior = newest_marker(conn, tid)
+                    if prior is not None and prior.get("landed") is True:
+                        continue
+                    if prior == {"steer_outcome": "queued"}:
+                        continue
+                    insert_marker(conn, row["tenant_id"], tid,
+                                  STEER_OUTCOME_SUMMARIES["queued"],
+                                  {"steer_outcome": "queued"})
                     marked.append(tid)
-                elif prior is not None and prior.get("steer_outcome") in WAITING_OUTCOMES:
-                    insert_marker(conn, row["tenant_id"], tid, SINGLE_LANDED_SUMMARY,
-                                  {"landed": True, "batch_head": tid, "batch": [tid]})
-                    marked.append(tid)
+            else:
+                for row in live:
+                    tid = row["task_id"]
+                    prior = newest_marker(conn, tid)
+                    if prior is not None and prior.get("landed") is True:
+                        continue
+                    if len(live) > 1:
+                        insert_marker(conn, row["tenant_id"], tid, BATCH_LANDED_SUMMARY,
+                                      {"landed": True, "batch_head": batch_ids[0],
+                                       "batch": batch_ids})
+                        marked.append(tid)
+                    elif prior is not None and prior.get("steer_outcome") in WAITING_OUTCOMES:
+                        insert_marker(conn, row["tenant_id"], tid, SINGLE_LANDED_SUMMARY,
+                                      {"landed": True, "batch_head": tid, "batch": [tid]})
+                        marked.append(tid)
             superseded = []
             # WP-3 (vi-visibility wave 2026-10-15): a landing whose EVERY task
-            # is chase-shaped ("status", "any update", …) supersedes NOTHING —
-            # the chase joins the conversation and forces a progress report;
-            # cancelling the parked awaiting_input sibling killed live runs
-            # (the ACS incident). A mixed batch keeps the supersede: a real
-            # work turn in the batch dominates.
-            all_chase = all(is_status_chase_text(r["request_text"]) for r in rows)
-            if not all_chase:
+            # is chase-shaped ("status", "any update", …) or a machine-origin
+            # turn supersedes NOTHING — the chase joins the conversation and
+            # forces a progress report; cancelling the parked awaiting_input
+            # sibling killed live runs (the ACS incident). A mixed batch keeps
+            # the supersede: a real work turn in the batch dominates.
+            all_chase_or_machine = all(
+                is_status_chase_text(r["request_text"]) or flag
+                for r, flag in zip(rows, machine_flags))
+            if not all_chase_or_machine:
                 keep = set(ids)
                 # AI-475: with a claim stamp, a batch member parked at
                 # awaiting_input whose newest pending ask PREDATES the claim

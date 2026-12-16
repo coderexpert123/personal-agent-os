@@ -19,7 +19,8 @@
  */
 
 import { homedir } from 'os';
-import { join } from 'path';
+import { delimiter, isAbsolute, join } from 'path';
+import { realpathSync } from 'fs';
 import { paHome } from '../paths.js';
 import { scheduledTaskName } from '../scheduler.js';
 
@@ -70,6 +71,29 @@ function shSingleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/** launchd and cron start with a bare PATH, so an AI tool in a per-user folder
+ *  (Claude Code's own installer uses ~/.local/bin) would not be found. Added
+ *  AFTER the inherited PATH: it can only add tools, never shadow one. */
+export const USER_TOOL_PATH_LINE =
+  'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.npm-global/bin:$HOME/.bun/bin"';
+
+/** The node to write into a generated launcher. process.execPath is the
+ *  resolved path, which for Homebrew names the exact version and disappears on
+ *  the next upgrade; prefer the PATH entry that points at the same binary. */
+export function stableNodePath(
+  execPath: string = process.execPath,
+  pathEnv: string = process.env.PATH ?? '',
+): string {
+  let real: string;
+  try { real = realpathSync(execPath); } catch { return execPath; }
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    const candidate = join(dir, 'node');
+    try { if (realpathSync(candidate) === real) return candidate; } catch { /* not here */ }
+  }
+  return execPath;
+}
+
 /** The sh wrapper launchd execs. PA_HOME/PATH are baked (launchd does not
  *  inherit a login shell env); the optional operator env file is sourced
  *  AFTER the pins so secrets like ANTHROPIC_API_KEY can reach the server
@@ -87,6 +111,7 @@ export function buildViServerSh(opts: {
     `PA_HOME=${shSingleQuote(opts.paHome)}`,
     'export PA_HOME',
     `PATH=${shSingleQuote(opts.nodeDir)}:$PATH`,
+    USER_TOOL_PATH_LINE,
     'export PATH',
     '# Optional operator env file (secrets like ANTHROPIC_API_KEY) — never written by pa.',
     '[ -f "$PA_HOME/service-env.sh" ] && . "$PA_HOME/service-env.sh"',
@@ -115,6 +140,7 @@ export function buildRelayPollerSh(opts: {
     `PA_HOME=${shSingleQuote(opts.paHome)}`,
     'export PA_HOME',
     `PATH=${shSingleQuote(opts.nodeDir)}:$PATH`,
+    USER_TOOL_PATH_LINE,
     'export PATH',
     '# Optional operator env file — never written by pa.',
     '[ -f "$PA_HOME/service-env.sh" ] && . "$PA_HOME/service-env.sh"',

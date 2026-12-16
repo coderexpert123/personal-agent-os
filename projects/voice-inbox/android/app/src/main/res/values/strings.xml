@@ -43,4 +43,6 @@
   <string name="profiles_add">Sign in to another account</string>
   <string name="profile_shortcut_missing">That profile is no longer on this phone.</string>
   <string name="signin_failed">Sign-in did not finish. Try again.</string>
+  <string name="phone_control_title">Assistant is using your phone. Please don\'t touch.</string>
+  <string name="phone_control_stop">Stop</string>
 </resources>

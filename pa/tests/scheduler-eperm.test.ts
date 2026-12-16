@@ -147,5 +147,6 @@ describe('registerTask command sequence (source inspection)', () => {
     assert.match(xml, /<Command>wscript\.exe<\/Command>/, 'XML exec must run wscript.exe');
     assert.ok(xml.includes('C:\\Users\\user\\.pa\\run-catchup-hidden.vbs'), 'XML must carry the launcher path');
     assert.match(xml, /<URI>\\PA-Catchup<\/URI>/, 'XML must name the task');
+    assert.match(xml, /<Priority>5<\/Priority>/, 'the default priority 7 would give the loop low disk priority');
   });
 });

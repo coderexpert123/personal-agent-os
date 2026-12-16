@@ -34,8 +34,10 @@ def task_complete_script():
     if override:
         return override
     candidates = []
-    root = os.environ.get("PA_FRAMEWORK_ROOT")
-    if root:
+    roots = [os.environ.get("PA_FRAMEWORK_ROOT")]
+    if "--framework-root" in sys.argv[:-1]:
+        roots.append(sys.argv[sys.argv.index("--framework-root") + 1])
+    for root in filter(None, roots):
         candidates.append(os.path.join(root, "projects", "voice-inbox",
                                        "scripts", "task_complete.py"))
     candidates.append(os.path.join(SCRIPT_DIR, "..", "..", "..",
@@ -55,9 +57,9 @@ def deliver_via_card(message: str, conversation) -> bool:
     if not script:
         return False
     argv = [sys.executable, script, "--create", "--skill", "reminders",
-            "--title", "Reminder",
+            "--title", message.replace("⏰ ", "")[:60],
             "--short", message[:200],
-            "--quiet"]
+            "--long", message]
     if conversation:
         argv += ["--home-topic", str(conversation)]
     try:

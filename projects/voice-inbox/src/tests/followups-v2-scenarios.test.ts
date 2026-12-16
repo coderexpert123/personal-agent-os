@@ -1491,17 +1491,75 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     assert.equal(world.stops.length, stopsBefore, 'the Ask never touches the run');
   });
 
-  it('S54 a failing deep pass falls back to the first answer and its source line', async () => {
+  it('S54 a failing deep pass still found nothing: the Ask goes to the worker, no "not found" is posted', async () => {
     const conv = await twoSessionConversation();
     deepAnswerThrows = true;
     brainSays('pytest', 'ask');
     const f = send(conv, '[deep] which pytest filter did the earlier run use?');
     await settle();
-    await waitFor(() => state(f.task_id) === 'answered', 'the fallback answer');
+    await waitFor(() => state(f.task_id) === 'queued', 'the hand-over');
     assert.equal(answerCalls.length, 2);
-    assert.equal(glanceCalls[0].summary, NOT_FOUND);
-    const stored = JSON.parse(getFollowup(db, tenantId, f.task_id)!.answer_json!) as { source: string };
-    assert.equal(stored.source, 'From the progress log');
+    assert.equal(glanceCalls.length, 0);
+    assert.equal(getFollowup(db, tenantId, f.task_id)!.reason, 'no quick answer');
+    assert.equal(brainCalls[brainCalls.length - 1].actOnly, true, 'the second pick has no Ask on offer');
+  });
+
+  it('S70 an Ask the operator picked finds nothing: the brain sends it now, with the undo window, and the run continues with it', async () => {
+    const { conv } = await startWork('Draft the launch email');
+    brainSays('bucket', 'redirect');
+    const f = send(conv, '[deep] which bucket does it use?', 'ask');
+    await settle();
+    await waitFor(() => state(f.task_id) === 'redirect_waiting', 'the automatic redirect');
+    const row = getFollowup(db, tenantId, f.task_id)!;
+    assert.equal(row.decided_by, 'brain');
+    assert.equal(row.reason, 'no quick answer');
+    assert.ok(Date.parse(row.undo_until!) > now());
+    assert.equal(world.stops.length, 0, 'nothing is stopped inside the undo window');
+    clockOffsetMs += 11_000;
+    await settle();
+    await waitFor(() => world.runs.length === 2, 'the continued run');
+    assert.ok(world.runs[1].prompt.includes('which bucket does it use?'));
+    assert.ok(!world.runs[1].prompt.includes('already got a quick answer'), 'no answer was refused here');
+  });
+
+  it('S71 a "work" message is never an Ask, and its prompt says an answer was not enough', async () => {
+    const { conv, run } = await startWork('Build the report');
+    brainSays('total wrong', 'ask');
+    const t = createTask(db, tenantId, { source: 'text', requestText: 'why is the total wrong?', conversationId: conv, supersedeAtJoin: false });
+    fu.register({ tenantId, taskId: t.task_id, conversationId: conv, requested: 'work' });
+    await settle();
+    assert.equal(brainCalls[brainCalls.length - 1].actOnly, true);
+    assert.equal(state(t.task_id), 'queued', 'even a brain that says ask cannot make it one');
+    assert.equal(answerCalls.length, 0);
+    world.finish(run);
+    await waitFor(() => world.runs.length === 2, 'the next turn');
+    assert.match(world.runs[1].prompt, /already got a quick answer to this message and it was not what they wanted/);
+  });
+
+  it('S72 no model could write the answer: a status check keeps the progress line, any other question goes to the worker', async () => {
+    const line = { ack: false, summary: 'Still working.', short: 'Still working.', by: 'template', source: 'From the progress log' };
+    fu = createFollowupEngine({ ...makeFollowupDeps(), answer: async () => line });
+    const { conv } = await startWork('Build the report');
+    const status = send(conv, 'how is it going?', 'ask');
+    const other = send(conv, 'which regions does it cover?', 'ask');
+    await settle();
+    await waitFor(() => state(status.task_id) === 'answered' && state(other.task_id) === 'queued', 'both outcomes');
+    assert.deepEqual(glanceCalls.map((g) => g.taskId), [status.task_id]);
+  });
+
+  it('S73 the work ended while the Ask was being read: it wakes the conversation as the next turn, no brain call', async () => {
+    const { conv, run } = await startWork('Build the report');
+    answerDelayMs = 400;
+    const f = send(conv, '[deep] which regions?', 'ask');
+    const ticking = settle();
+    await waitFor(() => state(f.task_id) === 'answering', 'the read');
+    const before = brainCalls.length;
+    world.finish(run);
+    await waitFor(() => taskState(conv) === 'done', 'the work to finish');
+    await ticking;
+    await waitFor(() => world.runs.length === 2, 'the next turn');
+    assert.ok(world.runs[1].prompt.includes('which regions?'));
+    assert.equal(brainCalls.length, before);
   });
 
   it('S55 deepSearch collects every record and worker, and never rejects', async () => {
@@ -1614,7 +1672,7 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     world.finish(world.runs[1]);
   });
 
-  it('S62 a widened Ask whose reader fell back to the legacy answerer and cannot answer re-queues as After this (needs work)', async () => {
+  it('S62 a widened Ask whose reader fell back to the legacy answerer and cannot answer goes to the worker', async () => {
     const { conv } = await startWork('Draft the launch email');
     // Evidence materialization fails (rootDir sits under a plain file), so the reader falls back to the legacy answerer.
     writeFileSync(join(DIR, 'plainfile'), 'x');
@@ -1627,7 +1685,7 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     await settle();
     const row = getFollowup(db, tenantId, f.task_id)!;
     assert.equal(row.kind, 'queue');
-    assert.equal(row.reason, 'needs work');
+    assert.equal(row.reason, 'no quick answer');
     assert.equal(row.decided_by, 'brain');
     assert.notEqual(row.state, 'answered');
     assert.equal(glanceCalls.length, 0, 'no not-found line was posted as the answer');

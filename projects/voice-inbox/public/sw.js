@@ -527,7 +527,8 @@
 // v327: Fork conversation now goes straight to the message box (no naming step), the fork is named from your first message, and a forked conversation shows a Fork mark in the list (app.js, sw.js, styles.css).
 // v328: picking a model now carries into the next message of that conversation (it is tried first unless the work needs a stronger model), and the Devin model list shows each model once instead of once per effort level (app.js, sw.js).
 // v330: you can pin a model to a conversation from the model picker, so every message there uses it until you unpin it; the model button shows a pin mark while one is pinned (app.js, sw.js, styles.css).
-const SHELL_CACHE = 'voice-inbox-shell-v330';
+// v332: "Act on this instead" on a quick answer makes the assistant do something about the message, now or after the current work, and never just answers again; a question with no quick answer goes to the assistant by itself (app.js, sw.js).
+const SHELL_CACHE = 'voice-inbox-shell-v332';
 
 const SHELL_ASSETS = [
   './',

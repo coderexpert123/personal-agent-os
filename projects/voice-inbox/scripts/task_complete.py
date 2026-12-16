@@ -639,6 +639,36 @@ for _stream in (sys.stdout, sys.stderr):
 # END SHARED LEDGER HELPER
 
 
+def arm_recap_refresh_if_dropped(conn, conversation_id: str, tenant_id: str, ts: str,
+                                 offered: str | None) -> None:
+    """A completion recap the sticky gates refused as a GENUINE change (low
+    overlap with the stored line) leaves a stale summary line: arm
+    conversation_meta.recap_refresh_at so the server's summary-refresh job
+    rewrites it from the finished turns (2026-12-15). Lives OUTSIDE the
+    byte-pinned shared block above (task_complete.py only). A paraphrase, an
+    accepted recap and a pre-v32 ledger (no column) set nothing; recap,
+    recap_updated_at and updated_at are never touched here."""
+    value = (offered or "").strip()[:RECAP_MAX]
+    if not value:
+        return
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(conversation_meta)").fetchall()}
+    if "recap_refresh_at" not in cols:
+        return
+    row = conn.execute(
+        "SELECT recap FROM conversation_meta WHERE conversation_id = ? AND tenant_id = ?",
+        (conversation_id, tenant_id),
+    ).fetchone()
+    stored = row[0] if row else None
+    if not stored or stored == value:
+        return
+    if summary_containment(summary_tokens(value), summary_tokens(stored)) >= RECAP_STICKY_MIN_OVERLAP:
+        return
+    conn.execute(
+        "UPDATE conversation_meta SET recap_refresh_at = ? WHERE conversation_id = ? AND tenant_id = ?",
+        (ts, conversation_id, tenant_id),
+    )
+
+
 def join_keep_note_values(argv: list[str]) -> list[str]:
     """`--keep-note <value starting with a single '-'>` -> `--keep-note=<value>`
     so argparse never mistakes a dash-led note for an option. VALUE_FLAGS lives
@@ -4542,6 +4572,9 @@ def main(argv: list[str] | None = None) -> None:
                                       title=args.title, recap=args.recap,
                                       next_action=("__keep__" if args.glance else ((args.next if args.next else None) if is_newest else "__keep__")),
                                       force=args.revise_summary)
+                if args.recap and not args.glance:
+                    arm_recap_refresh_if_dropped(conn, task["conversation_id"], task["tenant_id"],
+                                                 ts, args.recap)
                 # replace_mode skips the pending-ask sweep and conversation_meta
                 # update above — a receipt replacement is scoped to the answer
                 # fields the spec names (result_summary/result_short/

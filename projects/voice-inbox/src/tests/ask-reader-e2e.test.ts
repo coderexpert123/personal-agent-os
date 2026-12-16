@@ -320,7 +320,9 @@ describe('ask reader end to end', { skip: SKIP }, () => {
     const m = await startConversation(member, KEY_MEMBER, { earlier: [{ request: 'where are the files', answer }] });
     const before = readTrace().length;
     const mr = await ask(eng, member, m.conv, 'what is ZEBRA-9?');
-    assert.equal(mr.json.outcome, 'not_found', JSON.stringify(mr.json));
+    assert.equal(mr.row.state, 'queued', JSON.stringify(mr.row));
+    assert.equal(mr.row.reason, 'no quick answer', 'nothing found: handed to the worker, no "not found" posted');
+    assert.notEqual(getTask(db, member, mr.taskId)!.state, 'done');
     const mine = readTrace().slice(before);
     assert.ok(mine.length > 0, 'the fake reader ran for the member');
     for (const e of mine) {
@@ -374,7 +376,7 @@ describe('ask reader end to end', { skip: SKIP }, () => {
     assert.equal(getFollowup(db, op, queued.task_id)!.state, 'queued', 'B was placed by the same tick');
     assert.equal(getFollowup(db, op, askTask.task_id)!.state, 'answering', 'A is still being read');
     await eng.idle();
-    assert.equal(getFollowup(db, op, askTask.task_id)!.state, 'answered');
+    assert.equal(getFollowup(db, op, askTask.task_id)!.reason, 'no quick answer', 'the read ended: nothing found, handed over');
   });
 
   it('E7 reader off uses the existing answerer', async () => {
@@ -426,8 +428,11 @@ describe('ask reader end to end', { skip: SKIP }, () => {
     assert.ok(textPrompts.length > 0 && textPrompts[0].stable.includes('ZEBRA-3'), 'the text rung was fed the evidence folder');
     waitingTextFn = () => undefined;
     const r2 = await ask(eng, op, conv, 'what happened at ZEBRA-3 again?');
-    assert.equal(r2.json.by, 'template');
-    assert.equal(r2.row.state, 'answered');
+    assert.equal(r2.row.state, 'queued', 'no model wrote an answer: the question goes to the worker');
+    assert.equal(r2.row.reason, 'no quick answer');
+    const r3 = await ask(eng, op, conv, 'how is it going?');
+    assert.equal(r3.json.by, 'template', 'the progress line still answers a status check');
+    assert.equal(r3.row.state, 'answered');
     waitingTextFn = () => undefined;
   });
 

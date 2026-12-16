@@ -63,7 +63,7 @@ import {
   type EvidenceAnswerInputLike,
   type EvidenceAnswerLike,
 } from './ask-evidence.js';
-import { buildLeanEntryText } from './bridge-writer.js';
+import { ACT_NOT_ANSWER_FRAMING, buildLeanEntryText } from './bridge-writer.js';
 import { isStatusChaseText } from './status-chase.js';
 import {
   conversationSearchChunks,
@@ -92,6 +92,8 @@ export interface FollowupEvidence {
   waitingQuestion?: { prompt: string; answerable: boolean };
   /** Mirrors pa FollowupEvidence.widened (turn parts slice C). */
   widened?: boolean;
+  /** Mirrors pa FollowupEvidence.actOnly: an Ask is not on offer. */
+  actOnly?: boolean;
 }
 export interface FollowupDecision {
   kind: FollowupKind;
@@ -180,8 +182,8 @@ export interface FollowupEngineDeps {
   /** Reading agent for Asks (2026-11-30, slice B): present = a busy-time Ask is
    *  answered by reading a per-ask evidence folder, detached from the tick.
    *  With a reader the routing brain gets the widened criteria (`widened:
-   *  true`): ask = anything the existing material answers (a needs_work
-   *  answer comes back as After this), redirect = also additions to the
+   *  true`): ask = anything the existing material answers (an Ask it cannot
+   *  answer is handed to the worker, see handOver), redirect = also additions to the
    *  running work's result. Absent = the legacy answerer, no widening. */
   reader?: {
     answer: (input: EvidenceAnswerInputLike) => Promise<EvidenceAnswerLike>;
@@ -225,7 +227,7 @@ export interface FollowupActionResult {
   status: number;
   error?: string;
   followup?: PublicFollowup;
-  /** Set when "Ask the worker instead" minted a new follow-up task. */
+  /** Set when "Act on this instead" minted a new follow-up task. */
   task_id?: string;
 }
 
@@ -559,7 +561,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
   }
 
   /** The delivery-ready text of one follow-up (≤ ITEM_TEXT_MAX). */
-  function itemText(task: TaskRow, overrideText?: string): string {
+  function itemText(task: TaskRow, requested: FollowupRequested, overrideText?: string): string {
     const raw = (overrideText ?? messageText(task)).trim();
     const device = {
       device_os: task.device_os,
@@ -580,6 +582,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
         attachments: attachmentPaths(task.task_id),
         ...(hasDevice ? { device } : {}),
         ...(memberTask ? { role: 'member' as const } : {}),
+        ...(requested === 'work' ? { framing: ACT_NOT_ANSWER_FRAMING.trimEnd() } : {}),
       });
     let text = build(raw);
     if (text.length > ITEM_TEXT_MAX) {
@@ -638,7 +641,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       return { key, recId: r.id };
     }
     const home = await homeRecord(key, row.conversation_id, ids);
-    const text = itemText(task);
+    const text = itemText(task, row.requested);
     if (home !== undefined) {
       const added = await deps.store.addPendingItem(key, home.id, { id: task.task_id, kind, text, taskIds: [task.task_id], at: task.created_at, seq: row.seq });
       if (added.ok) return { key, recId: home.id };
@@ -794,7 +797,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       }
       return; // otherwise not placed yet — decide once it is
     }
-    if (row.requested !== 'auto') {
+    if (row.requested !== 'auto' && row.requested !== 'work') {
       transitionFollowup(db, row.tenant_id, row.task_id, ['new', 'deciding'], {
         state: 'decided', kind: row.requested, decided_by: 'operator', reason: null, target_key: key, lease_until: null,
       });
@@ -802,32 +805,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     }
     const leased = acquireFollowupLease(db, row.tenant_id, row.task_id, ['new'], 'deciding', decideBudgetMs + DECIDE_LEASE_MARGIN_MS, now());
     if (leased === undefined) return;
-    const ev = await gather(leased, task);
-    const evidence: FollowupEvidence = {
-      message: messageText(task),
-      ...(ev.running !== undefined
-        ? {
-            running: {
-              request: messageText(ev.running),
-              ...(ev.elapsedMinutes !== undefined ? { elapsedMinutes: ev.elapsedMinutes } : {}),
-              steps: ev.steps,
-              ...(ev.history ? { history: ev.history.digest } : {}),
-            },
-          }
-        : {}),
-      queued: ev.queued,
-      ...(ev.waiting ? { waitingQuestion: { prompt: ev.waiting.prompt, answerable: ev.waiting.answerable } } : {}),
-      ...(widened ? { widened: true } : {}),
-    };
-    let decision: FollowupDecision;
-    try {
-      decision = await deps.classify(evidence, decideBudgetMs);
-    } catch (err) {
-      log('warn', `follow-up classify threw; After this: ${(err as Error).message}`, { task_id: row.task_id });
-      decision = { kind: 'queue', by: 'fallback', reason: 'assistant unavailable' };
-    }
-    // An 'answer' needs a pending free-text question to answer.
-    if (decision.kind === 'answer' && !ev.waiting?.answerable) decision = { ...decision, kind: 'queue' };
+    const decision = await classify(leased, task, row.requested === 'work');
     const decided = transitionFollowup(db, row.tenant_id, row.task_id, ['deciding'], {
       state: 'decided',
       // The deciding lease counted as an attempt; acting starts its own count
@@ -848,6 +826,57 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       by: decision.by,
       applied: decided !== undefined,
     });
+  }
+
+  /** The brain's pick for one message. `actOnly` = a quick answer already
+   *  failed this message, so an Ask is never the pick. Never throws. */
+  async function classify(row: FollowupRow, task: TaskRow, actOnly: boolean): Promise<FollowupDecision> {
+    const ev = await gather(row, task);
+    const evidence: FollowupEvidence = {
+      message: messageText(task),
+      ...(ev.running !== undefined
+        ? {
+            running: {
+              request: messageText(ev.running),
+              ...(ev.elapsedMinutes !== undefined ? { elapsedMinutes: ev.elapsedMinutes } : {}),
+              steps: ev.steps,
+              ...(ev.history ? { history: ev.history.digest } : {}),
+            },
+          }
+        : {}),
+      queued: ev.queued,
+      ...(ev.waiting ? { waitingQuestion: { prompt: ev.waiting.prompt, answerable: ev.waiting.answerable } } : {}),
+      ...(widened ? { widened: true } : {}),
+      ...(actOnly ? { actOnly: true } : {}),
+    };
+    let decision: FollowupDecision;
+    try {
+      decision = await deps.classify(evidence, decideBudgetMs);
+    } catch (err) {
+      log('warn', `follow-up classify threw; After this: ${(err as Error).message}`, { task_id: row.task_id });
+      decision = { kind: 'queue', by: 'fallback', reason: 'assistant unavailable' };
+    }
+    // An 'answer' needs a pending free-text question to answer.
+    if (decision.kind === 'answer' && !ev.waiting?.answerable) decision = { ...decision, kind: 'queue' };
+    if (actOnly && decision.kind === 'ask') decision = { ...decision, kind: 'queue' };
+    return decision;
+  }
+
+  /** An Ask the quick answer could not satisfy becomes work (2026-12-16,
+   *  operator: "redirect automatically into a prompt to the model"): the brain
+   *  reads the operator's own words again with Ask off the table. Redirect gets
+   *  the usual undo window; no model, or no work running any more = After this.
+   *  The row stays `answering` meanwhile, so a crash simply asks again. */
+  async function handOver(leased: FollowupRow, task: TaskRow, reason: 'needs work' | 'no quick answer'): Promise<void> {
+    const pick = conversationIsBusy(db, leased.tenant_id, leased.conversation_id, leased.task_id)
+      ? await classify(leased, task, true)
+      : undefined;
+    const moved = transitionFollowup(db, leased.tenant_id, leased.task_id, ['answering'], {
+      state: 'decided', kind: pick?.kind ?? 'queue', decided_by: 'brain', rung: pick?.rung ?? null,
+      confidence: pick?.confidence ?? null, reason, attempts: 0, lease_until: null,
+    });
+    log('info', `ask handed to the worker: ${pick?.kind ?? 'queue'} (${reason})`, { task_id: leased.task_id, applied: moved !== undefined });
+    if (moved !== undefined) await applyDecided(moved);
   }
 
   // --- act ---------------------------------------------------------------------------------
@@ -1142,11 +1171,10 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     while (readerAsks.size > 0) await Promise.allSettled([...readerAsks.values()]);
   }
 
-  /** Turn parts slice C guard: a widened, brain-routed Ask whose reader fell
-   *  back to the legacy answerer (which has no needs_work) re-queues as After
-   *  this when that answerer cannot answer it. */
-  function widenedFallback(leased: FollowupRow): boolean {
-    return widened && leased.decided_by === 'brain';
+  /** No model wrote this answer: it is the progress-log line. That satisfies a
+   *  status check and nothing else. */
+  function unanswered(by: string, question: string): boolean {
+    return by === 'template' && !isStatusChaseText(question);
   }
 
   async function runReaderAsk(leased: FollowupRow, task: TaskRow): Promise<void> {
@@ -1155,7 +1183,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     const question = messageText(task);
     const ev = await gather(leased, task);
     const got = await askEvidence({ tenantId: leased.tenant_id, conversationId: leased.conversation_id, question, kind: 'busy', askTaskId: leased.task_id });
-    if (got === undefined) return answerAskLegacy(leased, task, widenedFallback(leased));
+    if (got === undefined) return answerAskLegacy(leased, task);
     const running = ev.running;
     let out: EvidenceAnswerLike;
     try {
@@ -1175,17 +1203,12 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     } catch (err) {
       log('warn', `reader answer threw: ${(err as Error).message}`, { task_id: leased.task_id });
       await releaseAskEvidence(got.evidence.dir);
-      return answerAskLegacy(leased, task, widenedFallback(leased));
+      return answerAskLegacy(leased, task);
     } finally {
       await releaseAskEvidence(got.evidence.dir);
     }
-    if (out.outcome === 'needs_work') {
-      const moved = transitionFollowup(db, leased.tenant_id, leased.task_id, ['answering'], {
-        state: 'decided', kind: 'queue', decided_by: 'brain', reason: 'needs work', lease_until: null,
-      });
-      if (moved !== undefined) await applyDecided(moved);
-      return;
-    }
+    if (out.outcome === 'needs_work') return handOver(leased, task, 'needs work');
+    if (out.outcome === 'not_found' || (out.outcome !== 'ack' && unanswered(out.by, question))) return handOver(leased, task, 'no quick answer');
     const isAck = out.outcome === 'ack';
     const summary = isAck ? 'Acknowledged.' : out.text;
     const short = isAck ? 'Acknowledged.' : out.short;
@@ -1199,7 +1222,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     if (done || fresh?.state === 'done') {
       const channel = askChannel({
         question, decidedBy: leased.decided_by,
-        answer: { ack: isAck, summary, notFound: out.outcome === 'not_found' },
+        answer: { ack: isAck, summary },
         outcome: out.outcome,
       });
       transitionFollowup(db, leased.tenant_id, leased.task_id, ['answering'], {
@@ -1244,7 +1267,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
   }
 
   /** Today's Ask answerer, on a lease the caller already holds. */
-  async function answerAskLegacy(leased: FollowupRow, task: TaskRow, requeueUnanswered = false): Promise<void> {
+  async function answerAskLegacy(leased: FollowupRow, task: TaskRow): Promise<void> {
     const row = leased;
     const ev = await gather(leased, task);
     const t0 = now();
@@ -1285,13 +1308,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       return { ack: false, summary: "I couldn't read the work's progress just now.", short: "I couldn't read the work's progress just now.", by: 'template', source: 'From the progress log' };
     });
     if (answer.notFound === true && !answer.ack) answer = await deepen(ev1, answer, t0, row);
-    if (requeueUnanswered && answer.notFound === true && !answer.ack) {
-      const moved = transitionFollowup(db, row.tenant_id, row.task_id, ['answering'], {
-        state: 'decided', kind: 'queue', decided_by: 'brain', reason: 'needs work', lease_until: null,
-      });
-      if (moved !== undefined) await applyDecided(moved);
-      return;
-    }
+    if (!answer.ack && (answer.notFound === true || unanswered(answer.by, ev1.question))) return handOver(row, task, 'no quick answer');
     const glanceFor = running?.task_id;
     const isAck = answer.ack;
     let done = await deps.completeGlance({ taskId: row.task_id, summary: answer.summary, short: answer.short, ...(glanceFor ? { glanceFor } : {}) })
@@ -1720,8 +1737,8 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
             return result(getFollowup(db, tenantId, taskId));
           }
           if (row.state === 'answered' && task !== undefined) {
-            // "Ask the worker instead": the quick answer stays; the question is
-            // sent again as After this (a new task in the same conversation).
+            // "Act on this instead": the quick answer stays; the route sends the
+            // message again as work (a new task in the same conversation).
             return refusal(409, 'clone-required', row);
           }
           return refusal(409, `cannot make a follow-up that is ${row.state} into After this`, row);
@@ -1749,7 +1766,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
         }
         const where = await locateItem(row);
         if (where?.item === undefined) return refusal(409, 'already picked up', row);
-        const res = await deps.store.updatePendingItem(row.target_key, where.rec.id, taskId, { text: itemText(task, newText) });
+        const res = await deps.store.updatePendingItem(row.target_key, where.rec.id, taskId, { text: itemText(task, row.requested, newText) });
         if (res !== 'done') return refusal(409, res === 'taken' ? 'already picked up' : 'could not edit', getFollowup(db, tenantId, taskId));
         db.prepare('UPDATE tasks SET request_text = ?, updated_at = ? WHERE tenant_id = ? AND task_id = ?')
           .run(newText, isoNow(), tenantId, taskId);

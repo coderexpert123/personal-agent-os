@@ -3234,6 +3234,73 @@ describe('voice-inbox-fallback — never-routed running tasks (2026-09-16, vi-d7
     assert.equal(queued[0].thread_id, 555);
   });
 
+  // 2026-12-16 (vi-bb7e0700aea3): a redirect delivered into a running lane record
+  // has no routed_to of its own; after a server restart its stamped dispatch is
+  // dead while the resumed record still works it.
+  const FU_ROOT = 'vi-0000000000d0';
+  function redirectedFollowup(taskId: string, now: number): FixtureTask[] {
+    const followup = neverRoutedTask(taskId, 'only check the files that changed', now);
+    return [
+      {
+        ...neverRoutedTask(FU_ROOT, 'tidy up the front page', now),
+        tenant_id: followup.tenant_id,
+        state: 'done',
+        routed_to: '0_4',
+      },
+      { ...followup, conversation_id: FU_ROOT },
+    ];
+  }
+  function writePwaLaneStore(topic: string, records: Record<string, unknown>): void {
+    mkdirSync(join(tempDir, 'voice-inbox', 'lane-threads'), { recursive: true });
+    writeFileSync(join(tempDir, 'voice-inbox', 'lane-threads', `${topic}.json`), JSON.stringify(records), 'utf8');
+  }
+
+  it('NR-F1: a redirected follow-up without its own routing stays put while its conversation\'s lane record is still working it', async () => {
+    const now = Date.now();
+    const taskId = 'vi-0000000000d1';
+    writeConfigYaml();
+    writeTopicsJson();
+    await buildFixtureLedger(redirectedFollowup(taskId, now));
+    setDispatchId(taskId, 'dispatch-d1d1d1d1d1d1');
+    writePwaLaneStore('0_4', {
+      't-9': { id: 't-9', status: 'running', voiceTaskIds: [taskId], updatedAt: iso(30_000, now) },
+    });
+
+    const result = await runVoiceInboxFallback(
+      { now, everyMs: 300_000 },
+      { ...deadDispatchDeps(recordingNotifyFn().notifyFn), tenantRoleFn: () => 'operator' }
+    );
+
+    assert.equal(result.touched, 0);
+    assert.equal(readTaskRow(taskId).state, 'running', 'never put back in the queue, so the app never offers Redirect now again');
+    assert.deepEqual(readEvents(taskId), []);
+    assert.equal(readRouteQueuePwaLines().filter((l) => l.task_id === taskId).length, 0);
+  });
+
+  it('NR-F2: the same follow-up with nothing working it goes back to its conversation\'s area, not the generic target', async () => {
+    const now = Date.now();
+    const taskId = 'vi-0000000000d2';
+    writeConfigYaml();
+    writeTopicsJson();
+    await buildFixtureLedger(redirectedFollowup(taskId, now));
+    setDispatchId(taskId, 'dispatch-d2d2d2d2d2d2');
+
+    const result = await runVoiceInboxFallback(
+      { now, everyMs: 300_000 },
+      { ...deadDispatchDeps(recordingNotifyFn().notifyFn), tenantRoleFn: () => 'operator' }
+    );
+
+    assert.equal(result.touched, 1);
+    const row = readTaskRow(taskId);
+    assert.equal(row.state, 'routed');
+    assert.equal(row.routed_to, '0_4');
+    const payload = JSON.parse(readEvents(taskId)[0].payload_json);
+    assert.ok(payload.reason.startsWith('Re-sent after '), `reason was: ${payload.reason}`);
+    const queued = readRouteQueuePwaLines().filter((l) => l.task_id === taskId);
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].thread_id, 4);
+  });
+
   it('NR-M1 (member gates, 2026-11-23): a MEMBER never-routed task ignores the operator keyword pins and lands in her inbox lane', async () => {
     const now = Date.now();
     writeConfigYamlWithKeywords();

@@ -17,7 +17,7 @@ A plain list of what Personal Agent OS does today, with a link to the guide for 
 - **Answer questions with a tap.** Passwords go into a separate field, not into the chat.
 - **Keep a to-do list** next to your conversations.
 - **Search old conversations** and continue them.
-- **Use it on your phone** through your own web address. → [Set up phone access](QUICKSTART.md#6-use-it-from-your-phone)
+- **Use it on your iPhone or Android phone,** from the home screen. → [Set up phone access](QUICKSTART.md#6-use-it-from-your-phone)
 - **Turn speech into text** with an online service or fully on your computer. → [Voice settings](CONFIGURATION.md#voice-transcription-env-vars)
 
 ## Things it can do on a schedule
@@ -26,7 +26,7 @@ These are sample **skills**: short text files that say what to do and when. None
 
 **For everyday use**
 
-- [reminders](../examples/skills/reminders/skill.md): reminders at times you set. It needs [extra set-up](../examples/skills/reminders/skill.md) before they reach the app
+- [reminders](../examples/skills/reminders/skill.md): reminders at times you set
 - [daily-mail-brief](../examples/skills/daily-mail-brief/skill.md): a daily summary of your Gmail
 - [daily-digest](../examples/skills/daily-digest/skill.md): an end-of-day summary of what your assistant did
 

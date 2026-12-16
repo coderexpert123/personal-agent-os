@@ -837,6 +837,12 @@ export const LEAN_PROTOCOL_SUFFIX =
   'python "{repo}/projects/voice-inbox/scripts/task_complete.py" --task {task_id} ' +
   'under the same --summary/--short contract.';
 
+/** "Act on this instead" (2026-12-16): the operator refused a quick answer, so
+ *  the same words go out again as work. Byte-twin of route_task.py
+ *  ACT_NOT_ANSWER_FRAMING (sync-twins.test.ts pins the two equal). */
+export const ACT_NOT_ANSWER_FRAMING =
+  'The operator already got a quick answer to this message and it was not what they wanted: they want it acted on. Work out what it asks to be done or fixed and do it; do not reply with only another explanation. ';
+
 /**
  * The clean, non-bloated prompt payload for resumed turns (WP-1,
  * unified-lean-resumes-briefs, 2026-10-21; G2 2026-10-21): task header + user

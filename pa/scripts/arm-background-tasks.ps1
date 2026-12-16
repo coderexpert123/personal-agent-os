@@ -57,7 +57,9 @@ foreach ($n in $names) {
             exit 1
         }
         # Set the task to run with stored password
-        Set-ScheduledTask -TaskName $n -User $account -Password $pw -ErrorAction Stop | Out-Null
+        # Priority 5 = normal disk priority; the default 7 starves the service on a busy disk
+        $t.Settings.Priority = 5
+        Set-ScheduledTask -TaskName $n -Settings $t.Settings -User $account -Password $pw -ErrorAction Stop | Out-Null
         # Verify logon type is Password
         $p = (Get-ScheduledTask -TaskName $n -ErrorAction Stop).Principal
         if ($p.LogonType -ne 'Password') {

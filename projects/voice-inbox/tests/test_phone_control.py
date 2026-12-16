@@ -1,0 +1,305 @@
+"""phone_control.py against a pretend phone.
+
+The pretend adb decodes the script the tool would run on the phone and runs it
+in a real shell with stand-ins for am, dumpsys, input and friends, so the
+"nothing is touched without a live banner" rule is tested as it executes.
+"""
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "phone_control.py")
+TASK = "vi-aaaaaaaaaaaa"
+OTHER = "vi-bbbbbbbbbbbb"
+REQUEST = "ir-cccccccccccc"
+
+pytestmark = pytest.mark.skipif(
+    os.name == "nt" or not shutil.which("sh"), reason="the pretend phone needs a POSIX shell")
+
+STUBS = {
+    # mode: ok | stopped | none | no-app; "banner" exists while the banner is up.
+    "am": """
+[ "$1" = start ] && { echo "am $*" >> "$PHONE/touched"; exit 0; }
+mode=$(cat "$PHONE/mode"); op=""; prev=""
+for a in "$@"; do [ "$prev" = op ] && op=$a; [ "$prev" = edge ] && echo "$a" > "$PHONE/edge"; prev=$a; done
+[ "$mode" = no-app ] && { echo "Broadcast completed: result=0"; exit 0; }
+state=active
+if [ "$mode" = stopped ]; then state=stopped; rm -f "$PHONE/banner"
+elif [ "$op" = end ]; then state=none; rm -f "$PHONE/banner"
+elif [ "$op" = start ]; then touch "$PHONE/banner"
+elif [ ! -e "$PHONE/banner" ]; then state=none; fi
+echo "Broadcast completed: result=0, data=\\"$state\\""
+""",
+    "dumpsys": """
+if [ "$2" = windows ]; then
+  [ -e "$PHONE/banner" ] || exit 0
+  # hide: none (both layers seen) | base (a protected screen) | all
+  hide=$(cat "$PHONE/hide"); base=true; top=true
+  [ "$hide" = none ] || base=false
+  [ "$hide" = all ] && top=false
+  echo "  Window #1 Window{a1 u0 PaPhoneControlBannerTop}:"; echo "    isVisible=$top"
+  echo "  Window #2 Window{b2 u0 PaPhoneControlBanner}:"; echo "    isVisible=$base"
+  echo "  Window #3 Window{c3 u0 StatusBar}:"; echo "    isVisible=true"; exit 0
+fi
+if [ "$2" = displays ]; then echo "    init=1080x2400 420dpi cur=$(cat "$PHONE/size") app=1x1"; exit 0; fi
+front=$(cat "$PHONE/front")
+if [ "$front" = none ]; then echo "mCurrentFocus=null"; else echo "mCurrentFocus=Window{1 u0 $front/x.Main}"; fi
+cat "$PHONE/lock"
+""",
+    "input": 'echo "input $*" >> "$PHONE/touched"',
+    "sleep": "exit 0",
+    "screencap": "printf '\\211PNG rest'",
+    "uiautomator": 'touch "$PHONE/read"',
+    "cat": 'case "$1" in /data/local/tmp/*) exec /bin/cat "$PHONE/ui.xml";; *) exec /bin/cat "$@";; esac',
+}
+
+ADB = """#!{python}
+import os, subprocess, sys
+a = sys.argv[1:]
+if a[:1] == ["devices"]:
+    print("List of devices attached\\n" + os.environ["PHONE_ONLINE"])
+elif a[:1] == ["-s"]:
+    env = dict(os.environ, PATH=os.environ["PHONE"] + "/bin:" + os.environ["PATH"])
+    sys.exit(subprocess.run(["sh", "-c", a[3]], env=env).returncode)
+"""
+
+UI = """<?xml version='1.0'?><hierarchy rotation="0">
+<node text="Authorize" clickable="false" bounds="[0,100][200,160]" />
+<node text="Authorize" clickable="true" bounds="[0,2000][1080,2100]" />
+<node text="Copy" clickable="true" bounds="[0,300][100,400]" />
+<node text="Copy" clickable="true" bounds="[0,500][100,600]" />
+<node text="hunter2" password="true" clickable="true" bounds="[0,700][100,800]" />
+</hierarchy>"""
+
+
+def stamp(minutes_ago=0):
+    when = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    return when.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+class Phone:
+    def __init__(self, tmp_path):
+        self.home = tmp_path / "pa"
+        self.dir = tmp_path / "phone"
+        (self.dir / "bin").mkdir(parents=True)
+        (self.home / "voice-inbox").mkdir(parents=True)
+        for name, body in STUBS.items():
+            path = self.dir / "bin" / name
+            path.write_text("#!/bin/sh\n" + body.strip() + "\n")
+            path.chmod(0o755)
+        adb = tmp_path / "adb"
+        adb.write_text(ADB.replace("{python}", sys.executable))
+        adb.chmod(0o755)
+        self.set(mode="ok", hide="none", size="1080x2400", front="com.android.chrome", lock="isKeyguardShowing=false")
+        (self.dir / "ui.xml").write_text(UI)
+        self.online = "1.2.3.4:5555\tdevice"
+        (self.home / "voice-inbox" / "phone-control.json").write_text(
+            json.dumps({"adb": str(adb), "devices": ["1.2.3.4:5555"]}))
+        self.answer = tmp_path / "answer.txt"
+        self.answer.write_text("true")
+        self.db = sqlite3.connect(str(self.home / "voice-inbox" / "ledger.sqlite"))
+        self.db.executescript("""
+            CREATE TABLE tasks (task_id TEXT, conversation_id TEXT, tenant_id TEXT);
+            CREATE TABLE input_requests (request_id TEXT, task_id TEXT, tenant_id TEXT, kind TEXT,
+              prompt TEXT, status TEXT, answer_pointer TEXT, answered_at TEXT);
+        """)
+        self.db.execute("INSERT INTO tasks VALUES (?, 'conv-1', 'op')", (TASK,))
+        self.db.execute("INSERT INTO tasks VALUES (?, 'conv-2', 'op')", (OTHER,))
+        self.db.commit()
+        self.question()
+
+    def set(self, **files):
+        for name, text in files.items():
+            (self.dir / name).write_text(text)
+
+    def question(self, request=REQUEST, **over):
+        sys.path.insert(0, os.path.dirname(SCRIPT))
+        import phone_control as pc
+        row = {"kind": "confirm", "status": "answered", "answered_at": stamp(),
+               "prompt": pc.PROMPT_HEAD + "approve the sign-in" + pc.PROMPT_TAIL, **over}
+        self.db.execute("DELETE FROM input_requests WHERE request_id = ?", (request,))
+        self.db.execute(
+            "INSERT INTO input_requests VALUES (?, ?, 'op', ?, ?, ?, ?, ?)",
+            (request, TASK, row["kind"], row["prompt"], row["status"], str(self.answer),
+             row["answered_at"]))
+        self.db.commit()
+
+    def run(self, command, *args, task=TASK, **env):
+        done = subprocess.run(
+            [sys.executable, SCRIPT, command, "--task", task, *args], capture_output=True, text=True,
+            env={**os.environ, "PA_HOME": str(self.home), "PHONE": str(self.dir),
+                 "PHONE_ONLINE": self.online, "PA_WORKER_TENANT_ROLE": "", **env})
+        line = done.stdout.strip().splitlines()[-1] if done.stdout.strip() else "{}"
+        return json.loads(line)
+
+    def begin(self, request=REQUEST, task=TASK):
+        return self.run("begin", "--request", request, task=task)
+
+    @property
+    def touched(self):
+        path = self.dir / "touched"
+        return path.read_text() if path.exists() else ""
+
+    @property
+    def banner(self):
+        return (self.dir / "banner").exists()
+
+
+@pytest.fixture()
+def phone(tmp_path):
+    return Phone(tmp_path)
+
+
+def test_begin_act_end(phone):
+    assert phone.begin()["ok"] and phone.banner
+    assert phone.run("tap", "--x", "5", "--y", "2000")["ok"]
+    assert "input tap 5 2000" in phone.touched
+    assert phone.run("type", "--text", "it's a test")["ok"]
+    assert "input text it's%sa%stest" in phone.touched
+    seen = phone.run("screen")
+    assert os.path.exists(seen["image"])
+    assert "hunter2" not in json.dumps(seen)
+    assert phone.run("end")["banner"] == "gone"
+    assert not phone.banner and not os.path.exists(seen["image"])
+    before = phone.touched
+    assert not phone.run("tap", "--x", "1", "--y", "1")["ok"]
+    assert phone.touched == before
+
+
+def test_tap_by_label_prefers_the_button_and_refuses_a_guess(phone):
+    phone.begin()
+    assert phone.run("tap", "--text", "authorize")["tapped"] == [540, 2050]
+    before = phone.touched
+    assert not phone.run("tap", "--text", "Copy")["ok"]
+    assert not phone.run("tap", "--text", "Missing")["ok"]
+    assert phone.touched == before
+
+
+@pytest.mark.parametrize("over", [
+    {"status": "pending"}, {"status": "cancelled"}, {"kind": "text"},
+    {"prompt": "Shall I delete the old files?"}, {"answered_at": stamp(31)}])
+def test_no_valid_yes_no_phone(phone, over):
+    phone.question(**over)
+    assert not phone.begin()["ok"] and not phone.banner
+
+
+def test_a_no_is_a_no(phone):
+    phone.answer.write_text("false")
+    assert not phone.begin()["ok"] and not phone.banner
+
+
+def test_a_yes_stays_in_its_conversation_and_works_once(phone):
+    assert not phone.begin(task=OTHER)["ok"]
+    assert phone.begin()["ok"]
+    phone.run("end")
+    assert not phone.begin()["ok"] and not phone.banner
+
+
+def test_stop_is_final(phone):
+    phone.begin()
+    phone.set(mode="stopped")
+    assert "stopped" in phone.run("tap", "--x", "1", "--y", "1")["error"]
+    phone.set(mode="ok")
+    assert not phone.run("tap", "--x", "1", "--y", "1")["ok"]
+    assert phone.touched == ""
+
+
+def test_lapsed_banner_comes_back_before_the_tap(phone):
+    phone.begin()
+    (phone.dir / "banner").unlink()
+    assert phone.run("tap", "--x", "1", "--y", "1")["ok"] and phone.banner
+
+
+def test_no_banner_no_tap(phone):
+    phone.set(mode="no-app")
+    assert not phone.begin()["ok"]
+    phone.set(mode="ok")
+    phone.begin()
+    phone.set(mode="no-app")
+    assert not phone.run("tap", "--x", "1", "--y", "1")["ok"]
+    assert phone.touched == ""
+
+
+def test_a_banner_nobody_can_see_means_no_touch(phone):
+    phone.set(hide="all")
+    assert not phone.begin()["ok"] and not phone.banner
+    phone.question("ir-dddddddddddd")
+    phone.set(hide="none")
+    assert phone.begin("ir-dddddddddddd")["ok"]
+    phone.set(hide="all")
+    assert "hides the banner" in phone.run("tap", "--x", "1", "--y", "1")["error"]
+    assert not phone.run("screen")["ok"]
+    assert phone.touched == ""
+
+
+def test_a_protected_screen_is_read_as_a_picture_only(phone):
+    phone.begin()
+    phone.set(hide="base")
+    seen = phone.run("screen")
+    assert seen["ok"] and os.path.exists(seen["image"]) and seen["items"] == []
+    assert "by position" in phone.run("tap", "--text", "Authorize")["error"]
+    # Reading the text would drop the only layer that still shows.
+    assert not (phone.dir / "read").exists() and phone.touched == ""
+    assert phone.run("tap", "--x", "5", "--y", "9")["ok"]
+
+
+@pytest.mark.parametrize("size, y, edge", [
+    ("1080x2400", 900, "bottom"), ("1080x2400", 1500, "top"),
+    ("2400x1080", 900, "top"), ("2400x1080", 200, "bottom")])
+def test_the_banner_moves_off_the_spot_however_the_phone_is_held(phone, size, y, edge):
+    phone.begin()
+    phone.set(size=size)
+    assert phone.run("tap", "--x", "5", "--y", str(y))["ok"]
+    assert (phone.dir / "edge").read_text().strip() == edge
+
+
+def test_no_app_in_front_means_no_touch(phone):
+    phone.begin()
+    phone.set(front="none")
+    assert "in front" in phone.run("tap", "--x", "1", "--y", "1")["error"]
+    assert phone.touched == ""
+
+
+def test_a_locked_phone_does_not_use_up_the_yes(phone):
+    phone.set(lock="isKeyguardShowing=true")
+    assert "locked" in phone.begin()["error"] and not phone.banner
+    phone.set(lock="isKeyguardShowing=false")
+    assert phone.begin()["ok"]
+
+
+def test_locked_phone_and_bank_apps_are_left_alone(phone):
+    phone.begin()
+    phone.set(lock="isKeyguardShowing=true")
+    assert "locked" in phone.run("tap", "--x", "1", "--y", "1")["error"]
+    phone.set(lock="isKeyguardShowing=false", front="com.phonepe.app")  # pii-scan:ignore-line (public app package id)
+    assert "bank" in phone.run("tap", "--x", "1", "--y", "1")["error"]
+    assert not phone.run("screen")["ok"]
+    assert not phone.run("launch", "--package", "com.x8bit.bitwarden")["ok"]
+    assert phone.touched == ""
+
+
+def test_time_runs_out(phone):
+    phone.begin()
+    path = phone.home / "voice-inbox" / "phone-control" / "session.json"
+    state = json.loads(path.read_text())
+    state["began"] -= 16 * 60
+    path.write_text(json.dumps(state))
+    assert "15 minutes" in phone.run("tap", "--x", "1", "--y", "1")["error"]
+    assert phone.touched == "" and not phone.banner
+
+
+def test_unreachable_phone_is_never_asked_about(phone):
+    phone.online = ""
+    assert "not reachable" in phone.run("ask", "--purpose", "approve the sign-in")["error"]
+
+
+def test_member_is_refused(phone):
+    assert phone.run("begin", "--request", REQUEST, PA_WORKER_TENANT_ROLE="member") == {}
+    assert not phone.banner

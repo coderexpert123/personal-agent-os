@@ -2513,3 +2513,21 @@ Moved from vi CLAUDE.md § Android wrapper by the 2026-11-18 shorten; vi CLAUDE.
 **What changed**: "Fork conversation" opens the composer in Fork mode directly (placeholder "What should the fork do?"; the title sheet is deleted); the composer posts `fork_of` only; `fork_title` is optional server-side and an unnamed fork gets `provisionalForkTitle` (`Fork: <request text>`, parent title for a voice create); the recap now leads `Forked from "<parent>".`; list rows carry `forked` + `fork_of_title` and render a `.fork-chip`; `FORK_TURN_CONTRACT` asks the first answer to title the fork `Fork: ...` and recap it; shell v327.
 
 **Tests**: `conversation-fork.test.ts` FE-N1..FE-N5, `conversation-fork-ui.test.ts` FU2/FU4/FU5/FU8/FU9, `ledger.test.ts` V30-2.
+
+## phone-control (2026-12-16; Android 2.1.17)
+
+- **The ask** (operator, voice task vi-85a014a717f8): when a step needs their phone, do it yourself after a yes; show a banner while the phone is in use; take it down at the end.
+- **Why it was missing**: adb reached the phone all along, but the worker rules listed "taps" as operator work and no tool tied control to a yes. The rule bullet "The operator's phone" (`pa/src/lib/pwa-worker-rules.ts`, operator only) now sends those steps to `scripts/phone_control.py`.
+- **Permission is enforced in the script, not by the prompt**: `begin` needs an answered confirm created by `ask` (fixed wording, same conversation, under 30 minutes old, used once); a session lasts 15 minutes. Every action runs in one phone shell call that first renews the banner and stops unless the app replies `active`.
+- **Banner**: `PhoneControlReceiver` (guarded by the DUMP permission, which adb's shell holds) draws two layers in the same place: a `TYPE_APPLICATION_OVERLAY` window, and a `TYPE_ACCESSIBILITY_OVERLAY` one on top while the dictation service is connected. The first live test (2.1.14) showed why one is not enough: Android hides application overlays on Settings and other protected screens, so there was no banner and no Stop there, while the window still existed. The accessibility layer alone would vanish whenever uiautomator reads the screen. Every action now needs a layer that is really visible (`isVisible=true`, not mere presence); a protected screen is read as a picture only. Both layers follow only the camera cutout: the accessibility layer sits above the system bars and ignores their insets, so any bar inset on the other layer sets them apart (seen sideways in 2.1.15 and 2.1.16: two Stop buttons). Screen size and the app in front are read fresh at each step (`begin` on a locked phone keeps the yes), because the phone can be turned and Android names no app between two screens. Without a renewal for 120 s the banner removes itself. Stop is final for that session.
+- **Left alone**: a locked phone, and any app in `BubbleDenylist` (banks, payments, password managers); the script reads that Java list, so there is one copy.
+- **Setup per machine**: `PA_HOME/voice-inbox/phone-control.json` (`ssh`, `adb`, `devices`).
+- **Pins**: `PhoneControlTest` (android), `tests/test_phone_control.py` (a pretend adb runs the real phone-side shell script).
+
+## A quick answer that falls short becomes work (2026-12-16; shell v331)
+
+- **The ask** (operator, voice tasks vi-bf23ea5b6e9a, vi-ad21de1ea69b): the button on a quick answer "should not go to ask again, it should try to execute the action based on the other three options"; and an Ask whose answer is not found should go to the model by itself.
+- **What was wrong**: the button always queued the bare question for later, so the worker simply answered it again; an Ask that found nothing posted "I can't find that" as the answer, and only a brain-picked Ask that said "needs work" was ever handed on.
+- **Now**: one pick with Ask removed (`FollowupEvidence.actOnly`) serves both. `handOver` in `followup-engine.ts` is the automatic path; `requested: 'work'` is the tap. Only the tap adds `ACT_NOT_ANSWER_FRAMING` (twins in `bridge-writer.ts` and `route_task.py`), because only then has the operator refused an answer.
+- **Left alone**: the Notes panel's Ask tab, which promises its questions never join the conversation.
+- **Tests**: scenarios S54, S62, S70–S73, routes R8/R9, reader E4/E5, pa `followups-v2-core` and `glance-precheck`, python `test_wants_action`, sync-twins.

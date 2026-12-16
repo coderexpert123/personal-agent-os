@@ -9,7 +9,7 @@ import { execFile } from 'child_process';
 import { createTempPaHome, cleanup } from './helpers.js';
 import { initCommand, DEFAULT_CONFIG } from '../src/commands/init.js';
 import { assertNoOperatorPaths, generateWorkerConfig } from '../src/lib/provision.js';
-import { configPath } from '../src/paths.js';
+import { configPath, secretsPath } from '../src/paths.js';
 
 let tempDir: string;
 
@@ -19,6 +19,15 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await cleanup(tempDir);
+});
+
+describe('initCommand secrets.env', () => {
+  it('ends with a newline, so a key appended with >> gets its own line', async () => {
+    await initCommand();
+    const text = await readFile(secretsPath(), 'utf8');
+    assert.ok(text.endsWith('\n'));
+    assert.match(text + 'PA_OPERATOR_USER_ID=me\n', /^PA_OPERATOR_USER_ID=me$/m);
+  });
 });
 
 describe('initCommand default config — worker rate_limit_patterns', () => {
@@ -250,15 +259,14 @@ describe('initCommand default config — fresh-install worker set (AI-264 FT4)',
     for (const [f, bytes] of first) assert.equal(second.get(f), bytes, `second init changed ${f}`);
   });
 
-  it('next-steps block leads with the POSIX cp line, PowerShell second (F9)', async () => {
+  it('next-steps block names the whole path to a first request, in order', async () => {
     const lines: string[] = [];
     const orig = console.log;
     console.log = (...a: unknown[]) => { lines.push(a.join(' ')); };
     try { await initCommand(); } finally { console.log = orig; }
     const text = lines.join('\n');
-    const posix = text.indexOf('cp -r examples/skills/reminders');
-    const ps = text.indexOf('Copy-Item -Recurse examples/skills/reminders');
-    assert.ok(posix >= 0 && ps >= 0 && posix < ps, 'POSIX line must precede the PowerShell line');
+    const at = ['PA_OPERATOR_USER_ID=me', 'node projects/voice-inbox/dist/server.js', 'node pa/dist/bin/pa.js pair', 'http://127.0.0.1:8787', 'docs/QUICKSTART.md'].map((s) => text.indexOf(s));
+    assert.ok(at.every((i, n) => i > (n ? at[n - 1] : -1)), `missing or out of order: ${at}`);
   });
 });
 

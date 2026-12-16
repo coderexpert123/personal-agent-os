@@ -1057,6 +1057,21 @@ describe('glance content and eligibility (2026-11-10)', () => {
     mockJudgeResponse = null;
   });
 
+  it('N9c a message the operator wants acted on ("Act on this instead") is never answered by Glance', async () => {
+    setupLedger([
+      { id: 'vi-g1x000000001', state: 'running', request: 'Work.', conv: 'vi-g1convx00001', created_at: '2026-11-10T12:00:00Z' },
+      { id: 'vi-g1pingx00001', state: 'received', request: 'status', conv: 'vi-g1convx00001', created_at: '2026-11-10T12:01:00Z' },
+    ]);
+    const db = new Database(ledgerPath());
+    db.exec('CREATE TABLE IF NOT EXISTS followups (task_id TEXT PRIMARY KEY, requested TEXT NOT NULL)');
+    db.prepare('INSERT INTO followups VALUES (?, ?)').run('vi-g1pingx00001', 'auto');
+    const ask = () => runGlancePreCheck({ taskId: 'vi-g1pingx00001', conversationId: 'vi-g1convx00001', requestText: 'status' });
+    assert.equal((await ask())?.verdict, 'answer');
+    db.prepare("UPDATE followups SET requested = 'work'").run();
+    db.close();
+    assert.equal(await ask(), null);
+  });
+
   it('N10 judge request is minimal and redacted', async () => {
     const conv = 'vi-g1convg00001';
     const tok = 'ghp_' + 'A'.repeat(36);

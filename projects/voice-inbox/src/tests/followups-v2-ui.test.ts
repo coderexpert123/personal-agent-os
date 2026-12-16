@@ -107,6 +107,9 @@ describe('follow-ups v2 UI — one status per follow-up', () => {
     const btn = find(nodes[0])!;
     (btn.attrs.onclick as (e: unknown) => void)({ stopPropagation() {} });
     assert.deepEqual(calls, ['redirect_now']);
+    const none = render(fu({ state: 'queued', kind: 'queue', decided_by: 'brain', reason: 'no quick answer' }));
+    assert.match(none.map(text).join(' '), /No quick answer found/);
+    assert.deepEqual(none.flatMap(buttons), ['Do it now']);
     assert.deepEqual(render(fu({ state: 'queued', kind: 'queue', decided_by: 'brain', reason: 'sounds like new work' })), []);
     assert.deepEqual(render(fu({ state: 'queued', kind: 'queue', decided_by: 'operator', reason: 'needs work' })), []);
   });

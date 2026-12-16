@@ -32,6 +32,7 @@ import type { PaConfig } from '../../../types.js';
 import { writeFileAtomic } from '../../atomic-write.js';
 import { mergeProfiles, readProfileStore, type ProfileStoreFile } from '../../model-router/profiles.js';
 import { readModelCatalogFile } from '../../model-catalog.js';
+import { readModelCapabilitiesFile } from '../../model-capabilities.js';
 import {
   RESEARCH_SKILL,
   buildResearchInput,
@@ -127,7 +128,8 @@ export async function runProfileResearch(ctx: MaintenanceJobContext, deps: Profi
         .map((w) => (w && typeof w === 'object' ? (w as { name?: unknown }).name : undefined))
         .filter((n): n is string => typeof n === 'string' && n !== '')
     : [];
-  const input = buildResearchInput(config.model_router, merged, store, extraWorkers, catalog);
+  const bandedModels = Object.entries(readModelCapabilitiesFile()?.models ?? {}).filter(([, m]) => m?.scoreBand !== undefined).map(([id]) => id);
+  const input = buildResearchInput(config.model_router, merged, store, extraWorkers, catalog, bandedModels);
 
   let inputPath: string;
   try {

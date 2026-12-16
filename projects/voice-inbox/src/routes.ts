@@ -78,7 +78,7 @@ import {
 } from './conversation-briefing.js';
 import { answerAndResume, type AnswerInput } from './answer-resume.js';
 import { conversationIsBusy, conversationLaneKey, type FollowupActionName, type FollowupEngine } from './followup-engine.js';
-import { ACTION_ID_RE, FOLLOWUP_REQUESTED, getFollowup, listConversationFollowups, publicFollowup, type FollowupRequested, type FollowupRow } from './followups.js';
+import { ACTION_ID_RE, FOLLOWUP_REQUESTED, findFollowupAction, getFollowup, listConversationFollowups, publicFollowup, recordFollowupAction, transitionFollowup, type FollowupRequested, type FollowupRow } from './followups.js';
 import { projectTurnParts } from './turn-parts.js';
 import type { ThreadNotesEngine } from './thread-notes-engine.js';
 import {
@@ -161,10 +161,12 @@ import {
   setConversationPinned,
   setConversationViewed,
   summarizeConversationById,
+  SYSTEM_TURN_ORIGIN,
   TASK_STATES,
   taskStatusInputsFor,
   tenantRoleCached,
   transitionTask,
+  turnOriginsByTaskId,
   VOICE_TRANSCRIBING_PLACEHOLDER,
   type ConversationSummaryRow,
   type InputRequestRow,
@@ -2933,8 +2935,12 @@ export function createRouter(deps: RouteDeps): Router {
     // TRANSCRIBING sibling is never killed. An awaiting_input sibling folds
     // only when this redirect is not chase-shaped — the WP-3 rule
     // task_steer.py applies to its own awaiting sweep (a status chase never
-    // cancels a parked ask).
+    // cancels a parked ask) — and, since brief 04, only when the waiting
+    // turn is not a machine turn either (a machine prompt must never cancel
+    // an open question).
     const chaseShaped = isStatusChaseText(waiting.request_text);
+    const machineWaiting =
+      turnOriginsByTaskId(deps.db, tenant.tenant_id, [waiting.task_id]).get(waiting.task_id) === SYSTEM_TURN_ORIGIN;
     // Verify F2 (bulk-redirect verify, 2026-12-07): a follow-up row still at
     // new/deciding is an UNDECIDED draft — the create path holds it for the
     // operator's decision and the operator never sent it. The fold never
@@ -2951,7 +2957,7 @@ export function createRouter(deps: RouteDeps): Router {
         !TERMINAL_TASK_STATES.has(m.state) &&
         m.state !== 'running' &&
         m.state !== 'transcribing' &&
-        !(m.state === 'awaiting_input' && chaseShaped) &&
+        !(m.state === 'awaiting_input' && (chaseShaped || machineWaiting)) &&
         !isUndecidedFollowupDraft(tenant.tenant_id, m) &&
         (m.created_at < waiting.created_at ||
           (m.created_at === waiting.created_at && m.task_id < waiting.task_id))
@@ -3002,6 +3008,11 @@ export function createRouter(deps: RouteDeps): Router {
         // now WITHOUT supersede-cancelling the conversation's awaiting sibling
         // (the landing supersedes, task_steer.py).
         supersedeAtJoin: false,
+        // Brief 04: the carrier holds the waiting task's words and every
+        // folded prompt's, so it inherits their machine label only when
+        // every one of them is a machine turn (createTask decides, fail
+        // closed).
+        startedInsteadOf: [waiting.task_id, ...above.map((m) => m.task_id)],
       });
     } catch (e) {
       return ledgerErrorResponse(e);
@@ -3848,9 +3859,12 @@ export function createRouter(deps: RouteDeps): Router {
     }
     const row = getFollowup(deps.db, tenant.tenant_id, taskId);
     if (row === undefined) return errorBody(404, 'not found');
-    // "Ask the worker instead" on an answered Ask: the quick answer stays and
-    // the question is sent again as After this — a new follow-up task.
+    // "Act on this instead" on an answered Ask (2026-12-16): the quick answer
+    // stays and the message is sent again as WORK — a new follow-up whose brain
+    // pick never includes Ask, and whose prompt says an answer was not enough.
     if (action === 'make' && to === 'queue' && row.state === 'answered') {
+      const prior = findFollowupAction(deps.db, tenant.tenant_id, actionId);
+      if (prior !== undefined) return json(prior.result);
       const original = getTask(deps.db, tenant.tenant_id, taskId);
       if (original === undefined) return errorBody(404, 'not found');
       let clone: TaskRow;
@@ -3864,15 +3878,29 @@ export function createRouter(deps: RouteDeps): Router {
       } catch (e) {
         return ledgerErrorResponse(e);
       }
-      const busy = conversationIsBusy(deps.db, tenant.tenant_id, original.conversation_id, clone.task_id);
-      if (busy) {
-        const f = engine.register({ tenantId: tenant.tenant_id, taskId: clone.task_id, conversationId: clone.conversation_id, requested: 'queue' });
-        kickEngine();
-        return json({ ok: true, task_id: clone.task_id, followup: publicFollowup(f) });
+      const names = retryAttachmentNames(taskId);
+      if (names.length > 0) {
+        try {
+          mkdirSync(join(deps.filesDir, clone.task_id), { recursive: true });
+          for (const name of names) copyFileSync(join(deps.filesDir, taskId, name), join(deps.filesDir, clone.task_id, name));
+        } catch {
+          markRetryStorageFailed(tenant.tenant_id, clone, 'attachment storage failed');
+          return errorBody(500, 'could not copy the attachments');
+        }
       }
+      const f = engine.register({ tenantId: tenant.tenant_id, taskId: clone.task_id, conversationId: clone.conversation_id, requested: 'work' });
+      const done = { ok: true, task_id: clone.task_id, followup: publicFollowup(f) };
+      recordFollowupAction(deps.db, { tenantId: tenant.tenant_id, actionId, taskId, action, result: done });
+      if (conversationIsBusy(deps.db, tenant.tenant_id, original.conversation_id, clone.task_id)) {
+        kickEngine();
+        return json(done);
+      }
+      // Nothing running: an ordinary next turn. The row stays as `released` —
+      // route_task.py reads its `requested` for the same framing.
+      transitionFollowup(deps.db, tenant.tenant_id, clone.task_id, ['new'], { state: 'released' });
       const enqueued = await enqueueInboxEntry(tenant.tenant_id, clone, { audioPath: undefined });
       if (enqueued === 'invalid-inbox') return errorBody(500, 'configured inbox topic is invalid');
-      return json({ ok: true, task_id: clone.task_id });
+      return json(done);
     }
     const out = await engine.act(tenant.tenant_id, taskId, {
       actionId,

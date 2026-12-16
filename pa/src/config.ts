@@ -168,6 +168,10 @@ export function parseTunables(raw: any, workerName: string): Record<string, Tuna
       : undefined;
 
     const supersedes = parseTunableSupersedes(rawSpec.supersedes, where, name);
+    // Same shape rules as a values map: value -> non-empty text.
+    const guide = rawSpec.guide !== undefined && !Array.isArray(rawSpec.guide)
+      ? parseTunableValues(rawSpec.guide, `${where} guide`) as Record<string, string> | undefined
+      : undefined;
 
     if (out[name]) console.warn(`${where}: duplicate setting name; later declaration wins`);
     out[name] = {
@@ -176,6 +180,7 @@ export function parseTunables(raw: any, workerName: string): Record<string, Tuna
       ...(desc ? { description: desc } : {}),
       ...(values !== undefined ? { values } : {}),
       ...(supersedes !== undefined ? { supersedes } : {}),
+      ...(guide !== undefined ? { guide } : {}),
     };
   }
 

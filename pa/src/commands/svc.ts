@@ -49,6 +49,7 @@ import {
   launchAgentsDir,
   relayLaunchdLabel,
   relayPollerWrapperPath,
+  stableNodePath,
   viLaunchdLabel,
   viLaunchdPlistPath,
   viServerWrapperPath,
@@ -137,6 +138,7 @@ const USAGE =
 const EXEC_OPTS: ExecFileSyncOptionsWithStringEncoding = {
   encoding: 'utf8',
   windowsHide: true,
+  stdio: ['ignore', 'pipe', 'pipe'],
   timeout: 30_000,
   maxBuffer: 1024 * 1024,
 };
@@ -501,8 +503,8 @@ async function darwinViOp(
   const wrapperPath = viServerWrapperPath(deps.paHomeDir);
   mkdirSync(dirname(wrapperPath), { recursive: true });
   writeFileSync(wrapperPath, buildViServerSh({
-    nodeDir: dirname(process.execPath),
-    nodePath: process.execPath,
+    nodeDir: dirname(stableNodePath()),
+    nodePath: stableNodePath(),
     serverJs,
     paHome: deps.paHomeDir,
   }), { mode: 0o755 });
@@ -591,7 +593,7 @@ async function darwinRelayOp(
   // artifacts and bootstrap — the vi arm's exact control flow.
   const relayJsonPath = join(deps.paHomeDir, 'voice-inbox', 'relay.json');
   if (!existsSync(relayJsonPath)) {
-    return { svc: name, op, ok: false, detail: 'relay not provisioned: copy relay.json from the provisioning bundle first' };
+    return { svc: name, op, ok: false, detail: 'relay not set up yet: run `node scripts/relay_setup.mjs` in projects/voice-inbox first (a second computer copies relay.json from its provisioning bundle)' };
   }
   let pollerJs: string;
   if (deps.relayPollerJsPath) {
@@ -609,8 +611,8 @@ async function darwinRelayOp(
   const wrapperPath = relayPollerWrapperPath(deps.paHomeDir);
   mkdirSync(dirname(wrapperPath), { recursive: true });
   writeFileSync(wrapperPath, buildRelayPollerSh({
-    nodeDir: dirname(process.execPath),
-    nodePath: process.execPath,
+    nodeDir: dirname(stableNodePath()),
+    nodePath: stableNodePath(),
     pollerJs,
     paHome: deps.paHomeDir,
   }), { mode: 0o755 });

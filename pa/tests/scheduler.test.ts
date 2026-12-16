@@ -372,6 +372,8 @@ describe('buildCatchupWatchdogVbs (lane-progress launcher)', () => {
       `stallRecordsPath = "${paths.stallRecordsPath}"`,
       `pageBodyPath = "${paths.pageBodyPath}"`,
       `heartbeatStaleSecs = 300`,
+      `startStampPath = lockPath & ".starting"`,
+      `startGraceSecs = 900`,
       `Set procEnv = WshShell.Environment("Process")`,
       `If procEnv("UV_THREADPOOL_SIZE") = "" Then procEnv("UV_THREADPOOL_SIZE") = "16"`,
       `' Pins this install's PA_HOME into the child environment (profiles phase 1).`,
@@ -399,8 +401,10 @@ describe('buildCatchupWatchdogVbs (lane-progress launcher)', () => {
       `    If Not LoopExitedWithin(pid, killExitWaitSecs) Then cause = cause & "; killed catchup loop did not exit within " & killExitWaitSecs & " s; relaunched anyway - a stale write may land"`,
       `  End If`,
       `Else`,
+      `  If StartStillPending(startStampPath, startGraceSecs) Then WScript.Quit 0`,
       `  cause = ConsumeStallMarker(stallMarkerPath)`,
       `End If`,
+      `WriteText startStampPath, IsoNow()`,
       `WshShell.Run "cmd /c """"${paPathCmd}"" ${args}""", 0, False`,
       `If cause <> "" Then`,
       `  WriteText pageBodyPath, "Catchup loop restarted by its watchdog." & vbCrLf & "Cause: " & cause`,
@@ -462,6 +466,36 @@ describe('buildCatchupWatchdogVbs (lane-progress launcher)', () => {
       `  If IsNull(cmdLine) Then Exit Function`,
       `  If Len(cmdLine) = 0 Then Exit Function`,
       `  CommandLineIsOtherProcess = Not (InStr(1, cmdLine, "catchup", vbTextCompare) > 0 And InStr(1, cmdLine, "--loop", vbTextCompare) > 0)`,
+      `End Function`,
+      ``,
+      `' True while a copy this launcher started is still on its way up: it was launched`,
+      `' less than graceSecs ago and a catchup loop process of this account is alive. On a`,
+      `' swamped disk a start can take minutes, and launching another copy every minute`,
+      `' only adds load. Any error reads as False, so the worst case is one extra launch`,
+      `' that exits on the real lock; the time bound keeps a hung start from blocking forever.`,
+      `Function StartStillPending(path, graceSecs)`,
+      `  Dim procs, proc, cmdLine, owner, domain, account`,
+      `  StartStillPending = False`,
+      `  If FileAgeSecs(path) > graceSecs Then Exit Function`,
+      `  account = LCase(procEnv("USERNAME"))`,
+      `  If account = "" Then Exit Function`,
+      `  On Error Resume Next`,
+      `  Set procs = GetObject("winmgmts:\\\\.\\root\\cimv2").ExecQuery("SELECT * FROM Win32_Process WHERE Name = 'node.exe' OR Name = 'cmd.exe'")`,
+      `  If Err.Number <> 0 Then Err.Clear : Exit Function`,
+      `  For Each proc In procs`,
+      `    cmdLine = ""`,
+      `    owner = ""`,
+      `    cmdLine = proc.CommandLine & ""`,
+      `    If InStr(1, cmdLine, "catchup", vbTextCompare) > 0 And InStr(1, cmdLine, "--loop", vbTextCompare) > 0 Then`,
+      `      proc.GetOwner owner, domain`,
+      `      If LCase(owner & "") = account Then`,
+      `        StartStillPending = True`,
+      `        Exit Function`,
+      `      End If`,
+      `    End If`,
+      `  Next`,
+      `  Err.Clear`,
+      `  On Error GoTo 0`,
       `End Function`,
       ``,
       `' Polls every 2 s until the killed loop is gone: its PID is no longer a live`,
@@ -606,6 +640,17 @@ describe('buildCatchupWatchdogVbs (lane-progress launcher)', () => {
     assert.ok(vbs.includes('lockPath = "D:\\Weird""Lock.txt"'));
     assert.ok(vbs.includes('pageBodyPath = "D:\\Weird""Body.txt"'));
     assert.ok(vbs.includes('--body-file ""D:\\Weird""Body.txt""'));
+  });
+
+  it('never adds a copy while one it started is still starting, and stamps every launch', () => {
+    const vbs = buildCatchupWatchdogVbs(paPathCmd, args, root, paths);
+    const iGuard = vbs.indexOf('If StartStillPending(startStampPath, startGraceSecs) Then WScript.Quit 0');
+    const iMarker = vbs.indexOf('\n  cause = ConsumeStallMarker(stallMarkerPath)');
+    const iStamp = vbs.indexOf('WriteText startStampPath, IsoNow()');
+    const iLaunch = vbs.indexOf(`WshShell.Run "cmd /c """"${paPathCmd}"" catchup --loop`);
+    assert.ok(iGuard > vbs.indexOf('\nElse\n') && iGuard < iMarker, 'guard must run before the stall marker is consumed');
+    assert.ok(iMarker < iStamp && iStamp < iLaunch);
+    assert.ok(vbs.includes('  If FileAgeSecs(path) > graceSecs Then Exit Function'), 'the guard is time-bounded');
   });
 
   it('relaunches without waiting through a fully wrapped cmd line', () => {

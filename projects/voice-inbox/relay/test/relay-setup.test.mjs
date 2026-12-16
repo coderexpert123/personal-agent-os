@@ -1034,3 +1034,52 @@ test('update-code: main() without --name exits 2 with the E1 message before any 
   }
   assert.ok(captured.includes('--name is required with --update-code'), captured);
 });
+
+// The Mac run used to stop at step 10 with "the poller has not logged yet":
+// nothing had started the poller (first-time setup test, 2026-12-16).
+for (const platform of ['darwin', 'linux']) {
+  test(`runSetup finishes on ${platform} and names the sign-in command a new install has`, async () => {
+    await withoutCfProcessEnv(async () => {
+      const world = makeRelayWorld({
+        withSecrets: { CF_RELAY_API_TOKEN: FAKE_TOKEN, CF_RELAY_ACCOUNT_ID: FAKE_ACCOUNT },
+      });
+      const { stub } = makeWranglerStub();
+      const started = [];
+      const out = [];
+      const write = process.stdout.write;
+      process.stdout.write = (chunk) => { out.push(String(chunk)); return true; };
+      try {
+        await runSetup(parseArgs([]), {
+          platform,
+          runWrangler: async (args, opts) => args[0] === 'deploy'
+            ? { code: 0, stdout: 'https://voice-inbox-relay.example.workers.dev\n', stderr: '' }
+            : stub(args, opts),
+          paHome: () => world.home,
+          relayDir: world.relayDir,
+          probeHealthz: async () => true,
+          startMacPoller: async (home) => {
+            started.push(home);
+            mkdirSync(join(home, 'voice-inbox', 'logs'), { recursive: true });
+            writeFileSync(join(home, 'voice-inbox', 'logs', 'relay-poller.log'), '{"event":"start"}\n');
+            return { code: 0, stdout: '', stderr: '' };
+          },
+        });
+      } finally {
+        process.stdout.write = write;
+        rmSync(world.home, { recursive: true, force: true });
+        rmSync(world.relayDir, { recursive: true, force: true });
+      }
+      assert.deepEqual(started, platform === 'darwin' ? [world.home] : []);
+      const text = out.join('');
+      assert.match(text, /Setup complete/);
+      assert.match(text, /node pa\/dist\/bin\/pa\.js pair/);
+      assert.equal(/relay_poller\.mjs` and leave it running/.test(text), platform === 'linux');
+    });
+  });
+}
+
+test('humanizeWranglerError explains an account without R2 and names the way around it', () => {
+  const msg = humanizeWranglerError('Please enable R2 through the Cloudflare Dashboard. [code: 10042]');
+  assert.match(msg, /payment card/);
+  assert.match(msg, /Tailscale/);
+});

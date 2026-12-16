@@ -103,26 +103,52 @@ Open <http://127.0.0.1:8787>, enter the code and send a request. The code works 
 
 ## 6. Use it from your phone
 
-The app only listens on your own computer. To reach it from your phone, you give it its own web address on your own Cloudflare account. A [free account](https://dash.cloudflare.com/sign-up) is enough. Your computer connects out to that address, so you do not open anything on your home network.
+This works on iPhone and Android. There is no app to install for the inbox itself: you open it in the phone's browser and put it on your home screen.
 
-Run this in the project folder, while the app is running:
+The inbox only listens on your own computer, so your phone needs a way to reach it. There are two ways. Start with the first one.
+
+### The simple way: Tailscale
+
+Tailscale is a free app that links your own devices privately. Only devices signed in to your Tailscale account can open your inbox.
+
+1. Install [Tailscale](https://tailscale.com/download) on your computer and sign in.
+2. Install Tailscale on your phone, from the App Store or Google Play. Sign in with the **same account** and leave it switched on.
+3. On your computer, while the inbox is running, run this:
+
+   ```bash
+   tailscale serve --bg 8787
+   ```
+
+   If a Mac says `command not found`, use this instead:
+
+   ```bash
+   /Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8787
+   ```
+
+   It prints your address, which looks like `https://your-computer.something.ts.net`. If it reports that HTTPS is off, turn on **HTTPS Certificates** on [this Tailscale page](https://login.tailscale.com/admin/dns) and run it again. Your computer's name then appears in a public list of web addresses, but nobody can open it from there.
+4. Open that address on your phone and put it on your home screen:
+   - **iPhone:** in Safari, tap **Share**, then **Add to Home Screen**.
+   - **Android:** in Chrome, open the menu, then **Add to Home screen**.
+5. Open it from the new icon and sign in. For a new code, run `node pa/dist/bin/pa.js pair` on your computer, as in step 5 above.
+
+The connection comes back by itself when you restart your computer.
+
+### The other way: your own web address on Cloudflare
+
+Choose this if you do not want Tailscale on your phone. You need a [Cloudflare account](https://dash.cloudflare.com/sign-up). Normal use stays in the free allowance, but Cloudflare can ask for a payment card when you turn on its file storage (R2), which this needs.
+
+Run this in the project folder, while the inbox is running:
 
 ```bash
 cd projects/voice-inbox
 node scripts/relay_setup.mjs
 ```
 
-The command opens your browser so you can sign in to Cloudflare. At the end it prints your web address. If it says that a subdomain is missing, follow [this one-time step](../projects/voice-inbox/README.md#if-the-deploy-reports-a-missing-subdomain) and run it again.
+The command opens your browser so you can sign in to Cloudflare. At the end it prints your web address. If it stops and names something to turn on, do that and run it again. For a missing subdomain, follow [this one-time step](../projects/voice-inbox/README.md#if-the-deploy-reports-a-missing-subdomain).
 
-On Windows the connection starts by itself from then on. On Mac and Linux, start it and leave it running:
+On Windows and Mac the connection starts by itself from then on. On Linux, run `node scripts/relay_poller.mjs` and leave it running.
 
-```bash
-node scripts/relay_poller.mjs
-```
-
-Then open the address on your phone. Sign in with a new code: run `node pa/dist/bin/pa.js pair` in the project folder, as in step 5. You can add the page to your home screen so that it opens like an app.
-
-Anyone who has the address can open the sign-in page. They cannot get in without a code, so do not share codes. More detail: [the app's own guide](../projects/voice-inbox/README.md#use-it-from-your-phone).
+Then do steps 4 and 5 above with the new address. Anyone who has this address can open the sign-in page, but they cannot get in without a code, so do not share codes. More detail: [the app's own guide](../projects/voice-inbox/README.md#use-it-from-your-phone).
 
 ## 7. Choose your AI tools
 

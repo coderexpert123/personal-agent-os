@@ -18,7 +18,7 @@ import { mergeTunableArgs, resolveTunableArgs } from '../tunables.js';
 import type { TunableOverrides } from '../tunables.js';
 import { projectEffort } from './effort-projection.js';
 import { TIER_ORDER } from './policy-table.js';
-import { resolveHopModel, modelScoreBand, nearestBandModel } from './model-resolution.js';
+import { resolveHopModel, modelScoreBand, nearestBandModel, recommendedEffort } from './model-resolution.js';
 import type { ModelResolutionDeps, ModelResolution } from './model-resolution.js';
 
 /** What ONE candidate worker should run with. Absent keys are omitted rather
@@ -54,7 +54,9 @@ function satisfies(
  * need, e.g. a pure replay path). This is what `hops[0]` compares against
  * `chosen`, so the choice and its per-hop tunable can never disagree.
  *
- * `effort` is present only when the projection APPLIED for that worker; a
+ * `effort` starts from the level the hop MODEL's provider recommends
+ * (`recommendedEffort`), so the model is resolved first. It is present only
+ * when the projection APPLIED for that worker; a
  * knobless worker (agy/devin) carries no effort rather than a fabricated
  * one, so the realizer keeps the worker's own default instead of inventing a
  * value the model never asked for.
@@ -86,9 +88,9 @@ export function buildDispatchHops(
     if (seen.has(worker)) continue;
     seen.add(worker);
     const row = table.find((r) => r.worker === worker && (needs ? satisfies(r, needs) : true));
-    const proj = projectEffort(effortScore, worker, projection);
     const resolution = resolve(worker);
     const model = resolution.model ?? (deps?.catalog?.workers[worker] ? undefined : row?.model);
+    const proj = projectEffort(effortScore, worker, projection, recommendedEffort(model, deps));
     hops.push({
       worker,
       ...(model ? { model } : {}),

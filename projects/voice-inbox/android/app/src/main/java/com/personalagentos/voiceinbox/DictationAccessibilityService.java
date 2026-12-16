@@ -87,6 +87,7 @@ public class DictationAccessibilityService extends AccessibilityService {
     // Catch the state the service binds into (a field may already be focused,
     // and its hierarchy may still be settling).
     evalBubble("connected", true);
+    PhoneControlReceiver.onServiceReady();
   }
 
   @Override
@@ -116,6 +117,7 @@ public class DictationAccessibilityService extends AccessibilityService {
   public void onDestroy() {
     cancelRechecks();
     hideBubble(); // never leak the overlay window (the IME's own rule)
+    PhoneControlReceiver.onServiceGone();
     if (prefs != null) {
       try { prefs.unregisterOnSharedPreferenceChangeListener(prefListener); }
       catch (Exception e) { /* listener already gone */ }

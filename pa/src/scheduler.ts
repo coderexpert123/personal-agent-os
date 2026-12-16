@@ -11,6 +11,7 @@ import { getLastSuccessfulRun, getFailureState } from './logger.js';
 import { log } from './lib/log.js';
 import { paHome } from './paths.js';
 import { repoRootFromModule } from './lib/git-root.js';
+import { stableNodePath, USER_TOOL_PATH_LINE } from './lib/launchd.js';
 import { stallRecordsPath } from './lib/stall.js';
 import { readTaskSuffixSync } from './lib/profiles.js';
 import {
@@ -758,6 +759,13 @@ export async function syncSchedules(): Promise<void> {
  *  to exit before relaunching anyway. Whole seconds 1-9999; else the default. */
 export const CATCHUP_KILL_EXIT_WAIT_ENV = 'PA_CATCHUP_KILL_EXIT_WAIT_S';
 export const DEFAULT_CATCHUP_KILL_EXIT_WAIT_SECS = 120;
+/** 2026-12-16 (slow-disk pile-up): how long the Windows launcher lets a copy it
+ *  started keep starting before it may launch another one. */
+export const CATCHUP_START_GRACE_SECS = 900;
+/** Task Scheduler's default priority 7 gives a task and everything it starts low
+ *  disk priority, so the loop and the app servers starve on a busy hard disk.
+ *  5 is normal CPU and normal disk priority. */
+export const WINDOWS_TASK_PRIORITY = 5;
 /** R-B (2026-09-17): the page a launcher sends when the recorded PID now runs
  *  another command line - the loop died without its clean shutdown. */
 export const CATCHUP_LOOP_PID_REUSED_DEDUP_KEY = 'catchup-loop-pid-reused';
@@ -809,7 +817,12 @@ function assertLaneNames(lanes: readonly string[]): void {
  *  When the PID outlives the wait it relaunches anyway and pages the
  *  did-not-exit cause. (7) A recorded PID that now runs another command
  *  line is never killed; the launcher appends a `pid-reused` record and
- *  pages once under `catchup-loop-pid-reused` at `warn`. */
+ *  pages once under `catchup-loop-pid-reused` at `warn`.
+ *
+ *  2026-12-16: (8) every launch stamps `<lock>.starting`; with no live loop, a
+ *  launcher run inside CATCHUP_START_GRACE_SECS of that stamp exits while a
+ *  loop process of this account is still alive. Without it a swamped disk
+ *  collected one more starting copy every minute. */
 export function buildCatchupWatchdogVbs(
   paPathCmd: string,
   args: string,
@@ -839,6 +852,8 @@ export function buildCatchupWatchdogVbs(
     `stallRecordsPath = "${recordsVbs}"`,
     `pageBodyPath = "${bodyVbs}"`,
     `heartbeatStaleSecs = ${staleSecs}`,
+    `startStampPath = lockPath & ".starting"`,
+    `startGraceSecs = ${CATCHUP_START_GRACE_SECS}`,
     `Set procEnv = WshShell.Environment("Process")`,
     `If procEnv("UV_THREADPOOL_SIZE") = "" Then procEnv("UV_THREADPOOL_SIZE") = "${CATCHUP_LAUNCHER_UV_THREADPOOL_SIZE}"`,
     `' Pins this install's PA_HOME into the child environment (profiles phase 1).`,
@@ -866,8 +881,10 @@ export function buildCatchupWatchdogVbs(
     `    If Not LoopExitedWithin(pid, killExitWaitSecs) Then cause = cause & "; killed catchup loop did not exit within " & killExitWaitSecs & " s; relaunched anyway - a stale write may land"`,
     `  End If`,
     `Else`,
+    `  If StartStillPending(startStampPath, startGraceSecs) Then WScript.Quit 0`,
     `  cause = ConsumeStallMarker(stallMarkerPath)`,
     `End If`,
+    `WriteText startStampPath, IsoNow()`,
     `WshShell.Run "cmd /c """"${paPathCmd}"" ${args}""", 0, False`,
     `If cause <> "" Then`,
     `  WriteText pageBodyPath, "${CATCHUP_LOOP_PAGE_FIRST_LINE}" & vbCrLf & "Cause: " & cause`,
@@ -929,6 +946,36 @@ export function buildCatchupWatchdogVbs(
     `  If IsNull(cmdLine) Then Exit Function`,
     `  If Len(cmdLine) = 0 Then Exit Function`,
     `  CommandLineIsOtherProcess = Not (InStr(1, cmdLine, "catchup", vbTextCompare) > 0 And InStr(1, cmdLine, "--loop", vbTextCompare) > 0)`,
+    `End Function`,
+    ``,
+    `' True while a copy this launcher started is still on its way up: it was launched`,
+    `' less than graceSecs ago and a catchup loop process of this account is alive. On a`,
+    `' swamped disk a start can take minutes, and launching another copy every minute`,
+    `' only adds load. Any error reads as False, so the worst case is one extra launch`,
+    `' that exits on the real lock; the time bound keeps a hung start from blocking forever.`,
+    `Function StartStillPending(path, graceSecs)`,
+    `  Dim procs, proc, cmdLine, owner, domain, account`,
+    `  StartStillPending = False`,
+    `  If FileAgeSecs(path) > graceSecs Then Exit Function`,
+    `  account = LCase(procEnv("USERNAME"))`,
+    `  If account = "" Then Exit Function`,
+    `  On Error Resume Next`,
+    `  Set procs = GetObject("winmgmts:\\\\.\\root\\cimv2").ExecQuery("SELECT * FROM Win32_Process WHERE Name = 'node.exe' OR Name = 'cmd.exe'")`,
+    `  If Err.Number <> 0 Then Err.Clear : Exit Function`,
+    `  For Each proc In procs`,
+    `    cmdLine = ""`,
+    `    owner = ""`,
+    `    cmdLine = proc.CommandLine & ""`,
+    `    If InStr(1, cmdLine, "catchup", vbTextCompare) > 0 And InStr(1, cmdLine, "--loop", vbTextCompare) > 0 Then`,
+    `      proc.GetOwner owner, domain`,
+    `      If LCase(owner & "") = account Then`,
+    `        StartStillPending = True`,
+    `        Exit Function`,
+    `      End If`,
+    `    End If`,
+    `  Next`,
+    `  Err.Clear`,
+    `  On Error GoTo 0`,
     `End Function`,
     ``,
     `' Polls every 2 s until the killed loop is gone: its PID is no longer a live`,
@@ -1121,7 +1168,7 @@ export function buildCatchupTaskXml(name: string, vbsPath: string): string {
     `      <Enabled>true</Enabled>`,
     `    </TimeTrigger>`,
     `  </Triggers>`,
-    `  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings>`,
+    `  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><Priority>${WINDOWS_TASK_PRIORITY}</Priority></Settings>`,
     `  <Actions Context="Author">`,
     `    <Exec>`,
     `      <Command>wscript.exe</Command>`,
@@ -1182,7 +1229,7 @@ export function buildCatchupWatchdogShScript(
   heartbeatStaleMinutes: number,
   lanes: readonly string[] = CATCHUP_LOOP_LANES,
   paHomePath: string = paHome(),
-  nodeDir: string = dirname(process.execPath),
+  nodeDir: string = dirname(stableNodePath()),
 ): string {
   assertLaneNames(lanes);
   const lines = [
@@ -1204,6 +1251,7 @@ export function buildCatchupWatchdogShScript(
     `PA_HOME=${shSingleQuote(paHomePath)}`,
     `export PA_HOME`,
     `PATH=${shSingleQuote(nodeDir)}:$PATH`,
+    USER_TOOL_PATH_LINE,
     `export PATH`,
     ``,
     `# Optional operator env file (secrets like ANTHROPIC_API_KEY) — never written by pa.`,

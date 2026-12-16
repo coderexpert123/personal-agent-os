@@ -25,7 +25,7 @@ The app runs only while `node projects/voice-inbox/dist/server.js` is running. S
 
 ### The sign-in page asks for a code
 
-Run `node pa/dist/bin/pa.js pair` in a second terminal, in the project folder. The page suggests typing `/pair` in a chat, but on a new install the command is the way to get a code. A code works once and lasts 10 minutes.
+Run `node pa/dist/bin/pa.js pair` in a second terminal, in the project folder. A code works once and lasts 10 minutes.
 
 ### A request never finishes
 

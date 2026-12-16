@@ -83,12 +83,18 @@ export const MSG_TOKEN_PERMS =
   'The relay API token is missing permissions. It needs exactly: Workers Scripts Edit, ' +
   'Workers R2 Storage Edit, Account Settings Read.';
 
+export const MSG_R2_OFF =
+  'Cloudflare needs its file storage (R2) turned on once for your account. Open ' +
+  'https://dash.cloudflare.com → Storage & databases → R2, finish the sign-up there, then re-run this ' +
+  'command. Normal use stays in the free allowance, but Cloudflare can ask for a payment card. To avoid ' +
+  'that, use the Tailscale way in docs/QUICKSTART.md instead.';
+
 const MSG_BUCKET_REUSE = 'bucket already exists — reusing';
 const MSG_SECRET_REUSE = 'using the existing relay secret';
 const MSG_LOGIN_BROWSER =
   'Your browser will open to log in to Cloudflare — choose the free plan account you want to use';
 const MSG_NO_AUTOSTART =
-  'auto-start is Windows-only; run `node scripts/relay_poller.mjs` under your own supervisor';
+  'This system has no auto-start for the connection. After setup, run `node scripts/relay_poller.mjs` and leave it running.';
 
 // --- Small pure helpers ------------------------------------------------------
 
@@ -326,6 +332,7 @@ export function humanizeWranglerError(
     return MSG_TOKEN_PERMS;
   }
   if (subdomainMissing(text)) return MSG_SUBDOMAIN;
+  if (/enable r2|code:\s*10042/.test(t)) return MSG_R2_OFF;
   if (/name.*(taken|already in use)|already assigned/.test(t)) {
     return nameTakenMessage(workerName);
   }
@@ -666,15 +673,23 @@ async function probeHealthzOnce(workerBaseUrl) {
   }
 }
 
+/** macOS: start (or restart) the poller as a login service through `pa svc`. */
+function startPollerWithLaunchd(home) {
+  const paJs = join(PKG_DIR, '..', '..', 'pa', 'dist', 'bin', 'pa.js');
+  return spawnCapture(process.execPath, [paJs, 'svc', 'restart', 'relay'], {
+    env: { ...process.env, PA_HOME: home },
+  });
+}
+
 /** Step 10: within the window assert BOTH /healthz and a poller log line. */
-async function verifyRelayLive(workerBaseUrl, stateDir, timeoutMs) {
+async function verifyRelayLive(workerBaseUrl, stateDir, timeoutMs, { needLog = true, probeHealthz = probeHealthzOnce } = {}) {
   const logPath = join(stateDir, 'logs', 'relay-poller.log');
   const deadline = Date.now() + timeoutMs;
   let healthz = false;
-  let logged = false;
+  let logged = !needLog;
   while (Date.now() < deadline && !(healthz && logged)) {
     if (!healthz) {
-      healthz = await probeHealthzOnce(workerBaseUrl);
+      healthz = await probeHealthz(workerBaseUrl);
     }
     if (!logged) {
       const text = readIfExists(logPath);
@@ -709,7 +724,8 @@ What it does:
   6.  Deploys the worker and reads the stable workers.dev URL
   7.  Stores RELAY_SECRET on the worker
   8.  Writes ~/.pa/voice-inbox/relay.json for the poller
-  9.  Registers the PA-VoiceInbox-RelayPoller scheduled task (Windows, every minute)
+  9.  Makes the poller start by itself: a scheduled task on Windows, a login
+      service on a Mac (on Linux, start it yourself)
   10. Starts the poller now and verifies /healthz plus the poller log
   11. Prints the stable URL and the pairing instructions
 
@@ -891,6 +907,10 @@ export async function runSetup(args, deps = {}) {
     runWrangler: wranglerFn = runWrangler,
     paHome: paHomeFn = paHome,
     relayDir: relayDirFn = RELAY_DIR,
+    platform = process.platform,
+    startMacPoller = startPollerWithLaunchd,
+    probeHealthz = probeHealthzOnce,
+    logTimeoutMs = 15000,
   } = deps;
   const stateDir = join(paHomeFn(), 'voice-inbox');
   const step = (n, text) => process.stdout.write(`[${n}/11] ${text}\n`);
@@ -1010,7 +1030,9 @@ export async function runSetup(args, deps = {}) {
   step(8, `Wrote ${relayJsonPath} (home app at ${relayConfig.home_base_url})`);
 
   // 9. Auto-start: VBS launcher (CurrentDirectory FIRST) + scheduled task
-  if (process.platform !== 'win32') {
+  if (platform === 'darwin') {
+    step(9, 'The connection will start by itself when you log in to this Mac');
+  } else if (platform !== 'win32') {
     step(9, MSG_NO_AUTOSTART);
   } else {
     const vbsPath = join(stateDir, 'relay-poller-launcher.vbs');
@@ -1045,7 +1067,7 @@ export async function runSetup(args, deps = {}) {
   }
 
   // 10. Start now + verify (log + endpoint, never the launcher's exit code)
-  if (process.platform === 'win32') {
+  if (platform === 'win32' || platform === 'darwin') {
     const logPath = join(stateDir, 'logs', 'relay-poller.log');
     let logSizeBefore = 0;
     try {
@@ -1053,7 +1075,7 @@ export async function runSetup(args, deps = {}) {
     } catch {
       logSizeBefore = 0;
     }
-    const start = await spawnCapture(
+    const start = platform === 'darwin' ? await startMacPoller(paHomeFn()) : await spawnCapture(
       'powershell.exe',
       [
         '-NoProfile',
@@ -1075,7 +1097,7 @@ export async function runSetup(args, deps = {}) {
     } else {
       // A fresh start must prove itself: no new log line within 15 s means the
       // poller died on boot (check the .err companion).
-      const grew = await waitForLogGrowth(logPath, logSizeBefore, 15000);
+      const grew = await waitForLogGrowth(logPath, logSizeBefore, logTimeoutMs);
       if (!grew) {
         throw new SetupError(
           'The poller launcher started but the poller has not logged. Check ' +
@@ -1086,7 +1108,8 @@ export async function runSetup(args, deps = {}) {
     }
   }
   step(10, 'Waiting for the relay to answer (up to 30 s)');
-  const live = await verifyRelayLive(stableUrl, stateDir, 30000);
+  const supervised = platform === 'win32' || platform === 'darwin';
+  const live = await verifyRelayLive(stableUrl, stateDir, 30000, { needLog: supervised, probeHealthz });
   if (!live.healthz) {
     throw new SetupError(MSG_HEALTHZ, { detail: `GET ${stableUrl}/healthz never returned {"ok":true}` });
   }
@@ -1097,7 +1120,7 @@ export async function runSetup(args, deps = {}) {
       { detail: 'no line appeared in ~/.pa/voice-inbox/logs/relay-poller.log within 30 s' }
     );
   }
-  note('relay answers and the poller is logging — live');
+  note(supervised ? 'relay answers and the poller is logging — live' : 'relay answers — live once the poller runs');
 
   // 11. Summary
   step(11, 'Summary');
@@ -1109,8 +1132,8 @@ export async function runSetup(args, deps = {}) {
   );
   process.stdout.write('\n');
   process.stdout.write(
-    `  Pair your phone: run \`node scripts/mint_pairing.mjs --user-id <id> --chat-id <id>\` ` +
-      `(or \`/pair\` in the bot), then open ${stableUrl} on the phone and enter the code\n`
+    `  Pair your phone: run \`node pa/dist/bin/pa.js pair\` in the project folder, ` +
+      `then open ${stableUrl} on the phone and enter the code\n`
   );
   process.stdout.write('\n');
   process.stdout.write('Setup complete — now pair your phone.\n');

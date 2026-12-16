@@ -3,7 +3,7 @@ cron: "* * * * *"
 on_missed: latest
 cwd: "${PA_HOME}/skills/reminders"
 secrets: []
-cmd: "python3 process_reminders.py || python process_reminders.py"
+cmd: "python3 process_reminders.py --framework-root \"${PA_FRAMEWORK_ROOT}\" || python process_reminders.py --framework-root \"${PA_FRAMEWORK_ROOT}\""
 ---
 
 Process due one-off reminders from `reminders.json` (in this skill's
@@ -34,8 +34,8 @@ another skill/script write to it):
 `conversation` is optional: it homes the card to an existing lane key (`0_0`
 is the seeded Inbox lane; `pa conversation mint` creates more). The card
 writer resolves from `PA_TASK_COMPLETE_SCRIPT`, then `PA_FRAMEWORK_ROOT`,
-then a checkout walk-up — set `PA_FRAMEWORK_ROOT` on installs whose skills
-live outside the checkout.
+then the `--framework-root` value in `cmd` above (pa fills it in with the
+folder it was built from), then a checkout walk-up.
 
 See `examples/skills/daily-mail-brief/skill.md` for a more advanced example
 with `operator_output` delivery and LLM worker delegation. See

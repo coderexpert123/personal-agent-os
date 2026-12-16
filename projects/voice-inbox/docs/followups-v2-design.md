@@ -163,7 +163,7 @@ This fixes "no fallback" and "Claude-only answers" with one code path. It remove
 
 ### 3.3 Learning from corrections
 
-Every operator correction is stored as a labelled example: Undo, Redirect now, "Ask the worker instead", or "Make it …". The examples give an accuracy figure (corrected ÷ automatic) and form an eval set for the brain prompt. A message can be corrected more than once (editing a correction that is still counting down holds it as After this, then redirects it again), so the **last** entry per message is its final label.
+Every operator correction is stored as a labelled example: Undo, Redirect now, "Act on this instead", or "Make it …". The examples give an accuracy figure (corrected ÷ automatic) and form an eval set for the brain prompt. A message can be corrected more than once (editing a correction that is still counting down holds it as After this, then redirects it again), so the **last** entry per message is its final label.
 
 ---
 

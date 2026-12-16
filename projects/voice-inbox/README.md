@@ -45,9 +45,11 @@ The app's settings are described in [`docs/voice-inbox-config.md`](../../docs/vo
 
 ## Use it from your phone
 
-By default, only your own computer can open the app. To use it from your phone, you give it a web address on your own free Cloudflare account. Your computer connects out to that address, so you do not open a port on your home network and you do not need to buy a domain.
+By default, only your own computer can open the app. The simplest way to use it from your phone, iPhone or Android, is Tailscale: see [the step-by-step guide](../../docs/QUICKSTART.md#6-use-it-from-your-phone).
 
-**You need** a free Cloudflare account, and the app built and running.
+This section covers the other way: a web address on your own Cloudflare account. Your computer connects out to that address, so you do not open a port on your home network and you do not need to buy a domain.
+
+**You need** a Cloudflare account, and the app built and running. Normal use stays in the free allowance, but Cloudflare can ask for a payment card when you turn on its file storage (R2), which this needs.
 
 Run this in `projects/voice-inbox`:
 
@@ -59,8 +61,8 @@ The command signs you in to Cloudflare, sets everything up there and prints your
 
 **Keep the connection running:**
 
-- **Windows:** it starts by itself.
-- **Mac and Linux:** run `node scripts/relay_poller.mjs` and leave it running.
+- **Windows and Mac:** it starts by itself.
+- **Linux:** run `node scripts/relay_poller.mjs` and leave it running.
 
 **Who can get in.** Anyone with the address can see the sign-in page. Only someone with a sign-in code can go further. For extra protection, you can put Cloudflare Access in front of the address.
 
@@ -102,12 +104,10 @@ Expected final output (the URL and limits reflect your config):
 
   Limits:      uploads up to 25 MiB; a request must finish within 55 s or the app shows a retryable error.
 
-  Pair your phone: run `node scripts/mint_pairing.mjs --user-id <id> --chat-id <id>` (or `/pair` in the bot), then open <stable-url> on the phone and enter the code
+  Pair your phone: run `node pa/dist/bin/pa.js pair` in the project folder, then open <stable-url> on the phone and enter the code
 
 Setup complete — now pair your phone.
 ```
-
-The printed pairing command is an older one. Use `node pa/dist/bin/pa.js pair` from the main folder instead.
 
 Limits: uploads ride the app's `max_upload_mb` (default 25 MiB). A request must
 finish within 55 s or the app shows a retryable error. Idle polling uses about 3.5%

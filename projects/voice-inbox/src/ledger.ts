@@ -1687,6 +1687,15 @@ export interface CreateTaskInput {
    * refused), and the new task's task.received payload records retry_of.
    * Server-only (routes.ts thread retry). */
   retryOf?: string;
+  /** Server-only (brief 04, 2026-12-15): the task ids whose words this
+   *  carrier task holds instead of its predecessors (the waiting task first,
+   *  then every folded prompt). When non-empty and EVERY listed task's
+   *  newest task.received payload is a machine turn (origin "system"), the
+   *  carrier's task.received payload keeps origin "system" and copies the
+   *  first listed task's "trigger" when it is a non-empty string. Any listed
+   *  task that is not a machine turn, a missing row, or malformed JSON adds
+   *  nothing (fail closed). */
+  startedInsteadOf?: readonly string[];
   /** Phase B (K5): false = do NOT cancel the conversation's awaiting_input
    *  siblings at create — serial mode supersedes at LANDING instead
    *  (task_steer.py). Absent/true = today's supersede-on-join. */
@@ -1705,6 +1714,34 @@ export interface CreateTaskInput {
    *  passing; createTask re-validates only the type. Absent (undefined) =
    *  snapshot the conversation meta row, exactly today's rule. */
   manualSelectOverride?: string;
+}
+
+/** The newest task.received payload for a task as a parsed JSON object, or
+ *  null when the row is missing or the payload is malformed / not an object
+ *  (fail closed). Shared by the retryOf origin copy and the startedInsteadOf
+ *  origin copy in createTask below. */
+function newestReceivedPayloadObject(
+  db: Database.Database,
+  tenantId: string,
+  taskId: string,
+): Record<string, unknown> | null {
+  const prior = db
+    .prepare(
+      `SELECT payload_json FROM events
+       WHERE tenant_id = ? AND task_id = ? AND kind = 'task.received'
+       ORDER BY event_id DESC LIMIT 1`
+    )
+    .get(tenantId, taskId) as { payload_json: string } | undefined;
+  if (prior === undefined) return null;
+  try {
+    const parsed: unknown = JSON.parse(prior.payload_json);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export function createTask(db: Database.Database, tenantId: string, input: CreateTaskInput): TaskRow {
@@ -1814,25 +1851,23 @@ export function createTask(db: Database.Database, tenantId: string, input: Creat
     };
     if (input.retryOf !== undefined) {
       receivedPayload.retry_of = input.retryOf;
-      const prior = db
-        .prepare(
-          `SELECT payload_json FROM events
-           WHERE tenant_id = ? AND task_id = ? AND kind = 'task.received'`
-        )
-        .get(tenantId, input.retryOf) as { payload_json: string } | undefined;
-      if (prior !== undefined) {
-        try {
-          const parsed: unknown = JSON.parse(prior.payload_json);
-          if (
-            parsed !== null &&
-            typeof parsed === 'object' &&
-            !Array.isArray(parsed) &&
-            (parsed as Record<string, unknown>)['origin'] === 'system'
-          ) {
-            receivedPayload.origin = 'system';
-          }
-        } catch {
-          /* malformed payload: no key (fail closed) */
+      if (newestReceivedPayloadObject(db, tenantId, input.retryOf)?.['origin'] === 'system') {
+        receivedPayload.origin = 'system';
+      }
+    }
+    if (input.startedInsteadOf !== undefined && input.startedInsteadOf.length > 0) {
+      // Brief 04: a carrier that holds a waiting task's words (and every
+      // folded prompt's) keeps the machine label only when EVERY listed task
+      // is a machine turn — a single operator prompt in the batch means the
+      // carrier's words are the operator's, so nothing is added (fail
+      // closed, like the retryOf copy above). The trigger copied is the
+      // FIRST listed task's (the waiting task's), when a non-empty string.
+      const priors = input.startedInsteadOf.map((taskId) => newestReceivedPayloadObject(db, tenantId, taskId));
+      if (priors.every((p) => p !== null && p['origin'] === 'system')) {
+        receivedPayload.origin = 'system';
+        const trigger = priors[0]?.['trigger'];
+        if (typeof trigger === 'string' && trigger !== '') {
+          receivedPayload.trigger = trigger;
         }
       }
     }

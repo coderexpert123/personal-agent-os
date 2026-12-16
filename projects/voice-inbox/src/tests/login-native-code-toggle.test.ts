@@ -145,7 +145,7 @@ describe('login sheet inside the Android app (v248)', () => {
     assert.equal(
       textOf(root),
       '|Voice Inbox|Your assistant — speak or type what you need, and get answers back here.' +
-      '||Sign in|Sign in with Google|Type /pair in your assistant chat to get a code. It works once and expires in 10 minutes.',
+      '||Sign in|Sign in with Google|To get a code, run this on your computer, in the project folder: node pa/dist/bin/pa.js pair. It works once and expires in 10 minutes.',
     );
     assert.equal(codeInputs(root).length, 1);
   });

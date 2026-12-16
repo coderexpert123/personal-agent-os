@@ -972,3 +972,199 @@ def test_TS17_task_steer_uses_the_shared_terminal_set():
     route_task = importlib.import_module("route_task")
     assert task_steer.TERMINAL_TASK_STATES is route_task.TERMINAL_TASK_STATES
     assert not hasattr(task_steer, "TERMINAL_STATES")
+
+
+# ---------------------------------------------------------------------------
+# TS18-TS27 — a machine-origin turn (task.received payload origin == "system")
+# supersedes nothing, like a status chase, and while a sibling runs or asks it
+# is marked queued instead of landed (2026-12-15 payment-question incident).
+# ---------------------------------------------------------------------------
+
+MACHINE = "vi-" + "0a" * 6
+MACHINE_TWO = "vi-" + "0b" * 6
+SUMMARY_QUEUED_MARKER = {"steer_outcome": "queued"}
+
+
+def seed_received(db_path: Path, task_id: str, payload) -> None:
+    """The task.received event, written directly. payload is a dict (JSON) or a
+    raw string (written verbatim, for the malformed-payload cases)."""
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute(
+            "INSERT INTO events (tenant_id, task_id, ref_id, kind, summary, payload_json, ts)"
+            " VALUES (?, ?, ?, 'task.received', 'received', ?, ?)",
+            (TENANT_ID, task_id, "s-" + "ee" * 6, raw, iso_now()))
+    conn.close()
+
+
+def seed_machine_pending_ask(db_path: Path, task_id: str) -> None:
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute(
+            "INSERT INTO input_requests (request_id, task_id, tenant_id, kind, prompt,"
+            " params_json, status, created_at) VALUES (?, ?, ?, 'text', 'Which bank code?',"
+            " '{}', 'pending', ?)",
+            ("ir-" + task_id[3:], task_id, TENANT_ID, iso_now()))
+    conn.close()
+
+
+def ask_status(db_path: Path, task_id: str) -> str:
+    return fetch_all(db_path, "SELECT status FROM input_requests WHERE task_id = ?",
+                     (task_id,))[0]["status"]
+
+
+def _machine_conversation(tmp_path, sibling_state: str) -> Path:
+    db_path = make_ledger(tmp_path)
+    seed_task(db_path, ROOT, state="done")
+    seed_task(db_path, ASKING, state=sibling_state, conversation_id=ROOT)
+    if sibling_state == "awaiting_input":
+        seed_machine_pending_ask(db_path, ASKING)
+    seed_task(db_path, MACHINE, state="routed", conversation_id=ROOT,
+              request_text="Reminder: check the payment")
+    seed_received(db_path, MACHINE, {"origin": "system"})
+    write_config(tmp_path, SERIAL_CONFIG)
+    return db_path
+
+
+def _marker_summaries(db_path: Path, task_id: str) -> list[str]:
+    return [json.loads(r["payload_json"]).get("steer_outcome", "landed")
+            for r in markers(db_path, task_id) if r["kind"] == "task.progress"]
+
+
+def test_TS18_machine_landing_keeps_the_awaiting_sibling_and_queues(tmp_path):
+    db_path = _machine_conversation(tmp_path, "awaiting_input")
+
+    proc = run_steer("land", "--task", MACHINE, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    payload = out_json(proc)
+    assert payload["superseded"] == [], payload
+    assert payload["marked"] == [MACHINE], payload
+    assert task_state(db_path, ASKING) == "awaiting_input"
+    assert ask_status(db_path, ASKING) == "pending"
+    rows = [r for r in markers(db_path, MACHINE) if r["kind"] == "task.progress"]
+    assert len(rows) == 1, rows
+    assert rows[0]["summary"] == SUMMARY_QUEUED
+    assert json.loads(rows[0]["payload_json"]) == SUMMARY_QUEUED_MARKER
+
+
+def test_TS19_machine_landing_twice_writes_one_queued_marker(tmp_path):
+    db_path = _machine_conversation(tmp_path, "awaiting_input")
+
+    first = run_steer("land", "--task", MACHINE, pa_home=tmp_path)
+    second = run_steer("land", "--task", MACHINE, pa_home=tmp_path)
+    assert first.returncode == 0 and second.returncode == 0, second.stderr
+    assert out_json(second)["marked"] == [], out_json(second)
+    assert _marker_summaries(db_path, MACHINE) == ["queued"]
+
+
+def test_TS20_machine_landing_behind_a_running_sibling_is_queued(tmp_path):
+    db_path = _machine_conversation(tmp_path, "running")
+
+    proc = run_steer("land", "--task", MACHINE, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert out_json(proc)["marked"] == [MACHINE]
+    assert task_state(db_path, ASKING) == "running"
+    assert _marker_summaries(db_path, MACHINE) == ["queued"]
+
+
+def test_TS21_machine_landing_with_no_live_sibling_lands_as_today(tmp_path):
+    db_path = _machine_conversation(tmp_path, "done")
+    seed_marker(db_path, MACHINE, SUMMARY_QUEUED, SUMMARY_QUEUED_MARKER)
+
+    proc = run_steer("land", "--task", MACHINE, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert out_json(proc)["marked"] == [MACHINE]
+    rows = [r for r in markers(db_path, MACHINE) if r["kind"] == "task.progress"]
+    assert len(rows) == 2, rows
+    assert rows[1]["summary"] == SUMMARY_SINGLE_LANDED
+    assert json.loads(rows[1]["payload_json"]) == {
+        "landed": True, "batch_head": MACHINE, "batch": [MACHINE],
+    }
+
+
+def test_TS22_machine_started_outcome_supersedes_nothing(tmp_path):
+    db_path = _machine_conversation(tmp_path, "awaiting_input")
+
+    proc = run_steer("outcome", "--task", MACHINE, "--outcome", "started", pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert out_json(proc)["superseded"] == [], out_json(proc)
+    assert task_state(db_path, ASKING) == "awaiting_input"
+    assert ask_status(db_path, ASKING) == "pending"
+
+
+def test_TS23_mixed_machine_and_operator_batch_still_supersedes(tmp_path):
+    db_path = _machine_conversation(tmp_path, "awaiting_input")
+    seed_task(db_path, PLAIN, state="routed", conversation_id=ROOT,
+              request_text="please pay the invoice")
+    seed_received(db_path, PLAIN, {"origin": "operator"})
+
+    proc = run_steer("land", "--task", MACHINE, "--task", PLAIN, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    payload = out_json(proc)
+    assert payload["superseded"] == [ASKING], payload
+    assert task_state(db_path, ASKING) == "cancelled"
+    # a batch with an operator turn keeps the batch-landed markers, never queued
+    assert _marker_summaries(db_path, MACHINE) == ["landed"]
+
+
+def test_TS24_operator_landing_still_supersedes(tmp_path):
+    db_path = make_ledger(tmp_path)
+    seed_task(db_path, ROOT, state="done")
+    seed_task(db_path, ASKING, state="awaiting_input", conversation_id=ROOT)
+    seed_task(db_path, PLAIN, state="routed", conversation_id=ROOT, request_text="pay it")
+    seed_received(db_path, PLAIN, {"origin": "operator"})
+    write_config(tmp_path, SERIAL_CONFIG)
+
+    proc = run_steer("land", "--task", PLAIN, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert out_json(proc)["superseded"] == [ASKING]
+    assert task_state(db_path, ASKING) == "cancelled"
+
+
+@pytest.mark.parametrize("received", [
+    {"origin": "operator"}, {"origin": "System"}, {"origin": None}, {},
+    "not json {", "[\"system\"]", "\"system\"", None,
+])
+def test_TS25_only_an_object_payload_with_origin_system_is_a_machine_turn(tmp_path, received):
+    task_steer = _load_steer_module()
+    db_path = make_ledger(tmp_path)
+    seed_task(db_path, PLAIN, state="routed")
+    if received is not None:
+        seed_received(db_path, PLAIN, received)
+    conn = sqlite3.connect(db_path)
+    try:
+        assert task_steer.is_machine_turn(conn, PLAIN) is False
+    finally:
+        conn.close()
+
+
+def test_TS26_is_machine_turn_reads_the_newest_received_event(tmp_path):
+    task_steer = _load_steer_module()
+    db_path = make_ledger(tmp_path)
+    seed_task(db_path, PLAIN, state="routed")
+    seed_received(db_path, PLAIN, {"origin": "system"})
+    conn = sqlite3.connect(db_path)
+    try:
+        assert task_steer.is_machine_turn(conn, PLAIN) is True
+    finally:
+        conn.close()
+    seed_received(db_path, PLAIN, {"origin": "operator"})
+    conn = sqlite3.connect(db_path)
+    try:
+        assert task_steer.is_machine_turn(conn, PLAIN) is False
+    finally:
+        conn.close()
+
+
+def test_TS27_malformed_received_payload_landing_supersedes(tmp_path):
+    db_path = make_ledger(tmp_path)
+    seed_task(db_path, ROOT, state="done")
+    seed_task(db_path, ASKING, state="awaiting_input", conversation_id=ROOT)
+    seed_task(db_path, MACHINE_TWO, state="routed", conversation_id=ROOT, request_text="pay it")
+    seed_received(db_path, MACHINE_TWO, "not json {")
+    write_config(tmp_path, SERIAL_CONFIG)
+
+    proc = run_steer("land", "--task", MACHINE_TWO, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert out_json(proc)["superseded"] == [ASKING]

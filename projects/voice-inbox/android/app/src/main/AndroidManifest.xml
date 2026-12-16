@@ -94,6 +94,14 @@
           android:resource="@xml/dictation_accessibility" />
     </service>
 
+    <!-- "Assistant is using your phone" banner, driven over adb by
+         scripts/phone_control.py. DUMP is held by the adb shell and cannot be
+         requested by ordinary apps, so nothing else can raise or drop it. -->
+    <receiver
+        android:name=".PhoneControlReceiver"
+        android:exported="true"
+        android:permission="android.permission.DUMP" />
+
     <receiver
         android:name=".BootReceiver"
         android:enabled="true"

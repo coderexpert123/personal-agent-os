@@ -1015,6 +1015,44 @@ function readCreatedAt(db: Database.Database, tenantId: string, taskId: string):
   return row?.created_at;
 }
 
+/** The topic a task belongs to: its own `routed_to`, else its conversation's
+ *  (the root's, then the newest routed sibling's — the same order as the
+ *  follow-up engine's conversationLaneKey). A redirect delivered straight into
+ *  a running lane record never gets a `routed_to` of its own. Read without the
+ *  fallback, such a row skips the lane gate and is re-placed as "never routed"
+ *  while its turn is still running (2026-12-16, vi-bb7e0700aea3: the app showed
+ *  "Redirect now" again on a message already redirected). Fail-open to null. */
+export function taskTopicOrConversations(
+  task: { task_id: string; tenant_id: string; conversation_id: string; routed_to: string | null },
+  ledgerPath: string
+): string | null {
+  if (task.routed_to) return task.routed_to;
+  if (!task.conversation_id || task.conversation_id === task.task_id) return null;
+  let db: Database.Database | undefined;
+  try {
+    db = openReadonly(ledgerPath);
+    const rows = db
+      .prepare(
+        `SELECT routed_to FROM tasks
+         WHERE tenant_id = ? AND conversation_id = ? AND task_id != ? AND routed_to IS NOT NULL
+         ORDER BY (task_id = conversation_id) DESC, created_at DESC`
+      )
+      .all(task.tenant_id, task.conversation_id, task.task_id) as Array<{ routed_to: string }>;
+    return rows.find((r) => /^-?\d+_\d+$/.test(r.routed_to))?.routed_to ?? null;
+  } catch (err) {
+    logWarnAction(task.task_id, 'conversation-topic-read-failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* already closed or never opened */
+    }
+  }
+}
+
 /** Wave 2 capture (2026-11-10): what a rebuilt delivery replaces - the task's
  *  stored steer mode and whether either queue file already holds a line for it. */
 function rebuildCapture(taskId: string, ledgerPath: string): { steerMode: string | null; queueHadTaskLine: boolean } {
@@ -2726,8 +2764,11 @@ async function handleDeadDispatch(
   // replayed into the routing thread's topic.
   const retried = !!task.routed_to && voiceInboxRouteRetryPendingIds([task.task_id], ledgerPath).has(task.task_id);
   const neverRouted = !task.routed_to || retried;
-  let topic: string | null = task.routed_to;
-  if (neverRouted) {
+  // A follow-up without a routing of its own goes back to its conversation's
+  // topic, never to the generic target a brand-new request would get.
+  const conversationTopic = task.routed_to ? null : taskTopicOrConversations(task, ledgerPath);
+  let topic: string | null = task.routed_to ?? conversationTopic;
+  if (neverRouted && !conversationTopic) {
     // Member gates (2026-11-23, item 3): a member's never-routed task is never
     // placed by the operator's keyword pins or configured default — it goes to
     // her inbox lane (tenant role fails closed to member).
@@ -2833,7 +2874,7 @@ async function handleDeadDispatch(
   // trailing guidance is byte-identical on both branches. An awaiting_input
   // replay names the ask expiry instead — its pending input request can never
   // be answered once the dispatch is dead (2026-09-22).
-  const reason = neverRouted
+  const reason = neverRouted && !conversationTopic
     ? `Nothing was passed on for ${minutes} minutes, so it was placed here automatically`
     : expectedState === 'awaiting_input'
       ? `Re-sent after ${minutes} minutes waiting for input with no helper process left running for its dispatch (AI-221) — its pending question was expired by this requeue; the helper asks again if the question still stands`
@@ -3409,12 +3450,12 @@ export async function runVoiceInboxFallback(
       bump(examined, expectedState);
       try {
         // WP-7: fallback lane gate — check if a lane record covers this task FIRST.
-        // Applies to all candidates with a parseable routed_to (all three classes).
+        // Applies to all candidates whose own or conversation's topic parses (all three classes).
         // WP-2 (member-tenant leak fence, 2026-11-18): the gate derives the
         // lane STORE key from (routed_to, tenant_id, role) — a member task's
         // covering records live in HER suffixed store file, never the
         // operator's `0_0.json`.
-        const topic = task.routed_to;
+        const topic = taskTopicOrConversations(task, ledgerPath);
         if (topic && /^-?\d+_\d+$/.test(topic)) {
           const storeKey = laneStoreKeyFor(
             topic,
@@ -3533,7 +3574,6 @@ export async function runVoiceInboxFallback(
           // captured session only for a NOT-DONE incumbent — a closed
           // (cancelled/done/failed) record spawns fresh by design (resume-all
           // doctrine, 2026-10-17), which is the correct recovery here.
-          const topic = task.routed_to;
           if (!topic || !/^-?\d+_\d+$/.test(topic)) {
             logAction(task.task_id, `${lp}-skipped-cannot-verify`, {
               reason: 'no dispatch id and no routable topic — liveness cannot be verified',

@@ -29,7 +29,7 @@ import type { DispatchBag } from './dispatch-hops.js';
 import type { DispatchHop } from './dispatch-hops.js';
 import { readLiveAsyncWork } from '../observations.js';
 import { floorHops, recordFloorMetering, resolveFloorChain } from './ladder.js';
-import { voiceConversationKeyForTasks } from './context-reader.js';
+import { readTurnContext, voiceConversationKeyForTasks } from './context-reader.js';
 import { constraintSetsAt, resolveConstraintRules } from '../constraint-rules.js';
 import { isWorkerCoolingDown } from '../../rate-limits.js';
 import { applyManualSelect, parseManualSelect, resolveManualSelect } from './manual-select.js';
@@ -37,6 +37,7 @@ import type { ManualSelectEnvelope, ManualSelectResolved } from './manual-select
 import { loadModelResolutionDeps, modelScoreBand } from './model-resolution.js';
 import type { ModelResolutionDeps } from './model-resolution.js';
 import { routeTurn } from './router.js';
+import { decideThinkingLevel, guidedLevels } from './thinking-level.js';
 import type { RouteTurnInput, RouteTurnResult } from './router.js';
 
 export interface LaneDispatchInput {
@@ -286,7 +287,49 @@ async function defaultPickAvailable(worker: string): Promise<boolean> {
   return !(await isWorkerCoolingDown(worker));
 }
 
+/**
+ * The lane decision, plus the thinking level of a helper picked by name.
+ *
+ * The level is asked HERE, not in routeTurn: a carried turn never reaches
+ * routeTurn, and the pick never rides the carry. Only when the pick resolved,
+ * can serve, names no effort itself, and its worker declares an effort guide —
+ * every other dispatch is byte-identical and pays no ask. A backup pick (Auto)
+ * keeps the worker's default level. See thinking-level.ts.
+ */
 export async function decideLaneDispatch(input: LaneDispatchInput): Promise<LaneDispatchDecision> {
+  const decision = await decideLaneWorker(input);
+  const pick = decision.manualSelect;
+  if (!pick || pick.effort !== undefined || decision.manualSelectUnavailable) return decision;
+  try {
+    const worker = (input.config.workers ?? []).find((w) => w.name === pick.cli);
+    if (guidedLevels(worker).length === 0) return decision;
+    if (decision.bag?.hops.some((h) => h.worker === pick.cli && h.effort !== undefined)) return decision;
+    const text = resolveLedgerClassificationText(input.laneText, input.taskIds, input.readRequests).text;
+    let contextDigest = '';
+    try {
+      const key = voiceConversationKeyForTasks(input.taskIds) ?? input.laneKey;
+      const ctx = (input.readContext ?? readTurnContext)('voice-inbox', key, { context_max_chars: input.config.model_router?.context_max_chars ?? 2000 });
+      contextDigest = (ctx?.priorTurns ?? []).map((t) => t.text.slice(0, 400)).join('\n');
+    } catch {
+      // no context = the turn's own text decides
+    }
+    const level = await decideThinkingLevel({
+      worker,
+      text: input.leadText !== undefined && input.leadText.trim() !== '' ? `${input.leadText}\n\n${text}` : text,
+      contextDigest,
+      ...(input.ask ? { ask: input.ask } : {}),
+    });
+    if (level === undefined) return decision;
+    // The bag's hop drives a routed turn; with no bag the resolved pick itself does.
+    return decision.bag
+      ? { ...decision, bag: { ...decision.bag, hops: decision.bag.hops.map((h) => (h.worker === pick.cli ? { ...h, effort: level } : h)) } }
+      : { ...decision, manualSelect: { ...pick, effort: level } };
+  } catch {
+    return decision;
+  }
+}
+
+async function decideLaneWorker(input: LaneDispatchInput): Promise<LaneDispatchDecision> {
   const mr: ModelRouterConfig | undefined = input.config.model_router;
   const lanePin = input.lanePin;
   const workerNames = (input.config.workers ?? []).map((w) => w.name);

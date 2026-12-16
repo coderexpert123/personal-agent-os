@@ -128,6 +128,68 @@ function stamp(fx: Fixture, taskId: string, iso: string): void {
 
 const ago = (base: Date, seconds: number): string => new Date(base.getTime() - seconds * 1000).toISOString();
 
+/** Stamp a task as a machine turn exactly as the machine writer leaves it:
+ *  origin "system" plus a user-readable trigger on its newest task.received
+ *  payload (the trigger-turns.test.ts systemTask idiom). */
+function stampSystemTurn(fx: Fixture, taskId: string, trigger: string): void {
+  const received = fx.db
+    .prepare(
+      `SELECT event_id, payload_json FROM events
+       WHERE tenant_id = ? AND task_id = ? AND kind = 'task.received'
+       ORDER BY event_id DESC LIMIT 1`
+    )
+    .get(fx.tenant, taskId) as { event_id: number; payload_json: string } | undefined;
+  assert.ok(received, 'task.received event missing');
+  const payload = JSON.parse(received.payload_json) as Record<string, unknown>;
+  payload['origin'] = 'system';
+  payload['trigger'] = trigger;
+  fx.db.prepare('UPDATE events SET payload_json = ? WHERE event_id = ?').run(JSON.stringify(payload), received.event_id);
+}
+
+/** The carrier a redirect created for `waitingTaskId`, and its newest
+ *  task.received payload (parsed). */
+function carrierReceivedPayload(fx: Fixture, waitingTaskId: string): { carrierId: string; payload: Record<string, unknown> } {
+  const cancelled = listEvents(fx.db, fx.tenant, waitingTaskId).filter((e) => e.kind === 'task.cancelled');
+  assert.equal(cancelled.length, 1);
+  const carrierId = (JSON.parse(cancelled[0].payload_json) as { started_instead_as: string }).started_instead_as;
+  const received = listEvents(fx.db, fx.tenant, carrierId).filter((e) => e.kind === 'task.received');
+  assert.equal(received.length, 1);
+  return { carrierId, payload: JSON.parse(received[0].payload_json) as Record<string, unknown> };
+}
+
+function setCreated(fx: Fixture, taskId: string, iso: string): void {
+  fx.db.prepare('UPDATE tasks SET created_at = ? WHERE task_id = ?').run(iso, taskId);
+}
+
+/** A conversation member parked at awaiting_input through the legal
+ *  received -> running -> awaiting_input path, carrying one pending
+ *  input_request (the steer-api.test.ts parkAskingSibling idiom). */
+function parkAskingSibling(fx: Fixture, conversationId: string): string {
+  const asker = createTask(fx.db, fx.tenant, {
+    source: 'text', requestText: 'a parked question', conversationId, supersedeAtJoin: false,
+  });
+  transitionTask(fx.db, fx.tenant, asker.task_id, 'running', { eventKind: 'task.progress' });
+  transitionTask(fx.db, fx.tenant, asker.task_id, 'awaiting_input', {
+    eventKind: 'task.input_needed',
+    eventPayload: { prompt: 'Proceed?' },
+  });
+  fx.db
+    .prepare(
+      "INSERT INTO input_requests (request_id, task_id, tenant_id, kind, prompt, params_json, status, created_at)"
+      + " VALUES (?, ?, ?, 'text', 'Proceed?', '{}', 'pending', ?)"
+    )
+    .run(`ir-${asker.task_id.slice(3)}`, asker.task_id, fx.tenant, new Date().toISOString());
+  return asker.task_id;
+}
+
+function inputRequestStatus(fx: Fixture, taskId: string): string | undefined {
+  return (
+    fx.db.prepare('SELECT status FROM input_requests WHERE task_id = ?').get(taskId) as
+      | { status: string }
+      | undefined
+  )?.status;
+}
+
 describe('waiting sweep - finished blockers start the waiting follow-up', () => {
   it('a) done root + stale WAITING follow-up is found and started as an interrupt', async () => {
     const fx = makeFixture();
@@ -302,6 +364,116 @@ describe('waiting sweep - finished blockers start the waiting follow-up', () => 
 
       await runWaitingSweep(fx.db, failing, new Date(t0.getTime() + WAITING_RETRY_THROTTLE_MS + 1_000), attempts, () => {});
       assert.equal(calls, 2, 'retried after 5 minutes');
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+describe('waiting sweep - a machine turn keeps its label, an operator turn does not', () => {
+  it('e) a machine waiter auto-started by the sweep keeps origin "system" and its trigger on the carrier', async () => {
+    const fx = makeFixture();
+    try {
+      const now = new Date();
+      const root = doneRoot(fx);
+      const waiting = waiter(fx, root, 'automatic follow-up work');
+      stampSystemTurn(fx, waiting, 'Reminder fired');
+      stamp(fx, root, ago(now, 120));
+      stamp(fx, waiting, ago(now, 100));
+
+      await runWaitingSweep(fx.db, fx.router.startWaitingNow, now, new Map(), () => {});
+
+      assert.equal(getTask(fx.db, fx.tenant, waiting)?.state, 'cancelled');
+      const { payload } = carrierReceivedPayload(fx, waiting);
+      assert.equal(payload['origin'], 'system', 'the carrier keeps the machine label');
+      assert.equal(payload['trigger'], 'Reminder fired', 'the carrier keeps the trigger');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('f) an operator waiter auto-started by the sweep carries no origin on the carrier', async () => {
+    const fx = makeFixture();
+    try {
+      const now = new Date();
+      const root = doneRoot(fx);
+      const waiting = waiter(fx, root, 'an operator follow-up');
+      stamp(fx, root, ago(now, 120));
+      stamp(fx, waiting, ago(now, 100));
+
+      await runWaitingSweep(fx.db, fx.router.startWaitingNow, now, new Map(), () => {});
+
+      assert.equal(getTask(fx.db, fx.tenant, waiting)?.state, 'cancelled');
+      const { payload } = carrierReceivedPayload(fx, waiting);
+      assert.equal(payload['origin'], undefined, 'an operator turn mints no machine label');
+      assert.equal('trigger' in payload, false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('g) an operator prompt above a machine waiter, folded into it, leaves the carrier with no origin', async () => {
+    const fx = makeFixture();
+    try {
+      const now = new Date();
+      const root = doneRoot(fx);
+      const waiting = waiter(fx, root, 'automatic follow-up work');
+      stampSystemTurn(fx, waiting, 'Reminder fired');
+      const operatorAbove = createTask(fx.db, fx.tenant, {
+        source: 'text', requestText: 'operator words above', conversationId: root, supersedeAtJoin: false,
+      });
+      setCreated(fx, operatorAbove.task_id, ago(now, 300));
+      setCreated(fx, waiting, ago(now, 200));
+
+      const res = await fx.router.startWaitingNow(fx.tenant, waiting);
+      assert.equal(res.status, 200);
+      assert.equal(getTask(fx.db, fx.tenant, operatorAbove.task_id)?.state, 'cancelled', 'the prompt above folds into the carrier');
+      const { payload } = carrierReceivedPayload(fx, waiting);
+      assert.equal(payload['origin'], undefined, 'not every folded-in task is a machine turn, so no label is minted');
+      assert.equal('trigger' in payload, false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('h) a machine waiter never folds an older awaiting_input sibling: it stays parked, its request pending', async () => {
+    const fx = makeFixture();
+    try {
+      const now = new Date();
+      const root = doneRoot(fx);
+      const waiting = waiter(fx, root, 'automatic follow-up work');
+      stampSystemTurn(fx, waiting, 'Reminder fired');
+      const sibling = parkAskingSibling(fx, root);
+      setCreated(fx, sibling, ago(now, 300));
+      setCreated(fx, waiting, ago(now, 200));
+      assert.equal(getTask(fx.db, fx.tenant, sibling)?.state, 'awaiting_input');
+      assert.equal(inputRequestStatus(fx, sibling), 'pending');
+
+      const res = await fx.router.startWaitingNow(fx.tenant, waiting);
+      assert.equal(res.status, 200);
+      assert.equal(getTask(fx.db, fx.tenant, sibling)?.state, 'awaiting_input', 'a machine turn never cancels a parked ask');
+      assert.equal(inputRequestStatus(fx, sibling), 'pending', 'the pending request is untouched');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('i) an operator waiter in the same setup still folds the awaiting_input sibling', async () => {
+    const fx = makeFixture();
+    try {
+      const now = new Date();
+      const root = doneRoot(fx);
+      const waiting = waiter(fx, root, 'an operator follow-up');
+      const sibling = parkAskingSibling(fx, root);
+      setCreated(fx, sibling, ago(now, 300));
+      setCreated(fx, waiting, ago(now, 200));
+      assert.equal(getTask(fx.db, fx.tenant, sibling)?.state, 'awaiting_input');
+      assert.equal(inputRequestStatus(fx, sibling), 'pending');
+
+      const res = await fx.router.startWaitingNow(fx.tenant, waiting);
+      assert.equal(res.status, 200);
+      assert.equal(getTask(fx.db, fx.tenant, sibling)?.state, 'cancelled', 'today\'s fold stands for an operator turn');
+      assert.equal(inputRequestStatus(fx, sibling), 'cancelled', 'the legal cancel path flips the pending ask');
     } finally {
       fx.cleanup();
     }

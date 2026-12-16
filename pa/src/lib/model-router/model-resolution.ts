@@ -34,9 +34,10 @@ import { loadModelPrefs, isModelEnabled } from '../../model-prefs.js';
 import type { ModelPrefs } from '../../model-prefs.js';
 import { SHIPPED_PROFILES } from './profiles-shipped.js';
 import type { ShippedModelProfile } from './profiles-shipped.js';
-import { SUFFIX_EFFORT_WORKERS } from './suffix-effort.js';
-import { DEFAULT_EFFORT_PROJECTION } from './effort-projection.js';
-import { pickSuffixEffort } from './suffix-effort.js';
+import { SUFFIX_EFFORT_WORKERS, pickSuffixEffort, splitSuffixEffort } from './suffix-effort.js';
+import { SHIPPED_RECOMMENDED_EFFORT, isRecommendedLevel, projectEffort } from './effort-projection.js';
+import type { RecommendedLevel } from './effort-projection.js';
+import { readResearchedEffort } from './profiles.js';
 
 export interface ModelResolutionDeps {
   catalog: ModelCatalogFile | null;
@@ -50,6 +51,9 @@ export interface ModelResolutionDeps {
    *  WP-C1 import swap; rate-limits' re-export stays compat-only);
    *  hand-built deps omit it. */
   benches?: { cli: ReadonlySet<string>; models: ReadonlySet<string> };
+  /** Model id -> the provider's recommended starting effort, from the daily
+   *  research layer. Optional: absent = the overlay and the shipped seed only. */
+  researchedEffort?: Readonly<Record<string, string>>;
 }
 
 export interface ModelResolution {
@@ -71,7 +75,21 @@ export function loadModelResolutionDeps(home?: string): ModelResolutionDeps {
     prefs: loadModelPrefs(home),
     runtime: readModelCapabilitiesFile(modelCapabilitiesPath(home)),
     benches: peekActiveBenches(home),
+    researchedEffort: readResearchedEffort(home),
   };
+}
+
+/** The provider's recommended starting effort of a model id: capabilities
+ *  overlay, then the researched layer, then the shipped seed, each by the exact
+ *  id and then by the id without its effort suffix. undefined = nothing known. */
+export function recommendedEffort(id: string | undefined, deps: ModelResolutionDeps | undefined): RecommendedLevel | undefined {
+  if (!id) return undefined;
+  for (const key of new Set([id, splitSuffixEffort(id).base])) {
+    for (const v of [deps?.runtime?.models?.[key]?.recommendedEffort, deps?.researchedEffort?.[key], SHIPPED_RECOMMENDED_EFFORT[key]]) {
+      if (isRecommendedLevel(v)) return v;
+    }
+  }
+  return undefined;
 }
 
 function isSpeedOnly(p: ShippedModelProfile | undefined): boolean {
@@ -244,14 +262,10 @@ export function resolveHopModel(
     // After R3 picks model: if worker uses model-suffix effort, pick the suffix
     // based on effortScore (or needs.score, or 3 for floor turns).
     if (SUFFIX_EFFORT_WORKERS.has(worker)) {
-      const projEntry = DEFAULT_EFFORT_PROJECTION[worker];
-      if (projEntry && projEntry.tunable === 'model-suffix' && projEntry.map) {
-        const s = effortScore ?? needs?.score ?? 3;
-        const target = projEntry.map[s];
-        if (target !== undefined) {
-          model = pickSuffixEffort(model!, candidates, target);
-          source = 'tier-rule';
-        }
+      const proj = projectEffort(effortScore ?? needs?.score ?? 3, worker, undefined, recommendedEffort(model, deps));
+      if (proj.applied && proj.tunable === 'model-suffix') {
+        model = pickSuffixEffort(model!, candidates, proj.value);
+        source = 'tier-rule';
       }
     }
     // R4: chosen is always a member of candidates; never throws (any fault above

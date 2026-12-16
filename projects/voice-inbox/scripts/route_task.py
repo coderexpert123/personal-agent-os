@@ -790,6 +790,24 @@ STATUS_CHASE_FRAMING = ("The operator asks for a progress update — reply with 
                         "plain-language status of the running work; do not restart or "
                         "cancel it, and keep any question you asked the operator open. ")
 
+# "Act on this instead" (2026-12-16): the operator refused a quick answer, so the
+# same words go out again as work. Byte-twin of bridge-writer.ts
+# ACT_NOT_ANSWER_FRAMING (sync-twins.test.ts pins the two equal).
+ACT_NOT_ANSWER_FRAMING = (
+    "The operator already got a quick answer to this message and it was not what they wanted: they want it acted on. Work out what it asks to be done or fixed and do it; do not reply with only another explanation. ")
+
+
+def wants_action(conn, task) -> bool:
+    """The followups row of this task says the operator tapped "Act on this
+    instead". Fail-open: a ledger without the table has no such row."""
+    try:
+        return conn.execute(
+            "SELECT 1 FROM followups WHERE tenant_id = ? AND task_id = ? AND requested = 'work'",
+            (task["tenant_id"], task["task_id"])).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
 # The brain carry (phase-B spec §2.2) — python twin of pa brain.ts parseBrainCarry.
 # Phase C: optional "rung": 2 marks a backup-judge (rung 2) decision; it serializes last.
 CARRY_KEYS = ("v", "tier", "score", "chain", "hops", "confidence", "effort_proj", "rung", "effortScore")
@@ -1486,6 +1504,8 @@ def route_text_max_for_framing(framing: str | None,
         # production-path lengths). Plain-route entries are worker prompts —
         # only steer entries hit the consumer's hard STEER_MESSAGE_LIMIT.
         return max_text + len(STATUS_CHASE_FRAMING)
+    if framing and framing.endswith(ACT_NOT_ANSWER_FRAMING):
+        return max_text + len(ACT_NOT_ANSWER_FRAMING)
     return max_text
 
 
@@ -3757,6 +3777,10 @@ def main(argv: list[str] | None = None) -> None:
                     fork_from, fork_parent_title(conn, task["tenant_id"], fork_from))
                     + " " + FORK_TURN_CONTRACT)
                 briefing_conversation_id = fork_from
+            # "Act on this instead" outranks the text-shape guesses below: the
+            # diagnose-only and status framings would both answer again.
+            if not framing and wants_action(conn, task):
+                framing = ACT_NOT_ANSWER_FRAMING
             # WP-3: a chase-shaped turn (no feedback framing in the way — the
             # explicit feedback link is the more specific contract) renders the
             # pinned progress line in the existing {framing} slot; the worker

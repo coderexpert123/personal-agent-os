@@ -36,6 +36,8 @@ export interface ShippedModelProfile {
   ranking?: { source: string; position: number };
   /** Effort scores (inclusive [min, max], 1..5) this model is the preferred pick for. Operator data in the capabilities overlay; absent = no band. */
   scoreBand?: [number, number];
+  /** Operator override of the provider's recommended starting effort ('low' | 'medium' | 'high'); absent = the researched layer, then the shipped seed (effort-projection.ts). */
+  recommendedEffort?: string;
 }
 
 /**

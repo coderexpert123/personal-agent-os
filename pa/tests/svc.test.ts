@@ -434,7 +434,7 @@ describe('pa svc — POSIX arms', () => {
     });
     const code = await svcCommand(['start', 'relay'], deps);
     assert.equal(code, 1);
-    assert.match(errLines.join('\n'), /relay not provisioned: copy relay\.json from the provisioning bundle first/);
+    assert.match(errLines.join('\n'), /relay not set up yet: run `node scripts\/relay_setup\.mjs`/);
     assert.equal(calls.filter((c) => c.file === 'launchctl').length, 0,
       'never bootstrap an unprovisioned relay');
   });

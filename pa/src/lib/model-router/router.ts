@@ -31,7 +31,7 @@ import type { DispatchHop } from './dispatch-hops.js';
 import type { CostTierConfig } from '../../types.js';
 import { resolveScoring, scoreCandidates, orderScoredChain, headroomDemotions, deterministicJudge } from './scoring.js';
 import { shippedOnlyProfiles } from './profiles.js';
-import { loadModelResolutionDeps, resolveHopModel } from './model-resolution.js';
+import { loadModelResolutionDeps, recommendedEffort, resolveHopModel } from './model-resolution.js';
 import { isCliEnabled } from '../../model-prefs.js';
 import { resolveManualSelect, applyManualSelect } from './manual-select.js';
 import type { ManualSelectEnvelope } from './manual-select.js';
@@ -587,11 +587,12 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
     // 7. Effort projection (the ratchet ran above; here the held score is
     // the ONLY input that changes — worker/model/envelope all resolved on
     // the raw needs.score).
-    const proj = projectEffort(effectiveScore, chosenRow!.worker, input.config.effort_projection);
+    const chosenModel = resolveHopModel(chosenRow!.worker, needs, deps, effectiveScore).model ??
+      (deps?.catalog?.workers[chosenRow!.worker] ? undefined : chosenRow!.model);
+    const proj = projectEffort(effectiveScore, chosenRow!.worker, input.config.effort_projection, recommendedEffort(chosenModel, deps));
     const chosen = {
       worker: chosenRow!.worker,
-      model: resolveHopModel(chosenRow!.worker, needs, deps, effectiveScore).model ??
-        (deps?.catalog?.workers[chosenRow!.worker] ? undefined : chosenRow!.model),
+      model: chosenModel,
       effort: proj.applied && proj.tunable === 'effort' ? proj.value : undefined,
       outcome: proj.applied ? 'applied' : proj.outcome,
     };

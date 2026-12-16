@@ -557,6 +557,11 @@ describe('sync twins: hand-duplicated shared text stays byte-equal', () => {
     assert.ok(pySuffix.length > 0, 'no literals parsed from the python lean suffix');
     assert.equal(pySuffix, tsSuffix, 'lean protocol suffix wording drifted between TS and python');
 
+    const tsAct = /export const ACT_NOT_ANSWER_FRAMING =\s*'([^']*)';/.exec(tsSource)?.[1];
+    const pyAct = /ACT_NOT_ANSWER_FRAMING = \(\s*"([^"]*)"\)/.exec(pySource)?.[1];
+    assert.ok(tsAct && pyAct, 'ACT_NOT_ANSWER_FRAMING not found on both sides');
+    assert.equal(pyAct, tsAct, 'the act-on-this wording drifted between TS and python');
+
     // Both builders must actually render the suffix — a twin that dropped it
     // would still pass the literal comparison above.
     const tsLeanFn = /export function buildLeanEntryText\([\s\S]*?\): string \{([\s\S]*?)\n\}/.exec(tsSource)?.[0];

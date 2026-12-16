@@ -61,6 +61,9 @@ export interface TunableSpec {
   default?: string;        // worker-level default (cascade tier 3); omit to fall through to the CLI's own default
   description?: string;    // human-readable help text (bot + dashboard print it)
   values?: TunableValues;  // declared values — display hint only, never validated against
+  /** Value -> what was measured at that value, in plain words. On `effort` it lets the
+   *  routing brain choose the level per turn when this worker is picked (thinking-level.ts). */
+  guide?: Record<string, string>;
   /**
    * Settings this one SUPERSEDES: when this setting resolves to a value, each
    * named setting contributes NO ARGS for that dispatch, even though it is set.

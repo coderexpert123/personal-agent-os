@@ -15,9 +15,10 @@
 //  forever.
 
 import { describe, it, beforeEach, afterEach } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import {
@@ -31,6 +32,8 @@ import {
   buildViLaunchdPlist,
   buildRelayPollerSh,
   buildRelayLaunchdPlist,
+  stableNodePath,
+  USER_TOOL_PATH_LINE,
 } from '../src/lib/launchd.js';
 
 let homes: string[] = [];
@@ -62,6 +65,7 @@ describe('buildViServerSh', () => {
     assert.equal(lines[2], "PA_HOME='/Users/me/.pa'");
     assert.equal(lines[3], 'export PA_HOME');
     assert.equal(lines[4], "PATH='/usr/local/bin':$PATH");
+    assert.equal(lines.splice(5, 1)[0], USER_TOOL_PATH_LINE, 'per-user tool folders are added after the inherited PATH');
     assert.equal(lines[5], 'export PATH');
     assert.equal(lines[6], '# Optional operator env file (secrets like ANTHROPIC_API_KEY) — never written by pa.');
     assert.equal(lines[7], '[ -f "$PA_HOME/service-env.sh" ] && . "$PA_HOME/service-env.sh"');
@@ -192,6 +196,7 @@ describe('buildRelayPollerSh (WP-11)', () => {
     assert.equal(lines[2], "PA_HOME='/Users/me/.pa'");
     assert.equal(lines[3], 'export PA_HOME');
     assert.equal(lines[4], "PATH='/usr/local/bin':$PATH");
+    assert.equal(lines.splice(5, 1)[0], USER_TOOL_PATH_LINE, 'per-user tool folders are added after the inherited PATH');
     assert.equal(lines[5], 'export PATH');
     assert.equal(lines[6], '# Optional operator env file — never written by pa.');
     assert.equal(lines[7], '[ -f "$PA_HOME/service-env.sh" ] && . "$PA_HOME/service-env.sh"');
@@ -403,5 +408,29 @@ describe('relay wrapper secret extraction (WP-11) — real POSIX sh', () => {
     assert.equal(norm(facts.scriptArgv), norm(pollerJs), 'node got the spaced poller path intact');
     assert.equal(norm(facts.paHome), norm(paHome), 'PA_HOME carries the spaced home');
     assert.equal(facts.secret, 's3cret value', 'secret extracted from the spaced home');
+  });
+});
+
+describe('tools and node a generated launcher can find', () => {
+  it('finds a tool that only exists in ~/.local/bin, where Claude Code installs itself', { skip: process.platform === 'win32' }, () => {
+    const home = trackedHome();
+    mkdirSync(join(home, '.local', 'bin'), { recursive: true });
+    writeFileSync(join(home, '.local', 'bin', 'only-here-tool'), '#!/bin/sh\necho found\n', { mode: 0o755 });
+    const out = execFileSync('/bin/sh', ['-c', `${USER_TOOL_PATH_LINE}\nexport PATH\nonly-here-tool`], {
+      env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8',
+    });
+    assert.equal(out.trim(), 'found');
+  });
+
+  it('prefers the PATH entry over a versioned folder that the next upgrade removes', { skip: process.platform === 'win32' }, () => {
+    const home = trackedHome();
+    const versioned = join(home, 'Cellar', 'node', '25.2.1', 'bin');
+    const stable = join(home, 'bin');
+    mkdirSync(versioned, { recursive: true });
+    mkdirSync(stable);
+    writeFileSync(join(versioned, 'node'), '');
+    symlinkSync(join(versioned, 'node'), join(stable, 'node'));
+    assert.equal(stableNodePath(join(versioned, 'node'), `/nonexistent:${stable}`), join(stable, 'node'));
+    assert.equal(stableNodePath(join(versioned, 'node'), '/nonexistent'), join(versioned, 'node'));
   });
 });
