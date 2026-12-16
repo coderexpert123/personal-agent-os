@@ -28,7 +28,7 @@
  *   T2  same, NO session: still appends (session validity is a dispatch-time check)
  *   T3  pendingInput at cap: queueThreadInput refuses -> today's createThread
  *   T4  steer into an IDLE conversation with a done incumbent + session: the
- *       WP-1 wake fires (mode 'wake'), no record minted, 'queued-into-lane'
+ *       WP-1 wake fires (mode 'wake'), no record minted, 'woke-lane'
  *   T5  explicit interrupt into running work is UNCHANGED — and the two new
  *       arms never intercept it (the continuation seam is present and idle)
  *   T6  the queued text rides RAW (no steer prefix), asserted verbatim
@@ -43,7 +43,7 @@
  *   T9  an UNPARSEABLE steer conversation: fail open per spec — the append
  *       arm runs on the lane's live record.
  *   T10 the id-union `updateThread` THROWS after `queueThreadInput` already
- *       succeeded: still settles 'queued-into-lane', NO second record — the
+ *       succeeded: still settles 'woke-lane', NO second record — the
  *       input is durable, so a fall-through would answer the text twice.
  *   T11 the PUMP throws after a successful wake: still settles, NO second
  *       record (the verified fix — the wake arm's try used to span the pump,
@@ -658,7 +658,7 @@ describe('pwa thread steer + cancel on the unified lane engine (phase D WP-D13)'
       );
 
       assert.equal(result.settled, true, `settled: ${JSON.stringify(result)}`);
-      assert.equal(result.outcome, 'queued-into-lane', `outcome: ${JSON.stringify(result)}`);
+      assert.equal(result.outcome, 'woke-lane', `outcome: ${JSON.stringify(result)}`);
       assert.equal(spy.calls.length, 1, `the wake arm called the decider exactly once: ${JSON.stringify(spy.calls)}`);
       // The pinned call shape: the turn's ids + RAW text + this lane's workdir, and
       // NO carry/chain (spec §2.1's deferral — dispatch-time gating decides the CLI).
@@ -797,7 +797,7 @@ describe('pwa thread steer + cancel on the unified lane engine (phase D WP-D13)'
       );
 
       assert.equal(result.settled, true, `settled: ${JSON.stringify(result)}`);
-      assert.equal(result.outcome, 'queued-into-lane', `outcome: ${JSON.stringify(result)}`);
+      assert.equal(result.outcome, 'woke-lane', `outcome: ${JSON.stringify(result)}`);
       assert.equal(spy.calls.length, 1, `the wake arm called the decider exactly once: ${JSON.stringify(spy.calls)}`);
       // The decider received the lean text, not the full text.
       const wakeArgs = spy.calls[0]?.args as { text: string };
@@ -1005,7 +1005,7 @@ describe('pwa thread steer + cancel on the unified lane engine (phase D WP-D13)'
     assert.equal(spy.calls.length, 1, `the wake arm ran: ${JSON.stringify(spy.calls)}`);
     assert.equal(await store.getThread('0_5', 't-2'), undefined, 'no second record was minted beside the woken one');
     assert.equal(result.settled, true, `settled: ${JSON.stringify(result)}`);
-    assert.equal(result.outcome, 'queued-into-lane', `outcome: ${JSON.stringify(result)}`);
+    assert.equal(result.outcome, 'woke-lane', `outcome: ${JSON.stringify(result)}`);
     const t1 = await store.getThread('0_5', 't-1');
     assert.deepEqual(t1?.pendingInput, ['Also what is 44 ABC?'], `t-1 pendingInput: ${JSON.stringify(t1?.pendingInput)}`);
     assert.equal(t1?.status, 'queued', `t-1 status: ${t1?.status}`);
@@ -1709,7 +1709,7 @@ describe('pwa thread steer D3 hard-interrupt + release arms (dead-air wave WP-03
     }
   });
 
-  it('T2: interrupt + ledger dispatch id set (primary) — the kill uses the LEDGER id, runState is only the fallback', async () => {
+  it('T2: a record that failed over — its own runState id is tried first, the ledger id second', async () => {
     const fx = makeFixture();
     const driver = makeHangDriver();
     driver.armHang('pwa-0_5-th1');
@@ -1726,9 +1726,75 @@ describe('pwa thread steer D3 hard-interrupt + release arms (dead-air wave WP-03
       assert.equal(result.outcome, 'interrupted-dispatch', `outcome: ${JSON.stringify(result)}`);
       assert.deepEqual(
         stopCalls,
-        [{ resource: 'pwa-0_5-th1', dispatchId: 'disp-1' }],
-        `trust order violated — the ledger id must stay first: ${JSON.stringify(stopCalls)}`,
+        [{ resource: 'pwa-0_5-th1', dispatchId: 'disp-run' }, { resource: 'pwa-0_5-th1', dispatchId: 'disp-1' }],
+        `trust order: ${JSON.stringify(stopCalls)}`,
       );
+    } finally {
+      driver.releaseAll();
+      await engine._waitForThreadExecutionsForTest();
+    }
+  });
+
+  it('T2b: the ledger still names the first dispatch after a failover — the live one is killed and the redirect lands', async () => {
+    const fx = makeFixture();
+    const driver = makeHangDriver();
+    driver.armHang('pwa-0_5-th1');
+    const deps = makePwaDeps(fx, driver.runTurnFn);
+    const pa = makeSteerPaTracked({
+      ...stateOver({ workerResource: 'pwa-0_5-th1', workerDispatchId: 'disp-dead', taskIds: [VI_A] }),
+      stopWorkerByResource: async (resource, _d, expected) => {
+        stopCalls.push({ resource, dispatchId: expected });
+        return expected === 'disp-live' ? 1 : 0;
+      },
+    });
+    const workdir = join(fx.paHomeDir, 'topic-brains', '0_5');
+    await seedWithDispatch('0_5', workdir, { goal: 'run', voiceTaskIds: [VI_A], conversationId: CONV, dispatchId: 'disp-live' });
+    try {
+      const result = await steerIntoPwaThreads(steerEntry(), { pa, thread: deps });
+      assert.equal(result.outcome, 'interrupted-dispatch', `outcome: ${JSON.stringify(result)}`);
+      assert.deepEqual(stopCalls.map((c) => c.dispatchId), ['disp-live']);
+    } finally {
+      driver.releaseAll();
+      await engine._waitForThreadExecutionsForTest();
+    }
+  });
+
+  for (const c of [
+    { name: 'still starting (no identity yet)', dispatchId: undefined },
+    { name: 'ending (its process is gone)', dispatchId: 'disp-gone' },
+  ]) {
+    it(`T2c: a run that is ${c.name} holds the redirect for the next tick, and only for a minute`, async () => {
+      const fx = makeFixture();
+      const driver = makeHangDriver();
+      const base = makePwaDeps(fx, driver.runTurnFn);
+      const deps: PwaThreadDeps = { ...base, engine: { ...engine, isThreadExecutionInFlight: () => true } as typeof engine };
+      const pa = makeSteerPaTracked({ ...stateOver({ workerResource: 'pwa-0_5-th1', workerDispatchId: null, taskIds: [VI_A] }), stopWorkerByResource: async () => 0 });
+      const workdir = join(fx.paHomeDir, 'topic-brains', '0_5');
+      const t1 = await seedWithDispatch('0_5', workdir, { goal: 'run', voiceTaskIds: [VI_A], conversationId: CONV, ...(c.dispatchId !== undefined ? { dispatchId: c.dispatchId } : {}) });
+      // The signal set is process-wide and the tests above interrupt the same resource and run.
+      engine.clearThreadInterrupt('pwa-0_5-th1', t1.runSeq);
+      const held = await steerIntoPwaThreads(steerEntry({ ts: new Date().toISOString() }), { pa, thread: deps });
+      assert.equal(held.settled, false, JSON.stringify(held));
+      assert.equal(held.outcome, 'not-yet');
+      assert.deepEqual((await store.getThread('0_5', t1.id))?.pendingInput, [], 'nothing queued while it waits');
+      const late = await steerIntoPwaThreads(steerEntry({ ts: new Date(Date.now() - 61_000).toISOString() }), { pa, thread: deps });
+      assert.equal(late.outcome, 'queued-into-lane', JSON.stringify(late));
+      assert.equal(engine.isDispatchInterrupted('pwa-0_5-th1', t1.runSeq), false, 'a signal that stopped nothing is withdrawn');
+      await engine._waitForThreadExecutionsForTest();
+    });
+  }
+
+  it('T2d: the run ended by itself and its executor is gone — the record continues with the redirect at once', async () => {
+    const fx = makeFixture();
+    const driver = makeHangDriver();
+    const deps = makePwaDeps(fx, driver.runTurnFn);
+    const pa = makeSteerPaTracked({ ...stateOver({ workerResource: 'pwa-0_5-th1', workerDispatchId: null, taskIds: [VI_A] }), stopWorkerByResource: async () => 0 });
+    const workdir = join(fx.paHomeDir, 'topic-brains', '0_5');
+    const t1 = await seedWithDispatch('0_5', workdir, { goal: 'run', voiceTaskIds: [VI_A], conversationId: CONV, dispatchId: 'disp-gone' });
+    try {
+      const result = await steerIntoPwaThreads(steerEntry(), { pa, thread: deps });
+      assert.equal(result.outcome, 'interrupted-dispatch', JSON.stringify(result));
+      assert.equal((await store.getThread('0_5', t1.id))?.runSeq, t1.runSeq + 1);
     } finally {
       driver.releaseAll();
       await engine._waitForThreadExecutionsForTest();

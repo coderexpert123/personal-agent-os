@@ -279,8 +279,8 @@ class StructuralCandidatesMemberRows(MemberRowsTestBase):
         candidates: list = []
         for _ in range(2):
             found, observed = tc._structural_candidates(
-                self.paths, snapshot, self.cfg, NOW, {}, [], BUCKET_KEY, 0,
-                [], observed, lambda key, days: [])
+                self.paths, snapshot, self.cfg, NOW, {}, [], observed,
+                lambda key, days: [])
             candidates.extend(found)
         # The pass derived candidates: the quiet, brainless operator area
         # retires on the second run.
@@ -294,34 +294,26 @@ class StructuralCandidatesMemberRows(MemberRowsTestBase):
 
 
 class AddCoverageMemberRows(MemberRowsTestBase):
-    """§4 add-coverage: the member row's name tokens match the bucket
-    cluster, but the member row must not COVER the cluster (a covering area
-    suppresses the add candidate as 'fold territory'). The add candidate
-    firing proves the member row did not cover."""
+    """§4 add-coverage: a member row's name must not COVER a suggested area (a
+    covering area refuses the suggestion); the add candidate firing proves it
+    did not."""
 
-    def test_member_row_does_not_cover_add_cluster(self):
+    def test_member_row_does_not_cover_a_suggested_area(self):
         self.write_registry(self.base_registry())
         snapshot = tc._fresh_registry(self.paths)
-        # Five bucket turns whose tokens equal the MEMBER row's name tokens.
-        turns = [{'ts': NOW - timedelta(hours=1), 'message_id': 100 + i,
-                  'text': 'care circle 200'}
-                 for i in range(5)]  # add_min_conversations = 5
-        observed: dict = {}
-        candidates: list = []
-        for _ in range(2):
-            found, observed = tc._structural_candidates(
-                self.paths, snapshot, self.cfg, NOW, {}, turns,
-                BUCKET_KEY, 0, [], observed, lambda key, days: [])
-            candidates.extend(found)
-        # The cluster {care, circle, 200} matched the MEMBER row's name
-        # tokens exactly — and the add candidate still fired (runs: 2).
-        self.assertIn('add', {c['kind'] for c in candidates})
-        add = [c for c in candidates if c['kind'] == 'add'][0]
-        self.assertEqual({'care', 'circle', '200'}, add['tokens'])
-        # No candidate touches the member row.
-        for c in candidates:
-            self.assertNotIn(MEMBER_KEY, c.get('touched', []))
-            self.assertNotIn(MEMBER_KEY2, c.get('touched', []))
+        with open(os.path.join(self.pa_home, tc.AREA_SUGGESTIONS_FILE), 'w', encoding='utf-8') as f:
+            json.dump({'areas': [{'name': 'Circle 200', 'description': 'x',
+                                  'conversations': ['vi-1', 'vi-2', 'vi-3']}]}, f)
+        os.utime(f.name, (NOW.timestamp(), NOW.timestamp()))
+        unplaced = {f'vi-{i}': {} for i in (1, 2, 3)}
+        with mock.patch.object(tc, 'unplaced_conversations', return_value=unplaced):
+            # Only the member's own 'Care Circle (t-200)' row overlaps the name.
+            areas = {k: v for k, v in snapshot['0'].items() if v.get('name') != 'Care Circle'}
+            suggestions = tc.load_area_suggestions(self.paths, {'0': areas}, self.cfg, NOW)
+        self.assertNotIn('refusal', suggestions[0])
+        candidates, _ = tc._structural_candidates(
+            self.paths, snapshot, self.cfg, NOW, {}, suggestions, {}, lambda key, days: [])
+        self.assertEqual(['add'], [c['kind'] for c in candidates])
         self.assert_no_member_snapshot(snapshot)
 
 

@@ -36,6 +36,15 @@ import { isCliEnabled } from '../../model-prefs.js';
 import { resolveManualSelect, applyManualSelect } from './manual-select.js';
 import type { ManualSelectEnvelope } from './manual-select.js';
 
+/** The conversation a shadow record belongs to, when the turn names one. The
+ *  effort ratchet reads its held level back by this key, so a hard task raises
+ *  only its own conversation and never another one in the same area. */
+export function shadowConversation(input: Pick<RouteTurnInput, 'store' | 'conversationKey'>): { conversation?: string } {
+  return input.store === 'voice-inbox' && /^vi-[0-9a-f]{12}$/.test(input.conversationKey)
+    ? { conversation: input.conversationKey }
+    : {};
+}
+
 export interface RouteTurnInput {
   topicKey: string;
   store: ContextStore;
@@ -196,6 +205,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
           at: input.now.toISOString(),
           topicKey: input.topicKey,
           store: input.store,
+          ...shadowConversation(input),
           textSource: input.textSource,
           tier: needs?.tier,
           score: needs?.score,
@@ -434,7 +444,8 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
     const satisfies = (row: ModelRouterPolicyRow): boolean =>
       TIER_ORDER[row.max_tier] >= TIER_ORDER[needs.tier] && row.max_score >= needs.score;
 
-    // Effort stickiness (2026-09-22 SPEC): the score is ratcheted per thread —
+    // Effort stickiness (2026-09-22 SPEC): the score is ratcheted per
+    // conversation (2026-12-16; per topic when the turn names none) —
     // up on any higher need, down only after k consecutive prior lows, held
     // otherwise — because every effort change re-renders the worker's effort
     // config and busts the prompt cache. Computed BEFORE the nothing-available
@@ -448,7 +459,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
     const kRaw = ratchetCfg?.down_after_consecutive_lows;
     const k = Math.min(10, Math.max(1, Number.isFinite(kRaw) ? Math.trunc(kRaw as number) : 2));
     const history = (input.readEffortHistory ?? readEffortHistory)(
-      shadowPath, input.topicKey, input.store, k);
+      shadowPath, input.topicKey, input.store, k, shadowConversation(input).conversation);
     const ratchet = resolveEffortMove(needs.score, history, k);
     const effectiveScore = ratchet.effective;
     const move: EffortMove = ratchet.move;
@@ -653,6 +664,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
       at: input.now.toISOString(),
       topicKey: input.topicKey,
       store: input.store,
+      ...shadowConversation(input),
       textSource: input.textSource,
       tier: needs.tier,
       score: needs.score,
@@ -725,6 +737,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
         at: input.now.toISOString(),
         topicKey: input.topicKey,
         store: input.store,
+        ...shadowConversation(input),
         textSource: input.textSource,
         chosen: undefined,
         baseline: { worker: input.baselineWorker },

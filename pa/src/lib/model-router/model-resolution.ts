@@ -16,7 +16,7 @@
  *
  * R3 score band: a profile's optional `scoreBand` [lo, hi] (operator data in
  * the capabilities overlay) makes that model the preferred pick for every
- * effort score inside the band. The score is `effortScore` (the per-topic held
+ * effort score inside the band. The score is `effortScore` (the per-conversation held
  * effort) when given, else the raw `needs.score`, so a short follow-up in a
  * busy inbox keeps the held level. Banded candidates win over the score-3 /
  * fast / strong branches; with no exact band the nearest banded level wins, and

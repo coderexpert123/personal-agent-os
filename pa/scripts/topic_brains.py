@@ -6,7 +6,7 @@ Deterministic Python script that manages per-topic BRAIN.md files:
 - plan: pure derivation, writes workplan + slices; a topic whose stamp carries
   folded-into was merged away (topic_consolidation.py merge, 2026-09-23 WP-D)
   and is skipped UNCONDITIONALLY — even a rescan cannot resurrect it
-- finalize: stamps, folds, conflicts, audit, INDEX regeneration
+- finalize: stamps, folds, conflicts, trims, audit, INDEX regeneration
 - seed: explicit hand-seeded brain creation (migration primitive)
 
 No LLM involvement — all logic is deterministic Python.
@@ -15,9 +15,11 @@ Mirror conventions from memory_consolidation.py for audit compatibility.
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 from collections import deque
 from datetime import datetime, timezone, timedelta
@@ -42,6 +44,16 @@ def _local_tz() -> timezone:
 
 # Dormant exemption threshold: 30 days (spec §3.2)
 DORMANT_MS = 30 * 24 * 3600
+
+# Nightly trim (2026-12-16). The per-conversation upkeep turns only ever ADD to
+# a lane brain, and plan() gives tasks to telegram-era topics only, so nothing
+# shortened a lane brain (Inbox reached 37 KB here, 217 KB on the other install).
+BRAIN_BUDGET_BYTES = 8192
+MAX_TRIMS_PER_RUN = 5
+MIN_TRIMMED_BYTES = 400
+_LANE_BRAIN_KEY_RE = re.compile(r'^0_\d+$')
+_ANY_STAMP_RE = re.compile(r'<!-- topic-brain:.*?-->\n*', re.DOTALL)
+OLDER_DETAIL_PREFIX = 'Older detail:'
 
 
 def _parse_optional_int_cap(value: Optional[str], name: str) -> Optional[int]:
@@ -87,6 +99,7 @@ def resolve_paths(pa_home: str) -> Dict[str, str]:
         'slices_dir': os.path.join(pa_home, 'topic-brains', '.slices'),
         'results_dir': os.path.join(pa_home, 'topic-brains', '.results'),
         'staged_dir': os.path.join(pa_home, 'topic-brains', '.staged'),
+        'trims_dir': os.path.join(pa_home, 'topic-brains', '.trims'),
         'index': os.path.join(pa_home, 'topic-brains', 'INDEX.md'),
         'topic_names': os.path.join(pa_home, 'telegram-topic-names.json'),
         'review_pending': os.path.join(pa_home, 'review-digest-pending.jsonl'),
@@ -278,6 +291,106 @@ def count_new_turns(turns: List[Dict], covers_through: Optional[str]) -> int:
         return sum(1 for t in turns if datetime.fromisoformat(t['timestamp'].replace('Z', '+00:00')) > cutoff)
     except (ValueError, KeyError):
         return len(turns)
+
+
+def read_brain_text(brain_path: str) -> Optional[str]:
+    """The brain with BOM and line endings normalised; None when unreadable."""
+    try:
+        with open(brain_path, 'r', encoding='utf-8-sig') as f:
+            return f.read()
+    except (IOError, UnicodeDecodeError):
+        return None
+
+
+def plan_trims(paths: Dict[str, str], topic_names: Dict[str, str], taken: Set[str]) -> List[Dict]:
+    """The largest operator lane brains over budget, at most MAX_TRIMS_PER_RUN.
+
+    The worker writes a shorter version to draftPath and never touches BRAIN.md;
+    finalize() swaps it in (apply_trims). Stale drafts are cleared here.
+    """
+    shutil.rmtree(paths['trims_dir'], ignore_errors=True)
+    over = []
+    for entry in os.listdir(paths['topic_brains_dir']):
+        brain_path = os.path.join(paths['topic_brains_dir'], entry, 'BRAIN.md')
+        if not _LANE_BRAIN_KEY_RE.match(entry) or entry in taken or not os.path.isfile(brain_path):
+            continue
+        text = read_brain_text(brain_path)
+        if text is None or parse_brain_stamp(brain_path)[2]:
+            continue  # unreadable, or folded into another topic
+        size = len(text.encode('utf-8'))
+        if size > BRAIN_BUDGET_BYTES:
+            over.append((size, entry, brain_path, text))
+    over.sort(key=lambda o: (-o[0], o[1]))
+    if over:
+        os.makedirs(paths['trims_dir'], exist_ok=True)
+    return [{
+        'topicKey': entry,
+        'topicName': topic_names.get(entry, f'topic-{entry.split("_")[1]}'),
+        'brainPath': brain_path,
+        'bytes': size,
+        'budgetBytes': BRAIN_BUDGET_BYTES,
+        'draftPath': os.path.join(paths['trims_dir'], f'{entry}.md'),
+        'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
+    } for size, entry, brain_path, text in over[:MAX_TRIMS_PER_RUN]]
+
+
+def apply_trims(trims: List[Dict]) -> List[Dict]:
+    """Swap each finished draft in for its brain; returns audit entries.
+
+    Nothing is ever lost: the full old text is kept in <lane>/history/ first. A
+    draft is refused when the brain changed since the plan (an upkeep turn wrote
+    it; the next night retries), or when it is empty, untitled or still not
+    clearly shorter. The stamp always comes from the live brain, never the draft.
+    """
+    audits = []
+    for trim in trims:
+        draft_path, brain_path = trim.get('draftPath'), trim.get('brainPath')
+        if not draft_path or not brain_path or not os.path.exists(draft_path):
+            continue
+        key = trim.get('topicKey')
+        live, draft = read_brain_text(brain_path), read_brain_text(draft_path)
+        body = _ANY_STAMP_RE.sub('', draft or '').strip()
+        body = '\n'.join(l for l in body.split('\n') if not l.startswith(OLDER_DETAIL_PREFIX)).strip()
+        size, before = len(body.encode('utf-8')), len((live or '').encode('utf-8'))
+        stamp = _ANY_STAMP_RE.search(live or '')
+        refusal = None
+        if live is None or hashlib.sha256(live.encode('utf-8')).hexdigest() != trim.get('sha256'):
+            refusal = 'the brain changed since the plan'
+        elif not body.startswith('# '):
+            refusal = 'the draft has no title line'
+        elif size < MIN_TRIMMED_BYTES:
+            refusal = f'the draft is only {size} bytes'
+        elif size > BRAIN_BUDGET_BYTES * 3 // 2 or size >= before:
+            refusal = f'the draft is still {size} bytes'
+        else:
+            copy_name = f'BRAIN-{datetime.now(_local_tz()).strftime("%Y-%m-%d-%H%M%S")}.md'
+            history_dir = os.path.join(os.path.dirname(brain_path), 'history')
+            os.makedirs(history_dir, exist_ok=True)
+            title, _, rest = body.partition('\n')
+            content = (f'{title}\n{stamp.group(0).strip() + chr(10) if stamp else ""}\n{rest.strip()}\n\n'
+                       f'{OLDER_DETAIL_PREFIX} `history/` beside this file holds the full notes from before each trim; '
+                       f'newest copy `history/{copy_name}`.\n')
+            if not write_atomically(live, os.path.join(history_dir, copy_name)) or \
+                    not write_atomically(content, brain_path):
+                refusal = 'the files could not be written'
+        os.remove(draft_path)
+        if refusal:
+            print(f'Trim refused: {key} ({refusal})', file=sys.stderr)
+        else:
+            print(f'Trimmed: {key} ({before} -> {size} bytes; full copy history/{copy_name})')
+        audits.append({
+            'ts': datetime.now(timezone.utc).isoformat(),
+            'action': 'topic-brain-trim-refused' if refusal else 'topic-brain-trimmed',
+            'fact_key': key,
+            'fact_text': refusal or f'{before} -> {size} bytes',
+            'category': 'topic-brain',
+            'sink': 'topic-brain',
+            'source': 'topic-trim',
+            'superseded_key': None,
+            'superseded_text': None,
+            'conflict_detail': None,
+        })
+    return audits
 
 
 def plan(pa_home: str, rescan_keys: Optional[List[str]] = None) -> int:
@@ -883,6 +996,7 @@ def plan(pa_home: str, rescan_keys: Optional[List[str]] = None) -> int:
         'tasks': tasks,
         'folds': folds,
         'skipped': skipped,
+        'trims': [] if rescan_keys else plan_trims(paths, topic_names, {t['topicKey'] for t in tasks}),
     }
 
     # Add top-level "rescan": true ONLY in rescan mode (nightly workplans omit the key)
@@ -898,7 +1012,8 @@ def plan(pa_home: str, rescan_keys: Optional[List[str]] = None) -> int:
         print(f"Error: Cannot write workplan: {e}", file=sys.stderr)
         return 1
 
-    print(f"Plan complete: {len(tasks)} tasks, {len(folds)} folds, {len(skipped)} skipped")
+    print(f"Plan complete: {len(tasks)} tasks, {len(folds)} folds, {len(skipped)} skipped, "
+          f"{len(workplan['trims'])} trims")
     return 0
 
 
@@ -1509,6 +1624,8 @@ def finalize(pa_home: str, stamp_topic_key: Optional[str] = None) -> int:
             })
 
             print(f"Folded: {branch_key} -> {parent_key}")
+
+        audit_entries.extend(apply_trims(workplan.get('trims', [])))
 
     # Title refresh: rewrite first heading of each brain to current topic name (§3.9)
     # PLUS shared tail: parent-line backfill + shim refresh (spec §3.5, runs in both modes)

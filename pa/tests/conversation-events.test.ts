@@ -38,6 +38,9 @@ describe('conversation-events (phase B B12) — steer outcome mapping (spec §2.
     assert.equal(steerOutcomeFor('queued-into-thread', 'queue', 'telegram'), 'queued');
     assert.equal(steerOutcomeFor('queued-into-lane', 'interrupt', 'telegram'), 'queued-instead');
     assert.equal(steerOutcomeFor('queued-into-lane', 'queue', 'telegram'), 'queued');
+    // a woken idle conversation started; it is never a failed interrupt
+    assert.equal(steerOutcomeFor('woke-lane', 'interrupt', 'pwa'), 'started');
+    assert.equal(steerOutcomeFor('woke-lane', 'queue', 'pwa'), 'started');
     // folded-before-start -> queued in BOTH modes
     assert.equal(steerOutcomeFor('folded-before-start', 'interrupt', 'telegram'), 'queued');
     assert.equal(steerOutcomeFor('folded-before-start', 'queue', 'telegram'), 'queued');

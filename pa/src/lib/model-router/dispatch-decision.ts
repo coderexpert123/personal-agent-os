@@ -116,7 +116,7 @@ export interface LaneDispatchDecision {
    *  surface (phase C: rung 3's chain). */
   bag?: DispatchBag;
   effortProj?: 'applied' | 'nearest' | 'recategorize';
-  /** The held per-topic effort score the router/carry projected with; feeds the Try-again replacement. */
+  /** The held per-conversation effort score the router/carry projected with; feeds the Try-again replacement. */
   effortScore?: EffortScore;
   /** Phase B: the carry's placement-confidence label, stamped as PA_ROUTING_CONFIDENCE. */
   confidence?: 'high' | 'low';

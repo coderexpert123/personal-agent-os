@@ -43,6 +43,7 @@ export function steerOutcomeFor(
     case 'folded-before-start':
       return 'queued';
     case 'woke-terminal-thread':
+    case 'woke-lane':
       return 'started';
     case 'queued-into-topic':
       return channel === 'pwa' ? 'started' : interrupt ? 'queued-instead' : 'queued';

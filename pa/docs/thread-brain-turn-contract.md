@@ -144,7 +144,9 @@ Other sessions write the central and repository files while you work.
 - Record durable knowledge only: decisions, conventions, current state, open threads.
 - Write plain dated entries in the file's own style. No narration of your own work, no
   strikethrough, no "was X now Y".
-- If a brain file is over its size budget, do not shorten it here. Name it in your reply.
+- If a brain file is over its size budget, do not shorten it here: the nightly consolidation
+  run trims it and keeps the full old copy in `history/`. Never edit that folder.
+- When a turn settles an item listed as open, remove it from the open list in the same edit.
 
 ## Output discipline
 

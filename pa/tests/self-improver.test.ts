@@ -1,3 +1,4 @@
+import './test-env-guard.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildReport, gateAndApprove, rollback, hasPendingDraftForTarget, wasRecentlyChanged, sweepStaleDrafts, getReportTopic, runSelfImprover, readCodeFixBudgetMs, generateProposals } from '../src/self-improver.js';

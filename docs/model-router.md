@@ -92,7 +92,7 @@ The write path starts at voice-inbox's `PUT /api/v1/conversations/:id/model-sele
 
 ## Effort stickiness
 
-`effort-ratchet.ts` (SPEC `plans/2026-09-22-effort-stickiness-SPEC.md`) ratchets the needs score per thread before projection. The motive is the same as worker stickiness: every effort change re-renders `output_config.effort` into the prompt and busts the Anthropic prompt cache.
+`effort-ratchet.ts` (SPEC `plans/2026-09-22-effort-stickiness-SPEC.md`) ratchets the needs score per conversation before projection. The motive is the same as worker stickiness: every effort change re-renders `output_config.effort` into the prompt and busts the Anthropic prompt cache.
 
 The fold (`resolveEffortMove`, pure): `h` = the newest prior turn's applied score (`effortScore ?? score`; pre-feature lines carry only `score` and read as their raw need). No history → `fresh` at need. `need > h` → `up` at need: high effort is a capability superset, so going up is never wrong.
 
@@ -100,7 +100,7 @@ The fold (`resolveEffortMove`, pure): `h` = the newest prior turn's applied scor
 
 Knob (`effort_ratchet:` under `model_router:`): `down_after_consecutive_lows` (default 2, clamped 1..10 — at most `k`+1 low turns pay the high-effort cost before the drop). No env var.
 
-History comes from the shadow log: `readEffortHistory` tail-reads the last 256 KiB newest-first, filters to `{topicKey, store}`, skips unparseable/score-less lines, never throws — any failure → `[]` → `fresh`. Short tails accepted as-is; tests inject `input.readEffortHistory` (same seam as `readContext`).
+History comes from the shadow log: `readEffortHistory` tail-reads the last 256 KiB newest-first, filters to `{conversation, store}` (or `{topicKey, store}` for a turn that names no conversation — until 2026-12-16 every turn used the topic, so one hard task raised every other conversation filed in the same place), skips unparseable/score-less lines, never throws — any failure → `[]` → `fresh`. Short tails accepted as-is; tests inject `input.readEffortHistory` (same seam as `readContext`).
 
 The ratchet is independent of worker stickiness: it touches ONLY `projectEffort`'s input — `satisfies()`/`resolveFromTable` keep the raw `needs.score`, so a held-high score never shrinks the incumbent's envelope. Because it ratchets the worker-agnostic SCORE, a held level survives worker switches and re-projects onto the new worker's map (`tunable: none` keeps `recategorize`).
 

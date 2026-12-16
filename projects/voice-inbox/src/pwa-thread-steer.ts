@@ -27,6 +27,11 @@ import { openLedger, tenantRoleCached } from './ledger.js';
 import { laneStoreKeyFor, PWA_LANE_STORE_KEY_RE } from '../../../pa/dist/src/lib/lane-engine/lane-key.js';
 import { firePwaRecords, markRedirect, pumpPwaThreads, pwaLeanText, withRedirect, type PwaThreadDeps } from './pwa-thread-adapter.js';
 import { laneResource } from './channel-engine-lanes.js';
+import { isAdoptionWatched } from './restart-adoption.js';
+
+/** How long an interrupt waits for a starting or ending run before it settles
+ *  for the next turn (the follow-up engine's REDIRECT_IDENTITY_WAIT_MS). */
+const INTERRUPT_IDENTITY_WAIT_MS = 60_000;
 
 /** The drain's parsed entry shape (structural — pa's RouteQueueEntry is
  *  assignable to this; keeps this module decoupled from both writer and
@@ -56,6 +61,9 @@ export interface PwaSteerResult {
   outcome:
     | 'interrupted-dispatch'
     | 'queued-into-lane'
+    /** Nothing was running: the conversation's finished record was woken and
+     *  starts now (recorded as `started`, never as a failed interrupt). */
+    | 'woke-lane'
     | 'queued-into-topic'
     | 'dropped-non-pwa'
     | 'not-yet'
@@ -369,21 +377,54 @@ export async function steerIntoPwaThreads(entry: PwaRouteEntry, deps: PwaThreadS
         // foreign predicted head degrades the RESUME (cancel-with-amnesia),
         // never the interrupt itself.
       }
-      const dispatchId = killTarget === interruptTarget
-        ? (state.workerDispatchId ?? killTarget.runState?.dispatchId ?? '')
-        : (killTarget.runState?.dispatchId ?? '');
+      // The record's OWN run state names the dispatch that is live on it; the
+      // ledger's id can be an earlier one of the same record (a failover to the
+      // next CLI re-dispatches without re-stamping the task — 2026-12-05,
+      // vi-c1aba4ff846f: the kill looked for the dead first dispatch, found
+      // nothing, and the redirect queued). So the record's id is tried first
+      // and the ledger's is the second candidate. Both are dispatch identities
+      // of THIS record — never a bare-resource kill.
+      const ownDispatchId = killTarget.runState?.dispatchId ?? '';
+      const dispatchIds = [...new Set([
+        ownDispatchId,
+        ...(killTarget === interruptTarget ? [state.workerDispatchId ?? ''] : []),
+      ])].filter((id) => id !== '');
+      const executorAlive = (): boolean => deps.thread.engine.isThreadExecutionInFlight(laneKey, killTarget.id);
+      const waitedMs = typeof entry.ts === 'string' ? Date.now() - Date.parse(entry.ts) : Number.POSITIVE_INFINITY;
+      const mayWait = waitedMs < INTERRUPT_IDENTITY_WAIT_MS;
       const killResource = killTarget === interruptTarget
         ? resource
         : `pwa-${laneKey}-th${killTarget.n}`;
-      if (dispatchId !== '') {
+      if (dispatchIds.length === 0 && executorAlive() && mayWait) {
+        // The run is still starting and has not reported its identity: hold
+        // the redirect for the next drain tick instead of queueing it.
+        return { settled: false, outcome: 'not-yet', resource, reason: 'the run is still starting; the redirect retries' };
+      }
+      if (dispatchIds.length > 0) {
         deps.thread.engine.signalThreadInterrupt(killResource, killTarget.runSeq);
         let killed = 0;
-        try {
-          killed = await deps.pa.stopWorkerByResource(killResource, undefined, dispatchId);
-        } catch {
-          killed = 0;
+        for (const dispatchId of dispatchIds) {
+          try {
+            killed = await deps.pa.stopWorkerByResource(killResource, undefined, dispatchId);
+          } catch {
+            killed = 0;
+          }
+          if (killed > 0) break;
         }
-        if (killed > 0) {
+        // Nothing stopped: the process is already gone, or it is between two
+        // dispatches. While its executor is alive the signal stays (it must not
+        // fail over on the old prompt) and the redirect retries next tick. Once
+        // the executor is gone the record is ours to continue, unless the
+        // restart watcher owns it.
+        let continueRecord = killed > 0;
+        if (killed === 0) {
+          if (executorAlive() && mayWait) {
+            return { settled: false, outcome: 'not-yet', resource, reason: 'the run is ending; the redirect retries' };
+          }
+          deps.thread.engine.clearThreadInterrupt(killResource, killTarget.runSeq);
+          continueRecord = ownDispatchId !== '' && !executorAlive() && !isAdoptionWatched(laneKey, killTarget.id);
+        }
+        if (continueRecord) {
           const seq = await store.bumpRunSeq(laneKey, killTarget.id);
           const fresh = seq === undefined ? undefined : await store.getThread(laneKey, killTarget.id);
           if (fresh !== undefined && fresh.status === 'running') {
@@ -474,7 +515,7 @@ export async function steerIntoPwaThreads(entry: PwaRouteEntry, deps: PwaThreadS
           // The run settled on its own between the kill and the bump — fall
           // through to the queue arm (handleSteer's precedent).
         }
-        // killed === 0: the dispatch identity no longer matches — the queue arm.
+        // Nothing to continue: the queue arm.
       }
       // No provable dispatch identity: NO KILL — the queue arm (T3/T5 pins:
       // never a kill on a bare resource).
@@ -536,7 +577,11 @@ export async function steerIntoPwaThreads(entry: PwaRouteEntry, deps: PwaThreadS
           // the wake may have resumed an older sibling (incident
           // vi-8d4bc6e282ea). Absent threadN (older pa/dist) keeps today's
           // value.
-          return { settled: true, outcome: 'queued-into-lane', resource: woke.threadN !== undefined ? `pwa-${laneKey}-th${woke.threadN}` : resource };
+          return {
+            settled: true,
+            outcome: woke.mode === 'wake' ? 'woke-lane' : 'queued-into-lane',
+            resource: woke.threadN !== undefined ? `pwa-${laneKey}-th${woke.threadN}` : resource,
+          };
         }
       }
     }

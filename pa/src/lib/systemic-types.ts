@@ -4,7 +4,7 @@
  * Types, constant strings and one pure config resolver. No IO. Every family key,
  * majorRule and minor-signal name used anywhere is defined HERE, never inline.
  */
-export type DetectorId = 'D1' | 'D2' | 'D3' | 'D4' | 'D5' | 'D6' | 'D7' | 'D8' | 'D9' | 'D10' | 'D11' | 'D12' | 'D13';
+export type DetectorId = 'D1' | 'D2' | 'D3' | 'D4' | 'D5' | 'D6' | 'D7' | 'D8' | 'D9' | 'D10' | 'D11' | 'D12' | 'D13' | 'D14';
 
 export const SUBSYSTEM_OWNERS = [
   'voice-inbox-fallback', 'voice-inbox-transcribe', 'voice-inbox-typed-route', 'model-router',
@@ -28,6 +28,12 @@ export const SYSTEMIC_FAMILY = {
   queueWait: 'sys-voice-queue-wait',                  // D12 new (audit §4b-5)
   steerDegraded: 'sys-steer-degraded',                // D12 new (audit §4b-5)
   modelCorrections: 'sys-model-corrections',          // D13 new (2026-12-14)
+  routingOverridden: 'sys-routing-overridden',        // D14 new (2026-12-16)
+  routingMisplaced: 'sys-routing-misplaced',          // D14 new (2026-12-16)
+  routingOverrated: 'sys-routing-overrated',          // D14 new (2026-12-16)
+  routingBlind: 'sys-routing-no-allowance',           // D14 new (2026-12-16)
+  routingCorrections: 'sys-routing-corrections',      // D14 new (2026-12-16)
+  notesUnread: 'sys-notes-unread',                    // D14 new (2026-12-16)
 } as const;
 export type SystemicFamilyKey = (typeof SYSTEMIC_FAMILY)[keyof typeof SYSTEMIC_FAMILY];
 export const SYSTEMIC_FAMILY_KEYS: ReadonlySet<string> = new Set<string>(Object.values(SYSTEMIC_FAMILY));
@@ -51,6 +57,12 @@ export const MAJOR_RULE = {
   queueWait: 'queue-wait',                             // D12 (audit §4b-5)
   steerDegraded: 'steer-degraded',                     // D12 (audit §4b-5)
   modelCorrections: 'model-corrections',               // D13 (2026-12-14): a model's answers are corrected by the operator's next message at >= 1.5x the pooled rate of all other models
+  routingOverridden: 'routing-overridden',             // D14 (2026-12-16): the operator changed the routing brain's own pick for a mid-work message
+  routingMisplaced: 'routing-misplaced',               // D14: new conversations moved afterwards, or mostly left in the default place
+  routingOverrated: 'routing-overrated',               // D14: easy messages that OPEN a conversation handled at a hard level
+  routingBlind: 'routing-no-allowance',                // D14: decisions made without knowing the chosen assistant's remaining allowance
+  routingCorrections: 'routing-corrections',           // D14: answers corrected by the next message, up on the two weeks before
+  notesUnread: 'notes-unread',                         // D14: the nightly notes run stopped reading conversations
 } as const;
 
 export const MINOR_SIGNAL = {

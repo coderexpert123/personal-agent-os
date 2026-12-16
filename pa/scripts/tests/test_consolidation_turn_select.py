@@ -333,5 +333,75 @@ class CliE2eTests(SelectTestBase):
         self.assertIsNotNone(cts.read_watermark(self.watermark))
 
 
+class AppConversationsTest(SelectTestBase):
+    """2026-12-16: an install without the Telegram-era archive reads the app."""
+
+    def app_ledger(self, tasks, unseen=()):
+        """tasks: [(task_id, conversation_id, tenant, source, state, text, answer, created_dt)]."""
+        os.makedirs(os.path.dirname(self.ledger), exist_ok=True)
+        if os.path.exists(self.ledger):
+            os.remove(self.ledger)
+        conn = sqlite3.connect(self.ledger)
+        conn.executescript(
+            "CREATE TABLE tenants (tenant_id TEXT, role TEXT);"
+            "INSERT INTO tenants VALUES ('op', 'operator'), ('m', 'member');"
+            "CREATE TABLE tasks (task_id TEXT, tenant_id TEXT, conversation_id TEXT, routed_to TEXT, source TEXT,"
+            " state TEXT, request_text TEXT, result_short TEXT, result_summary TEXT, created_at TEXT, updated_at TEXT);"
+            "CREATE TABLE conversation_meta (conversation_id TEXT, updated_at TEXT, viewed_at TEXT);")
+        for tid, cid, tenant, source, state, text, answer, created in tasks:
+            conn.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                         (tid, tenant, cid, "0_0", source, state, text, answer, "long " * 900,
+                          iso(created), iso(created + timedelta(minutes=1))))
+            conn.execute("INSERT INTO conversation_meta VALUES (?,?,?)",
+                         (cid, iso(created), None if cid in unseen else iso(created + timedelta(hours=1))))
+        conn.commit()
+        conn.close()
+
+    def test_reads_operator_messages_without_an_archive(self):
+        t = now_utc() - timedelta(days=3)
+        self.app_ledger([
+            ("vi-1", "vi-1", "op", "voice", "done", "I moved to Pune", "Noted", t),
+            ("vi-2", "vi-1", "op", "text", "running", "call me Hari", None, t + timedelta(minutes=5)),
+            ("vi-3", "vi-3", "m", "text", "done", "a member's secret", "ok", t),
+            ("vi-4", "vi-4", "op", "skill", "done", "nightly card", "x", t)])
+        result = cts.run_select(self.home)
+        self.assertTrue(result["archive_missing"])
+        self.assertEqual(result["ledger_messages"], 2)
+        rows = self.read_pending()
+        self.assertEqual([(r["role"], r["text"]) for r in rows],
+                         [("user", "I moved to Pune"), ("assistant", "Noted"), ("user", "call me Hari")])
+        self.assertEqual({r["lane"] for r in rows}, {"0_0"})
+
+        self.assertTrue(cts.run_commit(self.home)["committed"])
+        self.assertEqual(cts.run_select(self.home)["ledger_messages"], 0, "read once")
+
+    def test_unseen_conversation_is_held_until_viewed(self):
+        t = now_utc() - timedelta(hours=5)
+        tasks = [("vi-1", "vi-1", "op", "text", "done", "unseen fact", "ok", t)]
+        self.app_ledger(tasks, unseen={"vi-1"})
+        self.assertEqual(cts.run_select(self.home)["held_total"], 2)
+        self.assertEqual(self.read_pending(), [])
+        cts.run_commit(self.home)
+        self.app_ledger(tasks)
+        result = cts.run_select(self.home)
+        self.assertEqual((result["promoted"], result["held_total"]), (2, 0))
+        self.assertEqual(self.read_pending()[0]["text"], "unseen fact")
+
+    def test_backlog_drains_oldest_first_across_runs(self):
+        t = now_utc() - timedelta(days=2)
+        self.app_ledger([("vi-%02d" % i, "vi-%02d" % i, "op", "text", "running", "m%02d" % i, None,
+                          t + timedelta(minutes=i)) for i in range(5)])
+        before, cts.LEDGER_MAX_MESSAGES = cts.LEDGER_MAX_MESSAGES, 3
+        try:
+            seen = []
+            for remaining in (2, 0):
+                self.assertEqual(cts.run_select(self.home)["ledger_remaining"], remaining)
+                seen += [r["text"] for r in self.read_pending()]
+                cts.run_commit(self.home)
+        finally:
+            cts.LEDGER_MAX_MESSAGES = before
+        self.assertEqual(seen, ["m00", "m01", "m02", "m03", "m04"])
+
+
 if __name__ == "__main__":
     unittest.main()

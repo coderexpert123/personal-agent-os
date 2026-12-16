@@ -152,21 +152,29 @@ def mint_pwa_lane(name: str, description: str, pa_home: str) -> Tuple[str, str]:
     a hand-allocated 0_<seq>, never a Bot API call. Returns (status, key), status
     'minted'|'reused'. Raises RuntimeError on any failure. MUST run OUTSIDE
     topic_registry_lock: the TS spine takes the same lock."""
-    node = shutil.which('node')
-    if not node or not os.path.exists(PA_CLI_JS):
+    # Every node on PATH, in order: the first one can be a newer Node than the
+    # one pa's native modules were built for (Mac, 2026-12-16), and pa then
+    # refuses to start before it does anything. Only that refusal moves on.
+    nodes = list(dict.fromkeys(
+        found for found in (shutil.which('node', path=d) for d in
+                            (os.environ.get('PATH') or os.defpath).split(os.pathsep) if d) if found))
+    if not nodes or not os.path.exists(PA_CLI_JS):
         raise RuntimeError('pa CLI not found')
-    argv = [node, PA_CLI_JS, 'conversation', 'mint', '--name', name]
-    if description:
-        argv += ['--description', description]
-    try:
-        proc = subprocess.run(
-            argv, capture_output=True, text=True, encoding='utf-8', errors='replace',
-            timeout=60, env=dict(os.environ, PA_HOME=pa_home),
-            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0))
-    except (subprocess.SubprocessError, OSError) as exc:
-        # Contract: RuntimeError on ANY failure (cmd_merge's inner handler
-        # catches only RuntimeError; a bare TimeoutExpired would crash the run).
-        raise RuntimeError(f'pa conversation mint could not run: {exc}') from exc
+    for node in nodes:
+        argv = [node, PA_CLI_JS, 'conversation', 'mint', '--name', name]
+        if description:
+            argv += ['--description', description]
+        try:
+            proc = subprocess.run(
+                argv, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                timeout=60, env=dict(os.environ, PA_HOME=pa_home),
+                creationflags=(subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0))
+        except (subprocess.SubprocessError, OSError) as exc:
+            # Contract: RuntimeError on ANY failure (cmd_merge's inner handler
+            # catches only RuntimeError; a bare TimeoutExpired would crash the run).
+            raise RuntimeError(f'pa conversation mint could not run: {exc}') from exc
+        if proc.returncode == 0 or 'ABI mismatch' not in (proc.stderr or '') + (proc.stdout or ''):
+            break
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or '').strip()
         raise RuntimeError(f'pa conversation mint exit {proc.returncode}: {tail[:200]}')
@@ -1540,15 +1548,16 @@ def cmd_merge(args: argparse.Namespace) -> int:
 # Fully-automatic decision table (fold/add/split/merge/rename/retire/hide)
 # behind evidence thresholds, cadence gates and oscillation guards. Every
 # decision is audited to consolidation-audit.jsonl with kind 'taxonomy'
-# ('migration' for the migrate subcommand). No LLM involvement — names come
-# from the derive_topic_name sync twin below, never from a model. The engine
+# ('migration' for the migrate subcommand). Only a NEW area's name, description
+# and grouping come from the nightly worker (load_area_suggestions checks them);
+# every other name comes from the derive_topic_name sync twin below. The engine
 # is FULLY AUTOMATIC: no operator approvals; migration batches ≤5 merges per
 # night, exempt from the decision caps; migration decisions are undoable for
 # 7 days.
 
 TOPICS_DEFAULTS = {
     'mint_policy': 'fixed',
-    'add_min_conversations': 5,
+    'add_min_conversations': 3,
     'add_window_days': 14,
     'split_min_conversations': 5,
     'split_traffic_days': 30,
@@ -1574,6 +1583,16 @@ SPLIT_TRAFFIC_MIN = 40
 # their own runtime state (spec names no store for it — this file lives in
 # PA_HOME, never in the repo).
 TAXONOMY_STATE_FILE = 'taxonomy-run-state.json'
+
+# New areas (2026-12-16). Grouping unplaced conversations by shared words never
+# created one: 31 routing proposals in two weeks, 0 areas, because people word
+# the same subject differently. `area-input` now lists the unplaced
+# conversations, the nightly worker groups them by subject and writes
+# AREA_SUGGESTIONS_FILE, and load_area_suggestions() checks every claim in it
+# against the ledger before anything is created.
+AREA_SUGGESTIONS_FILE = 'area-suggestions.json'
+AREA_SUGGESTION_MAX_AGE_HOURS = 24
+PWA_INBOX_KEY = '0_0'
 
 # The universal seed (spec §4.2 exact rows) as a framework constant: the
 # matcher needs seed aliases + ranks (rank is template-only metadata, NOT in
@@ -1958,6 +1977,106 @@ def read_area_proposed_events(pa_home: str, bucket_key: str, window_days: float,
     except OSError:
         return []
     return events
+
+
+def unplaced_conversations(paths: Dict[str, str], registry: Dict[str, Dict[str, dict]],
+                           cfg: dict, now_utc: datetime) -> Dict[str, dict]:
+    """The operator's conversations that sit in a default place (the app Inbox or
+    the bucket) and were opened inside the add window: {conversation id:
+    {'text', 'asked_for_new_place'}}. {} when the ledger cannot be read."""
+    path = os.path.join(paths['pa_home'], 'voice-inbox', 'ledger.sqlite')
+    bucket_key, _thread, _name = _resolve_bucket(registry)
+    places = sorted({PWA_INBOX_KEY} | ({bucket_key} if bucket_key else set()))
+    if not os.path.exists(path):
+        return {}
+    cutoff = (now_utc - timedelta(days=cfg['add_window_days'])).isoformat().replace('+00:00', 'Z')
+    try:
+        import sqlite3
+        conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=3)
+        try:
+            select = ('SELECT conversation_id, request_text FROM tasks WHERE task_id = conversation_id '
+                      "AND source IN ('voice', 'text') AND created_at >= ? "
+                      f'AND routed_to IN ({",".join("?" * len(places))})')
+            if any(row[1] == 'role' for row in conn.execute('PRAGMA table_info(tenants)').fetchall()):
+                select += " AND tenant_id IN (SELECT tenant_id FROM tenants WHERE role = 'operator')"
+            rows = conn.execute(select + ' ORDER BY created_at', [cutoff, *places]).fetchall()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — no evidence, no new area
+        return {}
+    proposed = {str(ev.get('ref')) for key in places
+                for ev in read_area_proposed_events(paths['pa_home'], key, cfg['add_window_days'], now_utc)}
+    return {cid: {'text': re.sub(r'\s+', ' ', text or '').strip()[:400],
+                  'asked_for_new_place': cid in proposed}
+            for cid, text in rows if (text or '').strip()}
+
+
+def load_area_suggestions(paths: Dict[str, str], registry: Dict[str, Dict[str, dict]],
+                          cfg: dict, now_utc: datetime) -> List[dict]:
+    """The nightly worker's suggested areas, each checked against the ledger:
+    [{name, description, aliases, conversations, refusal?}]. A conversation
+    counts once, and only when it really is unplaced and inside the window."""
+    path = os.path.join(paths['pa_home'], AREA_SUGGESTIONS_FILE)
+    try:
+        age_hours = (now_utc.timestamp() - os.path.getmtime(path)) / 3600
+        with open(path, 'r', encoding='utf-8-sig') as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return []
+    rows = raw.get('areas') if isinstance(raw, dict) else None
+    if not isinstance(rows, list) or age_hours > AREA_SUGGESTION_MAX_AGE_HOURS:
+        return []
+    unplaced = set(unplaced_conversations(paths, registry, cfg, now_utc))
+    areas = _standing_areas(registry, include_hidden=True)
+    out: List[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = re.sub(r'\s+', ' ', str(row.get('name') or '')).strip()
+        description = re.sub(r'\s+', ' ', str(row.get('description') or '')).strip()[:TOPIC_DESCRIPTION_MAX]
+        aliases = [a for a in row.get('aliases') or [] if isinstance(a, str) and a.strip()][:12]
+        claimed = row.get('conversations') if isinstance(row.get('conversations'), list) else []
+        real = {c for c in claimed if isinstance(c, str) and c in unplaced}
+        refusal = None
+        if not validate_topic_name(name):
+            refusal = 'is not a valid name'
+        elif not description:
+            refusal = 'has no description'
+        elif len(real) < cfg['add_min_conversations']:
+            refusal = f'names {len(real)} unplaced conversations, needs {cfg["add_min_conversations"]}'
+        else:
+            wanted = tokenize(name)
+            for key, entry in sorted(areas.items()):
+                have = tokenize(str(entry.get('name') or ''))
+                if have and wanted and (have <= wanted or wanted <= have):
+                    refusal = f'is already covered by {entry.get("name")!r} ({key})'
+                    break
+        if refusal is None:
+            unplaced -= real
+        out.append({'name': name, 'description': description, 'aliases': aliases,
+                    'conversations': sorted(real), **({'refusal': refusal} if refusal else {})})
+    return out
+
+
+def cmd_area_input(_args: argparse.Namespace) -> int:
+    """`area-input`: what the nightly worker reads before it suggests areas."""
+    paths = resolve_paths(resolve_pa_home())
+    try:
+        registry = operator_view(load_registry(paths['topic_names']))
+    except (OSError, ValueError, json.JSONDecodeError) as e:
+        print(f'ABORT: cannot read topic-names registry ({e})', file=sys.stderr)
+        return 1
+    cfg = read_topics_config(paths['pa_home'])
+    now_utc = datetime.now(timezone.utc)
+    print(json.dumps({
+        'write_to': os.path.join(paths['pa_home'], AREA_SUGGESTIONS_FILE),
+        'min_conversations': cfg['add_min_conversations'],
+        'areas': [{'name': e.get('name'), 'description': e.get('description') or ''}
+                  for _k, e in sorted(_standing_areas(registry).items())],
+        'unplaced': [{'id': cid, **info} for cid, info in
+                     unplaced_conversations(paths, registry, cfg, now_utc).items()],
+    }, ensure_ascii=False, indent=1))
+    return 0
 
 
 def brain_bytes(paths: Dict[str, str], topic_key: str) -> int:
@@ -2762,15 +2881,14 @@ def _rename_pass(paths: Dict[str, str], registry: Dict[str, Dict[str, dict]],
 def _structural_candidates(paths: Dict[str, str],
                            registry: Dict[str, Dict[str, dict]], cfg: dict,
                            now_utc: datetime, census: Dict[int, int],
-                           turns: List[dict], bucket_key: Optional[str],
-                           bucket_thread: int,
-                           proposed_events: List[dict],
+                           suggestions: List[dict],
                            observed: Dict[str, dict],
                            convos_lookup: Callable[[str, float], List],
                            ) -> Tuple[List[dict], Dict[str, dict]]:
     """Pure candidate derivation for add/split/merge/retire. Returns
-    (candidates, next_observed). Cadence: a candidate is eligible at
-    runs ≥ 2; runs == 1 defers ('cadence-1-of-2')."""
+    (candidates, next_observed). Cadence: split, merge and retire are eligible
+    at runs ≥ 2; a suggested area is eligible at once, because its evidence is
+    the several conversations it names."""
     overlap = cfg['merge_overlap']
     candidates: List[dict] = []
     next_observed: Dict[str, dict] = {}
@@ -2790,60 +2908,22 @@ def _structural_candidates(paths: Dict[str, str],
                            'runs': runs, 'touched': [], 'tokens': set(),
                            'evidence': {}, 'blocked_reason': reason})
 
-    # ── add ──
-    if bucket_key is not None:
-        items: List[dict] = []
-        for turn in turns:
-            tokens = tokenize(turn['text'])
-            if tokens:
-                items.append({'tokens': tokens, 'text': turn['text'],
-                              'id': str(turn['message_id'])})
-        for ev in proposed_events:
-            detail = str(ev.get('detail') or '')
-            name_part = detail.split('|', 1)[0]
-            tokens = tokenize(name_part)
-            if tokens:
-                items.append({'tokens': tokens, 'text': name_part,
-                              'id': str(ev.get('ref') or ev.get('ts'))})
-        areas = _standing_areas(registry, include_hidden=True,
-                                include_bucket=False)
-        for cluster in _greedy_clusters(items, overlap):
-            if len(cluster['items']) < cfg['add_min_conversations']:
-                continue
-            covered = any(
-                token_containment(area_tokens(entry), cluster['tokens']) >= overlap
-                for entry in areas.values())
-            if covered:
-                continue  # an existing area already covers the cluster — fold territory
-            core = sorted(cluster['tokens'])
-            fingerprint = 'add:' + ' '.join(core)
-            name = derive_topic_name_twin(
-                ' '.join(item['text'] for item in cluster['items'][:20]),
-                date_str)
-            if not validate_topic_name(name):
-                by_frequency = sorted(
-                    ((t, sum(t in i['tokens'] for i in cluster['items']))
-                     for t in cluster['tokens']),
-                    key=lambda pair: (-pair[1], pair[0]))
-                name = name_from_tokens([t for t, _ in by_frequency])
-            if not validate_topic_name(name or ''):
-                blocked('add', fingerprint, 'no-valid-name')
-                continue
-            runs = observe(fingerprint, 'add')
-            if runs < 2:
-                continue
-            description = re.sub(
-                r'\s+', ' ',
-                ' '.join(item['text'] for item in cluster['items'][:20])
-            ).strip()[:TOPIC_DESCRIPTION_MAX]
-            candidates.append({
-                'kind': 'add', 'fingerprint': fingerprint, 'runs': runs,
-                'touched': [], 'tokens': set(core),
-                'evidence': {'conversations': len(cluster['items']),
-                             'window_days': int(cfg['add_window_days']),
-                             'runs': runs},
-                'apply': {'name': name, 'description': description,
-                          'tokens': core}})
+    # ── add ── (2026-12-16: suggested areas replace word-overlap clusters)
+    for suggestion in suggestions:
+        fingerprint = 'add:' + suggestion['name'].lower()
+        if suggestion.get('refusal'):
+            candidates.append({'kind': 'add-blocked', 'fingerprint': fingerprint, 'runs': 1,
+                               'touched': [], 'tokens': set(), 'evidence': {},
+                               'blocked_reason': f'{suggestion["name"]!r} {suggestion["refusal"]}'})
+            continue
+        core = sorted(tokenize(suggestion['name']).union(*(tokenize(a) for a in suggestion['aliases'])))
+        candidates.append({
+            'kind': 'add', 'fingerprint': fingerprint, 'runs': 1,
+            'touched': [], 'tokens': set(core),
+            'evidence': {'conversations': len(suggestion['conversations']),
+                         'window_days': int(cfg['add_window_days'])},
+            'apply': {'name': suggestion['name'], 'description': suggestion['description'],
+                      'tokens': core}})
 
     # ── split ──
     for key, entry in sorted(_standing_areas(registry).items()):
@@ -3174,9 +3254,6 @@ def run_taxonomy_pass(paths: Dict[str, str],
     window_days = cfg['add_window_days']
     turns = bucket_operator_turns(paths['conversation_history'],
                                   bucket_thread, window_days, now_utc)
-    proposed = (read_area_proposed_events(paths['pa_home'], bucket_key,
-                                          window_days, now_utc)
-                if bucket_key else [])
 
     def convos_lookup(key: str, days: float) -> list:
         return ledger_area_conversations(paths['pa_home'], key, days, now_utc)
@@ -3189,10 +3266,16 @@ def run_taxonomy_pass(paths: Dict[str, str],
 
     observed = load_taxonomy_state(paths)
     candidates, next_observed = _structural_candidates(
-        paths, registry, cfg, now_utc, census, turns, bucket_key,
-        bucket_thread, proposed, observed, convos_lookup)
+        paths, registry, cfg, now_utc, census,
+        load_area_suggestions(paths, registry, cfg, now_utc), observed,
+        convos_lookup)
     if not dry_run:
         save_taxonomy_state(paths, next_observed)
+        # Read once: a suggestion is evidence for this run only.
+        try:
+            os.remove(os.path.join(paths['pa_home'], AREA_SUGGESTIONS_FILE))
+        except OSError:
+            pass
 
     eligible = [c for c in candidates if c['kind'] in ACTION_FOR_KIND]
     for candidate in candidates:
@@ -3224,7 +3307,66 @@ def run_taxonomy_pass(paths: Dict[str, str],
         if _apply_structural(candidate, paths, registry, cfg, now_utc,
                              result, dry_run, rows):
             applied += 1
+    if not dry_run:
+        result['memory_shared'] = share_operator_memory(paths, registry)
     return result
+
+
+def _claude_projects_dir(pa_home: str) -> str:
+    """Claude Code's per-folder store for this profile."""
+    configured = os.environ.get('CLAUDE_CONFIG_DIR')
+    if not configured:
+        profile_dir = os.path.join(pa_home, 'cli-config', 'claude')
+        configured = profile_dir if os.path.isdir(profile_dir) else \
+            os.path.join(os.path.expanduser('~'), '.claude')
+    return os.path.join(configured, 'projects')
+
+
+def _link_dir(target: str, link: str) -> None:
+    """Directory link; Windows uses a junction (no admin right needed)."""
+    if os.name == 'nt':
+        import _winapi
+        _winapi.CreateJunction(target, link)
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def share_operator_memory(paths: Dict[str, str],
+                          registry: Dict[str, Dict[str, dict]]) -> List[str]:
+    """Give the operator's areas the Inbox's Claude memory (2026-12-16).
+
+    Claude Code keys memory by working folder and every area is its own folder,
+    so a new area started without the operator's standing rules. An area whose
+    memory folder is missing or empty gets a link to the Inbox's; one that
+    already holds notes is left alone. Member areas are never linked. Returns
+    the keys linked; a failure is reported on stderr and never stops the pass."""
+    projects = _claude_projects_dir(paths['pa_home'])
+
+    def memory_dir(key: str) -> str:
+        workdir = os.path.abspath(os.path.join(paths['topic_brains_dir'], key))
+        return os.path.join(projects, re.sub(r'[^A-Za-z0-9]', '-', workdir), 'memory')
+
+    shared = memory_dir(PWA_INBOX_KEY)
+    if not os.path.isfile(os.path.join(shared, 'MEMORY.md')):
+        return []
+    linked: List[str] = []
+    for thread, entry in sorted((registry.get('0') or {}).items()):
+        key = f'0_{thread}'
+        if key == PWA_INBOX_KEY or not isinstance(entry, dict) \
+                or is_member_row(entry) or entry.get('kind') == 'ops':
+            continue
+        own = memory_dir(key)
+        try:
+            if os.path.isdir(own):
+                if os.listdir(own):
+                    continue  # its own notes, or already linked
+                os.rmdir(own)
+            os.makedirs(os.path.dirname(own), exist_ok=True)
+            _link_dir(shared, own)
+            linked.append(key)
+        except OSError as exc:
+            print(f'WARN: memory not shared with {key} ({exc})', file=sys.stderr)
+    return linked
 
 
 def cmd_taxonomy(args: argparse.Namespace) -> int:
@@ -3860,6 +4002,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     taxonomy_parser.add_argument('--undo', metavar='REFID', default=None,
                                  help='undo the taxonomy decision with this '
                                       'refId (un-merge/un-split/un-add/un-hide)')
+    subparsers.add_parser(
+        'area-input', help='print the unplaced conversations and existing areas '
+                           'the nightly worker groups into area-suggestions.json')
     migrate_parser = subparsers.add_parser(
         'migrate', help='apply the migration manifest (spec §4.8; seed night '
                         '0, then ≤5 folds per night; dry run unless --yes)')
@@ -3884,6 +4029,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_merge(args)
     if args.command == 'taxonomy':
         return cmd_taxonomy(args)
+    if args.command == 'area-input':
+        return cmd_area_input(args)
     if args.command == 'migrate':
         return cmd_migrate(args)
     return run(min_turns=args.min_turns,

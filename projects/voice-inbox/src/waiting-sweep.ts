@@ -69,6 +69,22 @@ function newestMarkerTs(db: Database.Database, tenantId: string, taskId: string)
   return i < 0 ? null : rows[i].ts;
 }
 
+/** True when this waiter is itself the fresh copy a "Start now instead" made
+ *  within the retry window. Starting it again would only cancel it and mint
+ *  another copy: before 2026-12-16 a lingering run had its follow-up re-minted
+ *  every 50-60 seconds, one cancelled card per pass. */
+function startedInsteadRecently(db: Database.Database, candidate: TaskRow, now: Date): boolean {
+  const since = new Date(now.getTime() - WAITING_RETRY_THROTTLE_MS).toISOString();
+  const row = db
+    .prepare(
+      `SELECT 1 FROM events e JOIN tasks t ON t.tenant_id = e.tenant_id AND t.task_id = e.task_id
+       WHERE e.tenant_id = ? AND t.conversation_id = ? AND e.kind = 'task.cancelled' AND e.ts >= ?
+         AND json_extract(e.payload_json, '$.started_instead_as') = ? LIMIT 1`
+    )
+    .get(candidate.tenant_id, candidate.conversation_id, since, candidate.task_id);
+  return row !== undefined;
+}
+
 export function findStuckWaiting(
   db: Database.Database,
   now: Date,
@@ -126,6 +142,7 @@ export function findStuckWaiting(
     if (markerTs !== null) latest = Math.max(latest, ms(markerTs));
     if (!Number.isFinite(latest)) continue;
     if (now.getTime() - latest < graceMs) continue;
+    if (startedInsteadRecently(db, candidate, now)) continue;
 
     stuck.push({
       tenantId: candidate.tenant_id,

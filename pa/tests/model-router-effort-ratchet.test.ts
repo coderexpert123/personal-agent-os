@@ -156,6 +156,19 @@ describe('readEffortHistory (tail reader)', () => {
     assert.deepEqual(hist, [{ score: 4 }]);
   });
 
+  it('a named conversation reads only its own records, in any area; another conversation of the same area never raises it', () => {
+    const p = shadowPath();
+    const A = 'vi-00000000000a', B = 'vi-00000000000b';
+    writeFileSync(p, [
+      { topicKey: '0_0', store: 'voice-inbox', conversation: A, score: 5, effortScore: 5 },
+      { topicKey: '0_0', store: 'voice-inbox', score: 5, effortScore: 5 }, // written before the key existed
+      { topicKey: '0_3', store: 'voice-inbox', conversation: B, score: 2, effortScore: 2 },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n');
+    assert.deepEqual(readEffortHistory(p, '0_0', 'voice-inbox', 5, B), [{ score: 2, effortScore: 2 }]);
+    assert.deepEqual(readEffortHistory(p, '0_0', 'voice-inbox', 5, 'vi-00000000000c'), []);
+    assert.deepEqual(readEffortHistory(p, '0_0', 'voice-inbox', 5, A), [{ score: 5, effortScore: 5 }]);
+  });
+
   it('stops early at needLines', () => {
     const p = shadowPath();
     seedShadow(p);
@@ -182,11 +195,11 @@ describe('readEffortHistory (tail reader)', () => {
     seedShadow(p);
     const last = JSON.stringify({ topicKey: 'T', store: 'telegram', score: 3 });
     // Enough bytes for '\n' + last line only -> exactly the newest record.
-    const hist = readEffortHistory(p, 'T', 'telegram', 10, Buffer.byteLength(last) + 1);
+    const hist = readEffortHistory(p, 'T', 'telegram', 10, undefined, Buffer.byteLength(last) + 1);
     assert.deepEqual(hist, [{ score: 3 }]);
     // A slice that lands mid-line drops the partial first line — the
     // boundary-aligned case above proves a complete line is NOT dropped.
-    const mid = readEffortHistory(p, 'T', 'telegram', 10, Buffer.byteLength(last));
+    const mid = readEffortHistory(p, 'T', 'telegram', 10, undefined, Buffer.byteLength(last));
     assert.deepEqual(mid, []);
   });
 
@@ -356,6 +369,18 @@ describe('routeTurn + effort ratchet', () => {
     const line = shadowLines()[0];
     assert.equal(line.effortMove, 'down');
     assert.equal(line.effortScore, 2);
+  });
+
+  it('end-to-end: a hard task holds its own conversation and leaves an easy one in the same area alone', async () => {
+    const run = async (score: EffortScore, conversationKey: string) =>
+      routeTurn(routerInput({ ask: askFor(score), store: 'voice-inbox', conversationKey, readContext: () => undefined }, {}));
+    await run(5, 'vi-00000000000a');
+    await run(1, 'vi-00000000000b');
+    assert.equal(shadowLines().at(-1).effortMove, 'fresh');
+    assert.equal(shadowLines().at(-1).effortScore, 1);
+    await run(1, 'vi-00000000000a');
+    assert.equal(shadowLines().at(-1).effortMove, 'held');
+    assert.equal(shadowLines().at(-1).effortScore, 5);
   });
 
   it('end-to-end on the REAL shadow file: writer records feed the next turn\'s fold', async () => {

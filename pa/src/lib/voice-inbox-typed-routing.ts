@@ -18,7 +18,7 @@ export type TypedRoutingRouteBasis =
   | 'continuation-known'
   | 'brain-join'
   | 'brain-place'
-  | 'brain-bucket'
+  | 'brain-bucket' | 'brain-handover'
   | 'brain-continuation'
   | 'brain-keyword'
   | 'brain-floor'

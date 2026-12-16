@@ -385,6 +385,35 @@ describe('pollClaudeOauth', () => {
     homeDir: () => tmpUserHome,
     versionFn: async () => '2.1.287',
     nowFn: () => NOW,
+    platform: 'linux' as NodeJS.Platform,
+  });
+
+  it('macOS: the sign-in comes from the Keychain, and a refused token moves on to the next one', async () => {
+    const asked: string[] = [];
+    const sent: string[] = [];
+    const ok = fakeFetch(claudeBody());
+    const fetchFn = (async (url: string, init: RequestInit) => {
+      const auth = (init.headers as Record<string, string>)['Authorization'];
+      sent.push(auth);
+      if (auth !== 'Bearer signed-in') return { status: 403, text: async () => '{}' } as unknown as Response;
+      return ok.fetchFn(url, init);
+    }) as unknown as typeof fetch;
+    const file = await pollClaudeOauth('wa', q, 'claude --version', {
+      ...deps(fetchFn),
+      platform: 'darwin',
+      env: { CLAUDE_CODE_OAUTH_TOKEN: 'run-only', CLAUDE_CONFIG_DIR: '/cfg' },
+      homeDir: () => '/nowhere',
+      keychainFn: async (service) => {
+        asked.push(service);
+        if (service !== 'Claude Code-credentials') return '';
+        return JSON.stringify({ claudeAiOauth: { accessToken: 'signed-in' } });
+      },
+    });
+    assert.deepEqual(sent, ['Bearer run-only', 'Bearer signed-in']);
+    assert.equal(asked.length, 2);
+    assert.match(asked[0], /^Claude Code-credentials-[0-9a-f]{8}$/, 'the config dir has its own item');
+    assert.equal(file.headroom, 0.3);
+    assert.equal(JSON.stringify(file).includes('signed-in'), false);
   });
 
   it('reads the token from a temp .credentials.json under an injected home dir and NEVER writes it', async () => {

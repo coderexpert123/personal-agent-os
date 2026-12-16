@@ -17,6 +17,7 @@
 // an `error` string. There is deliberately no logging call anywhere below.
 
 import { spawn, type ChildProcess } from 'child_process';
+import { createHash } from 'crypto';
 import { readFile } from 'fs/promises';
 import { homedir } from 'os';
 import { join } from 'path';
@@ -375,6 +376,9 @@ export interface QuotaFetchDeps {
   homeDir?: () => string;
   versionFn?: () => Promise<string | undefined>;
   nowFn?: () => number;
+  /** macOS sign-in store: both default to the running machine. */
+  platform?: NodeJS.Platform;
+  keychainFn?: (service: string) => Promise<string>;
 }
 
 type FetchOutcome = { ok: true; body: unknown } | { ok: false; error: string };
@@ -441,20 +445,49 @@ interface ClaudeCredentialsFile {
 /** READ ONLY. The credentials file is never refreshed and never written — the
  *  mtime is untouched by a poll. An empty stored token is "no credential"
  *  (this install's file carries one as of 2026-10-02). */
-async function resolveClaudeToken(deps: QuotaFetchDeps): Promise<string> {
+async function resolveClaudeTokens(deps: QuotaFetchDeps): Promise<string[]> {
   const env = deps.env ?? process.env;
+  const tokens: string[] = [];
   const fromEnv = env.CLAUDE_CODE_OAUTH_TOKEN;
-  if (typeof fromEnv === 'string' && fromEnv !== '') return fromEnv;
+  if (typeof fromEnv === 'string' && fromEnv !== '') tokens.push(fromEnv);
   const read = deps.readFileFn ?? ((p: string) => readFile(p, 'utf8'));
   const home = deps.homeDir ?? homedir;
   try {
-    const raw = await read(join(home(), '.claude', '.credentials.json'));
-    const oauth = (JSON.parse(raw) as ClaudeCredentialsFile | null)?.claudeAiOauth;
-    const token = oauth?.accessToken;
-    return typeof token === 'string' ? token : '';
+    tokens.push(storedOauthToken(await read(join(home(), '.claude', '.credentials.json'))));
   } catch {
-    return '';
+    // no credentials file (macOS keeps the sign-in in the Keychain)
   }
+  if ((deps.platform ?? process.platform) === 'darwin') {
+    // Claude Code stores one item per config dir: the default service name, plus
+    // the first 8 hex of sha256(CLAUDE_CONFIG_DIR) when that variable is set.
+    const dir = env.CLAUDE_CONFIG_DIR;
+    const services = [
+      ...(typeof dir === 'string' && dir !== '' ? [`${KEYCHAIN_SERVICE}-${createHash('sha256').update(dir).digest('hex').slice(0, 8)}`] : []),
+      KEYCHAIN_SERVICE,
+    ];
+    const readItem = deps.keychainFn ?? ((service: string) => readKeychainItem(service, deps));
+    for (const service of services) {
+      try {
+        tokens.push(storedOauthToken(await readItem(service)));
+      } catch {
+        // absent or locked item: not a credential
+      }
+    }
+  }
+  return [...new Set(tokens)].filter((t) => t !== '');
+}
+
+const KEYCHAIN_SERVICE = 'Claude Code-credentials';
+
+function storedOauthToken(raw: string): string {
+  const token = (JSON.parse(raw) as ClaudeCredentialsFile | null)?.claudeAiOauth?.accessToken;
+  return typeof token === 'string' ? token : '';
+}
+
+/** READ ONLY, like the credentials file: the item is never refreshed or written. */
+async function readKeychainItem(service: string, deps: QuotaFetchDeps): Promise<string> {
+  const run = await captureSpawn(['/usr/bin/security', 'find-generic-password', '-s', service, '-w'], deps.spawnFn ?? spawn, SPAWN_TIMEOUT_MS);
+  return run.ok && run.code === 0 ? run.stdout.trim() : '';
 }
 
 /** `claude-code/<version>` is LOAD-BEARING for this endpoint (research §1.1:
@@ -569,11 +602,11 @@ export async function pollClaudeOauth(
   // not read: the claude-oauth source has no per-worker knob of its own (its
   // only knob, `poll_every_minutes`, is consumed by the quota-poll job).
   const nowMs = (deps.nowFn ?? Date.now)();
-  const token = await resolveClaudeToken(deps);
-  if (token === '') return failed(nowMs, 'no-credential', worker);
+  const tokens = await resolveClaudeTokens(deps);
+  if (tokens.length === 0) return failed(nowMs, 'no-credential', worker);
   const version = await resolveClaudeVersion(checkCommand, deps);
   if (!version) return failed(nowMs, 'no-version', worker);
-  const res = await fetchJson(
+  const ask = (token: string) => fetchJson(
     CLAUDE_USAGE_URL,
     {
       Authorization: `Bearer ${token}`,
@@ -583,6 +616,13 @@ export async function pollClaudeOauth(
     },
     deps,
   );
+  let res = await ask(tokens[0]);
+  // A long-lived run-only token may not read usage, and an idle sign-in expires:
+  // a refused credential moves on to the next stored one, nothing else does.
+  for (const token of tokens.slice(1)) {
+    if (res.ok || !/^http-40[13]$/.test(res.error)) break;
+    res = await ask(token);
+  }
   if (!res.ok) return failed(nowMs, res.error, worker);
   return { ...parseClaudeOauthUsage(res.body, nowMs), worker };
 }

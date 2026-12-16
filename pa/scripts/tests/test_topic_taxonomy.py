@@ -242,7 +242,7 @@ class ConfigScannerTests(TaxonomyTestBase):
         with patch('sys.stderr', err):
             cfg = self.cfg()
         self.assertEqual(cfg['mint_policy'], 'fixed')
-        self.assertEqual(cfg['add_min_conversations'], 5)
+        self.assertEqual(cfg['add_min_conversations'], 3)
         self.assertAlmostEqual(cfg['merge_overlap'], 0.9)
         self.assertIn('[WARN]', err.getvalue())
         self.assertIn('mint_policy', err.getvalue())
@@ -760,97 +760,120 @@ class FoldAndHideTests(TaxonomyTestBase):
 
 
 class AddSplitMergeTests(TaxonomyTestBase):
-    def _bucket_cluster_fixture(self, n=6):
-        registry = {'0': {'name': 'General'},
-                    '10': {'name': 'Alpha Area'}}
-        self.write_registry(registry)
-        self.write_archive([
-            {'thread_id': 0, 'role': 'user', 'message_id': 700 + i,
-             'timestamp': iso(NOW - timedelta(hours=3 + i)),
-             'text': f'crypto portfolio review {i}'}
-            for i in range(n)])
+    def _suggest(self, *areas, unplaced=None, registry=None):
+        """Seed a ledger with unplaced conversations and the worker's file."""
+        import sqlite3
+        self.write_registry(registry or {'0': {'0': {'name': 'Inbox', 'kind': 'ops', 'channel': 'pwa'},
+                                               '1': {'name': 'Alpha Area', 'channel': 'pwa'}}})
+        os.makedirs(os.path.join(self.pa_home, 'voice-inbox'), exist_ok=True)
+        path = os.path.join(self.pa_home, 'voice-inbox', 'ledger.sqlite')
+        if os.path.exists(path):
+            os.remove(path)
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            "CREATE TABLE tenants (tenant_id TEXT, role TEXT);"
+            "INSERT INTO tenants VALUES ('op', 'operator'), ('m', 'member');"
+            "CREATE TABLE tasks (task_id TEXT, tenant_id TEXT, conversation_id TEXT, source TEXT,"
+            " routed_to TEXT, request_text TEXT, created_at TEXT, updated_at TEXT);")
+        rows = unplaced or [(f'vi-{i}', 'op', '0_0', 1) for i in range(6)]
+        for cid, tenant, place, age in rows:
+            at = iso(days_ago(age)).replace('+00:00', 'Z')
+            conn.execute("INSERT INTO tasks VALUES (?,?,?,'voice',?,?,?,?)",
+                         (cid, tenant, cid, place, f'text of {cid}', at, at))
+        conn.commit()
+        conn.close()
+        with open(os.path.join(self.pa_home, tc.AREA_SUGGESTIONS_FILE), 'w', encoding='utf-8') as f:
+            json.dump({'areas': list(areas)}, f)
 
-    def test_add_mints_on_second_consecutive_run(self):
-        self._bucket_cluster_fixture()
+    @staticmethod
+    def _area(name='Data Partnerships', ids=(0, 1, 2), **over):
+        return {'name': name, 'description': 'Deals with data buyers.', 'aliases': ['turing', 'deccan'],
+                'conversations': [f'vi-{i}' for i in ids], **over}
+
+    def _added(self, result):
+        return [d for d in result['decisions'] if d['action'] == 'area-added']
+
+    def test_add_creates_a_suggested_area_on_the_first_run(self):
+        self._suggest(self._area())
         self.stub_api()
-        registry = self.load_registry()
-        result1 = self.run_pass(registry)
-        self.assertNotIn('area-added', [d['action'] for d in result1['decisions']])
-        with open(os.path.join(self.pa_home, tc.TAXONOMY_STATE_FILE),
-                  encoding='utf-8') as f:
-            state = json.load(f)
-        self.assertEqual(list(state['observed'].values())[0]['runs'], 1)
-        result2 = self.run_pass(registry)
-        added = [d for d in result2['decisions'] if d['action'] == 'area-added']
-        self.assertEqual(len(added), 1)
-        threads = self.load_registry()['0']
-        self.assertEqual(len(self.created), 1)
-        entry = threads['1']
-        self.assertEqual(entry['kind'], 'standing')
-        self.assertEqual(entry['tokens'],
-                         ['0', '1', '2', '3', '4', '5', 'crypto',
-                          'portfolio', 'review'])
-        self.assertLessEqual(len(entry['description']), 160)
-        self.assertEqual(entry['channel'], 'pwa')
+        result = self.run_pass(self.load_registry())
+        self.assertEqual(len(self._added(result)), 1, result)
+        entry = self.load_registry()['0']['2']
+        self.assertEqual((entry['name'], entry['kind'], entry['channel']), ('Data Partnerships', 'standing', 'pwa'))
+        self.assertEqual(entry['tokens'], ['data', 'deccan', 'partnerships', 'turing'])
         row = [r for r in self.read_audit_rows() if r['action'] == 'area-added'][0]
-        self.assertEqual(row['to'], '0_1')
+        self.assertEqual((row['to'], row['evidence']['conversations']), ('0_2', 3))
         self.assertIsNotNone(row['immuneUntil'])
-        self.assertEqual(row['evidence']['conversations'], 6)
+        # The file is read once; a second night without one creates nothing.
+        self.assertFalse(os.path.exists(os.path.join(self.pa_home, tc.AREA_SUGGESTIONS_FILE)))
+        self.assertEqual(self._added(self.run_pass(self.load_registry())), [])
+
+    def test_add_counts_only_real_unplaced_operator_conversations(self):
+        # vi-0/1 are real; vi-2 is already placed, vi-3 a member's, vi-4 too old, vi-9 invented.
+        self._suggest(self._area(ids=(0, 1, 2, 3, 4, 9)), unplaced=[
+            ('vi-0', 'op', '0_0', 1), ('vi-1', 'op', '0_0', 2), ('vi-2', 'op', '0_1', 1),
+            ('vi-3', 'm', '0_0', 1), ('vi-4', 'op', '0_0', 40)])
+        self.stub_api()
+        result = self.run_pass(self.load_registry())
+        self.assertEqual(self.created, [])
+        self.assertTrue(any('names 2 unplaced conversations, needs 3' in r['reason'] for r in result['refused']), result)
+
+    def test_add_refuses_bad_names_covered_areas_and_double_counting(self):
+        self._suggest(
+            self._area('why does it still fail?'),
+            self._area('Alpha Area Work'),
+            self._area('Data Partnerships'),
+            self._area('Team Requests', ids=(0, 1, 2)),
+            self._area('Local Models', ids=(3, 4, 5), description=''))
+        self.stub_api()
+        result = self.run_pass(self.load_registry())
+        self.assertEqual([c[0] for c in self.created], ['Data Partnerships'])
+        reasons = ' | '.join(r['reason'] for r in result['refused'])
+        for expected in ('not a valid name', "already covered by 'Alpha Area'", 'names 0 unplaced', 'has no description'):
+            self.assertIn(expected, reasons)
+
+    def test_add_ignores_a_stale_or_broken_file_and_dry_run_keeps_it(self):
+        self._suggest(self._area())
+        path = os.path.join(self.pa_home, tc.AREA_SUGGESTIONS_FILE)
+        self.stub_api()
+        self.assertEqual(len(self._added(self.run_pass(self.load_registry(), dry=True))), 1)
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(self.created, [])
+        two_days_ago = (NOW - timedelta(days=2)).timestamp()
+        os.utime(path, (two_days_ago, two_days_ago))
+        self.assertEqual(self._added(self.run_pass(self.load_registry())), [])
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('{torn')
+        self.assertEqual(self._added(self.run_pass(self.load_registry())), [])
 
     def test_add_mint_failure_refuses_and_writes_no_row(self):
-        self._bucket_cluster_fixture()
+        self._suggest(self._area())
         self.stub_api()
 
         def boom(name, description, pa_home):
             raise RuntimeError('pa CLI not found')
         tc.mint_pwa_lane = boom
-        registry = self.load_registry()
-        self.run_pass(registry)
-        result2 = self.run_pass(registry)
-        self.assertNotIn('area-added', [d['action'] for d in result2['decisions']])
+        result = self.run_pass(self.load_registry())
+        self.assertEqual(self._added(result), [])
         self.assertTrue(any('add: mint failed (pa CLI not found)' in r.get('reason', '')
-                            for r in result2['refused']), result2['refused'])
-        self.assertNotIn('0', self.load_registry())
+                            for r in result['refused']), result['refused'])
+        self.assertNotIn('2', self.load_registry()['0'])
 
-    def test_add_covered_cluster_is_skipped(self):
-        self._bucket_cluster_fixture()
-        registry = self.load_registry()
-        registry[CHAT]['10'] = {'name': 'Crypto Area',
-                                'tokens': ['crypto', 'portfolio', 'review']}
-        self.write_registry(registry)
-        self.stub_api()
-        self.run_pass(registry)
-        result2 = self.run_pass(self.load_registry())
-        self.assertNotIn('area-added', [d['action'] for d in result2['decisions']])
-
-    def test_add_same_run_name_collision_mints_once(self):
-        # Two bucket clusters whose fallback name is identical ("Alpha Beta
-        # Common1"): the second mint must refuse BEFORE createForumTopic —
-        # an apply-time-only in-lock check would orphan a second Telegram
-        # topic in the chat (and re-mint one every following run).
-        registry = {'0': {'name': 'General'}}
-        self.write_registry(registry)
-
-        def items(tag, base):
-            text = (f'alpha beta gamma delta common1 common2 '
-                    f'zz{tag}a zz{tag}b zz{tag}c zz{tag}d zz{tag}e '
-                    f'zz{tag}f zz{tag}g zz{tag}h')
-            return [{'thread_id': 0, 'role': 'user', 'message_id': base + i,
-                     'timestamp': iso(NOW - timedelta(hours=3 + i)),
-                     'text': text}
-                    for i in range(6)]
-
-        self.write_archive(items('a', 900) + items('b', 950))
-        self.stub_api()
-        self.run_pass(registry)
-        self.assertEqual(self.created, [])  # cadence: nothing mints on run 1
-        result2 = self.run_pass(self.load_registry())
-        added = [d for d in result2['decisions']
-                 if d['action'] == 'area-added']
-        self.assertEqual(len(added), 1)
-        self.assertEqual(len(self.created), 1)  # second mint never reached the spine
-        self.assertTrue(any('name collision' in r.get('reason', '')
-                            for r in result2['refused']))
+    def test_area_input_lists_unplaced_conversations_and_areas(self):
+        import io
+        from unittest.mock import patch
+        self._suggest(self._area())
+        os.makedirs(os.path.join(self.pa_home, 'topic-events'))
+        with open(os.path.join(self.pa_home, 'topic-events', '0_0.jsonl'), 'w', encoding='utf-8') as f:
+            f.write(json.dumps({'kind': 'area_proposed', 'ts': iso(days_ago(1)), 'ref': 'vi-1'}) + '\n')
+        buf = io.StringIO()
+        with patch('sys.stdout', buf):
+            self.assertEqual(tc.main(['area-input']), 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual([a['name'] for a in data['areas']], ['Alpha Area'])
+        self.assertEqual(len(data['unplaced']), 6)
+        self.assertEqual([u['id'] for u in data['unplaced'] if u['asked_for_new_place']], ['vi-1'])
+        self.assertEqual(data['min_conversations'], 3)
 
     def test_split_mints_child_with_lineage_and_immunity(self):
         registry = {'0': {'name': 'General'},
@@ -1379,7 +1402,7 @@ class NightlyResultTests(TaxonomyTestBase):
             tc.datetime = prev_dt
         self.assertIn('taxonomy', summary)
         self.assertEqual(sorted(summary['taxonomy'].keys()),
-                         ['decisions', 'deferred', 'refused'])
+                         ['decisions', 'deferred', 'memory_shared', 'refused'])
         self.assertEqual(summary['merged'][0]['source'], f'{CHAT}_1')
 
     def test_taxonomy_subcommand_prints_result_line(self):
@@ -1411,6 +1434,54 @@ class NightlyResultTests(TaxonomyTestBase):
             self.assertTrue(tc.validate_topic_name(name), name)
         self.assertFalse(tc.validate_topic_name('bad name'))
         self.assertFalse(tc.validate_topic_name('Hello; world'))
+
+
+class ShareOperatorMemoryTests(TaxonomyTestBase):
+    """New areas read the Inbox's memory; member areas and own notes are untouched."""
+
+    def setUp(self):
+        super().setUp()
+        self._saved_env['CLAUDE_CONFIG_DIR'] = os.environ.get('CLAUDE_CONFIG_DIR')
+        self.config_dir = os.path.join(self.test_dir, 'claude')
+        os.environ['CLAUDE_CONFIG_DIR'] = self.config_dir
+        self.inbox = self.memory('0_0')
+        os.makedirs(self.inbox)
+        pathlib.Path(self.inbox, 'MEMORY.md').write_text('rules', encoding='utf-8')
+
+    def tearDown(self):
+        if self._saved_env['CLAUDE_CONFIG_DIR'] is None:
+            os.environ.pop('CLAUDE_CONFIG_DIR', None)
+        super().tearDown()
+
+    def memory(self, key):
+        folder = os.path.abspath(os.path.join(self.paths['topic_brains_dir'], key))
+        slug = ''.join(c if c.isascii() and c.isalnum() else '-' for c in folder)
+        return os.path.join(self.config_dir, 'projects', slug, 'memory')
+
+    def test_links_only_empty_operator_areas(self):
+        os.makedirs(self.memory('0_2'))
+        os.makedirs(self.memory('0_3'))
+        pathlib.Path(self.memory('0_3'), 'MEMORY.md').write_text('own', encoding='utf-8')
+        registry = {'0': {
+            '0': {'name': 'Inbox', 'kind': 'ops'},
+            '1': {'name': 'New Area', 'kind': 'standing'},
+            '2': {'name': 'Empty Area'},
+            '3': {'name': 'Has Notes', 'kind': 'standing'},
+            '4': {'name': 'Reports', 'kind': 'ops'},
+            '5': {'name': 'Health', 'kind': 'standing', 'tenant': 't-1'}}}
+        self.assertEqual(tc.share_operator_memory(self.paths, registry), ['0_1', '0_2'])
+        for key in ('0_1', '0_2'):
+            self.assertEqual(pathlib.Path(self.memory(key), 'MEMORY.md').read_text(encoding='utf-8'), 'rules')
+        self.assertEqual(pathlib.Path(self.memory('0_3'), 'MEMORY.md').read_text(encoding='utf-8'), 'own')
+        for key in ('0_4', '0_5'):
+            self.assertFalse(os.path.exists(self.memory(key)))
+        self.assertEqual(tc.share_operator_memory(self.paths, registry), [])
+
+    def test_no_inbox_memory_links_nothing(self):
+        os.remove(os.path.join(self.inbox, 'MEMORY.md'))
+        registry = {'0': {'1': {'name': 'New Area', 'kind': 'standing'}}}
+        self.assertEqual(tc.share_operator_memory(self.paths, registry), [])
+        self.assertFalse(os.path.exists(self.memory('0_1')))
 
 
 class CapSortMixedNaiveAwareTests(TaxonomyTestBase):

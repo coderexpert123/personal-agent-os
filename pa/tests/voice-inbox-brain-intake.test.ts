@@ -286,6 +286,34 @@ describe('WP-B7 live mode — the brain places a root PWA task (BI1, BI2, BI3, B
     assert.equal(outcome.kind === 'placed' && outcome.action.basis, 'brain-place');
   });
 
+  it('BI1b: work for the other assistant stays in the default place with a hand-over reason', async () => {
+    const machineListFn = async () => [
+      { name: 'mac', profile: 'work' as const, self: true },
+      { name: 'win', profile: 'personal' as const, self: false, route: { host: 'h', keyPath: '/k' } },
+    ];
+    const capture: AskCapture = { calls: 0 };
+    const ask = makeBrainAsk({
+      placement: { choice: 'place', confidence: 0.95 },
+      target: { choice: 'peer:personal', confidence: 0.95 },
+      chain: CHAIN_ASK,
+    }, capture);
+    const script = runScriptSpy();
+    const outcome = await routeVoiceInboxTaskTyped(TASK_ID, ctx(), baseDeps(ask, { runScript: script.fn, machineListFn }));
+    assert.equal(argAfter(script.calls[0].args, '--topic'), '0_0', 'never a made-up topic key');
+    assert.equal(argAfter(script.calls[0].args, '--reason'), 'Sent to Inbox automatically — it looks like work for your personal assistant, so it should be handed over there.');
+    assert.equal(outcome.kind === 'placed' && outcome.action.basis, 'brain-handover');
+    assert.match(JSON.stringify(capture.req), /peer:personal/);
+
+    // A request the other assistant sent here is never offered back to it.
+    const back: AskCapture = { calls: 0 };
+    await routeVoiceInboxTaskTyped(TASK_ID, ctx(), baseDeps(makeBrainAsk(placeAsk(0.95), back), {
+      runScript: runScriptSpy().fn,
+      machineListFn,
+      readTaskFn: () => row({ request_text: 'Message m-1 from your personal assistant on win, sender verified. It opens this conversation as a new request.' }),
+    }));
+    assert.doesNotMatch(JSON.stringify(back.req), /peer:personal/);
+  });
+
   it('BI2: join into an open conversation routes there with --continues', async () => {
     const script = runScriptSpy();
     const ask = makeBrainAsk({

@@ -9,10 +9,16 @@ import { parse as yamlParse, stringify as yamlStringify } from 'yaml';
 import { createWorld, launcherPath, standInWorker, World, PRIVATE_TOKEN } from './helpers/flow-world.js';
 
 const T = { timeout: 300_000 };
+// No Windows machine starts a privacy read (operator decision 2026-12-10), so the picker behind the read is covered on
+// the systems that run it. There each picker call also ends with a process snapshot of 3 s or more on Windows.
+const PICKER = process.platform !== 'win32';
+const TP = { ...T, skip: PICKER ? false : 'the privacy read never runs on Windows' };
 const MSG = 'Add a helper file\n\nAdds one new helper file.\n';
 
-async function world(fn: (w: World) => Promise<void>): Promise<void> {
+/** `realPicker`: the read goes through the assistant's own CLI picker. Only the tests about the picker, plus one hit, pay for it. */
+async function world(fn: (w: World) => Promise<void>, o: { realPicker?: boolean } = {}): Promise<void> {
   const w = await createWorld();
+  w.realPicker = o.realPicker ?? false;
   try { await fn(w); } finally { await w.destroy(); }
 }
 
@@ -48,6 +54,7 @@ test('a clean publication passes the nightly read without any earlier read', T, 
   const r = await nightlyRead(w);
   assert.equal(r.last, 'FLOW PRIVACY CLEAN commits=1');
   assert.equal(r.status, 0);
+  assert.deepEqual([...judgedBy(w)], ['fixture-reader']);
   assert.ok(tag);
 }));
 
@@ -57,7 +64,8 @@ test('a private string in the tree stops the nightly read (can-fail pair of the 
   assert.match(r.last, /^FLOW PRIVACY HIT locations=\d+$/);
   assert.equal(r.status, 6);
   assertNoLeak(w);
-}));
+  assert.deepEqual([...judgedBy(w)], [PICKER ? 'stand-in' : 'fixture-reader']);
+}, { realPicker: PICKER }));
 
 test('a private string in a publication message stops the nightly read', T, () => world(async (w) => {
   await published(w, { 'lib/x.txt': 'clean file\n' }, `Mention ${PRIVATE_TOKEN}\n\nBody.\n`);
@@ -67,7 +75,7 @@ test('a private string in a publication message stops the nightly read', T, () =
   assertNoLeak(w, true);
 }));
 
-test('a read whose engine is refused names the reason, so the nightly alert says why', T, () => world(async (w) => {
+test('a read whose engine is refused names the reason, so the nightly alert says why', TP, () => world(async (w) => {
   await published(w, { 'lib/x.txt': 'clean file\n' });
   const engine = launcherPath(join(w.root, 'bin'), 'strict-engine');
   writeFileSync(engine, process.platform === 'win32'
@@ -76,7 +84,7 @@ test('a read whose engine is refused names the reason, so the nightly alert says
   const r = await nightlyRead(w);
   assert.match(r.last, /^FLOW PRIVACY FAILED reason=scan-incomplete detail=strict judged 0\/\d+, stopped class=quota$/);
   assert.equal(r.status, 1);
-}));
+}, { realPicker: true }));
 
 /** A second CLI in front of the stand-in one, answering with `sh` (POSIX) or `cmd` (Windows) lines. */
 function addFirstCli(w: World, sh: string, cmd: string): void {
@@ -91,15 +99,15 @@ const judgedBy = (w: World): Set<string> => new Set(
   readFileSync(join(w.mac.home, 'flow', 'strict', 'results.jsonl'), 'utf8').split('\n').filter(Boolean)
     .map((l) => JSON.parse(l)).filter((r) => r.chunk).map((r) => r.engine));
 
-test('a CLI without quota hands the read to the next CLI', T, () => world(async (w) => {
+test('a CLI without quota hands the read to the next CLI', TP, () => world(async (w) => {
   await published(w, { 'lib/x.txt': 'clean file\n' });
   addFirstCli(w, 'echo "429 rate limit"; exit 1', 'echo 429 rate limit\r\nexit /b 1');
   const r = await nightlyRead(w);
   assert.equal(r.last, 'FLOW PRIVACY CLEAN commits=1');
   assert.deepEqual([...judgedBy(w)], ['stand-in']);
-}));
+}, { realPicker: true }));
 
-test('a CLI that is switched off in Settings is never asked', T, () => world(async (w) => {
+test('a CLI that is switched off in Settings is never asked', TP, () => world(async (w) => {
   await published(w, { 'lib/x.txt': 'clean file\n' });
   const asked = join(w.root, 'first-cli-asked');
   addFirstCli(w, `echo x >> "${asked}"; echo CLEAN`, `echo x>>"${asked}"\r\necho CLEAN`);
@@ -108,7 +116,7 @@ test('a CLI that is switched off in Settings is never asked', T, () => world(asy
   assert.equal(r.last, 'FLOW PRIVACY CLEAN commits=1');
   assert.ok(!existsSync(asked), 'a switched-off CLI was asked');
   assert.deepEqual([...judgedBy(w)], ['stand-in']);
-}));
+}, { realPicker: true }));
 
 test('the Windows peer starts no privacy read', T, () => world(async (w) => {
   w.commit(w.mac, { 'lib/x.txt': 'clean file\n' }, 'mac change');

@@ -54,7 +54,7 @@ test('runner killed mid-gate resumes', T, () => world(async (w) => {
     const ls = readFileSync(log, 'utf8').split('\n').filter((l) => l.trim());
     return ls[ls.length - 1] ?? '';
   };
-  assert.ok(await waitFor(() => lastLine().startsWith('RELEASE PROMOTED'), 180_000), `resumed run last line: ${lastLine()}`);
+  assert.ok(await waitFor(() => lastLine().startsWith('RELEASE PROMOTED'), 300_000), `resumed run last line: ${lastLine()}`);
   assert.match(readFileSync(log, 'utf8'), /resuming/);
 }));
 

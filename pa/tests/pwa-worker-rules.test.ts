@@ -442,11 +442,11 @@ describe('PWA_WORKER_RULES_MEMBER seam: every taught command line is runnable by
 });
 
 // Operator byte-identity pin (spec §2.11, F11): the built PWA_WORKER_RULES
-// sha256 must match the pinned value for the member capabilities wave (re-pinned on the Mac trunk after its operator-rules change in 04b8833). Re-pinned 2026-12-06 after the same-thread follow-up guidance change (operator ruling 2026-12-06). Re-pinned 2026-12-10 for the cross-profile turn bullet (operator ask 2026-12-10). Re-pinned 2026-12-11 for the risk-based other-profile rule (operator feedback 2026-12-11). Re-pinned again 2026-12-11 for the approval-location and ask-override wording (verifier W1/W2). Re-pinned 2026-12-15 for the prompt dedupe (operator vi-5f920d4ccfa0).
+// sha256 must match the pinned value for the member capabilities wave (re-pinned on the Mac trunk after its operator-rules change in 04b8833). Re-pinned 2026-12-06 after the same-thread follow-up guidance change (operator ruling 2026-12-06). Re-pinned 2026-12-10 for the cross-profile turn bullet (operator ask 2026-12-10). Re-pinned 2026-12-11 for the risk-based other-profile rule (operator feedback 2026-12-11). Re-pinned again 2026-12-11 for the approval-location and ask-override wording (verifier W1/W2). Re-pinned 2026-12-15 for the prompt dedupe (operator vi-5f920d4ccfa0). Re-pinned 2026-12-16 for the hand-over routing reason (operator vi-d6821d4a60fc).
 describe('PWA_WORKER_RULES operator byte-identity (member capabilities wave)', () => {
   it('has the pinned sha256 hash', () => {
     const hash = createHash('sha256').update(PWA_WORKER_RULES, 'utf8').digest('hex');
-    assert.equal(hash, '2c7afc9ee5f1cf59ad354a94cb4c4fa144bfeefd82c41a3d838d970153470720');
+    assert.equal(hash, '1ea2d9d546a266ae380ff70ce2651b391e8e75cd08899e23f3682421aec5a6a1');
   });
 
   it('prompt dedupe: no bullet contains " || python " and length is at most 16500', () => {

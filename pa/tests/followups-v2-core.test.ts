@@ -526,7 +526,8 @@ describe('follow-ups v2: classify + answer', () => {
     const wide = buildFollowupRequest({ ...waiting, widened: true });
     const q = wide.questions[FOLLOWUP_QUESTION_ID] as { instructions: string; criteria: Record<string, { what: string }> };
     assert.equal(q.instructions, FOLLOWUP_INSTRUCTIONS_WIDENED);
-    assert.match(q.instructions, /torn between redirect and queue, choose queue/);
+    assert.match(q.instructions, /torn between redirect and queue, choose redirect/);
+    assert.match(q.instructions, /reporting that something is broken.*never "ask"/);
     assert.match(q.instructions, /even when it is substantive/);
     assert.deepEqual(Object.keys(q.criteria), ['queue', 'redirect', 'ask', 'answer']);
     assert.equal(q.criteria.ask!.what, 'A question answerable from what already exists: this conversation, the running work so far (its progress, steps, commands, results and the files it changed or produced), earlier answers and notes. Includes status and ETA checks and a plain acknowledgement (ok, thanks). Answering never starts or changes work.');

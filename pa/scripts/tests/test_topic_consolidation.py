@@ -807,7 +807,7 @@ class MintPwaLaneSpineTests(unittest.TestCase):
             raise subprocess.TimeoutExpired(cmd='node', timeout=60)
         tc.subprocess.run = boom
         tc.PA_CLI_JS = os.path.abspath(__file__)  # any existing path
-        tc.shutil.which = lambda n: 'node'
+        tc.shutil.which = lambda n, path=None: 'node'
         try:
             with self.assertRaises(RuntimeError) as ctx:
                 tc.mint_pwa_lane('Garden Planning', 'garden work', tempfile.gettempdir())

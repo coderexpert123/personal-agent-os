@@ -2367,5 +2367,77 @@ class TestMemberSafeShimAndIndex(TopicBrainsFixtureMixin, unittest.TestCase):
         self.assertIn('(0_3)', index)
 
 
+class TrimTests(TopicBrainsFixtureMixin, unittest.TestCase):
+    """Nightly trim of oversized lane brains (2026-12-16)."""
+
+    def setUp(self):
+        import tempfile
+        self.pa_home = tempfile.mkdtemp(prefix='tb-trim-')
+        os.makedirs(os.path.join(self.pa_home, 'topic-brains'))
+
+    def big(self, key, n=400, stamp=STAMP_LITERAL):
+        return self.write_brain(key, '# Inbox\n\n## Open threads\n' + '- an old, long entry about something\n' * n, stamp)
+
+    def plan_trims(self):
+        self.assertEqual(topic_brains.plan(self.pa_home), 0)
+        with open(os.path.join(self.pa_home, 'topic-brains', '.workplan.json'), encoding='utf-8') as f:
+            return json.load(f)['trims']
+
+    def draft(self, trim, text):
+        with open(trim['draftPath'], 'w', encoding='utf-8') as f:
+            f.write(text)
+
+    def read(self, path):
+        with open(path, encoding='utf-8') as f:
+            return f.read()
+
+    def history(self, key):
+        d = os.path.join(self.pa_home, 'topic-brains', key, 'history')
+        return [os.path.join(d, n) for n in sorted(os.listdir(d))] if os.path.isdir(d) else []
+
+    GOOD = '# Inbox\n> Summary: the assistant itself\n\n## Current state\n' + '- 2026-12-16 a durable decision kept\n' * 20
+
+    def test_plans_only_oversized_operator_lanes_largest_first(self):
+        self.write_brain('0_1', '# Small\n', STAMP_LITERAL)
+        self.big('0_2', 300)
+        self.big('0_3', 500)
+        self.big('0_4.t-member', 500)
+        self.big('-100_5', 500)
+        self.big('0_6', 500, STAMP_LITERAL.replace(' -->', ' folded-into=0_2 -->'))
+        self.assertEqual([t['topicKey'] for t in self.plan_trims()], ['0_3', '0_2'])
+
+    def test_finalize_swaps_the_draft_in_and_keeps_the_full_old_copy(self):
+        brain = self.big('0_0')
+        old = self.read(brain)
+        trim = self.plan_trims()[0]
+        self.draft(trim, self.GOOD)
+        self.assertEqual(topic_brains.finalize(self.pa_home), 0)
+        new = self.read(brain)
+        self.assertIn('a durable decision kept', new)
+        self.assertNotIn('an old, long entry', new)
+        self.assertEqual(new.count(STAMP_LITERAL), 1, 'the live stamp is carried over')
+        self.assertEqual(topic_brains.parse_brain_stamp(brain)[1], '2026-08-21T18:03:11.000Z')
+        self.assertEqual([self.read(p) for p in self.history('0_0')], [old])
+        self.assertIn('history/BRAIN-', new)
+        # A second finalize has nothing left to do, and the pointer never piles up.
+        self.assertEqual(topic_brains.finalize(self.pa_home), 0)
+        self.assertEqual(len(self.history('0_0')), 1)
+        self.assertEqual(self.plan_trims(), [])
+
+    def test_finalize_refuses_a_stale_empty_or_still_long_draft(self):
+        brain = self.big('0_0')
+        for text, touch in ((self.GOOD, True), ('', False), ('no title\n' * 100, False), ('# T\n' + 'x' * 14000, False)):
+            trim = self.plan_trims()[0]
+            self.draft(trim, text)
+            if touch:
+                with open(brain, 'a', encoding='utf-8') as f:
+                    f.write('- written by an upkeep turn meanwhile\n')
+            before = self.read(brain)
+            self.assertEqual(topic_brains.finalize(self.pa_home), 0)
+            self.assertIn('an old, long entry', self.read(brain))
+            self.assertIn(before.split('\n')[-2], self.read(brain))
+            self.assertEqual(self.history('0_0'), [])
+
+
 if __name__ == '__main__':
     unittest.main()

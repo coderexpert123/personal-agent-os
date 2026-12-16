@@ -23,7 +23,7 @@ import { log } from './log.js';
 import { repoRootFromModule } from './git-root.js';
 import { voiceInboxLedgerPath } from './voice-inbox-ledger.js';
 import { defaultLoadVoiceInboxModules, type VoiceInboxModules } from './voice-inbox-transcribe.js';
-import type { BrainPlacementPart, ConversationCandidate } from './model-router/brain-placement.js';
+import { peerProfileOf, type BrainPlacementPart, type ConversationCandidate } from './model-router/brain-placement.js';
 
 const MODULE = 'voice-inbox-split-siblings';
 
@@ -92,7 +92,10 @@ export function labelOfPart(
   if (part.kind === 'join') {
     return ctx.conversations.find((c) => c.id === part.conversationId)?.goal || 'an earlier conversation';
   }
-  if (part.kind === 'place') return ctx.nameOf(part.areaKey);
+  if (part.kind === 'place') {
+    const peer = peerProfileOf(part.areaKey);
+    return peer !== undefined ? `work for your ${peer} assistant` : ctx.nameOf(part.areaKey);
+  }
   return 'a new area';
 }
 

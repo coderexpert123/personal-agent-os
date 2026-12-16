@@ -45,12 +45,14 @@ The event is advisory; a failed emission never fails routing. User mints (`pa co
 
 ## The nightly pass
 
-The taxonomy pass runs inside the idle-gated memory-consolidation (Step 4C), after the fragment merges, and reports a `taxonomy` block in its result JSON. `topic_consolidation.py taxonomy` runs the pass alone for drills (`--dry-run` default, `--yes` applies). Evidence is deterministic: ledger conversation counts, operator turns in the bucket archive, `area_proposed` events, and brain byte sizes. An unreadable ledger reads as zero traffic everywhere.
+The taxonomy pass runs inside the idle-gated memory-consolidation (Step 4C), after the fragment merges, and reports a `taxonomy` block in its result JSON. `topic_consolidation.py taxonomy` runs the pass alone for drills (`--dry-run` default, `--yes` applies). Suggested areas (2026-12-16): before the pass, the nightly run calls `topic_consolidation.py area-input`, groups the unplaced conversations it lists by subject, and writes `~/.pa/area-suggestions.json`. The pass checks every named conversation against the ledger (real, operator-owned, unplaced, in the window, counted once), creates what holds, records each refusal with its reason, and removes the file. Claude Code keys memory by folder, so each real run also links the Inbox's memory into operator areas that have none of their own (`share_operator_memory`); member areas are never linked. The earlier word-overlap clustering never created an area: the operator's conversations on one subject rarely share title words.
+
+Evidence is deterministic: ledger conversation counts, operator turns in the bucket archive, `area_proposed` events, and brain byte sizes. An unreadable ledger reads as zero traffic everywhere.
 
 | Decision | Evidence (summary) | Cadence |
 |---|---|---|
 | fold | bucket-conversation tokens contain an area's tokens at `merge_overlap` | every run |
-| add | bucket cluster with a valid name, no standing-area fold match | N in window, 2 runs |
+| add | a suggested area naming 3+ real, unplaced conversations of the last 14 days, valid name, no existing area covers it | next run |
 | split | brain bytes or ledger traffic; 2+ separable sub-clusters | 2 runs |
 | merge (areas) | 30-day sets inseparable, smaller side under 3 turns/24 h | 2 runs |
 | rename | validator failure, collision, or seed canonical-case upgrade | immediate |
@@ -91,7 +93,7 @@ Every decision appends to `~/.pa/consolidation-audit.jsonl` with `kind: taxonomy
 
 Topic brains live in `~/.pa/topic-brains/<key>/`, one dir per conversation, in two key families. Live conversations key by their lane key `0_<seq>` — the same workdir the conversation's worker runs in. The `chatId_threadId` dirs left by the retired Telegram bot are FROZEN: read-only history, never written or stamped again.
 
-The writer rule: only the memory-consolidation pass and the per-thread `thread-brain-turns` hidden turns write topic brains, always under the conversation's own key. `thread-brain-turns` derives its candidates for `0_<digits>` keys from the unified lane records (`~/.pa/voice-inbox/lane-threads/<key>.json`) and never newly covers a frozen key. INDEX.md keeps every frozen row visible, marked `frozen → readable-at <path>`; `merged → <target>` lineage rows keep their semantics.
+The writer rule: only the memory-consolidation pass and the per-thread `thread-brain-turns` hidden turns write topic brains, always under the conversation's own key. The consolidation pass also trims: `topic_brains.py plan` lists operator brains over 8,192 bytes (largest first, five a run), the run writes a shorter draft to `.trims/`, and `finalize` swaps it in after saving the full old text under the brain's `history/` folder. `thread-brain-turns` derives its candidates for `0_<digits>` keys from the unified lane records (`~/.pa/voice-inbox/lane-threads/<key>.json`) and never newly covers a frozen key. INDEX.md keeps every frozen row visible, marked `frozen → readable-at <path>`; `merged → <target>` lineage rows keep their semantics.
 
 Both reader surfaces are key-agnostic: the voice-inbox KB reader and `pa recall` enumerate every dir regardless of key shape.
 

@@ -120,6 +120,8 @@ export class World {
   readonly pagesFile: string;
   readonly ghState: string;
   readonly S0: string;
+  /** The privacy read asks the assistant's real CLI picker (the stand-in CLI answers) instead of the fixture reader. */
+  realPicker = false;
   /** Every stdout and stderr of every process the world ran (for the privacy scans of E2). */
   readonly transcript: string[] = [];
   private readonly children = new Set<ChildProcess>();
@@ -217,6 +219,7 @@ export class World {
       PA_NOTIFY_DISABLED: '1',
       PA_FLOW_NOTIFY_CMD: notify,
       PA_FLOW_DISK_FREE_GB: '100',
+      ...(this.realPicker ? {} : { PA_FLOW_READ_CMD: JSON.stringify([process.execPath, join(FIXTURES, 'fake-strict-engine.mjs'), '--read-piece']) }),
       PA_PUSH_FLOW_NOTIFY_CMD: notify,
       PA_PUSH_FLOW_PA_CMD: `${node} ${q(PA_JS)}`,
       PA_PUSH_FLOW_GH_CMD: launcherPath(join(this.root, 'bin'), 'gh'),

@@ -7,6 +7,7 @@
  */
 import type { TopicRegistryEntry } from '../topic-registry.js';
 import { isRouteCandidateEntry, resolveConversationChannel } from '../topic-registry.js';
+import type { BusMachineEntry } from '../bus-machines.js';
 import type { AreaCandidateView, ClassifiedUnionPlacement, PlacementCandidateView } from './needs-classifier.js';
 
 /** T3: the reason half of an area proposal's detail. */
@@ -75,6 +76,31 @@ export function buildAreaCandidates(
     const description = e.description?.trim();
     return description ? { id: e.key, name: e.name, description } : { id: e.key, name: e.name };
   });
+}
+
+/** The operator's other assistant, offered to the brain as one more area
+ *  (2026-12-16: personal admin was handled on the work install because no answer
+ *  meant "this belongs to the other assistant"). Such a placement is never a
+ *  topic key: the realizer files the task in the default place with a reason that
+ *  tells the worker to hand it over, so a wrong pick costs nothing. */
+export const PEER_AREA_PREFIX = 'peer:';
+export function peerProfileOf(areaKey: string): string | undefined {
+  return areaKey.startsWith(PEER_AREA_PREFIX) ? areaKey.slice(PEER_AREA_PREFIX.length) : undefined;
+}
+const PEER_AREA_DESCRIPTION: Record<string, string> = {
+  personal: "Work that needs the operator's PERSONAL account: personal email, calendar and files, family, home, health, personal money, visas, government portals and other private errands. Never work-account matters, and never the assistant app or its code.",
+  work: "Work that needs the operator's WORK account: work email, chat, calendar and files, colleagues, clients, company deals and data. Never private or family matters, and never the assistant app or its code.",
+};
+
+/** One candidate per other profile that can be reached; none on a single install. */
+export function peerAreaCandidates(machines: readonly BusMachineEntry[]): AreaCandidateView[] {
+  const own = machines.filter((m) => m.self);
+  if (own.length !== 1 || own[0].profile === undefined) return [];
+  const others = new Set(machines
+    .filter((m) => !m.self && m.profile !== undefined && m.profile !== own[0].profile && (m.route !== undefined || m.transport === 'local'))
+    .map((m) => m.profile as string));
+  return [...others].filter((p) => PEER_AREA_DESCRIPTION[p] !== undefined)
+    .map((p) => ({ id: `${PEER_AREA_PREFIX}${p}`, name: `The ${p} assistant`, description: PEER_AREA_DESCRIPTION[p] }));
 }
 
 /** Ledger placement candidates → brain conversation candidates, minus one id. */

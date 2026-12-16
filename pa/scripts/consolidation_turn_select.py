@@ -32,6 +32,17 @@ counts lines). The boundary is EXCLUSIVE (turn_ts > watermark): the commit
 writes the newest examined timestamp verbatim, so an inclusive boundary
 would re-emit that turn on every following run.
 
+App conversations (2026-12-16): the archive above is written by the retired
+Telegram bot only, so an install whose conversations live in the app had
+nothing to read and every night reported success. SELECT therefore also reads
+the operator's own app messages from the voice-inbox ledger: one user line per
+message plus, when it was answered, one assistant line with the short answer,
+each carrying "conversation" and "lane". They have their own watermark,
+"lastLedgerTs" in the same file, start LEDGER_FIRST_RUN_DAYS back, and are
+read oldest-first at most LEDGER_MAX_MESSAGES a run, so a backlog drains over
+a few nights (`ledger_remaining` says how much is left). Members' messages and
+skill cards are never read.
+
 Seen-guard (operator rule: only conversations whose latest answer has been
 seen). A fresh turn is EXCLUDED when ALL hold:
   - rec["via"] == "route"        (voice-inbox origin; plain Telegram turns
@@ -46,7 +57,8 @@ seen). A fresh turn is EXCLUDED when ALL hold:
       Telegram threads; thread '0' itself is the general catch-all and is
       exempt (same spirit as the topic-merge pass).
 The archive carries NO conversation identifier on any turn (verified
-2026-11-06), so the mapping is thread-level. Ledger absent / unreadable /
+2026-11-06), so the mapping is thread-level. App lines do carry one, and are
+held per conversation under the guard key "conv:<conversation id>". Ledger absent / unreadable /
 schema-less = fallback OPEN on the fresh side (nothing excluded,
 ledger_ok: false) and fail-HELD on the held side (promotions wait for a
 readable ledger). Consolidation is never blocked by a guard error.
@@ -93,6 +105,10 @@ HELD_NAME = "consolidation-turns-held.jsonl"
 META_NAME = "consolidation-turns-pending.meta.json"
 LEDGER_REL = ("voice-inbox", "ledger.sqlite")
 FIRST_RUN_WINDOW_HOURS = 24
+LEDGER_FIRST_RUN_DAYS = 14
+LEDGER_MAX_MESSAGES = 300
+ANSWER_CONTEXT_CHARS = 600
+CONV_GUARD = "conv:"
 
 _CHAT_KEY_RE = re.compile(r"^-?\d+$")
 
@@ -127,8 +143,9 @@ def iso_z(dt):
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def read_watermark(path):
-    """{"lastTurnTs": iso} -> datetime; None when absent/corrupt (first run)."""
+def read_watermark(path, field="lastTurnTs"):
+    """{"lastTurnTs": iso, "lastLedgerTs": iso} -> datetime; None when
+    absent/corrupt (first run)."""
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -136,13 +153,18 @@ def read_watermark(path):
         return None
     if not isinstance(data, dict):
         return None
-    return parse_ts(data.get("lastTurnTs"))
+    return parse_ts(data.get(field))
 
 
-def write_watermark(path, dt):
+def write_watermark(path, dt, ledger_dt=None):
     tmp = path + ".tmp"
+    data = {}
+    if dt is not None:
+        data["lastTurnTs"] = iso_z(dt)
+    if ledger_dt is not None:
+        data["lastLedgerTs"] = iso_z(ledger_dt)
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"lastTurnTs": iso_z(dt)}, fh)
+        json.dump(data, fh)
         fh.write("\n")
     os.replace(tmp, path)
 
@@ -176,7 +198,7 @@ def unseen_routed_threads(ledger_path):
             updated = parse_ts(row["updated_at"])
             unseen_by_conversation[row["conversation_id"]] = (
                 viewed is None or (updated is not None and viewed < updated))
-        threads = set()
+        threads = {CONV_GUARD + cid for cid, unseen in unseen_by_conversation.items() if unseen}
         for row in conn.execute(
                 "SELECT DISTINCT conversation_id, routed_to FROM tasks "
                 "WHERE routed_to IS NOT NULL AND routed_to != ''"):
@@ -201,15 +223,71 @@ def unseen_routed_threads(ledger_path):
             pass
 
 
+def guard_key(rec):
+    """What the held file and the seen-guard know this turn by."""
+    if rec.get("via") == "app":
+        return CONV_GUARD + str(rec.get("conversation"))
+    return str(rec.get("thread_id"))
+
+
 def turn_is_guarded(rec, unseen_threads):
     """True when this turn belongs to a not-yet-seen voice-inbox conversation
-    (thread-level mapping — see the module docstring for the exact rule)."""
-    if rec.get("via") != "route":
+    (see the module docstring for the exact rule)."""
+    if rec.get("via") == "app":
+        return guard_key(rec) in unseen_threads
+    if rec.get("via") != "route" or rec.get("thread_id") is None:
         return False
-    thread_id = rec.get("thread_id")
-    if thread_id is None:
-        return False
-    return str(thread_id) in unseen_threads
+    return guard_key(rec) in unseen_threads
+
+
+def scan_ledger(ledger_path, cutoff):
+    """(examined, remaining, newest_dt): the operator's app messages created
+    after `cutoff`, oldest first, at most LEDGER_MAX_MESSAGES, as
+    (dt, raw_line, rec) lines in the archive's shape. `newest_dt` is the last
+    message taken. An absent or older-schema ledger reads as nothing."""
+    if not os.path.exists(ledger_path):
+        return [], 0, None
+    try:
+        conn = sqlite3.connect("file:" + Path(ledger_path).as_posix() + "?mode=ro", uri=True, timeout=3)
+    except sqlite3.Error:
+        return [], 0, None
+    try:
+        conn.row_factory = sqlite3.Row
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
+        if not {"task_id", "conversation_id", "routed_to", "source", "state", "request_text",
+                "created_at", "updated_at"} <= columns:
+            return [], 0, None
+        answer = "COALESCE(%s)" % ", ".join(
+            [c for c in ("result_short", "result_summary") if c in columns] + ["NULL", "NULL"])
+        tenant = ""
+        if any(r["name"] == "role" for r in conn.execute("PRAGMA table_info(tenants)")):
+            tenant = " AND tenant_id IN (SELECT tenant_id FROM tenants WHERE role = 'operator')"
+        rows = []
+        for r in conn.execute(
+                "SELECT task_id, conversation_id, routed_to, state, request_text, created_at, "
+                "updated_at, " + answer + " AS answer FROM tasks "
+                "WHERE source IN ('voice', 'text')" + tenant):
+            created = parse_ts(r["created_at"])
+            if created is not None and created > cutoff and (r["request_text"] or "").strip():
+                rows.append((created, r))
+    except sqlite3.Error:
+        return [], 0, None
+    finally:
+        conn.close()
+    rows.sort(key=lambda pair: (pair[0], pair[1]["task_id"]))
+    taken = rows[:LEDGER_MAX_MESSAGES]
+    examined = []
+    for created, r in taken:
+        base = {"via": "app", "conversation": r["conversation_id"] or r["task_id"],
+                "lane": r["routed_to"], "message_id": r["task_id"]}
+        lines = [(created, "user", r["request_text"])]
+        answered = parse_ts(r["updated_at"])
+        if r["state"] == "done" and answered is not None and (r["answer"] or "").strip():
+            lines.append((answered, "assistant", r["answer"].strip()[:ANSWER_CONTEXT_CHARS]))
+        for dt, role, text in lines:
+            rec = dict(base, timestamp=iso_z(dt), role=role, text=text)
+            examined.append((dt, json.dumps(rec, ensure_ascii=False), rec))
+    return examined, len(rows) - len(taken), (taken[-1][0] if taken else None)
 
 
 def scan_archive(archive_path, cutoff):
@@ -288,6 +366,11 @@ def run_select(home, now=None):
     cutoff = watermark if not first_run else now - timedelta(hours=FIRST_RUN_WINDOW_HOURS)
 
     examined, skipped, archive_missing = scan_archive(archive_path, cutoff)
+    max_examined = max((dt for dt, _line, _rec in examined), default=None)
+    ledger_before = read_watermark(watermark_path, "lastLedgerTs")
+    ledger_turns, ledger_remaining, ledger_newest = scan_ledger(
+        ledger_path_for(home), ledger_before or now - timedelta(days=LEDGER_FIRST_RUN_DAYS))
+    examined = examined + ledger_turns
     unseen_threads, ledger_ok = unseen_routed_threads(ledger_path_for(home))
     held_before = read_held(held_path)
 
@@ -308,7 +391,7 @@ def run_select(home, now=None):
     included = []
     newly_excluded = []
     for dt, line, rec in examined:
-        if _turn_key(rec.get("thread_id"), dt) in promoted_keys:
+        if _turn_key(guard_key(rec), dt) in promoted_keys:
             continue  # already riding the promoted copy — never write twice
         if ledger_ok and turn_is_guarded(rec, unseen_threads):
             newly_excluded.append((dt, line, rec))
@@ -317,13 +400,13 @@ def run_select(home, now=None):
 
     held_keys = {(str(e.get("thread")), str(e.get("ts"))) for e in held_before}
     for dt, line, rec in newly_excluded:
-        key = _turn_key(rec.get("thread_id"), dt)
+        key = _turn_key(guard_key(rec), dt)
         if key in held_keys:
             continue  # already parked by an earlier run
         held_keys.add(key)
         still_held.append({
             "held_since": iso_z(now),
-            "thread": str(rec.get("thread_id")),
+            "thread": guard_key(rec),
             "ts": iso_z(dt),
             "line": line,
         })
@@ -335,12 +418,14 @@ def run_select(home, now=None):
         for _dt, line, _rec in included:
             fh.write(line + "\n")
 
-    max_examined = max((dt for dt, _line, _rec in examined), default=None)
     # Result-line keys are snake_case (same convention as TOPIC_CONSOLIDATION_RESULT).
     meta = {
         "generated_at": iso_z(now),
         "first_run": first_run,
         "max_examined_ts": iso_z(max_examined) if max_examined else None,
+        "max_ledger_ts": iso_z(ledger_newest) if ledger_newest else None,
+        "ledger_messages": sum(1 for _dt, _line, rec in ledger_turns if rec["role"] == "user"),
+        "ledger_remaining": ledger_remaining,
         "examined": len(examined),
         "included": len(included),
         "excluded_unseen": len(newly_excluded),
@@ -390,15 +475,18 @@ def run_commit(home, now=None):
         new_wm = parse_ts(meta.get("generated_at")) or now
     else:
         new_wm = previous  # nothing examined on a later run — unchanged
-    committed = new_wm is not None and new_wm != previous
-    if new_wm is not None:
-        write_watermark(watermark_path, new_wm)
+    ledger_previous = read_watermark(watermark_path, "lastLedgerTs")
+    ledger_wm = parse_ts(meta.get("max_ledger_ts")) or ledger_previous
+    committed = (new_wm is not None and new_wm != previous) or ledger_wm != ledger_previous
+    if new_wm is not None or ledger_wm is not None:
+        write_watermark(watermark_path, new_wm, ledger_wm)
     return {
         "ok": True,
         "mode": "commit",
         "committed": committed,
         "watermark_before": iso_z(previous) if previous else None,
         "watermark_after": iso_z(new_wm) if new_wm else None,
+        "ledger_watermark_after": iso_z(ledger_wm) if ledger_wm else None,
         "held_total": meta.get("held_total"),
     }
 

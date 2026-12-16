@@ -379,7 +379,7 @@ export interface ChannelsConfig {
 /** Optional `topics:` block (fixed taxonomy, docs/topics-taxonomy.md). Absent fields take the
  *  defaults; an ABSENT block means mint_policy 'fixed' (runtime never mints standing areas). */
 export interface TopicsConsolidationConfig {
-  add_min_conversations?: number;    // default 5
+  add_min_conversations?: number;    // default 3
   add_window_days?: number;          // default 14
   split_min_conversations?: number;  // default 5  (per sub-cluster)
   split_traffic_days?: number;       // default 30

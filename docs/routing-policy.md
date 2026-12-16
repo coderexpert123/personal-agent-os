@@ -135,7 +135,7 @@ checked on 2026-09-30.
 | Source | Mechanism | Status | Source |
 |---|---|---|---|
 | `zai` | `GET https://api.z.ai/api/monitor/usage/quota/limit` with the coding-plan key | unofficial but vendor-shipped | https://docs.z.ai/devpack/extension/usage-query-plugin |
-| `claude-oauth` | `GET https://api.anthropic.com/api/oauth/usage` with the Claude Code sign-in token | unofficial | https://github.com/anthropics/claude-code/issues/31021 |
+| `claude-oauth` | `GET https://api.anthropic.com/api/oauth/usage` with the Claude Code sign-in token (its credentials file, or the macOS Keychain when there is no file; read only) | unofficial | https://github.com/anthropics/claude-code/issues/31021 |
 | `agy-usage` | spawn `agy -p /usage --output-format json` | vendor-shipped | https://github.com/google-antigravity/antigravity-cli/issues/590 |
 | `devin-usage` | spawn the `command` you configure and read the Devin status line it prints (`Pro · 91% remaining (resets in 15h 57m)`) | added 2026-11-15; no default — the shipped decoder is `pa/scripts/devin-usage-print.py` (reads the CLI's `user_status` cache; field mapping verified against a live banner 2026-11-16) | `fixtures/devin-usage/recorded-usage.txt` |
 | `codex-stream` | the rate-limit windows the codex stream already reports after every dispatch | official | https://developers.openai.com/codex/app-server |

@@ -3,7 +3,7 @@ import { parseBusDelivery } from '../src/config.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'child_process';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createTempPaHome, cleanup } from './helpers.js';
@@ -1225,7 +1225,7 @@ describe('bus-deliver ssh spool transport (U-B2)', () => {
     assert.equal(calls[0].some((a) => /SetEnv|PA_BUS_SPOOL|\/env\/spool/.test(a)), false, calls[0].join(' '));
   });
 
-  it('defaultSshRun feeds the ssh client from a regular FILE, never a pipe (fix13 — Windows OpenSSH forwards no pipe stdin), and removes the staging dir on success AND timeout', async () => {
+  it('defaultSshRun feeds the ssh client from a regular FILE, never a pipe (fix13 — Windows OpenSSH forwards no pipe stdin), and removes the staging dir on success AND timeout', async (t) => {
     // fix13: the W OpenSSH client (9.5p1 System32) forwards ZERO bytes when
     // its stdin is a pipe — found live on W->M (FIX12-REPORT §3b): the send
     // hung to the full 30 s budget with nothing transiting, while the same
@@ -1233,7 +1233,21 @@ describe('bus-deliver ssh spool transport (U-B2)', () => {
     // invocation must stage the message in a private temp file and hand ssh
     // an open fd as stdio[0]. The stub below REFUSES any stdin that is not a
     // regular file, so the old pipe-feeding code cannot pass this pin.
-    const tmpBefore = readdirSync(tmpdir()).filter((n) => n.startsWith('pa-bus-ssh-'));
+    // The sends stage under a temp dir only this test uses: other test files
+    // stage 'pa-bus-ssh-*' dirs in the shared OS temp dir at the same time, so
+    // a before/after listing of that one went red on a neighbour's cleanup.
+    const tempVars = ['TMPDIR', 'TMP', 'TEMP'] as const;
+    const savedTemp = tempVars.map((k) => process.env[k]);
+    const privateTmp = mkdtempSync(join(tmpdir(), 'bus-staging-test-'));
+    t.after(() => {
+      tempVars.forEach((k, i) => {
+        const v = savedTemp[i];
+        if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      });
+      rmSync(privateTmp, { recursive: true, force: true });
+    });
+    for (const k of tempVars) process.env[k] = privateTmp;
+    assert.equal(tmpdir(), privateTmp, 'the sends must stage under the private temp dir');
     // verify13: on Windows the killed child's duplicate staging-dir handle can
     // outlive the kill by a tick, and the removal retries ASYNC (50 ms × 20 —
     // cleanupStaging in bus-deliver.ts), so a single immediate tmpdir read
@@ -1243,11 +1257,11 @@ describe('bus-deliver ssh spool transport (U-B2)', () => {
     const assertStagingRemoved = async (when: string): Promise<void> => {
       const deadline = Date.now() + 2000;
       let seen = stagingDirs();
-      while (seen.some((n) => !tmpBefore.includes(n)) && Date.now() < deadline) {
+      while (seen.length > 0 && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 25));
         seen = stagingDirs();
       }
-      assert.deepEqual(seen, tmpBefore, `the staging temp dir must be removed ${when}`);
+      assert.deepEqual(seen, [], `the staging temp dir must be removed ${when}`);
     };
     const fileStub = [
       "const fs = require('fs');",

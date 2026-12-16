@@ -396,7 +396,7 @@ async function answerFlow(
       },
       { pa: steerPa(false), thread: h.deps },
     );
-    assert.equal(res.outcome, 'queued-into-lane', `the answer is delivered: ${res.outcome}`);
+    assert.equal(res.outcome, 'woke-lane', `the answer is delivered: ${res.outcome}`);
     await settle();
   }
   return { task, requestId, line };

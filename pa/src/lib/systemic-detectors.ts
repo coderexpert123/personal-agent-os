@@ -12,6 +12,7 @@
 import { redactSecrets } from './redact.js';
 import { LEDGER_DETECTORS } from './systemic-ledger-detectors.js';
 import { LOG_DETECTORS } from './systemic-log-detectors.js';
+import { detectD14 } from './systemic-routing-detector.js';
 import {
   SYSTEMIC_FAMILY_KEYS,
   SUBSYSTEM_OWNERS,
@@ -27,7 +28,7 @@ import {
   type MinorSignal,
 } from './systemic-types.js';
 
-export const DEFAULT_DETECTORS: DetectorFactory[] = [...LEDGER_DETECTORS, ...LOG_DETECTORS];
+export const DEFAULT_DETECTORS: DetectorFactory[] = [...LEDGER_DETECTORS, ...LOG_DETECTORS, detectD14];
 
 export interface DetectorRunResult {
   findings: Finding[];

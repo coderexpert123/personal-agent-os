@@ -159,6 +159,12 @@ const FAMILY_LABELS: Record<string, string> = {
   [SYSTEMIC_FAMILY.laneStalled]: 'Conversations that stopped moving',
   [SYSTEMIC_FAMILY.spawnAuth]: 'Assistants that could not sign in',
   [SYSTEMIC_FAMILY.complaintOpen]: 'Complaints that are still open',
+  [SYSTEMIC_FAMILY.routingOverridden]: 'You changed what routing picked for a mid-work message',
+  [SYSTEMIC_FAMILY.routingMisplaced]: 'New conversations put in the wrong place',
+  [SYSTEMIC_FAMILY.routingOverrated]: 'Easy messages treated as hard ones',
+  [SYSTEMIC_FAMILY.routingBlind]: 'Routing without knowing the remaining allowance',
+  [SYSTEMIC_FAMILY.routingCorrections]: 'Answers you had to correct more often than before',
+  [SYSTEMIC_FAMILY.notesUnread]: 'The nightly notes run not reading conversations',
 };
 
 export function familyLabel(key: string): string {

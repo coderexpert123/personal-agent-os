@@ -36,6 +36,7 @@ describe('flow read-piece', () => {
     assert.equal(readFailureClass(undefined), 'exit-error');
   });
   it('the command is a JSON argv ending in the prompt-file option', () => {
-    assert.deepEqual(JSON.parse(readPieceCommand()).slice(-3), ['flow', 'read-piece', '--prompt-file']);
+    assert.deepEqual(JSON.parse(readPieceCommand({})).slice(-3), ['flow', 'read-piece', '--prompt-file']);
+    assert.equal(readPieceCommand({ PA_FLOW_READ_CMD: '["reader"]' }), '["reader"]');
   });
 });

@@ -260,6 +260,22 @@ describe('waiting sweep - finished blockers start the waiting follow-up', () => 
     }
   });
 
+  it('e) a fresh copy made by "Start now instead" is not started again inside the retry window', async () => {
+    const fx = makeFixture();
+    try {
+      const root = doneRoot(fx);
+      const old = waiter(fx, root, 'first copy');
+      const copy = waiter(fx, root, 'fresh copy');
+      transitionTask(fx.db, fx.tenant, old, 'cancelled', { eventKind: 'task.cancelled', eventPayload: { by: 'operator', started_instead_as: copy } });
+      const soon = new Date(Date.now() + WAITING_AUTO_START_GRACE_MS + 5_000);
+      assert.deepEqual(findStuckWaiting(fx.db, soon), [], 'no second copy a minute later');
+      const later = new Date(Date.now() + WAITING_RETRY_THROTTLE_MS + 5_000);
+      assert.deepEqual(findStuckWaiting(fx.db, later).map((s) => s.taskId), [copy], 'retried once the window passed');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   it('d) a non-200 start is throttled for 5 minutes, then retried', async () => {
     const fx = makeFixture();
     try {

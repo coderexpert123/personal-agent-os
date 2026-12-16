@@ -73,8 +73,12 @@ export async function readPiece(prompt: string, deps: ReadPieceDeps = {}): Promi
   return { line: `FLOW READ-PIECE OK worker=${worker} answer=${JSON.stringify(result.output)}`, code: 0 };
 }
 
-/** The command the guard runs for a piece, as a JSON argv: this very CLI, so the read never depends on PATH. */
-export function readPieceCommand(): string {
+/** The command the guard runs for a piece, as a JSON argv: this very CLI, so the read never depends on PATH.
+ *  PA_FLOW_READ_CMD (a JSON argv) is the flow E2E world's seam: a stand-in reader for the release-night tests, which
+ *  are not about the picker. On Windows every picker call ends with a process snapshot of 3 s or more, and those
+ *  files then ran past their time limit on the public runners (2026-12-16). */
+export function readPieceCommand(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.PA_FLOW_READ_CMD) return env.PA_FLOW_READ_CMD;
   const self = process.argv[1];
   return JSON.stringify([...(self && /pa\.js$/.test(self) ? [process.execPath, self] : ['pa']), 'flow', 'read-piece', '--prompt-file']);
 }

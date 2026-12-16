@@ -443,7 +443,7 @@ describe('redirects re-route like regular prompts', () => {
     continuation._setLaneLedgerReaderForTest(() => ({ conversationId: CONV, taskIds: [second, first], openTaskIds: new Set([second]) }));
     await store.updateThread(KEY, 't-1', { session: writeSession(h.workdir) });
     const res = await steerIntoPwaThreads(entry(second, 'queue'), { pa: steerPa(false), thread: h.deps });
-    assert.equal(res.outcome, 'queued-into-lane');
+    assert.equal(res.outcome, 'woke-lane');
     await settle();
     assert.equal((await store.listThreads(KEY)).length, 1, 'woken, not spawned');
     assertFreshAsk(h);

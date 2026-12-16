@@ -85,12 +85,12 @@ function makeDeps(continueResult: Record<string, unknown> | undefined): PwaThrea
 
 test('WP2-G3-a: the wake arm settles with the resource of the thread actually woken', async () => {
   const result = await steerIntoPwaThreads(makeEntry(), makeDeps({ ok: true, threadId: 't-20', mode: 'wake', threadN: 20 }));
-  assert.equal(result.outcome, 'queued-into-lane');
+  assert.equal(result.outcome, 'woke-lane');
   assert.equal(result.resource, 'pwa-0_0-th20');
 });
 
 test('WP2-G3-b: a legacy pa without threadN keeps the conversation-level resource (backward compat)', async () => {
   const result = await steerIntoPwaThreads(makeEntry(), makeDeps({ ok: true, threadId: 't-20', mode: 'wake' }));
-  assert.equal(result.outcome, 'queued-into-lane');
+  assert.equal(result.outcome, 'woke-lane');
   assert.equal(result.resource, 'pwa-0_0-th24');
 });

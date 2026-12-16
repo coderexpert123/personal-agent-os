@@ -54,6 +54,8 @@ import { routeWorkItemDetailed } from './model-router/brain.js';
 import {
   buildAreaCandidates,
   buildAreaProposalDetail,
+  peerAreaCandidates,
+  peerProfileOf,
   conversationCandidatesFromLedger,
   type BrainPlacementPart,
   type ConversationCandidate,
@@ -66,10 +68,14 @@ import { paHome } from '../paths.js';
 import type { ResumeAsk } from './model-router/needs-classifier.js';
 import { runGlancePreCheck, recordGlanceAnswer, type GlanceOutcome } from './model-router/glance.js';
 import { redactSecrets } from './redact.js';
+import { readMachineList } from './bus-machines.js';
 
 const MODULE = 'voice-inbox-typed-route';
 export const ROUTE_CLAIM_AGENT = 'voice-inbox-typed-route';
 export const CLOSE_CALL_JOIN_TIMEOUT_MS = 15 * 60 * 1000;
+
+/** The opening of a turn the other profile's assistant started (bus-peer-turn.ts). */
+const PEER_TURN_RE = /^Message \S+ from your \S+ assistant on \S+, sender verified\./;
 
 /** Phase E-D1: a routing reason that names a deliberate placement (router,
  *  brain-join, brain-place, keyword pin) vs. a fallback/bucket placement
@@ -160,6 +166,8 @@ export interface TypedRouteDeps {
    *  its old shape while a live-intake test can still observe the decline. */
   routeWorkItemDetailedFn?: typeof routeWorkItemDetailed;
   placementCandidatesFn?: typeof voiceInboxPlacementCandidates;
+  /** The machine list behind the "other assistant" candidate (default: readMachineList). */
+  machineListFn?: typeof readMachineList;
   appendTopicEventFn?: typeof appendTopicEvent;
   /** WP-S1 (2026-10-04): how a split's non-first parts become their own ledger
    *  tasks. Defaults to the real `createSplitSiblings`; a test injects a wrapper
@@ -697,7 +705,11 @@ async function buildPwaBrainInput(
       )
     : [];
   const areas = opts.askPlacement
-    ? (opts.areaCandidates ?? buildAreaCandidates(opts.registry, { originChannel: 'pwa', excludeKeys: [opts.inboxTopic] }))
+    ? (opts.areaCandidates ?? [
+        ...buildAreaCandidates(opts.registry, { originChannel: 'pwa', excludeKeys: [opts.inboxTopic] }),
+        // A message the other assistant sent here is never offered back to it.
+        ...(PEER_TURN_RE.test(text) ? [] : peerAreaCandidates(await (deps.machineListFn ?? readMachineList)())),
+      ])
     : [];
   const sep = topicKey.lastIndexOf('_');
   const baselineWorker = paConfig.workers.find((w) => w.manual_only !== true)?.name ?? 'none';
@@ -853,6 +865,18 @@ function buildBrainPartAction(
       carryJson: opts.carryJson,
       reason: capReason(
         `Sent to ${opts.nameOf(part.routedTo)} automatically — it continues an earlier conversation there.${opts.focus}${opts.close}${opts.suffix}`
+      ),
+    };
+  }
+  const peer = part.kind === 'place' ? peerProfileOf(part.areaKey) : undefined;
+  if (peer !== undefined) {
+    return {
+      kind: 'route',
+      topicKey: opts.defaultTopic,
+      basis: 'brain-handover',
+      carryJson: opts.carryJson,
+      reason: capReason(
+        `Sent to ${opts.nameOf(opts.defaultTopic)} automatically — it looks like work for your ${peer} assistant, so it should be handed over there.${opts.focus}${opts.close}${opts.suffix}`
       ),
     };
   }

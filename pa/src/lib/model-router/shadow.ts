@@ -11,6 +11,9 @@ export interface ShadowRecord {
   at: string;
   topicKey: string;
   store: ContextStore;
+  /** The voice-inbox conversation id, when the turn names one: the effort
+   *  ratchet's key (effort-ratchet.ts). An id only, never text. */
+  conversation?: string;
   textSource: 'ledger-request' | 'turn-text';
   tier?: CapabilityTier;
   score?: EffortScore;

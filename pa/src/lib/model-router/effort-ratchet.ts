@@ -15,7 +15,7 @@
 //     string: strings differ per worker, the score is portable across worker
 //     switches and re-projects onto the new worker's map.
 //   - State = the shadow log (model-router-shadow.jsonl): already written per
-//     routed turn with topicKey/store/score; the routed record also carries
+//     routed turn with topicKey/store/conversation/score; the routed record also carries
 //     `effortScore` (the score actually projected). Pre-feature lines lack
 //     `effortScore` — their applied score is their raw `score`.
 //
@@ -87,8 +87,10 @@ export function resolveEffortMove(
 
 /**
  * Tail-reader. Returns newest-first usable prior records for this thread —
- * at most `needLines` of them. A "usable" line parses, matches {topicKey,
- * store}, and carries a `score` in 1..5; `effortScore` is surfaced when
+ * at most `needLines` of them. A turn that names its conversation reads only
+ * that conversation's records (wherever it is filed), so one hard task never
+ * raises another conversation of the same area; a turn that names none keeps
+ * the topic's history. A "usable" line parses, matches that key and the store, and carries a `score` in 1..5; `effortScore` is surfaced when
  * present and valid. NEVER throws: missing file, unreadable log, torn last
  * line or any parse failure degrade to [] / fewer records. Reads only the
  * last `tailBytes` of the file; a short tail is accepted as-is (no whole-file
@@ -99,6 +101,7 @@ export function readEffortHistory(
   topicKey: string,
   store: ContextStore,
   needLines: number,
+  conversation?: string,
   tailBytes: number = DEFAULT_TAIL_BYTES,
 ): EffortHistoryEntry[] {
   try {
@@ -130,7 +133,7 @@ export function readEffortHistory(
       for (let i = lines.length - 1; i >= 0 && out.length < needLines; i--) {
         const line = lines[i];
         if (line.trim() === '') continue;
-        const rec = parseUsableLine(line, topicKey, store);
+        const rec = parseUsableLine(line, topicKey, store, conversation);
         if (rec) out.push(rec);
       }
       return out;
@@ -152,10 +155,12 @@ function parseUsableLine(
   line: string,
   topicKey: string,
   store: ContextStore,
+  conversation: string | undefined,
 ): EffortHistoryEntry | undefined {
   try {
-    const rec = JSON.parse(line) as { topicKey?: unknown; store?: unknown; score?: unknown; effortScore?: unknown };
-    if (rec.topicKey !== topicKey || rec.store !== store) return undefined;
+    const rec = JSON.parse(line) as { topicKey?: unknown; store?: unknown; conversation?: unknown; score?: unknown; effortScore?: unknown };
+    if (rec.store !== store) return undefined;
+    if (conversation !== undefined ? rec.conversation !== conversation : rec.topicKey !== topicKey) return undefined;
     const score = asScore(rec.score);
     if (score === undefined) return undefined;
     const effortScore = asScore(rec.effortScore);

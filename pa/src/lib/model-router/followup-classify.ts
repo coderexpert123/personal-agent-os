@@ -7,7 +7,8 @@
  * Forced choice: the question offers only the real kinds (no "unsure"), no
  * confidence threshold is applied except the 0.75 ask gate on the earlier criteria (dropped with widened: an Ask that needs work comes back as needs_work) (confidence is recorded for measurement
  * only), and the single tie-break lives INSIDE the instructions — "torn
- * between Redirect and After this ⇒ After this". Only when no model can be
+ * between Redirect and After this ⇒ Redirect" (2026-12-16: the operator had
+ * overturned 31 of 80 waits, against 10 of 94 redirects). Only when no model can be
  * reached within the budget does the caller get the outage fallback, After
  * this (the safest kind), marked `by: 'fallback'`. Never throws.
  */
@@ -80,7 +81,10 @@ export const FOLLOWUP_INSTRUCTIONS_WIDENED =
   'Decide what the new message is. You must choose exactly one option. ' +
   'A question that this conversation or the work so far can answer is "ask", even when it is substantive; a question that needs new work is "queue". ' +
   'Work that belongs in the result the running work is producing is "redirect"; separate work is "queue". ' +
-  'If you are torn between redirect and queue, choose queue.';
+  'A message reporting that something is broken, wrong, missing or still happening asks for a fix, even when it is worded as a question ("why does it still fail?"): it is never "ask". ' +
+  'It is "redirect" when it is about what the running work is doing or has just produced, otherwise "queue". ' +
+  'If you are torn between redirect and queue, choose redirect: the operator is usually watching the running work and wants the message acted on now. ' +
+  'Choose queue only when the message clearly stands apart from the running work or says to do it afterwards.';
 
 /** A fresh widened criteria object per call (the caller adds `answer`). */
 export function followupCriteriaWidened(): Record<string, { what: string; not_for?: string; examples?: string[] }> {
@@ -93,11 +97,11 @@ export function followupCriteriaWidened(): Record<string, { what: string; not_fo
     redirect: {
       what: 'Changes, corrects, narrows, re-prioritises or stops what the running work is doing RIGHT NOW, or adds something that belongs in the result it is producing (an extra item, section, file or check for this same deliverable) — carrying on without it would give a wrong or incomplete result.',
       not_for: 'Separate work that can wait until the current work is done; anything the message itself says to do afterwards; questions.',
-      examples: ['actually use Postgres, not MySQL', "stop, don't touch the production database", 'only do the first two files', 'also add a pricing table to this email', 'include the March numbers in the report too'],
+      examples: ['actually use Postgres, not MySQL', "stop, don't touch the production database", 'only do the first two files', 'also add a pricing table to this email', 'include the March numbers in the report too', 'it still shows the old title', "why am I getting a sign-in error again?"],
     },
     ask: {
       what: 'A question answerable from what already exists: this conversation, the running work so far (its progress, steps, commands, results and the files it changed or produced), earlier answers and notes. Includes status and ETA checks and a plain acknowledgement (ok, thanks). Answering never starts or changes work.',
-      not_for: 'An instruction to do or change something; a question that needs new work to answer (running commands, changing files, looking something up elsewhere).',
+      not_for: 'An instruction to do or change something; a report that something is broken, wrong, missing or still happening, however it is worded; a question that needs new work to answer (running commands, changing files, looking something up elsewhere).',
       examples: ['how far along is it?', 'btw did you already change the schema?', 'which files did the migration touch?', 'what did the last test run say?', 'is it stuck?', 'thanks'],
     },
   };

@@ -31,7 +31,7 @@ names the new-task topic.
 
 Follow-ups v2 (2026-11-15) has no config key and is always on. A message sent into a conversation whose work is running is one of **After this** (queued for the next turn), **Redirect** (stop and continue the same session with the correction), **Ask** (answered from the running session's history, the run untouched) or **Answer** (answers the worker's waiting question).
 
-The operator picks from the split Send button, else the routing brain forces a choice; with no model reachable the message waits as After this. If the engine cannot start (or an older pa/dist lacks the unified modules), the server logs the failure, pages the operator with an infra alert and keeps serving, and undecided follow-ups go out as ordinary messages. Contract: `projects/voice-inbox/CONTRACTS.md` "Follow-ups v2".
+The operator picks from the split Send button, else the routing brain forces a choice. Torn between Redirect and After this, it picks Redirect, and a report that something is broken is never an Ask (2026-12-16). With no model reachable the message waits as After this. If the engine cannot start (or an older pa/dist lacks the unified modules), the server logs the failure, pages the operator with an infra alert and keeps serving, and undecided follow-ups go out as ordinary messages. Contract: `projects/voice-inbox/CONTRACTS.md` "Follow-ups v2".
 
 The command palette (`GET`/`POST /api/v1/commands`, channel wave W4, 2026-09-27)
 adds NO knobs — its allowlist, dedup TTL, rate limit and audit path are code
