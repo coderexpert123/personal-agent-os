@@ -1,12 +1,13 @@
 <h1 align="center">Personal Agent OS</h1>
 
 <p align="center">
-  <b>Use all your AI subscriptions from one app.</b><br>
-  Say or type what you need. Your own laptop does the work, using the AI tools you already pay for.
+  <b>Your own personal AI agent. Open source, on your own computer, with the AI you choose.</b><br>
+  Say or type what you need. Your laptop does the work, using the AI subscriptions you already pay for.
 </p>
 
 <p align="center">
   <a href="#get-started"><b>Get started</b></a> ·
+  <a href="#what-makes-it-different">What makes it different</a> ·
   <a href="#which-ai-tools-work">Which AI tools work</a> ·
   <a href="#it-works-on-its-own">It works on its own</a> ·
   <a href="#use-it-from-your-phone">Use it from your phone</a>
@@ -31,6 +32,27 @@ Personal Agent OS puts them behind **one simple inbox**:
 - **Use it from your laptop or your phone.**
 
 It is free and open source. You only pay for the AI tools you use, and their own limits and terms still apply.
+
+## What makes it different
+
+Personal agents such as Meta's Muse and Instinct run as a service. The company chooses the AI and runs the agent for you. Here, both are in your hands.
+
+- **You choose the AI.** Use Claude Code, Codex or another AI tool, with any model that tool offers. Change your mind whenever you like.
+- **It runs on your own computer.** It works with the files and programs you already have there. Your conversations are stored there too.
+- **You can open it up.** All the code is here, under the MIT license. Read it, change it, or build on it.
+- **It uses what you already pay for.** There is no extra subscription for this app.
+- **The inbox is made for handing work over.** Speak or type, follow several jobs at once, and answer questions with a tap. It works the same on your laptop and your phone.
+
+| | Personal Agent OS | Muse | Instinct |
+| --- | --- | --- | --- |
+| **Runs on** | Your computer | Meta's cloud | The company's service |
+| **The AI** | Your choice | Meta's Muse Spark | Chosen for you |
+| **To start** | Install it yourself | Sign up | Sign up |
+| **With your laptop off** | Waits | Keeps working | Keeps working |
+
+**When one of those suits you better:** you want nothing to install, or you mainly want help with shopping and bookings. This project suits you if you want to own the setup and pick the AI yourself.
+
+<sub>Checked in December 2026 on the [Muse](https://about.fb.com/news/2026/09/introducing-muse-personal-ai-agent/) and [Instinct](https://www.instinct.com/) sites. Both change quickly.</sub>
 
 ## What using it looks like
 
