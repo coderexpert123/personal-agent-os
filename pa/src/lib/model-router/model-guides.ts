@@ -21,7 +21,7 @@
 // top level, and benchlm.ai's overall score (both 2026-12-15/16), one scale
 // for all of them; SWE-2.1 is on neither, so its line is the maker's own figure.
 // `reviews`: CodeRabbit (Opus 5.5, Sonnet 5.5, GPT-5.6), Every's Vibe Check and
-// Zvi Mowshowitz's reaction round-up (Opus 5.5), The New Stack (Fable 5.2,
+// a newsletter's reaction round-up (Opus 5.5), The New Stack (Fable 5.2,
 // GPT-5.6 Sol, SWE-2.1), layer3labs and deeplearning.ai (Haiku 5.5). A model
 // with no real user reviews says so. The daily research refreshes both.
 
