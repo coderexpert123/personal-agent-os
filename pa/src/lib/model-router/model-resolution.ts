@@ -37,7 +37,9 @@ import type { ShippedModelProfile } from './profiles-shipped.js';
 import { SUFFIX_EFFORT_WORKERS, pickSuffixEffort, splitSuffixEffort } from './suffix-effort.js';
 import { SHIPPED_RECOMMENDED_EFFORT, isRecommendedLevel, projectEffort } from './effort-projection.js';
 import type { RecommendedLevel } from './effort-projection.js';
-import { readResearchedEffort } from './profiles.js';
+import { readResearchedEffort, readResearchedGuides } from './profiles.js';
+import { SHIPPED_MODEL_GUIDES } from './model-guides.js';
+import type { ModelGuide } from './model-guides.js';
 
 export interface ModelResolutionDeps {
   catalog: ModelCatalogFile | null;
@@ -54,6 +56,8 @@ export interface ModelResolutionDeps {
   /** Model id -> the provider's recommended starting effort, from the daily
    *  research layer. Optional: absent = the overlay and the shipped seed only. */
   researchedEffort?: Readonly<Record<string, string>>;
+  /** Model id -> what each effort level is for, from the daily research layer. */
+  researchedGuides?: Readonly<Record<string, ModelGuide>>;
 }
 
 export interface ModelResolution {
@@ -76,6 +80,7 @@ export function loadModelResolutionDeps(home?: string): ModelResolutionDeps {
     runtime: readModelCapabilitiesFile(modelCapabilitiesPath(home)),
     benches: peekActiveBenches(home),
     researchedEffort: readResearchedEffort(home),
+    researchedGuides: readResearchedGuides(home),
   };
 }
 
@@ -90,6 +95,23 @@ export function recommendedEffort(id: string | undefined, deps: ModelResolutionD
     }
   }
   return undefined;
+}
+
+/** What a model and each of its effort levels are for: the shipped seed, then
+ *  the researched layer, then the overlay, merged level by level (an empty text
+ *  removes a level). undefined = no guide, so the score rules keep the model. */
+export function modelGuide(id: string, deps: ModelResolutionDeps | undefined): ModelGuide | undefined {
+  const efforts: Record<string, string> = {};
+  const texts: { about?: string; benchmarks?: string; reviews?: string } = {};
+  let price: number | undefined;
+  for (const g of [SHIPPED_MODEL_GUIDES[id], deps?.researchedGuides?.[id], deps?.runtime?.models?.[id]?.guide]) {
+    if (!g || typeof g !== 'object') continue;
+    for (const k of ['about', 'benchmarks', 'reviews'] as const) if (typeof g[k] === 'string' && g[k].trim() !== '') texts[k] = g[k];
+    if (typeof g.price === 'number' && Number.isFinite(g.price)) price = g.price;
+    for (const [level, what] of Object.entries(g.efforts ?? {})) if (typeof what === 'string') efforts[level] = what;
+  }
+  for (const level of Object.keys(efforts)) if (efforts[level].trim() === '') delete efforts[level];
+  return Object.keys(efforts).length > 0 ? { ...texts, ...(price !== undefined ? { price } : {}), efforts } : undefined;
 }
 
 function isSpeedOnly(p: ShippedModelProfile | undefined): boolean {

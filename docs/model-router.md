@@ -88,9 +88,9 @@ The write path starts at voice-inbox's `PUT /api/v1/conversations/:id/model-sele
 
 ## Effort projection
 
-`effort_projection:` maps the router's effort score onto each worker's EXISTING effort tunable (`effort-projection.ts`). Defaults: codex `{1:minimal,2:low,3:medium,4:medium,5:high}`; zclaude/claude/kgzclaude/kgqclaude low→max; agy/devin encode effort in the model id (`tunable: model-suffix`); agyc has no projection entry (a missing mapping yields `nearest`). Outcomes are explicit — a knobless worker under a high need yields `recategorize` (never a silent downgrade); a missing mapping yields `nearest` with detail.
+`effort_projection:` maps the router's effort score onto each worker's EXISTING effort tunable (`effort-projection.ts`). Defaults: codex `{1:minimal,2:low,3:medium,4:medium,5:high}`; zclaude/claude/kgzclaude/kgqclaude low→max; agy/devin encode effort in the model id (`tunable: model-suffix`); agyc has no projection entry (a missing mapping yields `nearest`). A knobless worker under a high need yields `recategorize`, never a silent downgrade.
 
-**The provider's own recommendation comes first (2026-12-16, operator vi-136ab1d7e305).** Once a hop's model is resolved, `recommendedEffort` (`model-resolution.ts`) finds the level its provider says to start at: `recommendedEffort` in the capabilities overlay, then `recommended_effort` in the researched layer, then `SHIPPED_RECOMMENDED_EFFORT`. Scores 1-2 land one level below it, 3-4 at it, 5 one above, never above `high`; only an operator pick reaches `xhigh`/`max`. An explicit `effort_projection.<worker>` in config beats it; an unknown model keeps the map.
+**The brain picks model AND effort from metadata (2026-12-16, vi-2c3f28927205).** `decideRunLevels` (`run-level.ts`) runs once per routed turn, after the chain: one ask, one model question and one effort question per guided model, for every hop. Options are the model guides (maker's words, benchmarks, user reviews, levels; `modelGuide`: overlay `guide` > researched > `model-guides.ts`), so every live level is usable. Split votes go to the stronger side. Shadow field: `runLevel`. Picks stay fixed. No answer = the score rules: `recommendedEffort` (same layers), scores 1-2 one level below it, 3-4 at it, 5 one above, never above `high`.
 
 ## Effort stickiness
 
@@ -203,7 +203,7 @@ Devin publishes per-model per-token rates, cost tiers and token limits via `devi
 
 ## Shadow log and telemetry
 
-- `~/.pa/model-router-shadow.jsonl` — one line per routed turn: `{at, topicKey, store, textSource, tier?, score?, confidence?, chosen?, baseline, pinPresent, disagreement, sticky?, stickBreakReason?, effortScore?, effortMove?, reason}` plus the orchestrator fields: `chain?` (ordered, availability-filtered `{worker, p}` entries), `placement?` (`{choice, targets, candidates, truncated}`), `steerWait?` (`{inflight, decision}`). `resume?` (the § Resume/fresh answer with its `facts` block, `baseline` and `disagreement`) appears only when the ask ran and was answered. Lines cap at 1500 chars (reason truncated to 200); NO turn text — topic key, worker names, ids, status words only.
+- `~/.pa/model-router-shadow.jsonl` — one line per routed turn: `{at, topicKey, store, textSource, tier?, score?, confidence?, chosen?, baseline, pinPresent, disagreement, sticky?, stickBreakReason?, effortScore?, effortMove?, reason}` plus the orchestrator fields: `chain?` (ordered, availability-filtered `{worker, p}` entries), `placement?` (`{choice, targets, candidates, truncated}`), `steerWait?` (`{inflight, decision}`). `resume?` (the § Resume/fresh answer with its `facts` block, `baseline` and `disagreement`) appears only when the ask ran and was answered. Lines cap at 2000 chars (reason truncated to 200); NO turn text — topic key, worker names, ids, status words only.
 
 ### Surfaces
 

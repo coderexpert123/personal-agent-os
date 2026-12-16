@@ -16,6 +16,7 @@ import {
   crontabLoadCommand,
   shSingleQuote,
 } from '../src/scheduler.js';
+import { USER_TOOL_PATH_LINE } from '../src/lib/launchd.js';
 
 let tempDir: string;
 
@@ -164,6 +165,7 @@ describe('POSIX crontab upsert logic', () => {
         `PA_HOME='/home/user/.pa'`,
         `export PA_HOME`,
         `PATH='/home/user/pa-install-trial/node/bin':$PATH`,
+        USER_TOOL_PATH_LINE,
         `export PATH`,
         ``,
         `# Optional operator env file (secrets like ANTHROPIC_API_KEY) — never written by pa.`,

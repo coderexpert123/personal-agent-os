@@ -36,6 +36,7 @@ import { readModelCapabilitiesFile } from '../../model-capabilities.js';
 import {
   RESEARCH_SKILL,
   buildResearchInput,
+  guidedLiveModels,
   profileResearchDir,
   profileResearchOutputPath,
   profileResearchStatePath,
@@ -128,8 +129,10 @@ export async function runProfileResearch(ctx: MaintenanceJobContext, deps: Profi
         .map((w) => (w && typeof w === 'object' ? (w as { name?: unknown }).name : undefined))
         .filter((n): n is string => typeof n === 'string' && n !== '')
     : [];
-  const bandedModels = Object.entries(readModelCapabilitiesFile()?.models ?? {}).filter(([, m]) => m?.scoreBand !== undefined).map(([id]) => id);
-  const input = buildResearchInput(config.model_router, merged, store, extraWorkers, catalog, bandedModels);
+  const overlay = Object.entries(readModelCapabilitiesFile()?.models ?? {});
+  const judged = [...overlay.filter(([, m]) => m?.scoreBand !== undefined).map(([id]) => id),
+    ...guidedLiveModels(catalog, overlay.filter(([, m]) => m?.guide !== undefined).map(([id]) => id))];
+  const input = buildResearchInput(config.model_router, merged, store, extraWorkers, catalog, judged);
 
   let inputPath: string;
   try {

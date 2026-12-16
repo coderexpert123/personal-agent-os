@@ -19,7 +19,7 @@
 // better-evidenced, never better-guessed.
 //
 // Time comes from a `nowMs` parameter on every export (F23): nothing here reads
-// the wall clock. Profiles never feed the TypeSafe ask.
+// the wall clock. Only the guide texts feed a TypeSafe ask (run-level.ts).
 
 import { spawn } from 'child_process';
 import { mkdir, readFile, stat } from 'fs/promises';
@@ -29,6 +29,8 @@ import { writeFileAtomic } from '../atomic-write.js';
 import { repoRootFromModule } from '../git-root.js';
 import { SHIPPED_PROFILES, type StrengthKey } from './profiles-shipped.js';
 import { isRecommendedLevel } from './effort-projection.js';
+import { EFFORT_RANK, splitSuffixEffort } from './suffix-effort.js';
+import { SHIPPED_MODEL_GUIDES } from './model-guides.js';
 import { STRENGTH_KEYS, resolveShippedModelId, type MeasuredStats, type MergedProfiles, type ProfileStoreFile } from './profiles.js';
 import { catalogStatus, workersForModel, type ModelCatalogFile } from '../model-catalog.js';
 import type { WorkerTelemetryRecord } from './telemetry.js';
@@ -40,6 +42,12 @@ export const RESEARCH_SKILL = 'model-profile-research';
 const DAY_MS = 86_400_000;
 /** §2.9: a source must be an https URL no longer than this. */
 const MAX_SOURCE_CHARS = 300;
+/** One guide text (an effort level, the benchmarks, the reviews): it rides every routed turn's run-level ask. */
+const MAX_GUIDE_CHARS = 300;
+const guideText = (v: unknown): string | undefined => {
+  const text = typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '';
+  return text !== '' && text.length <= MAX_GUIDE_CHARS ? text : undefined;
+};
 
 // ---------------------------------------------------------------------------
 // PT9 paths (SPEC §2.2) — resolved at RUN time, never at import time
@@ -141,7 +149,8 @@ function isRetiredModel(id: string, catalog: ModelCatalogFile | null | undefined
  * resolved into `models` the same way an implicit-model row would be.
  *
  * `extraModels` names the models a worker switches to by difficulty (the
- * overlay's scoreBand ids): the table resolves only each worker's default, so
+ * overlay's scoreBand ids) and the models the run-level judgment describes
+ * (`guidedLiveModels`): the table resolves only each worker's default, so
  * without them those models would never get a researched value.
  */
 export function buildResearchInput(
@@ -184,6 +193,14 @@ export function buildResearchInput(
     if (!models.includes(id) && !isRetiredModel(id, catalog)) models.push(id);
   }
   return { models, clis, current: store?.researched ?? { models: {}, clis: {} }, retiredSkipped };
+}
+
+/** Every model with a shipped or operator guide that some worker can run now,
+ *  without its effort suffix. No catalog = nothing is known to be live. */
+export function guidedLiveModels(catalog: ModelCatalogFile | null | undefined, overlayGuided: readonly string[] = []): string[] {
+  const guided = [...new Set([...Object.keys(SHIPPED_MODEL_GUIDES), ...overlayGuided])];
+  const live = new Set(Object.values(catalog?.workers ?? {}).flatMap((w) => (w?.live ?? []).flatMap((id) => [id, splitSuffixEffort(id).base])));
+  return guided.filter((id) => live.has(id));
 }
 
 // ---------------------------------------------------------------------------
@@ -378,6 +395,34 @@ export function ingestResearchOutput(
           const model = (next.researched.models[modelId] ??= {});
           model.recommended_effort = { value: f.value as string, asOf: f.asOf as string, sources: [...(f.sources as string[])] };
           accepted += 1;
+        }
+      }
+      for (const key of ['benchmarks', 'reviews'] as const) {
+        const field = (entry as Record<string, unknown>)[key];
+        if (field === undefined) continue;
+        const f = (field ?? {}) as EvidenceField;
+        const text = guideText(f.value);
+        const why = text !== undefined ? checkEvidence(f, { nowMs }) : 'shape';
+        if (why) rejected.push({ path: `models.${modelId}.${key}`, why });
+        else {
+          (next.researched.models[modelId] ??= {})[key] = { value: text!, asOf: f.asOf as string, sources: [...(f.sources as string[])] };
+          accepted += 1;
+        }
+      }
+      const guide = (entry as { effort_guide?: unknown }).effort_guide;
+      if (guide !== undefined) {
+        for (const [level, field] of Object.entries((guide && typeof guide === 'object' ? guide : { '?': guide }) as Record<string, unknown>)) {
+          const path = `models.${modelId}.effort_guide.${level}`;
+          const f = (field ?? {}) as EvidenceField;
+          const text = guideText(f.value);
+          const why = (EFFORT_RANK as readonly string[]).includes(level) && text !== undefined
+            ? checkEvidence(f, { nowMs }) : 'shape';
+          if (why) rejected.push({ path, why });
+          else {
+            const model = (next.researched.models[modelId] ??= {});
+            (model.effort_guide ??= {})[level] = { value: text!, asOf: f.asOf as string, sources: [...(f.sources as string[])] };
+            accepted += 1;
+          }
         }
       }
     }

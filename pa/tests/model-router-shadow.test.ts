@@ -1,5 +1,5 @@
 // Shadow-writer tests (spec WP-B, §0.1.6). PA_HOME temp dir; NO TURN TEXT in
-// any field; reason truncated to 200; never throws; line <= 1500.
+// any field; reason truncated to 200; never throws; line <= 2000.
 
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -67,14 +67,14 @@ describe('model-router shadow writer', () => {
     assert.ok(parsed.reason.length <= 200);
   });
 
-  it('a record that cannot render under 1500 chars is SKIPPED (never an oversized line)', () => {
+  it('a record that cannot render under 2000 chars is SKIPPED (never an oversized line)', () => {
     const p = join(home, 'shadow.jsonl');
     appendShadowRecord(p, rec());  // line 1 lands
-    const big = rec({ topicKey: 'k'.repeat(1200), reason: 'r'.repeat(200) });
+    const big = rec({ topicKey: 'k'.repeat(1900), reason: 'r'.repeat(200) });
     appendShadowRecord(p, big);    // oversized -> dropped, best-effort
     const lines = readFileSync(p, 'utf8').trim().split('\n');
     assert.equal(lines.length, 1, 'oversized line must not be emitted');
-    assert.ok(lines[0].length <= 1500);
+    assert.ok(lines[0].length <= 2000);
   });
 
   it('NO TURN TEXT in any field — the record schema carries only keys/ids', () => {
@@ -157,21 +157,21 @@ describe('model-router shadow writer', () => {
       }
     });
 
-    it('a grown record still respects the 1500-char line cap (oversized is skipped)', () => {
+    it('a grown record still respects the 2000-char line cap (oversized is skipped)', () => {
       const p = join(home, 'shadow.jsonl');
       appendShadowRecord(p, rec());  // line 1 lands
-      // Fleet is bounded, but pin the cap: a hostile record over 1500 chars
-      // (30 long chain entries) is SKIPPED whole, never emitted truncated.
-      const chain = Array.from({ length: 30 }, (_, i) => ({ worker: `worker-${i}-with-a-very-long-name`, p: 0.5 }));
+      // Fleet is bounded, but pin the cap: a hostile record over 2000 chars
+      // (50 long chain entries) is SKIPPED whole, never emitted truncated.
+      const chain = Array.from({ length: 50 }, (_, i) => ({ worker: `worker-${i}-with-a-very-long-name`, p: 0.5 }));
       appendShadowRecord(p, rec({ chain, topicKey: 'k'.repeat(200) }));
       const lines = readFileSync(p, 'utf8').trim().split('\n');
       assert.equal(lines.length, 1, 'the oversized record must be skipped, not emitted');
-      assert.ok(lines[0].length <= 1500);
+      assert.ok(lines[0].length <= 2000);
       // A grown-but-fitting record still lands whole.
       appendShadowRecord(p, rec({ chain: [{ worker: 'agy', p: 0.5 }, { worker: 'codex' }] }));
       const after = readFileSync(p, 'utf8').trim().split('\n');
       assert.equal(after.length, 2);
-      for (const line of after) assert.ok(line.length <= 1500, `line exceeded the cap: ${line.length}`);
+      for (const line of after) assert.ok(line.length <= 2000, `line exceeded the cap: ${line.length}`);
     });
   });
 
@@ -355,6 +355,6 @@ describe('resume threading into the shadow record (routing-brain-owns-dispatch �
     }));
     const line = JSON.stringify(sink.last());
     assert.equal(line?.includes('a continuation follow-up'), false, 'turn text never enters the line');
-    assert.ok((line?.length ?? 0) <= 1500, 'the grown record still fits the line cap');
+    assert.ok((line?.length ?? 0) <= 2000, 'the grown record still fits the line cap');
   });
 });

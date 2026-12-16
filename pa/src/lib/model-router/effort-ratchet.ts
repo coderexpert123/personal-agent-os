@@ -34,6 +34,8 @@ export type EffortMove = 'fresh' | 'up' | 'held' | 'down';
 export interface EffortHistoryEntry {
   score?: EffortScore;
   effortScore?: EffortScore;
+  /** What that turn was sent to, e.g. "claude-opus-5-5 at medium". */
+  ran?: string;
 }
 
 /** Default tail-read budget: 256 KiB of the shadow log. */
@@ -158,13 +160,15 @@ function parseUsableLine(
   conversation: string | undefined,
 ): EffortHistoryEntry | undefined {
   try {
-    const rec = JSON.parse(line) as { topicKey?: unknown; store?: unknown; conversation?: unknown; score?: unknown; effortScore?: unknown };
+    const rec = JSON.parse(line) as { topicKey?: unknown; store?: unknown; conversation?: unknown; score?: unknown; effortScore?: unknown; chosen?: { model?: unknown; effort?: unknown } };
     if (rec.store !== store) return undefined;
     if (conversation !== undefined ? rec.conversation !== conversation : rec.topicKey !== topicKey) return undefined;
     const score = asScore(rec.score);
     if (score === undefined) return undefined;
     const effortScore = asScore(rec.effortScore);
-    return effortScore !== undefined ? { score, effortScore } : { score };
+    const { model, effort } = rec.chosen ?? {};
+    const ran = typeof model === 'string' ? `${model}${typeof effort === 'string' ? ` at ${effort}` : ''}` : undefined;
+    return { score, ...(effortScore !== undefined ? { effortScore } : {}), ...(ran !== undefined ? { ran } : {}) };
   } catch {
     return undefined;
   }

@@ -76,6 +76,7 @@ export const SHIPPED_RECOMMENDED_EFFORT: Readonly<Record<string, RecommendedLeve
 };
 
 /**
+ * The fallback when the run-level judgment (run-level.ts) gives no answer.
  * Effort score -> level for a model with a known starting level: simple turns
  * (1-2) run one level below it, ordinary and hard turns (3-4) run at it, the
  * hardest (5) one level above. Never above `high`: every provider reserves

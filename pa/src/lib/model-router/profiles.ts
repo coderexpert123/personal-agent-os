@@ -2,7 +2,8 @@
 // store carries the researched + measured layers; the shipped layer lives in
 // profiles-shipped.ts. mergeProfiles folds the three layers into one lookup.
 // Every read is fault-tolerant: a missing/corrupt store never throws, it
-// degrades to shipped-only. Profiles never feed the TypeSafe ask.
+// degrades to shipped-only. Only the guide texts
+// (effort_guide, benchmarks, reviews) feed a TypeSafe ask: run-level.ts.
 
 import { readFileSync } from 'fs';
 import { readFile } from 'fs/promises';
@@ -11,6 +12,7 @@ import { paHome } from '../../paths.js';
 import { writeFileAtomic } from '../atomic-write.js';
 import { SHIPPED_PROFILES, type ShippedModelProfile, type StrengthKey } from './profiles-shipped.js';
 import type { CostBasis } from './metadata.js';
+import type { ModelGuide } from './model-guides.js';
 import { catalogStatus, readModelCatalogFile, resolveDefaultModel, workersForModel } from '../model-catalog.js';
 import type { ModelCatalogFile } from '../model-catalog.js';
 import { readModelCapabilitiesFile, type ModelCapabilitiesFile } from '../model-capabilities.js';
@@ -38,6 +40,11 @@ export interface ProfileStoreFile {
       context_window?: { value: number; asOf: string; sources: string[] };
       /** The level the model's provider recommends starting at. */
       recommended_effort?: { value: string; asOf: string; sources: string[] };
+      /** Effort level -> what the model's maker says it is for. */
+      effort_guide?: Record<string, { value: string; asOf: string; sources: string[] }>;
+      /** Published test results and what independent users report, one short text each. */
+      benchmarks?: { value: string; asOf: string; sources: string[] };
+      reviews?: { value: string; asOf: string; sources: string[] };
     }>;
     clis: Record<string, { capabilities: Record<string, { value: boolean | string; asOf: string; sources: string[] }> }>;
   };
@@ -89,6 +96,25 @@ export function readResearchedEffort(home?: string): Record<string, string> {
     for (const [id, m] of Object.entries(parsed.researched?.models ?? {})) {
       const v = m?.recommended_effort?.value;
       if (typeof v === 'string') out[id] = v;
+    }
+  } catch {
+    return {};
+  }
+  return out;
+}
+
+/** Model id -> researched per-level guide. Same contract as above. */
+export function readResearchedGuides(home?: string): Record<string, ModelGuide> {
+  const out: Record<string, ModelGuide> = {};
+  try {
+    const parsed = JSON.parse(readFileSync(home ? join(home, 'model-profiles.json') : profileStorePath(), 'utf8')) as ProfileStoreFile;
+    if (parsed?.schemaVersion !== 1) return {};
+    for (const [id, m] of Object.entries(parsed.researched?.models ?? {})) {
+      const efforts = Object.fromEntries(Object.entries(m?.effort_guide ?? {})
+        .flatMap(([level, f]) => (typeof f?.value === 'string' ? [[level, f.value]] : [])));
+      const guide: ModelGuide = { efforts };
+      for (const k of ['benchmarks', 'reviews'] as const) if (typeof m?.[k]?.value === 'string') guide[k] = m[k].value;
+      if (Object.keys(efforts).length > 0 || guide.benchmarks || guide.reviews) out[id] = guide;
     }
   } catch {
     return {};

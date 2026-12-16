@@ -19,6 +19,9 @@ export interface ShadowRecord {
   score?: EffortScore;
   confidence?: number;
   chosen?: { worker: string; model?: string; effort?: string; outcome?: string };
+  /** Workers whose model and effort the run-level judgment picked (run-level.ts),
+   *  with its confidence. Absent = the score rules decided. */
+  runLevel?: Record<string, { model?: number; effort?: number }>;
   baseline: { worker: string };
   pinPresent: boolean;
   disagreement: boolean;
@@ -78,7 +81,7 @@ export interface ShadowRecord {
   reason: string;
 }
 
-const MAX_LINE = 1500;
+const MAX_LINE = 2000;
 
 /**
  * Append ONE line, best-effort, never throws, never blocks dispatch.

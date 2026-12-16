@@ -38,6 +38,8 @@ export interface ShippedModelProfile {
   scoreBand?: [number, number];
   /** Operator override of the provider's recommended starting effort ('low' | 'medium' | 'high'); absent = the researched layer, then the shipped seed (effort-projection.ts). */
   recommendedEffort?: string;
+  /** Operator words for what this model and its effort levels are for; they win over the researched layer and the shipped seed (model-guides.ts). */
+  guide?: { about?: string; benchmarks?: string; reviews?: string; price?: number; efforts: Record<string, string> };
 }
 
 /**

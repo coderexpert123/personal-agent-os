@@ -28,6 +28,8 @@ import { isPeakWindow, resolvePeakWindowUtc } from '../peak-window.js';
 import { constraintSetsAt } from '../constraint-rules.js';
 import { buildDispatchHops } from './dispatch-hops.js';
 import type { DispatchHop } from './dispatch-hops.js';
+import { decideRunLevels } from './run-level.js';
+import { SUFFIX_EFFORT_WORKERS, splitSuffixEffort } from './suffix-effort.js';
 import type { CostTierConfig } from '../../types.js';
 import { resolveScoring, scoreCandidates, orderScoredChain, headroomDemotions, deterministicJudge } from './scoring.js';
 import { shippedOnlyProfiles } from './profiles.js';
@@ -555,7 +557,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
     // a realizer's candidateOrder[N] and hops[N] name the same worker. The
     // shadow record below is NOT changed — its `chain` field keeps its pinned
     // shape.
-    const hops = buildDispatchHops(
+    const scoredHops = buildDispatchHops(
       chain.map((c) => c.worker),
       input.config.table,
       needs,
@@ -590,12 +592,35 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
     const chosenModel = resolveHopModel(chosenRow!.worker, needs, deps, effectiveScore).model ??
       (deps?.catalog?.workers[chosenRow!.worker] ? undefined : chosenRow!.model);
     const proj = projectEffort(effectiveScore, chosenRow!.worker, input.config.effort_projection, recommendedEffort(chosenModel, deps));
-    const chosen = {
-      worker: chosenRow!.worker,
-      model: chosenModel,
-      effort: proj.applied && proj.tunable === 'effort' ? proj.value : undefined,
-      outcome: proj.applied ? 'applied' : proj.outcome,
-    };
+    // 7b. Model and effort by judgment (2026-12-16, run-level.ts): the brain reads
+    // what each model and each of its levels is for and picks the pair, for every
+    // hop. What the operator fixed stays fixed: an `effort_projection` entry in
+    // config, a picked effort (or a picked id that carries one), a picked model.
+    const pinned = sel !== undefined && sel.modelSource === undefined ? sel.model : undefined;
+    const fixedLevel = new Set(Object.keys(input.config.effort_projection ?? {}));
+    if (sel !== undefined && (sel.effort !== undefined
+      || (pinned !== undefined && SUFFIX_EFFORT_WORKERS.has(sel.cli) && splitSuffixEffort(pinned).effort !== ''))) fixedLevel.add(sel.cli);
+    const { hops, judged } = await decideRunLevels({
+      hops: scoredHops,
+      deps,
+      text: input.text,
+      contextDigest: digest,
+      needs,
+      ...(history[0]?.ran !== undefined ? { runningNow: history[0].ran } : {}),
+      ...(fleet?.headroom ? { headroom: fleet.headroom } : {}),
+      skip: fixedLevel,
+      ...(sel !== undefined && pinned !== undefined ? { fixedModel: { worker: sel.cli, model: pinned } } : {}),
+      ...(input.ask ? { ask: input.ask } : {}),
+    });
+    const judgedHop = judged[chosenRow!.worker] ? hops.find((h) => h.worker === chosenRow!.worker) : undefined;
+    const chosen = judgedHop
+      ? { worker: judgedHop.worker, model: judgedHop.model, effort: judgedHop.effort, outcome: 'applied' }
+      : {
+          worker: chosenRow!.worker,
+          model: chosenModel,
+          effort: proj.applied && proj.tunable === 'effort' ? proj.value : undefined,
+          outcome: proj.applied ? 'applied' : proj.outcome,
+        };
     const baseReason = sticky ? 'sticky-keep' : 'table-rank';
     // Placement degrade markers (§1.1 + adjudication 2026-09-19), mutually
     // exclusive by construction: '+invalid-target' = a target answer failed
@@ -678,6 +703,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
       stickBreakReason,
       effortScore: effectiveScore,
       effortMove: move,
+      ...(Object.keys(judged).length > 0 ? { runLevel: judged } : {}),
       ...shadowExtras(needs, chain),
       ...scoringExtras,
       reason,
