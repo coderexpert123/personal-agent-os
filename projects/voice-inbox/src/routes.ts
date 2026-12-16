@@ -3244,6 +3244,9 @@ export function createRouter(deps: RouteDeps): Router {
     // gate below.
     let modelSelectRaw: unknown;
     let modelSelectText: string | undefined;
+    // Pin (operator, 2026-12-15): on a NEW conversation, keep the pick for
+    // every later turn. An existing conversation pins through the PUT endpoint.
+    let modelPin = false;
 
     if (ctype.includes('multipart/form-data')) {
       const parts = parseMultipart(req.body, ctype);
@@ -3407,6 +3410,7 @@ export function createRouter(deps: RouteDeps): Router {
         const value = modelSelectPart.data.toString('utf8').trim();
         if (value.length > 0) modelSelectRaw = value;
       }
+      modelPin = parts.find((p) => p.name === 'model_pin')?.data.toString('utf8').trim() === 'true';
     } else {
       const body = asObject(req.body);
       if (!body) return errorBody(400, 'invalid json');
@@ -3498,6 +3502,7 @@ export function createRouter(deps: RouteDeps): Router {
       }
       // §2.3: the per-prompt pick as a JSON object body field.
       modelSelectRaw = body['model_select'];
+      modelPin = body['model_pin'] === true;
     }
 
     if (feedbackAbout !== undefined && !/^vi-[0-9a-f]{12}$/.test(feedbackAbout)) {
@@ -3570,7 +3575,7 @@ export function createRouter(deps: RouteDeps): Router {
     if (forkTitle !== undefined && forkOf === undefined) {
       return errorBody(400, 'fork_title requires fork_of');
     }
-    if (forkOf !== undefined && (typeof forkTitle !== 'string'
+    if (forkOf !== undefined && forkTitle !== undefined && (typeof forkTitle !== 'string'
       || forkTitle.trim().length < 1 || forkTitle.trim().length > CONVERSATION_TITLE_MAX)) {
       return errorBody(400, 'fork_title must be text of 1 to 60 characters');
     }
@@ -3653,15 +3658,15 @@ export function createRouter(deps: RouteDeps): Router {
     } catch (e) {
       return ledgerErrorResponse(e);
     }
-    // prompt-model-steering WP2 (§2.3): on a NEW conversation (no `continues`)
-    // a pick ALSO writes conversation_meta.manual_select — through the PUT
-    // endpoint's ONE writer (setConversationMeta), never a second writer — so
-    // the creation-dialog selector lands as the conversation default while the
-    // per-turn snapshot above governs THIS turn either way. Best-effort: a
+    // Pin (operator, 2026-12-15): on a NEW conversation (no `continues`) a pick
+    // the operator PINNED also writes conversation_meta.manual_select — through
+    // the PUT endpoint's ONE writer (setConversationMeta) — so it serves every
+    // later turn. An unpinned pick is for its own message only; the per-turn
+    // snapshot above governs THIS turn either way. Best-effort: a
     // failed meta write cannot un-create the task (the snapshot still governs
     // this turn; only the conversation default is lost), so it degrades, never
     // errors the create.
-    if (modelSelectText !== undefined && continuesId === undefined) {
+    if (modelSelectText !== undefined && modelPin && continuesId === undefined) {
       try {
         setConversationMeta(
           deps.db,
@@ -3686,7 +3691,11 @@ export function createRouter(deps: RouteDeps): Router {
         const parentTitle = (getConversationMeta(deps.db, tenant.tenant_id, forkOf)?.title ?? '').trim().replace(/"/g, "'");
         seedForkConversation(
           deps.db, tenant.tenant_id, task.task_id,
-          { from: forkOf, title: forkTitle as string }, nowDate.toISOString(),
+          {
+            from: forkOf, title: forkTitle,
+            // A voice create has no transcript yet (and an attachment-only one no words): the placeholder is not the operator's text.
+            requestText: requestText === VOICE_TRANSCRIBING_PLACEHOLDER || requestText === ATTACHMENTS_PLACEHOLDER ? '' : requestText,
+          }, nowDate.toISOString(),
         );
         seedForkNotes(
           deps.db, tenant.tenant_id, forkOf, task.task_id,
@@ -3960,6 +3969,7 @@ export function createRouter(deps: RouteDeps): Router {
           // always says false), never from a turn origin — the dedicated
           // orchestration turn is retired.
           orchestration_active: activeConversations.has(row.conversation_id),
+          ...pinnedModelField(tenant.tenant_id, row.conversation_id),
         })),
         total: countConversations(deps.db, tenant.tenant_id),
       });
@@ -3986,6 +3996,7 @@ export function createRouter(deps: RouteDeps): Router {
       // false), never from a turn origin — the dedicated orchestration turn
       // is retired.
       orchestration_active: activeConversations.has(row.conversation_id),
+      ...pinnedModelField(tenant.tenant_id, row.conversation_id),
     }));
     return json({ ok: true, conversations, total });
   }
@@ -4251,6 +4262,9 @@ export function createRouter(deps: RouteDeps): Router {
       // Pinned conversations (v29): the pin is the operator's own handling of
       // the thread, like viewed_at — never on the public share payload.
       pinned_at: _dropPinnedAt,
+      // Fork mark (2026-12-14): fork_of_title is ANOTHER conversation's title - never on a public share.
+      forked: _dropForked,
+      fork_of_title: _dropForkOfTitle,
       ...summary
     } = fullSummary;
     const turns = tasksAsc.map((t) => {
@@ -4411,6 +4425,16 @@ export function createRouter(deps: RouteDeps): Router {
     } catch {
       return null;
     }
+  }
+
+  /** The list rows' pinned model, so a reply composer opened from the list
+   *  names it. The key is absent when nothing is pinned. */
+  function pinnedModelField(
+    tenantId: string,
+    conversationId: string,
+  ): { manual_select?: { cli: string; model?: string; effort?: string } } {
+    const pick = conversationManualSelect(tenantId, conversationId);
+    return pick === null ? {} : { manual_select: pick };
   }
 
   /**

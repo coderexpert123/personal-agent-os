@@ -356,6 +356,19 @@ def test_demote_refuses_any_live_binding(home, live_kind):
     assert audit_rows(home) == []
 
 
+def test_transcribe_failed_task_is_not_an_open_task(home):
+    """transcribe_failed is a terminal ledger state: it must not count as an
+    open task in the report, and must not block a demote."""
+    seed_tenant(home, "t-100", 100)
+    seed_tenant(home, "t-200", 200, google_sub="g-200")
+    seed_task(home, "t-100", "vi-tf", state="transcribe_failed")
+    assert report_one(home, "t-100")["live"]["openTasks"] == 0
+    proc = run_tool(home, "demote", "--tenant", "t-100", "--yes")
+    assert proc.returncode == 0, f"demote refused over a terminal task: {proc.stderr}"
+    with db(home) as conn:
+        assert conn.execute("SELECT role FROM tenants WHERE tenant_id='t-100'").fetchone()[0] == "member"
+
+
 def test_demote_refuses_without_yes(home):
     seed_tenant(home, "t-100", 100)
     seed_tenant(home, "t-200", 200, google_sub="g-200")

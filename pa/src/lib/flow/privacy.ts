@@ -10,6 +10,7 @@ import { join } from 'path';
 import { readLedger } from './ledger.js';
 import { fetchPrivate, fetchPublic, publisherGitDir } from './publish.js';
 import { isSha40, runGit, scriptsDir, sha12, type FlowContext } from './run-git.js';
+import { readPieceCommand } from './read-piece.js';
 
 export interface PrivacyResult { line: string; code: number }
 
@@ -55,14 +56,16 @@ export function privacyCheck(ctx: FlowContext, o: { commit: string; since: strin
     writeFileSync(mf, msgs.stdout);
     const gitRepoArg = gd ?? ctx.trunk;
     const args = [join(scriptsDir(), 'scan_verdict.py'), '--repo', gitRepoArg, '--commit', M, '--message-file', mf, '--scanner', ctx.refs.machine,
-      '--engine', ctx.flow.scan.engine, '--jobs', String(ctx.flow.scan.jobs)];
-    if (ctx.flow.scan.engine_cmd) args.push('--engine-cmd', ctx.flow.scan.engine_cmd);
+      '--engine', 'auto', '--engine-cmd', readPieceCommand(), '--jobs', String(ctx.flow.scan.jobs)];
     const r = spawnSync(ctx.flow.python_bin, args,
       { encoding: 'utf8', windowsHide: true, env: { ...process.env, PA_HOME: ctx.paHome }, timeout: 3 * 3_600_000, maxBuffer: 64 * 1024 * 1024 });
     const dirty = /^SCAN RESULT DIRTY locations=(\d+)$/m.exec(r.stdout ?? '');
     if (r.status === 1 && dirty) return { line: `FLOW PRIVACY HIT locations=${dirty[1]}`, code: 6 };
     if (r.status === 0 && /^SCAN RESULT CLEAN /m.test(r.stdout ?? '')) return { line: `FLOW PRIVACY CLEAN commits=${xs.length}`, code: 0 };
-    return { line: 'FLOW PRIVACY FAILED reason=scan-incomplete', code: 1 };
+    // Why the read stopped (scan_verdict composes it from counts and a class name, never from judged text), so the
+    // nightly alert says more than "incomplete".
+    const why = /^SCAN RESULT INCOMPLETE reason=([\w ,./=-]+)$/m.exec(r.stdout ?? '');
+    return { line: `FLOW PRIVACY FAILED reason=scan-incomplete${why ? ` detail=${why[1].slice(0, 120)}` : ''}`, code: 1 };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

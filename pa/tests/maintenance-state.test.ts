@@ -7,7 +7,6 @@ import { join } from 'path';
 import {
   readLedger,
   updateJobState,
-  migrateLastLearnState,
   maintenanceStatePath,
   renameWithRetry,
 } from '../src/lib/maintenance/state.js';
@@ -104,41 +103,6 @@ describe('lastAttemptAt (2026-08-23 alerts wave)', () => {
     );
     const ledger = await readLedger();
     assert.equal(ledger.jobs['legacy-job'].lastAttemptAt, undefined);
-  });
-});
-
-describe('migrateLastLearnState', () => {
-  it('migrates a legacy last-learn.json into the ledger and deletes the file', async () => {
-    const legacyPath = join(process.env.PA_HOME!, 'last-learn.json');
-    const isoThreeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
-    await writeFile(legacyPath, JSON.stringify({ last_run: isoThreeDaysAgo }), 'utf8');
-
-    const migrated = await migrateLastLearnState();
-    assert.equal(migrated, true);
-
-    const ledger = await readLedger();
-    assert.equal(ledger.jobs['weekly-learn'].lastRunAt, isoThreeDaysAgo);
-    assert.equal(existsSync(legacyPath), false);
-  });
-
-  it('second call is a no-op', async () => {
-    const legacyPath = join(process.env.PA_HOME!, 'last-learn.json');
-    const iso = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
-    await writeFile(legacyPath, JSON.stringify({ last_run: iso }), 'utf8');
-    await migrateLastLearnState();
-
-    const second = await migrateLastLearnState();
-    assert.equal(second, false);
-
-    const ledger = await readLedger();
-    assert.equal(ledger.jobs['weekly-learn'].lastRunAt, iso);
-  });
-
-  it('no legacy file present → returns false, creates no ledger entry', async () => {
-    const migrated = await migrateLastLearnState();
-    assert.equal(migrated, false);
-    const ledger = await readLedger();
-    assert.equal(ledger.jobs['weekly-learn'], undefined);
   });
 });
 

@@ -16,6 +16,7 @@
  */
 
 import { logger } from '../log.js';
+import type { EffortScore } from '../../types.js';
 import { addExcludedHop, queueAutoRescueInput, queueCloseResumeInput, readThreadsSnapshot, type ThreadRecord } from './thread-store.js';
 import { applyHopExclusions, type DispatchBag, type ExcludedHop, type HopExclusionResult } from '../model-router/dispatch-hops.js';
 import { loadModelResolutionDeps } from '../model-router/model-resolution.js';
@@ -128,9 +129,9 @@ export async function retryExcludedHops(
 
 /** applyHopExclusions over a fresh read of the catalog/prefs stores; fail-open
  *  (any fault returns the bag unchanged). */
-export function applyRetryExclusions(bag: DispatchBag, excluded: readonly ExcludedHop[]): HopExclusionResult {
+export function applyRetryExclusions(bag: DispatchBag, excluded: readonly ExcludedHop[], effortScore?: EffortScore): HopExclusionResult {
   try {
-    return applyHopExclusions(bag, excluded, loadModelResolutionDeps(), undefined, { prefer: 'strong' });
+    return applyHopExclusions(bag, excluded, loadModelResolutionDeps(), undefined, { prefer: 'strong', ...(effortScore !== undefined ? { effortScore } : {}) });
   } catch (err) {
     logger.warn('lane-close-resume', `retry exclusion failed open: ${(err as Error).message}`);
     return { bag, changed: false, exhaustedAll: false };

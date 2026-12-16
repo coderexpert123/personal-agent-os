@@ -81,9 +81,11 @@ Modes:
                  "pii-guard commit: REFUSED <n> finding(s)" then one line per
                  finding and exits 1. Never prints a list entry.
   --full --strict --repo <repo> --commit <rev> [--state <jsonl>] [--jobs N]
-                 [--engine agy|zclaude] [--estimate] [--self-test] [--limit N]
+                 [--engine auto|agy|zclaude] [--estimate] [--self-test] [--limit N]
                  release gate: every non-blank text line of <rev> is judged by
-                 the semantic layer (resumable, never sampled). Exit 0 CLEAN,
+                 the semantic layer (resumable, never sampled). `auto` (default)
+                 asks the assistant's own CLI picker (`pa flow read-piece`) for
+                 each piece; agy/zclaude name one CLI for a read by hand. Exit 0 CLEAN,
                  1 VIOLATIONS, 3 setup/self-test failure, 4 INCOMPLETE. A
                  flagged piece is re-read up to twice more and counts only
                  when a second read flags it too.
@@ -741,6 +743,50 @@ def resolve_zclaude_argv() -> list[str] | None:
     return [candidate]
 
 
+def resolve_auto_argv() -> list[str] | None:
+    """The assistant's own CLI picker: `pa flow read-piece --prompt-file <f>`.
+    PA_SCAN_READ_CMD (a JSON argv, set by the release flow) names the exact
+    install; a read started by hand finds `pa` on PATH."""
+    raw = os.environ.get("PA_SCAN_READ_CMD")
+    if raw:
+        try:
+            argv = json.loads(raw)
+        except ValueError:
+            argv = None
+        if not (isinstance(argv, list) and argv and all(isinstance(a, str) and a for a in argv)):
+            return None
+    else:
+        argv = ["pa", "flow", "read-piece", "--prompt-file"]
+    exe = shutil.which(argv[0])
+    if not exe:
+        return None
+    if exe.lower().endswith((".cmd", ".bat")):
+        return ["cmd", "/c", exe] + argv[1:]
+    return [exe] + argv[1:]
+
+
+# One `auto` call can try several CLIs, each with its own 150 s limit (READ_PIECE_TIMEOUT_S
+# in pa/src/lib/flow/read-piece.ts), so the whole call gets room for a few of them.
+AUTO_TIMEOUT = 660
+_AUTO_OK_RE = re.compile(r"^FLOW READ-PIECE OK worker=(\S+) answer=(\".*\")\s*$", re.MULTILINE)
+_AUTO_FAILED_RE = re.compile(r"^FLOW READ-PIECE FAILED (?:class|reason)=([A-Za-z0-9_-]+)\s*$", re.MULTILINE)
+
+
+def _auto_answer(stdout: str) -> tuple[str, str, str]:
+    """(worker, answer, failure class) of one `pa flow read-piece` call. Only its own
+    result line counts: everything else it prints is log output."""
+    ok = _AUTO_OK_RE.findall(stdout)
+    if ok:
+        worker, quoted = ok[-1]
+        try:
+            return worker, _as_text(json.loads(quoted)), ""
+        except ValueError:
+            return worker, "", "unparseable"
+    failed = _AUTO_FAILED_RE.findall(stdout)
+    cls = failed[-1].lower() if failed else ""
+    return "", "", cls if cls in ("quota", "timeout", "sign-in") else "exit-error"
+
+
 def _parse_llm_verdict(response: str) -> tuple[bool, str, bool]:
     """Parse a CLEAN/VIOLATION response. Returns (is_clean, reason, ok).
     Shared by agy_check and zclaude_check — the verdict format is identical."""
@@ -807,21 +853,25 @@ def _failure_message(engine: str, rc, cls: str, excerpt: str) -> str:
     return f"{msg}: {excerpt}" if excerpt else msg
 
 
-def _llm_timeout() -> float:
+def _llm_timeout(engine: str = "agy") -> float:
+    default = AUTO_TIMEOUT if engine == "auto" else AGY_TIMEOUT
     try:
-        return float(os.environ.get("PA_PII_AGY_TIMEOUT") or AGY_TIMEOUT)
+        return float(os.environ.get("PA_PII_AGY_TIMEOUT") or default)
     except ValueError:
-        return float(AGY_TIMEOUT)
+        return float(default)
 
 
 def _llm_call(engine: str, argv: list[str], prompt: str, tripwires: list[str],
               timeout: float | None = None) -> dict:
     """One agy/zclaude call. Returns {verdict: CLEAN|VIOLATION|None, reason,
     cls, rc, message, excerpt}. Thread-safe: no module state is touched."""
-    timeout = _llm_timeout() if timeout is None else timeout
+    timeout = _llm_timeout(engine) if timeout is None else timeout
     prompt_file = _write_agy_prompt(prompt)
+    worker = engine
     try:
-        if engine == "zclaude":
+        if engine == "auto":
+            full_argv = argv + [prompt_file]
+        elif engine == "zclaude":
             short = (f"Read the file at {prompt_file} and follow the instructions in it "
                      f"exactly. Respond with CLEAN or VIOLATION.")
             full_argv = argv + ["--dangerously-skip-permissions", "-p", short]
@@ -849,12 +899,16 @@ def _llm_call(engine: str, argv: list[str], prompt: str, tripwires: list[str],
         stdout = _as_text(getattr(result, "stdout", ""))
         stderr = _as_text(getattr(result, "stderr", ""))
         rc = getattr(result, "returncode", 0)
+        auto_cls = ""
+        if engine == "auto":
+            worker, stdout, auto_cls = _auto_answer(stdout)
+            stderr = ""  # log output of the picker, not the CLI's words
         is_clean, reason, ok = _parse_llm_verdict(stdout)
         if ok:
-            return {"verdict": "CLEAN" if is_clean else "VIOLATION",
+            return {"verdict": "CLEAN" if is_clean else "VIOLATION", "worker": worker,
                     "reason": redact_tripwires(reason, tripwires), "cls": "", "rc": rc,
                     "excerpt": "", "message": ""}
-        cls = classify_llm_failure(rc, stdout, stderr)
+        cls = auto_cls or classify_llm_failure(rc, stdout, stderr)
         ex = _excerpt(stdout, stderr, tripwires)
         return {"verdict": None, "reason": "", "cls": cls, "rc": rc,
                 "excerpt": ex, "message": _failure_message(engine, rc, cls, ex)}
@@ -1876,7 +1930,7 @@ def _strict_parser() -> argparse.ArgumentParser:
     p.add_argument("--commit")
     p.add_argument("--state")
     p.add_argument("--jobs", type=int, default=4)
-    p.add_argument("--engine", choices=("agy", "zclaude"), default="agy")
+    p.add_argument("--engine", choices=("auto", "agy", "zclaude"), default="auto")
     p.add_argument("--estimate", action="store_true")
     p.add_argument("--self-test", dest="self_test", action="store_true")
     p.add_argument("--limit", type=int)
@@ -2101,9 +2155,10 @@ def _strict_probes() -> tuple[str, str]:
 
 
 def _strict_engine_argv(engine: str) -> list[str]:
-    argv = resolve_zclaude_argv() if engine == "zclaude" else resolve_agy_argv()
+    resolve = {"auto": resolve_auto_argv, "zclaude": resolve_zclaude_argv, "agy": resolve_agy_argv}[engine]
+    argv = resolve()
     if argv is None:
-        hint = "ZCLAUDE_CMD" if engine == "zclaude" else "AGY_CMD"
+        hint = {"auto": "PA_SCAN_READ_CMD", "zclaude": "ZCLAUDE_CMD", "agy": "AGY_CMD"}[engine]
         raise StrictSetupError(f"engine {engine} not found (set {hint})")
     return argv
 
@@ -2242,7 +2297,7 @@ def _strict_run(args) -> int:
     stop: dict = {"cls": None}
     consecutive = [0]
     backoffs = _strict_backoffs()
-    timeout = _llm_timeout()
+    timeout = _llm_timeout(args.engine)
 
     def one_vote(prompt: str) -> dict:
         """One judge read: today's retry/backoff ladder and the shared
@@ -2297,6 +2352,7 @@ def _strict_run(args) -> int:
             print(f"STRICT CONFIRM chunk={chunk['id'][:8]} votes={joined} "
                   f"verdict={verdict}", flush=True)
             out = {"verdict": verdict, "votes": joined, "latency_s": first["latency_s"],
+                   "worker": first.get("worker"),
                    "reason": first["reason"] if verdict == "VIOLATION" else "",
                    "list_shown": len(shown)}
             if verdict == "CLEAN":
@@ -2331,7 +2387,7 @@ def _strict_run(args) -> int:
                     failed += 1
                 else:
                     row = {"chunk": c["id"], "ranges": c["ranges"], "verdict": res["verdict"],
-                           "engine": args.engine, "ts": _utc_now(),
+                           "engine": res.get("worker") or args.engine, "ts": _utc_now(),
                            "reason": res["reason"], "latency_s": res["latency_s"],
                            "votes": res["votes"], "list_shown": res["list_shown"]}
                     if "flagged_reason" in res:
@@ -2412,7 +2468,7 @@ def _print_usage_and_exit() -> None:
     print("                 record a completed semantic review (push-public Step 3)", file=sys.stderr)
     print("  commit-msg    commit gate (hook name commit-msg, or --commit-msg <file>)", file=sys.stderr)
     print("  --full --strict --repo <repo> --commit <rev> [--state F] [--jobs N]", file=sys.stderr)
-    print("                 [--engine agy|zclaude] [--estimate] [--self-test] [--limit N]", file=sys.stderr)
+    print("                 [--engine auto|agy|zclaude] [--estimate] [--self-test] [--limit N]", file=sys.stderr)
     print("", file=sys.stderr)
     print("Bypass (recorded):", file=sys.stderr)
     print("  PA_SKIP_PII_GUARD=1 git-public push origin main", file=sys.stderr)

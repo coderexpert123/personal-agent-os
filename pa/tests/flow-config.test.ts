@@ -67,7 +67,7 @@ describe('flow config', () => {
     assert.equal(bad.warnings.length, 1);
     assert.equal(isDegenerate(resolveTrunkRefs(bad.value)), true);
     // a malformed flow value warns and falls back to the default
-    const f = captureWarnings(() => parseGitWorkflow({ enabled: true, flow: { role: 'boss', scan: { jobs: 99, engine: 'agy' }, disk_floor_gb: 'lots' } }));
+    const f = captureWarnings(() => parseGitWorkflow({ enabled: true, flow: { role: 'boss', scan: { jobs: 99 }, disk_floor_gb: 'lots' } }));
     assert.equal(f.warnings.length, 3, JSON.stringify(f.warnings));
     const flow = resolveFlow(f.value);
     assert.equal(flow.role, undefined);
@@ -85,12 +85,13 @@ describe('flow config', () => {
       public_identity: { name: 'pub-name', email: 'pub@example.invalid' },
       machines: ['mac', 'windows'],
       publisher_machine: 'mac',
-      scan: { engine: 'zclaude', engine_cmd: '/tmp/bin/strict.sh', jobs: 8 },
+      scan: { jobs: 8 },
       disk_floor_gb: 3,
       gh_bin: '/opt/homebrew/bin/gh',
       python_bin: '/tmp/py/bin/python',
       caps: { scan: 120, release: 410 },
       nightly: { start: '23:00', deadline: '06:00' },
+      owner_checks_machine: 'windows',
     };
     const { value, warnings } = captureWarnings(() => parseGitWorkflow({ enabled: true, flow: block }));
     assert.deepEqual(warnings, []);
@@ -98,7 +99,10 @@ describe('flow config', () => {
     // defaults when the block is absent
     const d = resolveFlow(undefined);
     assert.equal(d.role, undefined);
-    assert.equal(d.scan.engine, 'agy');
+    // the retired engine pins are dropped without a warning, never obeyed
+    const pinned = captureWarnings(() => parseGitWorkflow({ enabled: true, flow: { scan: { engine: 'zclaude', engine_cmd: '/tmp/x.sh', jobs: 2 } } }));
+    assert.deepEqual(pinned.warnings, []);
+    assert.deepEqual(resolveFlow(pinned.value).scan, { jobs: 2 });
     assert.equal(d.scan.jobs, 4);
     assert.equal(d.disk_floor_gb, 8);
     assert.equal(d.gh_bin, 'gh');

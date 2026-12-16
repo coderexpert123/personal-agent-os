@@ -13,6 +13,14 @@
  *
  * Rules (R0-R4) are implemented verbatim from the spec; R4 guarantees the
  * function NEVER throws and NEVER returns a disabled/retired id.
+ *
+ * R3 score band: a profile's optional `scoreBand` [lo, hi] (operator data in
+ * the capabilities overlay) makes that model the preferred pick for every
+ * effort score inside the band. The score is `effortScore` (the per-topic held
+ * effort) when given, else the raw `needs.score`, so a short follow-up in a
+ * busy inbox keeps the held level. Banded candidates win over the score-3 /
+ * fast / strong branches; with no exact band the nearest banded level wins, and
+ * with no band on any candidate those branches run as before.
  */
 
 import type { CapabilityTier, EffortScore, ModelRouterEffortProjection } from '../../types.js';
@@ -69,6 +77,37 @@ export function loadModelResolutionDeps(home?: string): ModelResolutionDeps {
 function isSpeedOnly(p: ShippedModelProfile | undefined): boolean {
   const keys = Object.keys(p?.strengths ?? {});
   return keys.length === 1 && keys[0] === 'speed';
+}
+
+/** The valid R3 scoreBand [lo, hi] of a model id (runtime overlay ?? shipped
+ *  seed, the same lookup resolveHopModel uses), or undefined when absent or
+ *  malformed (two finite numbers, lo <= hi). */
+export function modelScoreBand(id: string, deps: ModelResolutionDeps): [number, number] | undefined {
+  const b: unknown = (deps.runtime?.models[id] ?? SHIPPED_PROFILES.models[id])?.scoreBand;
+  if (Array.isArray(b) && b.length === 2 && typeof b[0] === 'number' && typeof b[1] === 'number'
+    && Number.isFinite(b[0]) && Number.isFinite(b[1]) && b[0] <= b[1]) return [b[0], b[1]];
+  return undefined;
+}
+
+/** The candidate whose valid scoreBand is nearest `score` (the ONE copy of the
+ *  distance rule): 0 inside [lo, hi], else min(|s-lo|, |s-hi|); ties go to the
+ *  higher hi, then pool order. Ids in `exclude` and ids with no valid band are
+ *  skipped; undefined when none qualifies. */
+export function nearestBandModel(
+  candidates: readonly string[],
+  score: number,
+  deps: ModelResolutionDeps,
+  exclude?: ReadonlySet<string>,
+): string | undefined {
+  let best: { id: string; dist: number; hi: number } | undefined;
+  for (const id of candidates) {
+    if (exclude?.has(id)) continue;
+    const b = modelScoreBand(id, deps);
+    if (!b) continue;
+    const dist = b[0] <= score && score <= b[1] ? 0 : Math.min(Math.abs(score - b[0]), Math.abs(score - b[1]));
+    if (!best || dist < best.dist || (dist === best.dist && b[1] > best.hi)) best = { id, dist, hi: b[1] };
+  }
+  return best?.id;
 }
 
 /** Resolve the model for ONE worker hop against the spec's fixed rules. */
@@ -157,7 +196,26 @@ export function resolveHopModel(
 
     let model: string | undefined;
     let source: ModelResolution['source'];
-    if (needs === undefined || needs.score === 3) {
+    const bandScore = effortScore ?? needs?.score;
+    const banded = typeof bandScore === 'number'
+      ? candidates.filter((id) => {
+          const b: unknown = profileOf(id)?.scoreBand;
+          return Array.isArray(b) && b.length === 2 && Number.isFinite(b[0]) && Number.isFinite(b[1])
+            && typeof b[0] === 'number' && typeof b[1] === 'number'
+            && b[0] <= bandScore && bandScore <= b[1];
+        })
+      : [];
+    // No exact band for the score: the nearest banded level wins (Sonnet for a
+    // score-1 turn when Haiku is disabled); no band on any candidate falls through.
+    const nearest = banded.length === 0 && typeof bandScore === 'number'
+      ? nearestBandModel(candidates, bandScore, deps) : undefined;
+    if (banded.length > 0) {
+      model = costAwarePick(banded) ?? banded[0];
+      source = 'tier-rule';
+    } else if (nearest !== undefined) {
+      model = nearest;
+      source = 'tier-rule';
+    } else if (needs === undefined || needs.score === 3) {
       // score 3 or unspecified: catalog default when it survived the pool, else
       // the first candidate that has a capability profile, else candidates[0].
       const def = entry.default;

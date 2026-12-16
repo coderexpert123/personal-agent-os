@@ -98,6 +98,12 @@ export interface MintRequestInput {
    *  remint. Absent (every non-driver caller, `pa auth request` included) ⇒
    *  today's behavior, unchanged. */
   notify?: boolean;
+  /** The caller holds the PKCE verifier for `url` (a worker that ran the CLI
+   *  login in its own pty and passed the hosted URL to `pa auth request
+   *  --url`). Stamps `params.link_owner = 'caller'` so a tap serves the
+   *  stored url instead of looking for a relogin run. Absent for the relogin
+   *  driver, whose links are published on its run record. */
+  linkOwnedByCaller?: boolean;
 }
 
 export interface MintRequestResult {
@@ -345,6 +351,7 @@ export async function mintRequest(input: MintRequestInput, deps: BrokerDeps = {}
       // `createInputRequest` validates params at WRITE time and would reject an
       // unknown key outright (contracts.ts PARAM_KEYS).
       paramsObj.signin = true;
+      if (input.linkOwnedByCaller === true) paramsObj.link_owner = 'caller';
       db.prepare('UPDATE input_requests SET params_json = ? WHERE request_id = ? AND tenant_id = ?').run(
         JSON.stringify(paramsObj),
         created.request.request_id,
@@ -740,6 +747,43 @@ export async function updateRequestAuthUrl(
   }
 
   return resolved!;
+}
+
+/**
+ * The stored sign-in link of a caller-owned card (`params.link_owner ===
+ * 'caller'` with an https `auth_url`), or `undefined` for every other card
+ * (driver-minted, unknown, torn params). Read-only.
+ */
+export async function readCallerOwnedLink(
+  tenantId: string,
+  taskId: string,
+  requestId: string,
+  deps: BrokerDeps = {}
+): Promise<{ url: string; status: string; createdAt?: string } | undefined> {
+  let opened: { modules: VoiceInboxLedgerModules; db: any };
+  try {
+    opened = await openModulesAndDb(deps);
+  } catch {
+    return undefined;
+  }
+  const { modules, db } = opened;
+  try {
+    const ir = modules.ledger.getInputRequest(db, tenantId, taskId, requestId);
+    if (!ir) return undefined;
+    const parsed = JSON.parse(ir.params_json);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    if (parsed.link_owner !== 'caller') return undefined;
+    if (typeof parsed.auth_url !== 'string' || !parsed.auth_url.startsWith('https://')) return undefined;
+    return {
+      url: parsed.auth_url,
+      status: typeof ir.status === 'string' ? ir.status : 'pending',
+      createdAt: typeof ir.created_at === 'string' ? ir.created_at : undefined,
+    };
+  } catch {
+    return undefined;
+  } finally {
+    db.close();
+  }
 }
 
 /**

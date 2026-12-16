@@ -529,3 +529,65 @@ def test_c10_any_rung_outside_two_is_refused(tmp_path, monkeypatch, value):
     proc = route_with_decision(tmp_path, raw)
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert "--decision-json field rung is invalid" in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# effortScore — the held per-topic effort (1..5) rides the carry, serialized
+# last. Out-of-range / non-integer values are DROPPED, never a rejection
+# (twin of brain.ts parseBrainCarry).
+# ---------------------------------------------------------------------------
+
+
+def _decision_with_effort(value) -> str:
+    return json.dumps({**VALID_DECISION, "effortScore": value})
+
+
+def test_effort_score_in_range_is_kept_and_last(tmp_path, monkeypatch):
+    make_case(tmp_path, monkeypatch)
+    proc = route_with_decision(tmp_path, _decision_with_effort(4))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    decision = read_queue(tmp_path)[0]["decision"]
+    assert decision["effortScore"] == 4
+    assert list(decision.keys())[-1] == "effortScore"
+
+
+@pytest.mark.parametrize("value", [9, 0, 2.5, "x", True])
+def test_effort_score_invalid_is_dropped_and_the_carry_still_accepted(tmp_path, monkeypatch, value):
+    make_case(tmp_path, monkeypatch)
+    proc = route_with_decision(tmp_path, _decision_with_effort(value))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    decision = read_queue(tmp_path)[0]["decision"]
+    assert "effortScore" not in decision
+    assert decision == {k: v for k, v in VALID_DECISION.items()}
+
+
+def test_effort_score_absent_carry_is_unchanged(tmp_path, monkeypatch):
+    make_case(tmp_path, monkeypatch)
+    proc = route_with_decision(tmp_path, json.dumps(VALID_DECISION))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    decision = read_queue(tmp_path)[0]["decision"]
+    assert "effortScore" not in decision
+    assert list(decision.keys()) == ["v", "tier", "score", "chain", "hops", "confidence"]
+
+
+def _carry_key_drift(py_keys, ts_source: str) -> set:
+    """Symmetric difference between the python CARRY_KEYS and the TS array literal."""
+    match = re.search(r"CARRY_KEYS[^=]*=\s*\[([^\]]*)\]", ts_source)
+    assert match, "CARRY_KEYS array literal not found in brain.ts"
+    ts_keys = set(re.findall(r"'([^']*)'", match.group(1)))
+    assert ts_keys, "no quoted names extracted from the TS CARRY_KEYS literal"
+    return set(py_keys) ^ ts_keys
+
+
+def test_carry_keys_twin_drift_guard_set_equality():
+    """Twin-drift guard: both languages accept exactly the same carry keys."""
+    assert _carry_key_drift(route_task.CARRY_KEYS, BRAIN_TS.read_text(encoding="utf-8")) == set()
+
+
+def test_carry_keys_twin_drift_guard_can_fail():
+    """The guard itself fails when either list gains a key the other lacks."""
+    source = BRAIN_TS.read_text(encoding="utf-8")
+    assert _carry_key_drift(route_task.CARRY_KEYS + ("extraPy",), source) == {"extraPy"}
+    mutated = source.replace("'effortScore']", "'effortScore', 'extraTs']", 1)
+    assert mutated != source
+    assert _carry_key_drift(route_task.CARRY_KEYS, mutated) == {"extraTs"}

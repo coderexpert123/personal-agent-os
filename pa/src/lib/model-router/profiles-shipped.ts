@@ -34,6 +34,8 @@ export interface ShippedModelProfile {
   cost: CostBasis;
   asOf: string;
   ranking?: { source: string; position: number };
+  /** Effort scores (inclusive [min, max], 1..5) this model is the preferred pick for. Operator data in the capabilities overlay; absent = no band. */
+  scoreBand?: [number, number];
 }
 
 /**

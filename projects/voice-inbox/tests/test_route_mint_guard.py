@@ -225,12 +225,16 @@ def make_mint_case(tmp_path, monkeypatch, config):
 
 
 def stub_pa_on_path(tmp_path, monkeypatch):
-    """A `pa.bat` PATH stub that logs its argv — the emit_proposal seam: the
+    """A `pa.bat` (Windows) plus an executable POSIX `pa` PATH stub that log their argv — the emit_proposal seam: the
     real event write is `pa topic-events add ...`, best-effort (C12)."""
     stub_dir = tmp_path / "stub-bin"
     stub_dir.mkdir()
     (stub_dir / "pa.bat").write_text(
         "@echo off\r\necho %* >> \"%PA_STUB_LOG%\"\r\n", encoding="ascii")
+    posix_stub = stub_dir / "pa"
+    with open(posix_stub, "w", encoding="ascii", newline="\n") as fh:
+        fh.write('#!/bin/sh\necho "$*" >> "$PA_STUB_LOG"\n')
+    posix_stub.chmod(0o755)
     log = tmp_path / "pa-stub.log"
     monkeypatch.setenv("PA_STUB_LOG", str(log))
     monkeypatch.setenv("PATH", f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}")

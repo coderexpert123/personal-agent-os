@@ -128,8 +128,11 @@ export function lockWaitBudgetMs(skillTimeoutSec: number | undefined): number {
  *  never fired AND the run grossly outlived 2x its timeout, exactly the
  *  leaked-lock class behind the 2026-09-25 git-workflow lock deaths. Note:
  *  this explicit opts value makes PA_LOCK_RENEW_MAX_MS inert for `pa run`
- *  (it stays live for catchup/code-fixer/maintenance callers). */
+ *  (it stays live for catchup/code-fixer/maintenance callers).
+ *  `timeout: 0` (no limit) has no cap: there is no run length to outlive, and
+ *  shouldContinue plus the dead-PID reap still free a finished holder. */
 export function lockRenewalMaxMs(skillTimeoutSec: number | undefined): number {
+  if (skillTimeoutSec === 0) return Number.POSITIVE_INFINITY;
   return Math.max(1_800_000, (skillTimeoutSec ?? 300) * 2_000);
 }
 

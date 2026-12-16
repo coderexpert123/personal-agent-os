@@ -49,7 +49,9 @@ TELEGRAM_KEY = f"{CHAT_ID}_{TELEGRAM_THREAD}"
 PWA_KEY = "0_5"
 
 CONVERSATION_ID = "vi-00000000000b"  # 'b' as the 12th hex char — valid vi-<12 hex>
-ROOT_ID = "vi-00000000000a"
+# A conversation root has task_id == conversation_id (create_conversation_task.py resolves the
+# armed id to its task row first), so the anchor turn IS the conversation id.
+ROOT_ID = CONVERSATION_ID
 SIBLING_ID = "vi-00000000000c"
 
 JOIN_TEXT = "and the roses?"

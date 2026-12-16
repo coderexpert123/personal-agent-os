@@ -1,8 +1,44 @@
-> **Post-WP-12 note (2026-11-15): the Telegram bot tree (`projects/telegram-bot/`) was removed. Sections describing bot setup, the bot process, the Task Scheduler task, `pa bot` verbs, TELEGRAM_* envs and the bot log describe FROZEN HISTORY only — the live operator surface is the voice-inbox pwa card + the `pa notify` outbox floor.
+# Common problems
 
-# Troubleshooting
+Start with the first section if you are setting up. The rest is sorted by the message you see. Commands use `node pa/dist/bin/pa.js`, run from the project folder. If you installed the short form, type `pa` instead.
 
-> Audience: anyone debugging a `pa health` failure or a stuck install.
+## First-time setup
+
+### The build stops with errors
+
+Check your Node.js version with `node --version`. It must be 22 or newer.
+
+If the message mentions `node-gyp`, `make` or a C++ compiler, the build tools for your system are missing. On a Mac, run `xcode-select --install`. On Windows, install the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++". Then run the build commands again.
+
+### "better-sqlite3 was built for NODE_MODULE_VERSION ..."
+
+You have two versions of Node.js, and the project was built with a different one from the one running now. To see them, run `which -a node` on Mac and Linux, or `where.exe node` on Windows. Remove the one you do not need, then build again:
+
+```bash
+cd pa && npm rebuild && cd ..
+cd projects/voice-inbox && npm rebuild && cd ../..
+```
+
+### The browser cannot open the app
+
+The app runs only while `node projects/voice-inbox/dist/server.js` is running. Start it, leave that window open and go to <http://127.0.0.1:8787>.
+
+### The sign-in page asks for a code
+
+Run `node pa/dist/bin/pa.js pair` in a second terminal, in the project folder. The page suggests typing `/pair` in a chat, but on a new install the command is the way to get a code. A code works once and lasts 10 minutes.
+
+### A request never finishes
+
+Open the AI tool by itself in a terminal and check that it answers. The usual causes are that it is not signed in or has reached its limit. Also check that you did not remove its permission option from `config.yaml`: see [Set limits](WORKERS_GUIDE.md#set-limits-on-what-it-can-do).
+
+### Turn off scheduled runs
+
+This stops skills that run by themselves.
+
+- **Mac and Linux:** run `crontab -e` and delete the line that contains `PA-Catchup` and the line below it.
+- **Windows:** run `schtasks /delete /tn PA-Catchup /f`.
+
+Then restart the computer to end a run that is already active. To turn it on again, run `pa schedules sync`.
 
 ## Quick diagnosis: run `pa health`
 
@@ -10,31 +46,9 @@
 node pa/dist/bin/pa.js health
 ```
 
-It runs 11 checks. Each one prints `PASS`, `WARN`, or `FAIL` with a short message. The improved messages (Phase 6 of the publication plan) include actionable remediation hints — read them carefully.
+Each line starts with `OK`, `WARN` or `FAIL`, followed by a short message that says what to do. A few `WARN` lines are normal on a new install.
 
-## Common failure modes
-
-### `bot-process` FAIL — "no lock file"
-
-The Telegram bot isn't running. Start it:
-
-```powershell
-node pa/dist/bin/pa.js bot restart   # if you have Task Scheduler / cron set up
-# OR
-pwsh projects/telegram-bot/run-bot.ps1   # to start manually
-```
-
-If still no lock file appears within 60 seconds, check `~/.pa/logs/telegram-bot.log` for errors. Typical causes are a missing `TELEGRAM_BOT_TOKEN` or a wrong worker path. Check that the `command:` field in config.yaml points at a real executable or wrapper script.
-
-### `bot-process` FAIL — "PID not alive"
-
-The lock file references a PID, but that process is gone (crashed without cleanup).
-
-```
-node pa/dist/bin/pa.js bot restart
-```
-
-This writes a fresh lock and spawns a new bot via your supervisor.
+## Messages from `pa health`
 
 ### secrets-backup FAIL — "PA_GEMINI_SHIM_DIR=... is set but the directory does not exist"
 
@@ -59,7 +73,7 @@ Get-Content ~/.pa/app.log.jsonl | ConvertFrom-Json | Where-Object { $_.level -eq
 
 ### `conversation-log` FAIL — "> 5MB"
 
-The bot's permanent archive at `~/.pa/conversation-history.jsonl` has grown. Archive it:
+The conversation archive at `~/.pa/conversation-history.jsonl` has grown. Archive it:
 
 ```bash
 # macOS / Linux
@@ -73,31 +87,17 @@ Move-Item ~/.pa/conversation-history.jsonl ~/.pa/archive/conv-$(Get-Date -Format
 New-Item -ItemType File ~/.pa/conversation-history.jsonl
 ```
 
-### `bot-log` FAIL — "> 5MB"
-
-```
-node pa/dist/bin/pa.js bot rotate
-```
-
-Or manually move `~/.pa/logs/telegram-bot.log` to `~/.pa/archive/`.
-
 ### `workers` WARN — "all unavailable"
 
-None of your configured workers passed their `check`. Since 2026-09-20 this is
-WARN, not FAIL: zero installed worker CLIs is the documented degraded floor —
-the assistant still runs and delivers to `~/.pa/outbox/`; it just can't think
-yet (docs/INSTALL.md §3 step 5). To make it think:
+None of your AI tools could be found. The app still opens, but it cannot answer. To fix it:
 
-1. **Worker CLI not installed** — install at least one (Claude Code, openai-codex).
+1. **Worker CLI not installed** — install at least one (Claude Code or OpenAI Codex) and sign in to it.
 2. **`command` path wrong** in `~/.pa/config.yaml` — see [`WORKERS_GUIDE.md`](WORKERS_GUIDE.md).
-3. **PATH issue** — if commands work in a fresh shell but `pa workers` reports unavailable, the bot's environment may not include the right PATH. Set `command` to an absolute path.
+3. **PATH issue** — if commands work in a fresh shell but `pa workers` reports unavailable, the app may not see the same PATH. Set `command` to an absolute path.
 
 ### `workers` FAIL — "all available workers cooling / rate-limited"
 
-Every worker that exists is in rate-limit cooldown at once — a real runtime
-outage (unlike all-unavailable, which is the degraded floor). Wait, or
-`rm ~/.pa/rate-limit-state.json` to clear cooldowns (only if you're certain
-they're stale).
+All your AI tools have reached their limits at the same time. Wait until one is free again, or add another tool. If you are sure a limit is over, delete `~/.pa/rate-limit-state.json` to try again now.
 
 ### `workers` WARN — "X cooling"
 
@@ -117,7 +117,7 @@ Verify with a YAML linter (e.g., `yamllint`).
 
 ### `secrets` FAIL — "missing: <key>"
 
-Required env vars are not in `~/.pa/secrets.env`. The framework currently considers `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` required.
+Required env vars are not in `~/.pa/secrets.env`. A new install needs only one: `PA_OPERATOR_USER_ID`.
 
 Add the missing keys. See [`CONFIGURATION.md`](CONFIGURATION.md) for the full list.
 
@@ -126,7 +126,7 @@ Add the missing keys. See [`CONFIGURATION.md`](CONFIGURATION.md) for the full li
 No skill has ever run. Either:
 
 1. You just installed (normal) — try `pa run reminders` to confirm execution works.
-2. The catchup task isn't firing automatically — register Windows Task Scheduler / crontab. See [`QUICKSTART.md`](QUICKSTART.md) §11 "Schedule recurring runs".
+2. The catchup task isn't firing automatically — register Windows Task Scheduler / crontab. See [`QUICKSTART.md`](QUICKSTART.md) step 9, "Schedule recurring runs".
 
 ### `last-catchup` WARN / FAIL — "stale > 30m / 2h"
 
@@ -172,9 +172,7 @@ pa svc restart voice-inbox
 
 Confirm the log now shows `sqlite guard (engine-loaded): ok`. If it still reports `second-copy-loaded` after a rebuild, some module loads `better-sqlite3` directly: run `npm test -- sqlite-driver` in both `pa` and `projects/voice-inbox`.
 
-## Fresh-install gotchas
-
-A new user running `pa init` then trying to use the framework typically hits:
+## Other first-time questions
 
 ### "What API keys?"
 
@@ -198,66 +196,35 @@ Then `pa list` will show it.
 
 macOS blocks `crontab` from writing unless the app running it has Full Disk Access. This is most common over SSH. Open System Settings, then Privacy & Security, then Full Disk Access, and enable your terminal app (for SSH sessions, the SSH service). Quit and reopen the terminal, then re-run `node pa/dist/bin/pa.js schedules sync`. The command fails loudly on purpose.
 
-### "Worker 'zclaude' check failed or script missing"
+### "Worker '<name>' check failed or script missing"
 
-The default `pa init` config activates two workers by name (`claude` and `codex`) and carries a commented-out `opencode` free-tier example. If none of the active ones are installed, `pa run` fails immediately. A worker name from an older or customized config (such as `zclaude`) produces the same error when its script is missing.
+The AI tool named in the message is in `config.yaml`, but it is not installed or its path is wrong. A new install lists `claude` and `codex`.
 
-Fix: install at least one of:
+Install at least one of them, or delete the block of a tool you do not use:
+
 - Claude Code: [installation guide](https://github.com/anthropics/claude-code)
 - OpenAI Codex: [installation guide](https://github.com/openai/codex)
 
-Then verify with `pa workers`. Adjust `command` paths in `~/.pa/config.yaml` if needed.
+Then check with `pa workers`.
 
-### "Bot won't start" (no log appears, no lock file)
-
-Most common cause: the bot's foreground process crashed immediately due to a missing env var or build artifact.
-
-Diagnose:
-```powershell
-node projects/telegram-bot/dist/main.js
-```
-
-Run in foreground. If it crashes, the stderr tells you what's missing. Typical: `TELEGRAM_BOT_TOKEN not set` or `Cannot find module './workers.js'` (the latter means `pa/dist/` doesn't exist — rebuild pa first).
-
-### Ops quick facts (restarts and stuck commits)
+### Restarts and stuck commits
 
 - A stale `.git/index.lock` left by a reboot blocks every commit until removed. Confirm no git process is running first.
-- `pa bot restart` is graceful and safe mid-conversation.
 - The voice-inbox server and the catchup loop are restarted by killing their captured PID; their supervisor relaunches them.
 - The voice-inbox server answers 200 on `/` and 404 on `/health`, so a 404 there is not a failure.
-
-
-### "Bot started with `run-bot.sh` but the terminal shows nothing"
-
-Expected. `run-bot.sh` sends all bot output to the log file instead of the terminal. Follow it with `tail -f $PA_HOME/logs/telegram-bot.log` (`$PA_HOME` is `~/.pa` unless you changed it).
-
-### "Bot sends messages to wrong chat"
-
-`TELEGRAM_CHAT_ID` is the default destination. Verify it matches the chat where you want the bot to operate:
-
-```powershell
-# Re-fetch chat_id from a recent message:
-curl "https://api.telegram.org/bot$env:TELEGRAM_BOT_TOKEN/getUpdates" | jq '.result[-1].message.chat'
-```
-
-### "Telegram messages are stripped/malformed"
-
-The bot strips `[PA_META]` envelopes before sending. If your skill's intended Telegram-bound output contains `[PA_META]` as literal text (not as a meta action), the framework will eat it.
-
-Workaround: emit the literal text outside the `[PA_META]` envelope position (anywhere except the LAST line of output).
 
 ## Voice-message transcription
 
 ### "No transcription engine is set up yet"
 
-You sent the bot a voice note, audio file, or video note and no transcription engine is configured — neither a cloud API key nor a local install.
+You sent a voice note, audio file or video, and nothing is set up to turn speech into text — neither a cloud API key nor a local install.
 
 Fastest fix (cloud, ~1 minute, transcribes in seconds):
 1. Get a free key at https://console.groq.com/keys.
 2. Add `GROQ_API_KEY=<your key>` to `~/.pa/secrets.env`.
-3. `node pa/dist/bin/pa.js bot restart`.
+3. Stop the app and start it again.
 
-`OPENAI_API_KEY` and `DEEPGRAM_API_KEY` work the same way. Fully offline instead: install Phonon-2 (`pip install fermion-research "transformers>=5.9"`, then fetch its model once with `fermion transcribe --download-only unused.wav`) or the heavier local Whisper (the `transcription` Python package plus ffmpeg), then set `transcription: { engine_preference: local }` in `~/.pa/config.yaml` — expect a few minutes per note on CPU. Full walkthrough: [`CONFIGURATION.md` "Voice transcription env vars"](CONFIGURATION.md#voice-transcription-env-vars). Every knob: [`CONFIGURATION.md` "Voice transcription env vars"](CONFIGURATION.md#voice-transcription-env-vars).
+`OPENAI_API_KEY` and `DEEPGRAM_API_KEY` work the same way. Fully offline instead: install Phonon-2 (`pip install fermion-research "transformers>=5.9"`, then fetch its model once with `fermion transcribe --download-only unused.wav`) or the heavier local Whisper (the `transcription` Python package plus ffmpeg), then set `transcription: { engine_preference: local }` in `~/.pa/config.yaml` — expect a few minutes per note on CPU. Full walkthrough: [`CONFIGURATION.md` "Voice transcription env vars"](CONFIGURATION.md#voice-transcription-env-vars).
 
 ### "Phonon-2 is not set up"
 
@@ -265,8 +232,8 @@ You chose Phonon-2 (`engine_preference: phonon`) or ran the transcription script
 
 Fix it in this order:
 1. `pip install fermion-research "transformers>=5.9"`. The `transformers` version matters: 5.8 lacks the classes Phonon-2 needs.
-2. `fermion transcribe --download-only unused.wav` fetches the model once. The bot never downloads it during a note, so a slow link cannot stall a transcription.
-3. Run `fermion models`: the Phonon-2 line should start with `*` (model already on this machine) and the `speech runtime` line should say `ready`. If the `fermion` command is not on the bot's PATH, set `TRANSCRIBE_PHONON_CLI` in `~/.pa/secrets.env` to its full path.
+2. `fermion transcribe --download-only unused.wav` fetches the model once. The app never downloads it during a note, so a slow link cannot stall a transcription.
+3. Run `fermion models`: the Phonon-2 line should start with `*` (model already on this machine) and the `speech runtime` line should say `ready`. If the `fermion` command is not on your PATH, set `TRANSCRIBE_PHONON_CLI` in `~/.pa/secrets.env` to its full path.
 
 If your notes are not in English, use a cloud engine instead: Phonon-2 mistranscribes other languages rather than failing.
 
@@ -286,7 +253,7 @@ Fix: point pa at a non-Store interpreter. Install Python from python.org (or any
 
 ### Transcription timed out or failed
 
-The bot's reply names the reason (timeout, no engine, auth failure, ffmpeg missing, file too large). Send `/retranscribe` to retry the most recent voice, audio, or video note in this topic; reply to a specific note to target it. It reuses the cached audio when still available, so you don't need to resend the note.
+The message names the reason, such as a timeout, no engine, a wrong key, missing ffmpeg or a file that is too large. Your recording is kept. Fix the cause, then press **Try again** in the app.
 
 ## Cross-platform issues
 
@@ -315,8 +282,7 @@ The framework is designed to tell you exactly what to change when something is m
 
 | Component | How |
 |-----------|-----|
-| `run-bot.sh` launcher | Plain bash, no OS-specific calls |
-| All skills, workers, Telegram bot | Pure Node.js / Python |
+| The app, skills and AI tools | Pure Node.js / Python |
 | `areProcessesAlive()` / `killProcessTree()` | Uses `process.kill(pid, 0)` / `process.kill(-pid, 'SIGTERM')` — POSIX signals, no subprocess |
 
 **Needs `crontab` — self-describes if absent:**
@@ -355,12 +321,9 @@ The framework normalizes `/` and `\` internally. User-facing config (`config.yam
 
 Tracked files use LF line endings. Git may warn `LF will be replaced by CRLF` on Windows checkout — this is fine, just `core.autocrlf` behavior.
 
-Historical: `.git-public/` carried `core.autocrlf false` to prevent line-ending churn in the retired public mirror. This note is kept for deployments still running that tooling — see [`repo-topology.md`](repo-topology.md).
-
 ## Related docs
 
 - [`QUICKSTART.md`](QUICKSTART.md) — initial setup
 - [`CONFIGURATION.md`](CONFIGURATION.md) — config reference
 - [`SKILLS_GUIDE.md`](SKILLS_GUIDE.md) — skill authoring
 - [`WORKERS_GUIDE.md`](WORKERS_GUIDE.md) — worker setup
-- [`CONFIGURATION.md`](CONFIGURATION.md) — Telegram bot operation

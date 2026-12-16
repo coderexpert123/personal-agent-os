@@ -646,6 +646,10 @@ describe('effortVocabularyFor — THE vocabulary rule (picker level 3, endpoint,
     // claude's DEFAULT map: {1:low, 2:low, 3:medium, 4:high, 5:max} — 'low'
     // appears twice and must dedupe; the order is the EFFORT_RANK order.
     assert.deepEqual(effortVocabularyFor('claude'), ['low', 'medium', 'high', 'max']);
+    // aclaude is plain Claude Code with API-credit auth: same --effort flag,
+    // same ladder (2026-12-15). Without this entry an (aclaude + effort) pick
+    // is dropped at dispatch while the same pick on claude resolves.
+    assert.deepEqual(effortVocabularyFor('aclaude'), ['low', 'medium', 'high', 'max']);
     // codex: {1:minimal, 2:low, 3:medium, 4:medium, 5:high}
     assert.deepEqual(effortVocabularyFor('codex'), ['minimal', 'low', 'medium', 'high']);
   });

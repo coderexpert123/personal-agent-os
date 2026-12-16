@@ -54,8 +54,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The wrapper's UI: the voice-inbox PWA in a WebView, unchanged — the same
@@ -121,6 +123,22 @@ public class MainActivity extends Activity {
   /** The profile store, refreshed by every persistProfiles call. */
   private List<Profile> profiles = new ArrayList<Profile>();
   private String currentKey = "";
+  /** Back floor (2.1.10): the profile whose first page fixed it, the WebView
+   *  history index of that profile's first committed entry, and whether a
+   *  profile-switch load is still waiting to commit it. Back never pops below
+   *  the floor, whatever the hosts. UI thread only. */
+  private String floorProfileKey = "";
+  private int historyFloor = 0;
+  private boolean floorPending = false;
+  // Profile selection precedes applyPath's floor arm by a network probe.
+  private boolean probingSwitch;
+  /** The exact origin the pending floor load is for; the first committed entry
+   *  must match it (a stale same-host callback must not fix the floor). */
+  private String floorOrigin = "";
+  /** Floor breadcrumb held until the page defines clientLog (onPageFinished). */
+  private String pendingFloorCrumb = null;
+  // One outstanding press. Navigation revokes its authority to leave the app.
+  private ValueCallback<String> pendingBack;
   private volatile long lastProfileSwitchMs;
   /** The current profile's chosen path: PathChooser DIRECT/RELAY, or ""
    *  while unknown (resume re-probes it, correction C-5). */
@@ -173,6 +191,9 @@ public class MainActivity extends Activity {
    *  after each settings-screen return while prerequisites are still missing. */
   private boolean setupCardShown = false;
 
+  /** The activity on screen (onStart..onStop), for conversationOnScreen. */
+  private static volatile MainActivity visibleInstance = null;
+
   /** Set true when a jump button opens a settings screen; cleared in onResume
    *  so the card MAY re-show with the remaining item(s) after the operator returns. */
   private boolean setupCardReturnPending = false;
@@ -201,6 +222,14 @@ public class MainActivity extends Activity {
 
     // Adopt (or read) the profile store and persist it (contracts 13.3/13.4).
     adoptProfiles();
+
+    // A cold-start notification tap for another profile (contract 13.8, as in
+    // onNewIntent): make that profile current BEFORE the first page load.
+    // Skipped on a Recents relaunch, which replays the base intent.
+    if (savedInstanceState == null && getIntent() != null
+        && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+      switchToNotificationProfile(getIntent());
+    }
 
     // A launcher profile shortcut (cold start): make that profile current
     // BEFORE the first page load so the wrong profile's page never loads.
@@ -433,6 +462,21 @@ public class MainActivity extends Activity {
     return true;
   }
 
+  /** Cold start: a notification tap naming another stored profile makes it
+   *  current (persisted) before the first load, as onNewIntent does. */
+  private void switchToNotificationProfile(Intent intent) {
+    if (pendingConversationId == null || pendingConversationId.isEmpty()) return;
+    final String key = intent.getStringExtra(ProfileStore.EXTRA_PROFILE_ID);
+    if (key == null || key.isEmpty() || key.equals(currentKey)
+        || ProfileStore.find(profiles, key) == null) return;
+    persistProfiles(new ProfileOp() {
+      @Override
+      public List<Profile> apply(List<Profile> fresh) {
+        return fresh;
+      }
+    }, key);
+  }
+
   /** The profile a shortcut intent names, or null after toasting that the
    *  profile is gone (shared by the cold-start and running-app paths). */
   private Profile shortcutProfileOrToast(Intent intent) {
@@ -464,8 +508,10 @@ public class MainActivity extends Activity {
    * io thread; the result is applied on the UI thread.
    */
   private void openCurrent() {
+    pendingBack = null;
     final Profile p = currentProfile();
     if (p == null) return;
+    probingSwitch = !p.key().equals(floorProfileKey);
     setUnreachable(false);
     final String convId = pendingConversationId;
     pendingConversationId = null;
@@ -476,6 +522,7 @@ public class MainActivity extends Activity {
         runOnUiThread(new Runnable() {
           @Override
           public void run() {
+            probingSwitch = false;
             applyPath(p, path, convId);
           }
         });
@@ -509,6 +556,28 @@ public class MainActivity extends Activity {
         return ProfileStore.replace(fresh, fp.withLastPath(path));
       }
     }, null);
+    // A different profile loads: its first committed entry becomes the back
+    // floor (doUpdateVisitedHistory). Same-profile path changes keep the floor.
+    boolean profileChanged = !p.key().equals(floorProfileKey);
+    if (profileChanged) {
+      floorPending = true;
+      floorProfileKey = p.key();
+    }
+    // The pending load (re)targets this origin; a direct<->relay switch while
+    // still pending supersedes the earlier one.
+    if (floorPending) floorOrigin = originOf(p.originFor(path));
+    pendingBack = null;
+    // A profile switch loads a DIFFERENT app into the one shared WebView, so the
+    // previous profile's back/forward entries are dead weight that inflates the
+    // history toward Android's ~50-entry cap. Drop them BEFORE the new load.
+    // Clearing happens ONLY on a profile-key change, never on a same-profile
+    // direct/relay path change (that reloads the same app and must keep its
+    // inside-profile history). The floor remains as defense: the old document
+    // can theoretically push once more before the new load commits.
+    if (profileChanged) {
+      web.stopLoading();
+      web.clearHistory();
+    }
     web.loadUrl(deepLinkUrl(convId, p.originFor(path)));
     boolean relay = PathChooser.RELAY.equals(path);
     backupStrip.setVisibility(relay ? View.VISIBLE : View.GONE);
@@ -621,6 +690,7 @@ public class MainActivity extends Activity {
 
     @Override
     public void onPageStarted(WebView view, String url, Bitmap favicon) {
+      pendingBack = null;
       // Origin binding (contract 13.6): track the page actually loading —
       // fragment/query stripped (F4) so a hash deep link still binds.
       loadedOrigin = originOf(url);
@@ -631,6 +701,17 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+      super.doUpdateVisitedHistory(view, url, isReload);
+      pendingBack = null; // pushState may change neither the URL nor a capped index
+      if (floorPending && ProfileHistoryPolicy.floorEntryMatches(floorOrigin, originOf(url))) {
+        historyFloor = view.copyBackForwardList().getCurrentIndex();
+        floorPending = false;
+        pendingFloorCrumb = ProfileHistoryPolicy.floorBreadcrumb(profileLabelForLog(), historyFloor);
+      }
+    }
+
+    @Override
     public void onPageFinished(WebView view, String url) {
       loadedOrigin = originOf(url);
       injectDownloadShim(view);
@@ -638,6 +719,11 @@ public class MainActivity extends Activity {
       injectSessionShim(view);
       injectReturnShim(view);
       syncSessionToken();
+      if (pendingFloorCrumb != null) {
+        String crumb = pendingFloorCrumb;
+        pendingFloorCrumb = null;
+        pageBreadcrumb(crumb);
+      }
     }
 
     @Override
@@ -646,6 +732,14 @@ public class MainActivity extends Activity {
       // unusable; rebuild it so the app recovers instead of showing a blank
       // page until the next launch.
       Log.w(TAG, "WebView renderer gone — rebuilding");
+      // The new WebView has an empty history: drop the floor; the next
+      // applyPath sees a profile-key change and re-arms it.
+      historyFloor = 0;
+      pendingBack = null;
+      floorPending = false;
+      floorOrigin = "";
+      pendingFloorCrumb = null;
+      floorProfileKey = "";
       if (view != null) {
         ViewGroup parent = (ViewGroup) view.getParent();
         if (parent != null) parent.removeView(view);
@@ -1704,6 +1798,7 @@ public class MainActivity extends Activity {
   @Override
   protected void onStart() {
     super.onStart();
+    visibleInstance = this;
     NotificationService.setUiVisible(true);
     NotificationService.start(this);
     syncSessionToken();
@@ -1712,6 +1807,7 @@ public class MainActivity extends Activity {
 
   @Override
   protected void onStop() {
+    if (visibleInstance == this) visibleInstance = null;
     NotificationService.setUiVisible(false);
     resumed = false;
     returnHandler.removeCallbacks(returnTick);
@@ -1946,6 +2042,7 @@ public class MainActivity extends Activity {
    * exactly as on a cold start.
    */
   private void openConversationLive(String conversationId) {
+    pendingBack = null;
     String idJson = JSONObject.quote(conversationId);
     String js = "(function(){try{if(window.VIPage&&typeof window.VIPage.openConversation==='function')"
         + "{window.VIPage.openConversation(" + idJson + ");return}}catch(e){}"
@@ -1953,11 +2050,58 @@ public class MainActivity extends Activity {
     web.evaluateJavascript(js, null);
   }
 
+  /**
+   * The conversation on screen in the given profile, "" when there is none or
+   * the page does not answer within waitMs. Blocks: call it from the
+   * notification service's HandlerThread, never from the UI thread.
+   */
+  static String conversationOnScreen(final String profileKey, long waitMs) {
+    final MainActivity a = visibleInstance;
+    if (a == null) return "";
+    final CountDownLatch done = new CountDownLatch(1);
+    final String[] raw = {""};
+    a.runOnUiThread(new Runnable() {
+      @Override public void run() {
+        if (a.web == null || !profileKey.equals(a.currentKey)
+            || (a.unreachableView != null && a.unreachableView.getVisibility() == View.VISIBLE)) {
+          done.countDown();
+          return;
+        }
+        a.web.evaluateJavascript(NotificationPlanner.OPEN_CONVERSATION_JS, new ValueCallback<String>() {
+          @Override public void onReceiveValue(String value) {
+            raw[0] = value;
+            done.countDown();
+          }
+        });
+      }
+    });
+    try {
+      if (!done.await(waitMs, TimeUnit.MILLISECONDS)) return "";
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return "";
+    }
+    return NotificationPlanner.openConversationId(raw[0]);
+  }
+
+  /** Profile label (else key) for breadcrumbs. */
+  private String profileLabelForLog() {
+    String label = ProfileStore.labelOf(profiles, currentKey);
+    return label == null || label.isEmpty() ? currentKey : label;
+  }
+
+  /** Append a line to the page's diagnostic log (app.js clientLog); no-op
+   *  while the page has not defined it. */
+  private void pageBreadcrumb(String msg) {
+    if (web == null) return;
+    web.evaluateJavascript("typeof clientLog==='function'&&clientLog("
+        + JSONObject.quote(msg) + ",'info')", null);
+  }
+
   @Override
   public void onBackPressed() {
-    // The app pushes a history entry per view; pop a view before leaving, but
-    // never back into another profile's pages (the one WebView serves them all).
-    if (web != null) {
+    if (probingSwitch || floorPending || pendingBack != null) return;
+    if (web != null && (unreachableView == null || unreachableView.getVisibility() != View.VISIBLE)) {
       WebBackForwardList hist = web.copyBackForwardList();
       int idx = hist.getCurrentIndex();
       String prevHost = null;
@@ -1965,15 +2109,33 @@ public class MainActivity extends Activity {
         WebHistoryItem prev = hist.getItemAtIndex(idx - 1);
         prevHost = prev == null ? null : ProfileHistoryPolicy.hostOf(prev.getUrl());
       }
-      if (ProfileHistoryPolicy.backStaysInProfile(web.canGoBack(), idx, prevHost,
+      boolean pop = ProfileHistoryPolicy.backAllowed(web.canGoBack(), idx, historyFloor,
+          floorPending, prevHost,
           new ProfileHistoryPolicy.HostCheck() {
             @Override public boolean isCurrentProfileHost(String host) {
               return MainActivity.this.isCurrentProfileHost(host);
             }
-          })) {
-        web.goBack();
-        return;
-      }
+          });
+      final String crumb = ProfileHistoryPolicy.backBreadcrumbPrefix(idx, historyFloor, floorPending,
+          prevHost, profileLabelForLog());
+      final WebView page = web;
+      final String key = currentKey;
+      final String url = page.getUrl();
+      pendingBack = new ValueCallback<String>() {
+        @Override public void onReceiveValue(String result) {
+          if (pendingBack != this) return;
+          pendingBack = null;
+          if (page != web || floorPending || !key.equals(currentKey) || isFinishing() || isDestroyed()) return;
+          if (!"\"exit\"".equals(result)) return;
+          if (idx != page.copyBackForwardList().getCurrentIndex()
+              || !java.util.Objects.equals(url, page.getUrl())) return;
+          pageBreadcrumb(crumb + "exit");
+          MainActivity.super.onBackPressed();
+        }
+      };
+      web.evaluateJavascript(ProfileHistoryPolicy.BACK_JS + "(" + pop + "," + JSONObject.quote(crumb) + ")",
+          pendingBack);
+      return;
     }
     super.onBackPressed();
   }

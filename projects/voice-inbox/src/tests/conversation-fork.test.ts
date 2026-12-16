@@ -19,6 +19,7 @@ import {
   getConversationMeta,
   mintConversationShare,
   openLedger,
+  provisionalForkTitle,
   setConversationMeta,
   transitionTask,
   upsertTenant,
@@ -221,7 +222,7 @@ describe('conversation forks (schema v30)', () => {
       assert.ok(meta, 'the fork carries a meta row');
       assert.equal(meta.title, 'EPFO leg');
       assert.equal(typeof meta.title_updated_at, 'string', 'a distinct title is stamped');
-      assert.equal(meta.recap, PARENT_RECAP, 'the parent\'s recap seeds the fork');
+      assert.equal(meta.recap, `Forked from "${PARENT_TITLE}". ${PARENT_RECAP}`, 'the parent\'s recap seeds the fork with forked from lead');
       assert.equal(meta.recap_updated_at, null, 'the recap is inherited, never authored here');
       assert.equal(meta.forked_from, parent);
       assert.equal(typeof meta.recap_refresh_at, 'string', 'a titled fork owes the router a summary line');
@@ -266,7 +267,7 @@ describe('conversation forks (schema v30)', () => {
       assert.ok(meta);
       assert.equal(meta.title, 'Attachments fork');
       assert.equal(meta.forked_from, parent);
-      assert.equal(meta.recap, PARENT_RECAP);
+      assert.equal(meta.recap, `Forked from "${PARENT_TITLE}". ${PARENT_RECAP}`, 'the parent\'s recap seeds the fork with forked from lead');
       const notes = listNotes(fx.db, TENANT, body.task_id);
       assert.equal(notes.length, 3);
       assert.equal(notes[0].pinned, true);
@@ -294,7 +295,7 @@ describe('conversation forks (schema v30)', () => {
     }
   });
 
-  it('FE4: the validation matrix — every refusal writes no task and no note', async () => {
+  it('FE4: the validation matrix — refusals write no task and no note', async () => {
     const fx = makeFixture();
     try {
       const parent = parentThread(fx, PARENT_TITLE, PARENT_RECAP);
@@ -307,7 +308,7 @@ describe('conversation forks (schema v30)', () => {
 
       const tasksBefore = taskCount(fx);
       const notesBefore = noteCount(fx);
-      const cases: Array<{ body: Record<string, unknown>; status: number; error: string }> = [
+      const cases: Array<{ body: Record<string, unknown>; status: number; error?: string }> = [
         {
           body: { text: 'x', fork_of: 'not-an-id', fork_title: 'T' },
           status: 400,
@@ -324,7 +325,6 @@ describe('conversation forks (schema v30)', () => {
           error: 'fork_of cannot be combined with continues or feedback_about',
         },
         { body: { text: 'x', fork_title: 'T' }, status: 400, error: 'fork_title requires fork_of' },
-        { body: { text: 'x', fork_of: parent }, status: 400, error: 'fork_title must be text of 1 to 60 characters' },
         { body: { text: 'x', fork_of: parent, fork_title: '   ' }, status: 400, error: 'fork_title must be text of 1 to 60 characters' },
         { body: { text: 'x', fork_of: parent, fork_title: 'x'.repeat(61) }, status: 400, error: 'fork_title must be text of 1 to 60 characters' },
         { body: { text: 'x', fork_of: parent, fork_title: 42 }, status: 400, error: 'fork_title must be text of 1 to 60 characters' },
@@ -339,6 +339,139 @@ describe('conversation forks (schema v30)', () => {
         assert.equal(taskCount(fx), tasksBefore, `no task written for ${JSON.stringify(c.body)}`);
         assert.equal(noteCount(fx), notesBefore, `no note written for ${JSON.stringify(c.body)}`);
       }
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('FE-N1: fork_of with NO fork_title names the fork from the request text; recap leads with Forked from; no title stamp, no refresh due', async () => {
+    const fx = makeFixture();
+    try {
+      const parent = parentThread(fx, 'Manifest gap estimates', 'Estimate the gap.');
+      const res = await fx.handle(
+        req(fx, 'POST', '/api/v1/tasks', { text: 'Redo the Gmail figure with all mailboxes', fork_of: parent })
+      );
+      assert.equal(res.status, 200);
+      const body = res.body as { task_id: string; conversation_id: string };
+      assert.equal(body.task_id, body.conversation_id, 'self-rooted fork');
+      assert.notEqual(body.task_id, parent);
+      const d = await detail(fx, body.task_id);
+      assert.equal(d.title, 'Fork: Redo the Gmail figure with all mailboxes');
+      assert.equal(d.recap, 'Forked from "Manifest gap estimates". Estimate the gap.');
+      const meta = getConversationMeta(fx.db, TENANT, body.task_id);
+      assert.ok(meta, 'the fork carries a meta row');
+      assert.equal(meta.title_updated_at, null, 'an unnamed fork may be renamed by its first answer');
+      assert.equal(meta.recap_refresh_at, null, 'no refresh is due for a provisional title');
+      assert.equal(meta.forked_from, parent);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('FE-N1b: a fork with fork_title null and a typed text is the same unnamed path; a voice create (no transcript) takes the parent-title form', async () => {
+    const fx = makeFixture();
+    try {
+      const parent = parentThread(fx, 'Manifest gap estimates', 'Estimate the gap.');
+      const typed = await fx.handle(
+        req(fx, 'POST', '/api/v1/tasks', { text: 'fork it', fork_of: parent, fork_title: null })
+      );
+      assert.equal(typed.status, 200);
+      assert.equal((await detail(fx, (typed.body as { task_id: string }).task_id)).title, 'Fork: fork it');
+      const voice = await fx.handle(
+        multipartReq(fx, [
+          { name: 'fork_of', value: parent },
+          { name: 'audio', value: 'RIFF'.repeat(4000), filename: 'a.webm' },
+        ])
+      );
+      assert.equal(voice.status, 200);
+      assert.equal((await detail(fx, (voice.body as { task_id: string }).task_id)).title, 'Fork: Manifest gap estimates');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('FE-N2: the list rows carry forked + fork_of_title (fork: true + parent title; parent: false + null; parent rename follows)', async () => {
+    const fx = makeFixture();
+    try {
+      const parent = parentThread(fx, 'Manifest gap estimates', 'Estimate the gap.');
+      const forkRes = await fx.handle(
+        req(fx, 'POST', '/api/v1/tasks', { text: 'Redo the Gmail figure', fork_of: parent })
+      );
+      assert.equal(forkRes.status, 200);
+      const forkId = (forkRes.body as { task_id: string }).task_id;
+      const rowsOf = async (): Promise<Map<string, Row>> => {
+        const list = await fx.handle(req(fx, 'GET', '/api/v1/conversations'));
+        assert.equal(list.status, 200);
+        const rows = (list.body as { conversations: Row[] }).conversations;
+        return new Map(rows.map((r) => [String(r.conversation_id), r]));
+      };
+      let rows = await rowsOf();
+      assert.equal(rows.get(forkId)?.forked, true);
+      assert.equal(rows.get(forkId)?.fork_of_title, 'Manifest gap estimates');
+      assert.equal(rows.get(parent)?.forked, false);
+      assert.equal(rows.get(parent)?.fork_of_title, null);
+      const rename = await fx.handle(req(fx, 'POST', `/api/v1/conversations/${parent}/title`, { title: 'Renamed parent' }));
+      assert.equal(rename.status, 200);
+      rows = await rowsOf();
+      assert.equal(rows.get(forkId)?.fork_of_title, 'Renamed parent', 'the CURRENT parent title');
+      // The detail payload (same summary builder) carries the mark too.
+      const d = await detail(fx, forkId);
+      assert.equal(d.forked, true);
+      assert.equal(d.fork_of_title, 'Renamed parent');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('FE-N3: provisionalForkTitle — the exact cases and truncation', () => {
+    assert.equal(
+      provisionalForkTitle('Manifest gap estimates', 'Redo the Gmail figure with all mailboxes'),
+      'Fork: Redo the Gmail figure with all mailboxes');
+    assert.equal(provisionalForkTitle('Manifest gap estimates', ''), 'Fork: Manifest gap estimates');
+    assert.equal(provisionalForkTitle(null, null), 'Fork');
+    assert.equal(provisionalForkTitle('Parent', '  spaced \n  out\ttext '), 'Fork: spaced out text', 'whitespace collapses');
+    const long = 'Compare every mailbox total against the manifest and list each remaining gap by owner';
+    assert.equal(long.length > 80, true);
+    const t = provisionalForkTitle('Parent', long);
+    assert.ok(t.length <= 60, `length ${t.length}`);
+    assert.ok(t.endsWith('…'), 'ends with an ellipsis');
+    assert.ok(t.startsWith('Fork: Compare every mailbox total'), 'cut on a word boundary');
+    assert.equal(t.endsWith(' …'), false);
+    assert.equal(provisionalForkTitle('x'.repeat(100), null).length, 60, 'no space to cut at: hard cut still totals 60');
+  });
+
+  it('FE-N4: a fork named by the operator keeps today\'s title + stamp; its recap carries the Forked from lead', async () => {
+    const fx = makeFixture();
+    try {
+      const parent = parentThread(fx, PARENT_TITLE, PARENT_RECAP);
+      const res = await fx.handle(
+        req(fx, 'POST', '/api/v1/tasks', { text: 'go', fork_of: parent, fork_title: 'EPFO leg' })
+      );
+      const id = (res.body as { task_id: string }).task_id;
+      const meta = getConversationMeta(fx.db, TENANT, id);
+      assert.ok(meta);
+      assert.equal(meta.title, 'EPFO leg');
+      assert.equal(typeof meta.title_updated_at, 'string');
+      assert.equal(typeof meta.recap_refresh_at, 'string');
+      assert.equal(meta.recap, `Forked from "${PARENT_TITLE}". ${PARENT_RECAP}`);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('FE-N5: a parent with no title seeds "Forked from an earlier conversation." and the title Fork', async () => {
+    const fx = makeFixture();
+    try {
+      const parent = doneTask(fx, 'untitled work');
+      const res = await fx.handle(multipartReq(fx, [
+        { name: 'fork_of', value: parent },
+        { name: 'audio', value: 'RIFF'.repeat(4000), filename: 'a.webm' },
+      ]));
+      assert.equal(res.status, 200);
+      const d = await detail(fx, (res.body as { task_id: string }).task_id);
+      assert.equal(d.title, 'Fork');
+      assert.equal(d.recap, 'Forked from an earlier conversation.');
+      assert.equal(d.fork_of_title ?? null, null);
     } finally {
       fx.cleanup();
     }
@@ -370,6 +503,8 @@ describe('conversation forks (schema v30)', () => {
       const text = JSON.stringify(res.body);
       assert.equal(text.includes('forked_from'), false);
       assert.equal(text.includes('"fork"'), false);
+      assert.equal(text.includes('fork_of_title'), false, 'the parent\'s title never rides a public share');
+      assert.equal(text.includes('"forked"'), false);
     } finally {
       fx.cleanup();
     }

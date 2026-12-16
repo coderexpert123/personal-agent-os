@@ -522,7 +522,12 @@
 // v322: a button or a form on an answer now sends its request as the next turn of that conversation; it used to be marked as feedback, so the assistant investigated instead of doing the work (app.js, sw.js).
 // v323: conversations can be forked and renamed, a fork shows where it came from, and stopping a delayed conversation cancels it and clears overdue scheduled follow-ups (built on Windows, merged 2026-12-09) (app.js, sw.js).
 // v324: the quick-answer card reads like the final answer - a plain raised card with no box border, a small-caps "YOU ASKED" tag over the question at reading size (no longer tiny and bold), the time and source lines together at the foot, and clear space above it (app.js, sw.js, styles.css).
-const SHELL_CACHE = 'voice-inbox-shell-v324';
+// v325: the multi-step form on a question now has a tidy layout - Back and Next sit on one row, the answer options are bordered cards with the chosen one highlighted, and the step number is shown once instead of twice (app.js, sw.js, styles.css).
+// v326: the Attach button in the multi-step form is back to its normal size and the empty recording status no longer leaves a gap (app.js, sw.js, styles.css).
+// v327: Fork conversation now goes straight to the message box (no naming step), the fork is named from your first message, and a forked conversation shows a Fork mark in the list (app.js, sw.js, styles.css).
+// v328: picking a model now carries into the next message of that conversation (it is tried first unless the work needs a stronger model), and the Devin model list shows each model once instead of once per effort level (app.js, sw.js).
+// v330: you can pin a model to a conversation from the model picker, so every message there uses it until you unpin it; the model button shows a pin mark while one is pinned (app.js, sw.js, styles.css).
+const SHELL_CACHE = 'voice-inbox-shell-v330';
 
 const SHELL_ASSETS = [
   './',

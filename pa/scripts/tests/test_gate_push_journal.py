@@ -139,6 +139,7 @@ class GatePushJournalTestCase(unittest.TestCase):
 
     # (a) a journal with pa-build green for this sha skips pa-build.
     def test_journal_green_phase_is_skipped(self):
+        (self.worktree / 'pa' / 'dist').mkdir(parents=True)  # the build output is present
         self._write_journal(['pa-build'])
         res = self._run_gate()
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -151,6 +152,18 @@ class GatePushJournalTestCase(unittest.TestCase):
         self.assertEqual([p['name'] for p in doc['phases']], PHASE_NAMES)
         self.assertTrue(all(p['status'] == 'green' for p in doc['phases']))
         self.assertEqual(doc['phases'][0]['endedAt'], '2026-10-30T00:01:00.000Z')
+
+    # 2026-12-13: a journaled green build whose output is MISSING in this
+    # worktree (the release flow recreates its tree every run) is re-run, not
+    # skipped — else the test legs run against no dist (nights 12-08, 12-12).
+    def test_journal_green_build_with_missing_output_is_rerun(self):
+        self.assertFalse((self.worktree / 'pa' / 'dist').exists())
+        self._write_journal(['pa-build'])
+        res = self._run_gate()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn('journal-skip: pa-build', res.stdout)
+        self.assertIn('journal-skip refused: pa-build', res.stdout)
+        self.assertEqual(self._marker_names(), PHASE_NAMES)
 
     # F3: a legacy journal entry (no `command` field) is honored only for the
     # phase's DEFAULT full command; the injected marker command is not that.

@@ -40,7 +40,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn
 
-TERMINAL_TASK_STATES = ("done", "failed", "cancelled")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from route_task import TERMINAL_TASK_STATES  # noqa: E402  (shared list, never a hand copy)
 
 # historical counts per ledger table. pairing_codes has no tenant_id — it
 # scopes by the tenant's telegram_user_id (the pairing link).
@@ -240,7 +241,9 @@ def compute_live(conn: sqlite3.Connection, row: sqlite3.Row, now: datetime) -> t
         "sessions": live_session_count(conn, row["tenant_id"], now),
         "pairingCodes": pending,
         "openTasks": conn.execute(
-            "SELECT COUNT(*) FROM tasks WHERE tenant_id = ? AND state NOT IN (?, ?, ?)",
+            "SELECT COUNT(*) FROM tasks WHERE tenant_id = ? AND state NOT IN ("
+            + ", ".join("?" * len(TERMINAL_TASK_STATES))
+            + ")",
             (row["tenant_id"], *TERMINAL_TASK_STATES),
         ).fetchone()[0],
         "pendingAsks": conn.execute(

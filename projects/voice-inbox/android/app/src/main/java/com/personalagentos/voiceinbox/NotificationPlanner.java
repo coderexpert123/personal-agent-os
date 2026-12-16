@@ -3,8 +3,10 @@ package com.personalagentos.voiceinbox;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -12,17 +14,21 @@ import java.util.regex.Pattern;
  * The notification decision layer — pure Java, no Android APIs, so the JVM
  * test (android/test/) exercises every transition without a device.
  *
- * Mirrors public/app.js's maybeNotify() (the PWA's own poll-path
- * notifications) so the wrapper and the browser app never disagree about what
- * counts as an event:
- *   needs-you   : state -> awaiting_input, or pending_input_count increases
+ * Follows public/app.js's maybeNotify() (the PWA's own poll-path
+ * notifications) on what counts as an event:
+ *   needs-you   : a question not alerted before (see needsYou)
  *   answer ready: state -> done
  *   failed      : state -> failed
  *
  * A conversation seen for the first time only seeds the map — a fresh start
- * never replays history as a notification storm. While the app UI is visible
- * the map keeps updating but nothing is emitted: the visible app already
- * shows the change in place. Copy follows the same helpers the PWA uses
+ * never replays history as a notification storm. Two kinds still ring on a
+ * first appearance: one that arrives failed, and (2.1.12, 2026-12-15) one that
+ * arrives with an open question. While the app UI is visible only questions
+ * are emitted (2.1.12): an answer or a failure shows in place, but a question
+ * in another conversation would otherwise be lost for good, because the map
+ * has moved on by the time the app closes. The question in the conversation
+ * on screen is dropped by withoutOpen. The browser twin has neither rule
+ * change: it only runs while its page is hidden. Copy follows the same helpers the PWA uses
  * (firstSentence / plainAnswerSnippet, preview cap NOTIF_BODY_MAX) so a
  * notification reads the same as the row it came from.
  */
@@ -81,10 +87,13 @@ public final class NotificationPlanner {
     public final String viewedAt;
     /** ISO instant string from the server, or "" when absent. */
     public final String answerLandedAt;
+    /** The server's latest_task_id: the message the state belongs to, so the
+     *  one that is asking while the state is awaiting_input. "" when absent. */
+    public final String stateTaskId;
 
     public Conv(String id, String state, int pending, String title,
                 String requestText, String resultSummary, String nextAction,
-                String viewedAt, String answerLandedAt) {
+                String viewedAt, String answerLandedAt, String stateTaskId) {
       this.id = id;
       this.state = state;
       this.pending = pending;
@@ -94,6 +103,7 @@ public final class NotificationPlanner {
       this.nextAction = nextAction;
       this.viewedAt = viewedAt;
       this.answerLandedAt = answerLandedAt;
+      this.stateTaskId = stateTaskId == null ? "" : stateTaskId;
     }
   }
 
@@ -101,10 +111,37 @@ public final class NotificationPlanner {
   public static final class Seen {
     public final String state;
     public final int pending;
+    /** The messages already seen asking since a question was last opened. */
+    final Set<String> askers;
+    /** A question was counted while a newer message held the state, so which
+     *  message asks is not known yet. */
+    final boolean unknownAsker;
 
     public Seen(String state, int pending) {
+      this(state, pending, Collections.<String>emptySet(), false);
+    }
+
+    Seen(String state, int pending, Set<String> askers, boolean unknownAsker) {
       this.state = state;
       this.pending = pending;
+      this.askers = askers;
+      this.unknownAsker = unknownAsker;
+    }
+
+    /** What to remember of `c`, given what was remembered before. */
+    static Seen of(Conv c, Seen prev) {
+      String state = c.state == null ? "" : c.state;
+      if (!hasOpenQuestion(c)) return new Seen(state, c.pending);
+      Set<String> askers = new HashSet<>();
+      if (prev != null) askers.addAll(prev.askers);
+      boolean unknown = prev != null && prev.unknownAsker;
+      if ("awaiting_input".equals(state)) {
+        if (!c.stateTaskId.isEmpty()) askers.add(c.stateTaskId);
+        unknown = false;
+      } else if (c.pending > (prev == null ? 0 : prev.pending)) {
+        unknown = true;
+      }
+      return new Seen(state, c.pending, askers, unknown);
     }
   }
 
@@ -229,24 +266,27 @@ public final class NotificationPlanner {
 
   /**
    * Diff the fresh scan against the previous one. `emit` is false on the
-   * first scan and while the app UI is visible — the map still updates so the
-   * next emit sees only genuinely new transitions.
+   * first scan; `uiVisible` limits the notices to open questions. The map
+   * always updates so the next emit sees only genuinely new transitions.
    */
-  public static Plan plan(Map<String, Seen> previous, List<Conv> conversations, boolean emit) {
+  public static Plan plan(Map<String, Seen> previous, List<Conv> conversations,
+                          boolean emit, boolean uiVisible) {
     Map<String, Seen> next = new HashMap<>();
     List<Notice> notices = new ArrayList<>();
     if (conversations != null) {
       for (Conv c : conversations) {
         if (c == null || c.id == null || c.id.isEmpty()) continue;
-        next.put(c.id, new Seen(c.state == null ? "" : c.state, c.pending));
-        if (!emit) continue;
         Seen prev = previous == null ? null : previous.get(c.id);
+        next.put(c.id, Seen.of(c, prev));
+        if (!emit) continue;
         if (prev == null) {
           // A first appearance seeds only — except a conversation that arrives
           // already failed (2026-12-10): an alarm card (release-flow pages)
-          // has no earlier state to change from, and must still ring.
-          if (!"failed".equals(c.state)) continue;
-          prev = new Seen("", c.pending);
+          // has no earlier state to change from, and must still ring. So
+          // must one that arrives with a question already open (2026-12-15).
+          if (hasOpenQuestion(c)) prev = new Seen("", 0);
+          else if ("failed".equals(c.state)) prev = new Seen("", c.pending);
+          else continue;
         }
         if (needsYou(c, prev)) {
           notices.add(new Notice(
@@ -254,6 +294,8 @@ public final class NotificationPlanner {
               c.id,
               "Needs You — " + displayTitle(c),
               clip(bodyNeedsYou(c), NOTIF_BODY_MAX)));
+        } else if (uiVisible) {
+          continue; // answers and failures show in place
         } else if ("done".equals(c.state) && !"done".equals(prev.state)) {
           notices.add(new Notice(
               CHANNEL_ANSWER_READY,
@@ -276,11 +318,49 @@ public final class NotificationPlanner {
     return new Plan(notices, next);
   }
 
-  /** The PWA's own needs-you predicate: became awaiting_input, or the open
-   *  question count grew. */
+  /** A question is waiting in this conversation right now. */
+  static boolean hasOpenQuestion(Conv c) {
+    return "awaiting_input".equals(c.state) || c.pending > 0;
+  }
+
+  /** Page snippet MainActivity runs to learn which conversation is on screen:
+   *  every view is a history entry {v, id} (app.js navigate). */
+  static final String OPEN_CONVERSATION_JS =
+      "(function(){try{var s=history.state;"
+          + "return s&&s.v==='conversation'&&s.id?String(s.id):''}catch(e){return ''}})()";
+
+  private static final Pattern JS_ID = Pattern.compile("^\"([A-Za-z0-9_-]+)\"$");
+
+  /** evaluateJavascript's reply (a JSON string) as a conversation id, "" when
+   *  it is anything else — an unreadable reply must never silence an alert. */
+  static String openConversationId(String raw) {
+    Matcher m = JS_ID.matcher(raw == null ? "" : raw.trim());
+    return m.matches() ? m.group(1) : "";
+  }
+
+  /** The notices minus the one for the conversation already on screen. */
+  static List<Notice> withoutOpen(List<Notice> notices, String openConversationId) {
+    List<Notice> out = new ArrayList<>();
+    for (Notice n : notices) {
+      if (openConversationId == null || openConversationId.isEmpty()
+          || !n.conversationId.equals(openConversationId)) out.add(n);
+    }
+    return out;
+  }
+
+  /**
+   * A question that has not alerted yet: the open-question count grew, or the
+   * conversation waits on a message not seen asking before. The state alone
+   * cannot tell (2.1.13, 2026-12-15): a new message takes the state over while
+   * an older question stays open, and when the state fell back to
+   * awaiting_input the same question alerted again. Without a message id (an
+   * older server) the state change decides, as before.
+   */
   static boolean needsYou(Conv c, Seen prev) {
-    return ("awaiting_input".equals(c.state) && !"awaiting_input".equals(prev.state))
-        || (c.pending > prev.pending);
+    if (c.pending > prev.pending) return true;
+    if (!"awaiting_input".equals(c.state)) return false;
+    if (c.stateTaskId.isEmpty()) return !"awaiting_input".equals(prev.state);
+    return !prev.unknownAsker && !prev.askers.contains(c.stateTaskId);
   }
 
   /**
@@ -402,6 +482,16 @@ public final class NotificationPlanner {
       }
     }
     return out;
+  }
+
+  /**
+   * Whether a conversation's card may leave the shade by itself. Never while a
+   * question is open: answer_landed_at is the PREVIOUS answer's time then, so
+   * isViewedCurrent alone took a question's card away on the next poll in any
+   * conversation whose earlier answer had been read (2026-12-15).
+   */
+  public static boolean autoDismiss(Conv c) {
+    return !hasOpenQuestion(c) && isViewedCurrent(c);
   }
 
   /**

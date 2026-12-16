@@ -13,10 +13,10 @@ The skill's directory (`~/.pa/skills/<name>/`) can hold additional files (script
 
 ## Shipped example skills
 
-Eleven example skills ship in `examples/skills/`:
+Example skills ship in `examples/skills/`, including:
 
 - **reminders** — Natural-language reminders with timezone-aware scheduling.
-- **daily-digest** — End-of-day summary of bot activity and skill runs.
+- **daily-digest** — End-of-day summary of activity and skill runs.
 - **daily-mail-brief** — Gmail triage → AI executive briefing.
 - **update-brain** — Nightly sweeps of enrolled `CLAUDE.md` files.
 - **topic-brain-distill** — Per-topic memory consolidation.
@@ -25,6 +25,19 @@ Eleven example skills ship in `examples/skills/`:
 - **human-gated-blocker-watch** — Ops watchdog: escalates human-gated faults.
 - **injection-redteam** — Regression test: validates prompt-injection defenses.
 - **brain-recheck** — Brain audit: scans `CLAUDE.md` for outdated claims.
+
+### Use a sample
+
+Copy its folder into `.pa/skills/` in your home folder, then run it once by hand:
+
+```bash
+cp -r examples/skills/<name> ~/.pa/skills/
+pa run <name>
+```
+
+On Windows, use `Copy-Item -Recurse` instead of `cp -r`. Read the sample's `skill.md` first, because some samples need settings or a sign-in.
+
+To show your own skill's result in the app, let it run `pa notify --subject "Reminder: <title>" --body-stdin`. The app shows these messages only when the subject starts with `Reminder`. See [the example in the set-up guide](QUICKSTART.md#8-make-it-do-things-regularly).
 
 Full inventory with per-feature guides: [`docs/FEATURES.md`](FEATURES.md).
 
@@ -41,12 +54,12 @@ cwd: ${PA_HOME}/skills/myskill # ~ expands (to the OS home dir); ${VAR} env-inte
                                # means the OS home directory, which is NOT the same thing if
                                # PA_HOME is overridden. ${PA_HOME} resolves correctly either way.
 secrets:                       # env vars to inject from secrets.env
-  - TELEGRAM_BOT_TOKEN
+  - MY_SERVICE_API_KEY
 worker: codex                 # preferred worker — a hint once the model router decides skills
 worker_pin: hard              # optional: worker: decides outright, never re-routed
 no_fallback: true             # don't failover (use with worker:)
 cmd: "python run.py"          # direct command — bypasses LLM
-timeout: 1800                 # seconds; default 3600
+timeout: 1800                 # seconds; missing = 3600; 0 = no limit (cmd skills)
 idle_timeout: 120             # seconds without stdout before kill; default 300
 inject_triggers: false        # inject other skills' trigger_descriptions (the pa run catalog switch — no shipped skill sets it)
 trigger_description: "Run when X..."  # used by other skills for chaining; also the roster text on run_skill-bearing lanes
@@ -54,6 +67,8 @@ requires: [integration:whatsapp]   # run only while this integration is installe
 operator_output: true         # optional — deliver the run's output as an app card to the operator's default pwa conversation
 ---
 ```
+
+A missing `timeout` means 3600 s. On a `cmd:` skill, `timeout: 0` means no limit. An LLM-worker skill with `timeout: 0` still gets the 3600 s worker ceiling, which is deferred while the worker shows signs of life.
 
 ### Path tokens in `cwd` and `cmd`
 
@@ -110,7 +125,7 @@ The worker (codex) receives the body as its prompt. Its output is captured and d
 cron: "0 9 1 * *"
 cwd: ${PA_HOME}/skills/expense-report
 secrets:
-  - TELEGRAM_BOT_TOKEN
+  - MY_SERVICE_API_KEY
 worker: codex
 ---
 
@@ -119,7 +134,7 @@ worker: codex
 1. Run `python scripts/fetch_statements.py` to download statement PDFs.
 2. Extract spending categories via `python scripts/extract.py`.
 3. Summarize the month's spending in Markdown.
-4. Deliver the summary as an operator card via `[pa notify --subject "Expenses" --body-stdin]` (the card door; the Telegram send path died with the telegram-elimination wave, 2026-11-15).
+4. Deliver the summary as an operator card via `[pa notify --subject "Expenses" --body-stdin]`.
 
 If any step fails, emit `[PA_META]: {"actions":[{"type":"retry_with_worker","reason":"..."}]}`.
 ```
@@ -134,7 +149,7 @@ A skill's output can end with a single-line JSON envelope:
 [PA_META]: {"actions":[{"type":"...", ...}]}
 ```
 
-The framework parses + strips this line before delivering output to the operator's app (the Telegram delivery path is retired — telegram-elimination wave, 2026-11-15).
+The framework parses + strips this line before delivering output to the operator's app.
 
 ### Action types
 
@@ -160,13 +175,13 @@ Trigger another skill automatically after this one finishes. The skill name is v
 {"type": "confirm_required"}
 ```
 
-Used by the bot's LLM responses (not scheduled skills). Replaces the explicit "Reply *yes* to confirm" text. The bot tracks a `pending_action` per topic; the user's next "yes"/"no" resolves it.
+Used by the assistant's replies (not scheduled skills). Replaces the explicit "Reply *yes* to confirm" text. The app tracks a `pending_action` per topic; the user's next "yes"/"no" resolves it.
 
 ## Common patterns
 
 ### Operator output delivery
 
-Declare `operator_output: true` and the output (or the LLM's final response) is delivered as an app card to the deployment's default pwa conversation automatically. No destination fields exist (WP-04).
+Declare `operator_output: true` and the output (or the LLM's final response) is delivered to your inbox in the app automatically. There is no destination to set.
 
 ### Worker override + no_fallback
 
@@ -183,7 +198,7 @@ With a `model_router` block deciding skill runs, `worker:` is a hint, not an ord
 
 ```yaml
 secrets:
-  - TELEGRAM_BOT_TOKEN
+  - MY_SERVICE_API_KEY
   - STRAVA_REFRESH_TOKEN
   - OBSIDIAN_BRIEFS_DIR
 ```
@@ -302,7 +317,7 @@ node pa/dist/bin/pa.js run my-skill --worker codex
 node pa/dist/bin/pa.js run my-skill --prompt-args "Focus on section 3 only"
 
 # Pass extra args (after --) — for LLM skills these are ALSO bridged into the
-# prompt as an "Operator arguments (this run)" scope block (AI-187); for cmd
+# prompt as an "Operator arguments (this run)" scope block; for cmd
 # skills they are shell-command arguments
 node pa/dist/bin/pa.js run my-skill -- some additional context
 ```
@@ -317,18 +332,17 @@ The framework includes an autonomous self-improvement system that analyzes logs,
 
 ### What it does
 
-The self-improvement loop (`pa/src/self-improver.ts`) runs nightly and when triggered manually:
+The self-improvement loop (`pa/src/self-improver.ts`) runs nightly and when triggered manually. It covers infrastructure fixes only; it does not propose new skills from your requests.
 
-1. **Analyzes conversation patterns** — reads `~/.pa/conversation-history.jsonl` to extract user feedback and decision patterns
-2. **Scans run logs** — runs `analyzer.ts`, `failure-analyzer.ts`, and `feedback-analyzer.ts` against `~/.pa/app.log.jsonl` to identify failures, anti-patterns, and improvement opportunities
-3. **Routes alert census** — the 7-day alert census feeds deterministic proposals (defect fixes, human-gated alerts, repeat-unchanged hygiene)
-4. **Drafts proposals** — `drafts.ts` consolidates findings into concrete `DraftProposal` objects with diffs and validation detail
-5. **Floor-gated application** — `validator.ts` checks each proposal against safety floors before applying:
+1. **Scans run logs and feedback** — runs `failure-analyzer.ts` and `feedback-analyzer.ts` against run logs and your explicit feedback to identify failures and anti-patterns
+2. **Routes alert census** — the 7-day alert census feeds deterministic proposals (defect fixes, human-gated alerts, repeat-unchanged hygiene)
+3. **Drafts proposals** — `drafts.ts` consolidates findings into concrete `DraftProposal` objects with diffs and validation detail
+4. **Floor-gated application** — `validator.ts` checks each proposal against safety floors before applying:
    - **Validation floor** — every change must pass its validation gate (broken fixes stay `pending`, never deploy)
    - **Protected-skills floor** — changes to git-workflow skills (commit, push, push-public, investigate-flagged) require explicit approval
-6. **Commits fixes** — one pathspec commit per applied fix (roll back via `git revert` if needed)
-7. **Audit trail** — every terminal decision logged to `~/.pa/self-improver-audit.jsonl` with diff, validation, and run-stats
-8. **Evaluates impact** — `pa improvements [--since N]` recomputes before/after state from the audit trail
+5. **Commits fixes** — one pathspec commit per applied fix (roll back via `git revert` if needed)
+6. **Audit trail** — every terminal decision logged to `~/.pa/self-improver-audit.jsonl` with diff, validation, and run-stats
+7. **Evaluates impact** — `pa improvements [--since N]` recomputes before/after state from the audit trail
 
 ### Safety floors
 

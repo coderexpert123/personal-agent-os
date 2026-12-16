@@ -792,7 +792,7 @@ STATUS_CHASE_FRAMING = ("The operator asks for a progress update — reply with 
 
 # The brain carry (phase-B spec §2.2) — python twin of pa brain.ts parseBrainCarry.
 # Phase C: optional "rung": 2 marks a backup-judge (rung 2) decision; it serializes last.
-CARRY_KEYS = ("v", "tier", "score", "chain", "hops", "confidence", "effort_proj", "rung")
+CARRY_KEYS = ("v", "tier", "score", "chain", "hops", "confidence", "effort_proj", "rung", "effortScore")
 CARRY_TIERS = ("quick_lookup", "standard", "deep_reasoning", "rich_toolchain")
 # fullmatch, NOT match: python's `$` also matches just before a trailing "\n", so
 # `.match()` would accept "wb\n" while the TS twin's /^[A-Za-z0-9._-]{1,64}$/ (no
@@ -1385,10 +1385,7 @@ FEEDBACK_TURN_CONTRACT = (
 # added. Ends in ONE trailing space. TS twin: FORK_TURN_CONTRACT in
 # src/bridge-writer.ts, pinned byte-equal by sync-twins.test.ts.
 FORK_TURN_CONTRACT = (
-    "This conversation is a fork the operator opened from an earlier conversation. "
-    "That conversation's record is shared history: treat what it already settled "
-    "as settled, do not redo that work or re-ask what it already answers, and "
-    "execute the operator's request as a normal work order. "
+    "This conversation is a fork the operator opened from an earlier conversation. That conversation's record is shared history: treat what it already settled as settled, do not redo that work or re-ask what it already answers, and execute the operator's request as a normal work order. On this first turn give the fork its own title and recap: the title starts with \"Fork: \" and names the new request in the earlier conversation's context (60 characters at most), and the recap says in one line what it was forked from and what it is doing now; this overrides the rule that a title moves only when the whole conversation changes. "
 )
 
 
@@ -2447,6 +2444,11 @@ def parse_decision_json(raw: str, parser: argparse.ArgumentParser) -> dict:
         if data["rung"] != 2 or isinstance(data["rung"], bool):
             bad("rung")
         out["rung"] = 2
+    if "effortScore" in data:
+        # TS twin: an out-of-range / non-integer value drops the field, never the carry.
+        es = data["effortScore"]
+        if isinstance(es, int) and not isinstance(es, bool) and 1 <= es <= 5:
+            out["effortScore"] = es
     return out
 
 

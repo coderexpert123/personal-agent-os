@@ -1835,8 +1835,9 @@ class StrictBase(RepoMixin):
 
     def strict(self, stub, *extra, env=None):
         e = dict(self.env, AGY_CMD=stub, PA_PII_STRICT_BACKOFF="0,0,0", **(env or {}))
+        engine = [] if "--engine" in extra else ["--engine", "agy"]
         return subprocess.run([sys.executable, GUARD_PATH, "--full", "--strict", "--repo", self.repo,
-                               "--commit", "HEAD", "--state", self.state, *extra],
+                               "--commit", "HEAD", "--state", self.state, *engine, *extra],
                               env=e, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
 
     def rows(self):
@@ -2132,10 +2133,37 @@ class TestStrictMode(StrictBase, unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(all(row["engine"] == "zclaude" for row in self.rows()))
 
+    def auto(self, body):
+        """`--engine auto` with a stand-in for `pa flow read-piece`."""
+        stub = self.stub("picker", body)
+        return self.strict("unused", "--engine", "auto", "--jobs", "1",
+                           env={"PA_SCAN_READ_CMD": json.dumps([stub, "flow", "read-piece", "--prompt-file"])})
+
+    def test_auto_engine_records_the_cli_that_judged(self):
+        self.commit_tree(FOUR_DIRS)
+        # log lines around the result, one of them a lone verdict word, never count as the answer
+        r = self.auto("echo 'VIOLATION: a log line'\n"
+                      "echo 'FLOW READ-PIECE OK worker=claude answer=\"CLEAN\"'\necho '[INFO] done'\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual({row["engine"] for row in self.rows()}, {"claude"})
+
+    def test_auto_engine_with_no_cli_left_stops_at_once(self):
+        self.commit_tree(FOUR_DIRS)
+        r = self.auto("echo 'FLOW READ-PIECE FAILED class=quota'\nexit 1\n")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("STRICT STOP class=quota", r.stdout)
+        self.assertEqual(self.calls(), 1)
+
+    def test_auto_engine_without_a_result_line_is_never_clean(self):
+        self.commit_tree(FOUR_DIRS)
+        r = self.auto("echo CLEAN\n")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertEqual(self.rows(), [])
+
     def test_self_test_pass_fail_and_stop(self):
         p = self.stub("agy", 'if grep -q "+91" "$PF"; then echo "VIOLATION: private record"; else echo CLEAN; fi\n')
         e = dict(self.env, AGY_CMD=p)
-        cmd = [sys.executable, GUARD_PATH, "--full", "--strict", "--self-test"]
+        cmd = [sys.executable, GUARD_PATH, "--full", "--strict", "--self-test", "--engine", "agy"]
         r = subprocess.run(cmd, env=e, capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "STRICT SELF-TEST PASS"))
         r = subprocess.run(cmd, env=dict(e, AGY_CMD=self.stub("agy2", "echo CLEAN\n")),
@@ -2150,7 +2178,7 @@ class TestStrictMode(StrictBase, unittest.TestCase):
     def test_self_test_stop_message_never_echoes_a_list_term(self):
         # Tripwire list is "Secretname"; an engine that prints it back on a sign-in failure
         stub = self.stub("agy", 'echo "not logged in, sign in please: Secretname" >&2\nexit 1\n')
-        r = subprocess.run([sys.executable, GUARD_PATH, "--full", "--strict", "--self-test"],
+        r = subprocess.run([sys.executable, GUARD_PATH, "--full", "--strict", "--self-test", "--engine", "agy"],
                            env=dict(self.env, AGY_CMD=stub), capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertIn("STRICT STOP class=sign-in", r.stdout)

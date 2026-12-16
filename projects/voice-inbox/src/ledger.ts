@@ -1892,6 +1892,42 @@ export function manualSelectsForTasks(
   return map;
 }
 
+/** Carried picks (operator, 2026-12-15): the raw JSON-TEXT picks of every
+ *  EARLIER turn in the same conversation(s) as `taskIds` that carried one,
+ *  newest first, exact duplicates dropped (the newest copy kept). "When auto
+ *  is there for that conversation, consider all the CLIs that have been
+ *  picked ... for that thread only": the whole conversation counts, no age
+ *  window. Tenant-scoped; [] when none. Capped at `limit` rows. */
+export function priorConversationPicks(
+  db: Database.Database,
+  tenantId: string,
+  taskIds: readonly string[],
+  limit = 50,
+): string[] {
+  if (taskIds.length === 0) return [];
+  const marks = taskIds.map(() => '?').join(', ');
+  const own = db
+    .prepare(
+      `SELECT conversation_id, created_at FROM tasks
+       WHERE tenant_id = ? AND task_id IN (${marks})`
+    )
+    .all(tenantId, ...taskIds) as Array<{ conversation_id: string | null; created_at: string }>;
+  const convs = Array.from(new Set(own.map((r) => r.conversation_id).filter((c): c is string => typeof c === 'string' && c.length > 0)));
+  if (convs.length === 0) return [];
+  const oldest = own.map((r) => r.created_at).sort()[0];
+  const rows = db
+    .prepare(
+      `SELECT manual_select FROM tasks
+       WHERE tenant_id = ? AND conversation_id IN (${convs.map(() => '?').join(', ')})
+         AND task_id NOT IN (${marks})
+         AND created_at < ?
+         AND manual_select IS NOT NULL AND manual_select != ''
+       ORDER BY created_at DESC LIMIT ?`
+    )
+    .all(tenantId, ...convs, ...taskIds, oldest, limit) as Array<{ manual_select: string }>;
+  return Array.from(new Set(rows.map((r) => r.manual_select)));
+}
+
 /** v23 create idempotency: the task an earlier create carrying this
  *  client_request_id made in THIS tenant, or undefined. Tenant-scoped like
  *  every accessor here. */
@@ -2067,6 +2103,11 @@ export interface ConversationSummaryRow {
    *  Recent view keeps a pinned thread whatever its band; the share view
    *  drops the field. */
   pinned_at: string | null;
+  /** v30 fork mark: true when this conversation was forked from another. */
+  forked: boolean;
+  /** v30 fork mark: the parent conversation's current title; null when not a fork
+   *  or when the parent has no title. */
+  fork_of_title: string | null;
 }
 
 // --- Conversation summary lines (AI-222) ------------------------------------
@@ -2435,6 +2476,21 @@ export interface PendingAskInfo {
   newestMs: number | null;
 }
 
+/** The parent's current title for a fork's list row; null when the meta is
+ *  not a fork, the parent has no row, or its title is blank. */
+function forkTitleOrNull(title: string | null | undefined): string | null {
+  const t = (title ?? '').trim();
+  return t === '' ? null : t;
+}
+
+function forkParentTitle(
+  metas: ReadonlyMap<string, ConversationMetaRow>,
+  meta: ConversationMetaRow | undefined
+): string | null {
+  const from = meta?.forked_from;
+  return from ? forkTitleOrNull(metas.get(from)?.title) : null;
+}
+
 export function summarizeConversation(
   conversationId: string,
   rows: readonly TaskRow[],
@@ -2445,7 +2501,9 @@ export function summarizeConversation(
   needsYouStaleMs: number = NEEDS_YOU_STALE_MS,
   // Required, never defaulted: an omitted map would silently put machine-written
   // text back on the wire (see `latestNonSystem` below).
-  taskOrigins: ReadonlyMap<string, string>
+  taskOrigins: ReadonlyMap<string, string>,
+  // The parent's current title when this conversation is a fork (callers look it up); null otherwise.
+  forkOfTitle: string | null = null
 ): ConversationSummaryRow {
   const newest = rows[0];
   const oldest = rows[rows.length - 1];
@@ -2548,6 +2606,7 @@ export function summarizeConversation(
   // system handoff is the only origin this pick ever skips. The root is the
   // fallback — it is always an operator or skill task.
   const latestNonSystem = rows.find((row) => taskOrigins.get(row.task_id) !== SYSTEM_TURN_ORIGIN) ?? root;
+  const forked = typeof meta?.forked_from === 'string' && meta.forked_from !== '';
   return {
     conversation_id: conversationId,
     task_count: rows.length,
@@ -2577,6 +2636,8 @@ export function summarizeConversation(
     source: root.source,
     skill: root.skill ?? null,
     pinned_at: meta?.pinned_at ?? null,
+    forked,
+    fork_of_title: forked ? forkOfTitle : null,
   };
 }
 
@@ -2772,18 +2833,21 @@ export function listConversations(
   const metas = listConversationMeta(db, tenantId);
   const statusInputs = taskStatusInputsFor(db, tenantId, rows.map((row) => row.task_id));
   const taskOrigins = turnOriginsByTaskId(db, tenantId, rows.map((row) => row.task_id));
-  const summaries = [...groups.entries()].map(([conversationId, groupRows]) =>
-    summarizeConversation(
+  const summaries = [...groups.entries()].map(([conversationId, groupRows]) => {
+    const meta = metas.get(conversationId);
+    const summary = summarizeConversation(
       conversationId,
       groupRows,
       pendingInfo.get(conversationId) ?? { count: 0, newestMs: null },
-      metas.get(conversationId),
+      meta,
       statusInputs,
       now,
       staleMs,
-      taskOrigins
-    )
-  );
+      taskOrigins,
+      forkParentTitle(metas, meta)
+    );
+    return summary;
+  });
   summaries.sort((a, b) => {
     if (a.updated_at !== b.updated_at) return a.updated_at > b.updated_at ? -1 : 1;
     return a.conversation_id > b.conversation_id ? -1 : 1;
@@ -2949,17 +3013,20 @@ export function listConversationsPage(
     [...tasksByConversation.values()].flat().map((task) => task.task_id)
   );
   const summaries = pageIds.map((conversationId) => {
+    const meta = metas.get(conversationId);
     const tasksAsc = tasksByConversation.get(conversationId) ?? [];
-    return summarizeConversation(
+    const summary = summarizeConversation(
       conversationId,
       [...tasksAsc].reverse(),
       pendingInfo.get(conversationId) ?? { count: 0, newestMs: null },
-      metas.get(conversationId),
+      meta,
       statusInputs,
       now,
       staleMs,
-      taskOrigins
+      taskOrigins,
+      forkParentTitle(metas, meta)
     );
+    return summary;
   });
   const stepByTaskId = latestStepsFor(db, tenantId, summaries.map((row) => row.latest_task_id));
   return summaries.map((row) => ({
@@ -3188,7 +3255,11 @@ export function summarizeConversationById(
     taskStatusInputsFor(db, tenantId, [...taskIds]),
     now,
     needsYouStaleMs,
-    turnOriginsByTaskId(db, tenantId, [...taskIds])
+    turnOriginsByTaskId(db, tenantId, [...taskIds]),
+    (() => {
+      const from = getConversationMeta(db, tenantId, conversationId)?.forked_from;
+      return from ? forkTitleOrNull(getConversationMeta(db, tenantId, from)?.title) : null;
+    })()
   );
 }
 
@@ -3295,7 +3366,8 @@ export function listRecentConversations(
       statusInputs,
       now,
       staleMs,
-      taskOrigins
+      taskOrigins,
+      forkParentTitle(metas, metas.get(conversationId))
     );
     if (summary.band === 'live' || summary.band === 'history' || summary.pinned_at !== null) summaries.push(summary);
   }
@@ -3514,21 +3586,43 @@ export function setConversationPinned(
 export interface ForkSeed {
   /** The parent conversation's id ('vi-<12 hex>'). */
   from: string;
-  /** The operator's title for the fork, already trimmed and length-checked. */
-  title: string;
+  /** The operator's title for the fork, already trimmed and length-checked. Optional — when absent the server derives a provisional title. */
+  title?: string | null;
+  /** Text from the operator (voice transcript or typed text), used to derive a provisional fork title when title is absent. */
+  requestText?: string | null;
+}
+
+/**
+ * The provisional title of a fork the operator did not name (2026-12-14):
+ * 'Fork: ' + the request text (whitespace collapsed) when there is one, else
+ * 'Fork: ' + the parent's title, else 'Fork'. Capped at CONVERSATION_TITLE_MAX
+ * characters; a cut lands on the last space at or before char 59 (when one
+ * sits after position 6) and appends an ellipsis, so the total stays <= 60.
+ */
+export function provisionalForkTitle(parentTitle: string | null, requestText: string | null): string {
+  const text = (requestText ?? '').replace(/\s+/g, ' ').trim();
+  const parent = (parentTitle ?? '').replace(/\s+/g, ' ').trim();
+  const full = text !== '' ? `Fork: ${text}` : parent !== '' ? `Fork: ${parent}` : 'Fork';
+  if (full.length <= CONVERSATION_TITLE_MAX) return full;
+  const max = CONVERSATION_TITLE_MAX;
+  const space = full.lastIndexOf(' ', max - 1);
+  if (space > 6) return full.slice(0, space).trimEnd() + '\u2026';
+  return full.slice(0, max - 1) + '\u2026';
 }
 
 /**
  * v30: seeds a brand-new, self-rooted conversation as a FORK of `seed.from`:
- * lineage, the operator's title, and a copy of the parent's recap.
+ * lineage, a title and a recap that opens "Forked from ...".
  *
- * Title stamps: when the operator kept the parent's title verbatim,
- * `title_updated_at` stays NULL so the fork's first answer may give the fork
- * its own name; when the operator typed a different title, the stamp is `now`
- * (the sticky gates then protect it like any operator rename). The recap copy
- * carries NO stamp, so the first answer may rewrite it freely. When the fork
- * was named differently, `recap_refresh_at` is set so the summary-refresh job
- * rewrites the copied recap for the new subject. `updated_at` is written only
+ * Title: when `seed.title` is given (the operator named the fork) it is
+ * written as before — `title_updated_at` is `now` when it differs from the
+ * parent's title (the sticky gates then protect it) and `recap_refresh_at`
+ * is set so the summary-refresh job rewrites the recap. When it is absent the
+ * title is `provisionalForkTitle(parent title, seed.requestText)` with
+ * `title_updated_at` and `recap_refresh_at` NULL, so the fork's first answer
+ * may rename it freely. The recap is `Forked from "<parent title>". <parent
+ * recap>` (or `Forked from an earlier conversation. ...` with no parent
+ * title) in both cases and carries no stamp. `updated_at` is written only
  * when this call creates the row (it is the needs-you freshness of
  * next_action and must not move).
  */
@@ -3541,9 +3635,11 @@ export function seedForkConversation(
 ): { title: string; summaryRefresh: boolean } {
   const parent = getConversationMeta(db, tenantId, seed.from);
   const parentTitle = (parent?.title ?? '').trim();
-  const ownTitle = seed.title.trim().slice(0, CONVERSATION_TITLE_MAX);
-  const operatorNamed = ownTitle !== '' && ownTitle !== parentTitle;
-  const summaryRefresh = operatorNamed;
+  const lead = parentTitle !== '' ? `Forked from "${parentTitle}".` : 'Forked from an earlier conversation.';
+  const recap = `${lead} ${(parent?.recap ?? '').trim()}`.trim();
+  const given = (seed.title ?? '').trim().slice(0, CONVERSATION_TITLE_MAX);
+  const operatorNamed = given !== '' && given !== parentTitle;
+  const ownTitle = given !== '' ? given : provisionalForkTitle(parentTitle, seed.requestText ?? null);
   db.prepare(
     `INSERT OR IGNORE INTO conversation_meta (conversation_id, tenant_id, updated_at)
      VALUES (?, ?, ?)`
@@ -3553,8 +3649,8 @@ export function seedForkConversation(
      SET title = ?, title_updated_at = ?, recap = ?, recap_updated_at = NULL,
          forked_from = ?, recap_refresh_at = ?
      WHERE conversation_id = ? AND tenant_id = ?`
-  ).run(ownTitle || null, operatorNamed ? nowIso : null, parent?.recap ?? null, seed.from, summaryRefresh ? nowIso : null, conversationId, tenantId);
-  return { title: ownTitle, summaryRefresh };
+  ).run(ownTitle, operatorNamed ? nowIso : null, recap, seed.from, operatorNamed ? nowIso : null, conversationId, tenantId);
+  return { title: ownTitle, summaryRefresh: operatorNamed };
 }
 
 export interface RenameConversationResult {

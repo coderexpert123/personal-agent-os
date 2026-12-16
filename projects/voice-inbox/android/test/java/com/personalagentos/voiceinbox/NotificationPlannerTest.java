@@ -22,12 +22,15 @@ public final class NotificationPlannerTest {
     answerReadyOnDone();
     loudOnFailure();
     nothingOnUnchanged();
-    nothingWhileVisibleButMapUpdates();
+    onlyQuestionsWhileVisible();
+    openConversationStaysQuiet();
+    questionCardIsNotAutoDismissed();
     titleFallbacks();
     removedConversationDropsFromMap();
     copyHelpers();
     missingNextActionFallback();
-    newConversationAppearingDoesNotNotify();
+    newConversationWithQuestionRings();
+    oneQuestionAlertsOnce();
     newConversationArrivingFailedRings();
     aggregateSingleKeepsItsOwnCard();
     aggregateSeveralCoalesce();
@@ -50,7 +53,7 @@ public final class NotificationPlannerTest {
         conv("vi-1", "awaiting_input", 1, "Weekly report", "do the report", null,
              "Send the numbers",
              "", ""));
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, false, false);
     check("first scan emits nothing", plan.notices.isEmpty());
     check("first scan seeds the map", plan.seen.containsKey("vi-1"));
   }
@@ -62,7 +65,7 @@ public final class NotificationPlannerTest {
         conv("vi-1", "awaiting_input", 1, "Weekly report", "do the report", null,
              "Send the numbers",
              "", ""));
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true, false);
     check("awaiting_input fires one notice", plan.notices.size() == 1);
     NotificationPlanner.Notice n = plan.notices.get(0);
     check("needs-you rides the loud channel",
@@ -78,7 +81,7 @@ public final class NotificationPlannerTest {
         conv("vi-1", "awaiting_input", 1, "Weekly report", "do the report", null,
              "",
              "", ""));
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true, false);
     check("a second open question fires again", plan.notices.size() == 1);
     check("needs-you without next action reads the fallback",
         "Open the inbox to answer.".equals(plan.notices.get(0).body));
@@ -91,7 +94,7 @@ public final class NotificationPlannerTest {
         conv("vi-1", "done", 0, "Weekly report", "do the report",
              "**Done.** The numbers are in the sheet. Extra detail follows.",
              "", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"));
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true, false);
     check("done fires one notice", plan.notices.size() == 1);
     NotificationPlanner.Notice n = plan.notices.get(0);
     check("answer-ready rides the quiet channel",
@@ -107,7 +110,7 @@ public final class NotificationPlannerTest {
     List<NotificationPlanner.Conv> convs = Arrays.asList(
         conv("vi-1", "failed", 0, "Weekly report", "do the report",
              "quota exceeded: 429", "", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"));
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true, false);
     check("failed fires one notice", plan.notices.size() == 1);
     NotificationPlanner.Notice n = plan.notices.get(0);
     check("failure rides the loud channel", NotificationPlanner.CHANNEL_NEEDS_YOU.equals(n.channel));
@@ -122,34 +125,118 @@ public final class NotificationPlannerTest {
         conv("vi-1", "running", 0, "Weekly report", "do the report", null,
              "",
              "", ""));
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true, false);
     check("no transition, no notice", plan.notices.isEmpty());
   }
 
-  private static void nothingWhileVisibleButMapUpdates() {
+  private static void onlyQuestionsWhileVisible() {
     Map<String, NotificationPlanner.Seen> prev = new HashMap<>();
-    prev.put("vi-1", new NotificationPlanner.Seen("running", 0));
+    for (String id : Arrays.asList("vi-1", "vi-2", "vi-3")) {
+      prev.put(id, new NotificationPlanner.Seen("running", 0));
+    }
     List<NotificationPlanner.Conv> convs = Arrays.asList(
-        conv("vi-1", "done", 0, "Weekly report", "do the report", "Ready.",
-             "",
-             "", ""));
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, false);
-    check("visible app emits nothing", plan.notices.isEmpty());
+        conv("vi-1", "done", 0, "Weekly report", "do the report", "Ready.", "", "", ""),
+        conv("vi-2", "failed", 0, "Broken", "x", "no", "", "", ""),
+        conv("vi-3", "awaiting_input", 1, "Pick one", "y", null, "", "", ""),
+        conv("vi-4", "failed", 0, "New alarm", "z", null, "", "", ""));
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true, true);
+    check("visible app emits the question only", plan.notices.size() == 1
+        && "vi-3".equals(plan.notices.get(0).conversationId));
     check("visible app still advances the map", "done".equals(plan.seen.get("vi-1").state));
+    check("the same question does not ring again when the app closes", NotificationPlanner.plan(
+        plan.seen, convs, true, false).notices.isEmpty());
+    check("a first scan with the app visible emits nothing",
+        NotificationPlanner.plan(new HashMap<>(), convs, false, true).notices.isEmpty());
   }
 
-  private static void newConversationAppearingDoesNotNotify() {
+  private static void openConversationStaysQuiet() {
+    NotificationPlanner.Notice a = new NotificationPlanner.Notice("needs_you", "vi-1", "A", "a");
+    NotificationPlanner.Notice b = new NotificationPlanner.Notice("needs_you", "vi-2", "B", "b");
+    List<NotificationPlanner.Notice> both = Arrays.asList(a, b);
+    List<NotificationPlanner.Notice> left = NotificationPlanner.withoutOpen(both, "vi-1");
+    check("the conversation on screen is dropped", left.size() == 1 && left.get(0) == b);
+    check("no known conversation drops nothing", NotificationPlanner.withoutOpen(both, "").size() == 2);
+    check("page reply parses to the id",
+        "vi-0a1b2c3d4e5f".equals(NotificationPlanner.openConversationId("\"vi-0a1b2c3d4e5f\"")));
+    for (String raw : new String[] {null, "", "null", "\"\"", "vi-1", "\"vi 1\""}) {
+      check("unreadable page reply silences nothing: " + raw,
+          NotificationPlanner.openConversationId(raw).isEmpty());
+    }
+  }
+
+  private static void questionCardIsNotAutoDismissed() {
+    String landed = "2026-01-01T00:00:00Z";
+    String viewed = "2026-01-01T00:05:00Z";
+    check("an open question keeps its card though the earlier answer was read",
+        !NotificationPlanner.autoDismiss(conv("vi-1", "awaiting_input", 1, "T", "r", "old", "", viewed, landed)));
+    check("a pending ask alone keeps it too",
+        !NotificationPlanner.autoDismiss(conv("vi-1", "running", 1, "T", "r", "old", "", viewed, landed)));
+    check("once answered the card goes",
+        NotificationPlanner.autoDismiss(conv("vi-1", "running", 0, "T", "r", "old", "", viewed, landed)));
+    check("a read answer still goes",
+        NotificationPlanner.autoDismiss(conv("vi-1", "done", 0, "T", "r", "x", "", viewed, landed)));
+    check("an unread answer stays",
+        !NotificationPlanner.autoDismiss(conv("vi-1", "done", 0, "T", "r", "x", "", landed, viewed)));
+  }
+
+  /** Feeds "state:pending:task" scans of one conversation through the planner
+   *  (the first only seeds) and returns one digit per later scan: its notices. */
+  private static String alerts(String... scans) {
+    Map<String, NotificationPlanner.Seen> seen = new HashMap<>();
+    StringBuilder out = new StringBuilder();
+    for (int i = 0; i < scans.length; i++) {
+      String[] p = scans[i].split(":", -1);
+      NotificationPlanner.Plan plan = NotificationPlanner.plan(seen, Arrays.asList(
+          conv("vi-1", p[0], Integer.parseInt(p[1]), "T", "r", null, "", "", "", p[2])), i > 0, false);
+      seen = plan.seen;
+      if (i > 0) out.append(plan.notices.size());
+    }
+    return out.toString();
+  }
+
+  private static void expect(String label, String want, String got) {
+    check(label + " (want " + want + ", got " + got + ")", want.equals(got));
+  }
+
+  private static void oneQuestionAlertsOnce() {
+    // 2026-12-15: a new message sent without answering takes the state over.
+    expect("an unanswered question does not alert again after a new message", "1000",
+        alerts("running:0:a", "awaiting_input:1:a", "received:1:b", "routed:1:b", "awaiting_input:1:a"));
+    expect("nor after the new message was answered too", "10000",
+        alerts("running:0:a", "awaiting_input:1:a", "received:1:b", "awaiting_input:1:a",
+            "received:1:c", "awaiting_input:1:a"));
+    expect("the new message's own question alerts", "1010",
+        alerts("running:0:a", "awaiting_input:1:a", "routed:1:b", "awaiting_input:2:b", "awaiting_input:1:a"));
+    expect("also when it replaces the old one between two scans", "101",
+        alerts("running:0:a", "awaiting_input:1:a", "routed:1:b", "awaiting_input:1:b"));
+    expect("also with no scan in between", "11",
+        alerts("running:0:a", "awaiting_input:1:a", "awaiting_input:1:b"));
+    expect("a second question from the same message alerts", "101",
+        alerts("running:0:a", "awaiting_input:1:a", "running:0:a", "awaiting_input:1:a"));
+    expect("a question counted under a newer message alerts once", "0100",
+        alerts("running:0:a", "received:0:b", "routed:1:b", "awaiting_input:1:a", "awaiting_input:1:a"));
+    expect("a question open at start-up stays quiet after a new message", "00",
+        alerts("awaiting_input:1:a", "received:1:b", "awaiting_input:1:a"));
+    expect("without message ids the state change still decides", "101",
+        alerts("running:0:", "awaiting_input:1:", "running:0:", "awaiting_input:1:"));
+  }
+
+  private static void newConversationWithQuestionRings() {
+    // 2026-12-15: a scheduled job's question is born in a new conversation.
     Map<String, NotificationPlanner.Seen> prev = new HashMap<>();
     prev.put("vi-1", new NotificationPlanner.Seen("running", 0));
     List<NotificationPlanner.Conv> convs = Arrays.asList(
-        conv("vi-1", "running", 0, "Weekly report", "do the report", null,
-             "",
-             "", ""),
-        conv("vi-2", "awaiting_input", 1, "New thing", "new", null, "Answer me",
-             "", ""));
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
-    check("a conversation first seen mid-flight only seeds", plan.notices.isEmpty());
-    check("but it is in the map for next time", plan.seen.containsKey("vi-2"));
+        conv("vi-1", "running", 0, "Weekly report", "do the report", null, "", "", ""),
+        conv("vi-2", "awaiting_input", 1, "New thing", "new", null, "Answer me", "", ""),
+        conv("vi-5", "running", 0, "Just started", "new", null, "", "", ""));
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true, false);
+    check("a new conversation arriving with a question rings once", plan.notices.size() == 1
+        && "vi-2".equals(plan.notices.get(0).conversationId)
+        && "Needs You — New thing".equals(plan.notices.get(0).title));
+    check("the next scan does not repeat it",
+        NotificationPlanner.plan(plan.seen, convs, true, false).notices.isEmpty());
+    check("it rings with the app open too",
+        NotificationPlanner.plan(prev, convs, true, true).notices.size() == 1);
   }
 
   private static void newConversationArrivingFailedRings() {
@@ -165,13 +252,13 @@ public final class NotificationPlannerTest {
              "", ""),
         conv("vi-4", "done", 0, "Nightly report", "report", null, "",
              "", ""));
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true, false);
     check("a new conversation arriving failed rings once", plan.notices.size() == 1);
     check("on the needs-you channel", plan.notices.size() == 1
         && NotificationPlanner.CHANNEL_NEEDS_YOU.equals(plan.notices.get(0).channel)
         && "vi-3".equals(plan.notices.get(0).conversationId));
     check("a new done conversation still only seeds", plan.seen.containsKey("vi-4"));
-    NotificationPlanner.Plan first = NotificationPlanner.plan(new HashMap<>(), convs, false);
+    NotificationPlanner.Plan first = NotificationPlanner.plan(new HashMap<>(), convs, false, false);
     check("the very first scan still emits nothing", first.notices.isEmpty());
   }
 
@@ -185,7 +272,7 @@ public final class NotificationPlannerTest {
         conv("vi-1", "done", 0, "Weekly report", "do the report", null,
              "",
              "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")); // viewedAt >= answerLandedAt
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true, false);
     check("viewed-at after answer-landed returns true (auto-dismiss)", 
           NotificationPlanner.isViewedCurrent(convs.get(0)));
   }
@@ -273,7 +360,7 @@ public final class NotificationPlannerTest {
     prev.put("vi-2", new NotificationPlanner.Seen("done", 0));
     List<NotificationPlanner.Conv> convs = Arrays.asList(
         conv("vi-2", "done", 0, "Kept", "x", "Ready.", "", "", ""));
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true, false);
     check("a hidden conversation leaves the map", !plan.seen.containsKey("vi-1"));
     check("the kept one stays", plan.seen.containsKey("vi-2"));
   }
@@ -286,7 +373,7 @@ public final class NotificationPlannerTest {
         conv("vi-1", "done", 0, "", "do the report", "The report is ready. More text.",
              "",
              "", ""));
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true, false);
     check("title falls back to the answer lead",
         "Answer ready — The report is ready.".equals(plan.notices.get(0).title));
 
@@ -298,7 +385,7 @@ public final class NotificationPlannerTest {
     convs = Arrays.asList(conv("vi-2", "awaiting_input", 1, "", longReq.toString(), null,
                                  "",
                                  "", ""));
-    plan = NotificationPlanner.plan(prev, convs, true);
+    plan = NotificationPlanner.plan(prev, convs, true, false);
     String title = plan.notices.get(0).title;
     check("title falls back to request text and is clipped",
         title.startsWith("Needs You — word0") && title.endsWith("…") && title.length() <= 80);
@@ -309,7 +396,7 @@ public final class NotificationPlannerTest {
     prev.put("vi-1", new NotificationPlanner.Seen("received", 0));
     List<NotificationPlanner.Conv> convs = Arrays.asList(
         conv("vi-1", "awaiting_input", 1, "T", "r", null, "   ", "", ""));
-    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true, false);
     check("blank next action reads as the fallback line",
         "Open the inbox to answer.".equals(plan.notices.get(0).body));
   }
@@ -477,7 +564,8 @@ public final class NotificationPlannerTest {
     return new NotificationPlanner.Conv(id, state, pending, title, request, result,
                                         nextAction,
                                         extra.length > 0 ? extra[0] : "",
-                                        extra.length > 1 ? extra[1] : "");
+                                        extra.length > 1 ? extra[1] : "",
+                                        extra.length > 2 ? extra[2] : "");
   }
 
   private static void check(String label, boolean ok) {

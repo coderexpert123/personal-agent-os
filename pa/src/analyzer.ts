@@ -652,8 +652,9 @@ async function runAnalysisPasses(opts: {
  * The incremental, watermark-advancing entry point. `days` is used only when
  * no watermark exists yet (first-run backfill, D3.1) — once analyzer-state.json
  * has a `covers_through`, `days` is ignored and every turn since the watermark
- * is processed. Signature is byte-identical to the pre-wave export (C22):
- * self-improver.ts:530's existing call needs no edit. The optional
+ * is processed. No production caller since 2026-12-11 (the nightly
+ * self-improver dropped conversation analysis; `pa learn` uses
+ * analyzeConversationWindow) — only tests drive it. The optional
  * `taskLaneSection` (AI-197) is caller-formatted async-evidence context for the
  * Pass-2 proposal prompt — purely additive: when absent, the prompt is
  * byte-identical to the pre-AI-197 one.

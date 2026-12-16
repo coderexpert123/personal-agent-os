@@ -309,9 +309,11 @@ def test_stale_registry_lock_is_stolen(tmp_path, monkeypatch):
 def test_concurrent_register_and_rename_lose_nothing(tmp_path, monkeypatch,
                                                        stub_telegram):
     """Subprocess A mints a PWA lane (mint_pwa_lane under the lock; WP-06/09
-    pwa-only mint) while subprocess B renames an existing frozen telegram row
-    (rewrite_registry_entry under the same lock). Without the lock the loser's
-    whole-file save resurrects the winner's delta; with it both survive."""
+    pwa-only mint) while subprocess B runs the retired rename arm. The rename
+    side is now the WP-12 refusal, so this pins that a concurrent mint keeps
+    its row and the retired rename leaves the frozen row byte-identical (the
+    in-lock rewrite contract stays covered by the rewrite_registry_entry test
+    above)."""
     db_path = make_case(tmp_path, monkeypatch)
     # phase-4 mint policy (2026-09-26): 'fixed' (the install default) refuses
     # runtime mints — this test exercises the register path, so opt into
@@ -349,16 +351,15 @@ def test_concurrent_register_and_rename_lose_nothing(tmp_path, monkeypatch,
     mint_out, mint_err = mint.communicate(timeout=60)
     rename_out, rename_err = rename.communicate(timeout=60)
     assert mint.returncode == 0, mint_err
-    # rename apply exits 0 on a clean apply; a FAILED line means the lock or
-    # the API seam broke — fail loudly either way.
-    assert rename.returncode == 0, (rename_out, rename_err)
-    assert "TOPIC_RENAME_RESULT: applied=1" in rename_out
+    assert rename.returncode == 1, (rename_out, rename_err)
+    assert f"FAILED {CHAT_ID}_3001: WP-12 retired the forum-topic rename arm" in rename_out
+    assert "TOPIC_RENAME_RESULT: applied=0 failed=1 skipped=0" in rename_out
 
     registry = _registry(tmp_path)
     assert registry["0"]["0"] == {"name": FORMED_NAME,
                                   "description": FORMED_REQUEST,
                                   "channel": "pwa"}
-    assert registry[str(CHAT_ID)]["3001"]["name"] == "Renamed Lane"
+    assert registry[str(CHAT_ID)]["3001"] == {"name": "Old Name", "description": "rename me"}
 
 
 # The concurrent test needs the stub_telegram fixture — it lives in

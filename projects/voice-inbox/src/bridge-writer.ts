@@ -621,10 +621,7 @@ export interface ForkRef {
  *  twin: FORK_TURN_CONTRACT in scripts/route_task.py, pinned byte-equal by
  *  sync-twins.test.ts. */
 export const FORK_TURN_CONTRACT = (
-  "This conversation is a fork the operator opened from an earlier conversation. "
-  + "That conversation's record is shared history: treat what it already settled "
-  + "as settled, do not redo that work or re-ask what it already answers, and "
-  + "execute the operator's request as a normal work order. "
+  "This conversation is a fork the operator opened from an earlier conversation. That conversation's record is shared history: treat what it already settled as settled, do not redo that work or re-ask what it already answers, and execute the operator's request as a normal work order. On this first turn give the fork its own title and recap: the title starts with \"Fork: \" and names the new request in the earlier conversation's context (60 characters at most), and the recap says in one line what it was forked from and what it is doing now; this overrides the rule that a title moves only when the whole conversation changes. "
 )
 
 export function buildForkFraming(ref: ForkRef): string {

@@ -1,112 +1,181 @@
-# pa-framework
+<h1 align="center">Personal Agent OS</h1>
 
-> Multi-CLI assistant orchestrator with rate-limit-aware failover, Markdown-based skills, voice transcription, and a voice-inbox PWA operator surface.
+<p align="center">
+  <b>Use all your AI subscriptions from one app.</b><br>
+  Say or type what you need. Your own laptop does the work, using the AI tools you already pay for.
+</p>
 
-`pa` is a substrate, not an application. You define skills as Markdown files with YAML frontmatter; the dispatcher runs them on a cron schedule, routes execution through the highest-priority available worker (Antigravity CLI / Claude Code / OpenAI Codex / zClaude), persists state, and delivers output as operator cards in the voice-inbox PWA (or to disk, or to both). When one CLI is rate-limited, the dispatcher fails over to the next. When a skill's output contains a `[PA_META]: {"actions":[...]}` envelope, the dispatcher can trigger downstream skills automatically.
+<p align="center">
+  <a href="#get-started"><b>Get started</b></a> ·
+  <a href="#which-ai-tools-work">Which AI tools work</a> ·
+  <a href="#it-works-on-its-own">It works on its own</a> ·
+  <a href="#use-it-from-your-phone">Use it from your phone</a>
+</p>
 
-Use it to build your own personal automation: inbox triage, voice-dictated WhatsApp messaging, natural language reminders, periodic digests, and knowledge base updates.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.webp">
+    <img src="docs/images/hero-light.webp" alt="The app on a laptop, showing a finished trip plan, and on a phone, asking what to do with duplicate files" width="900">
+  </picture>
+</p>
 
----
+## What it is
 
-## ⚡ Quickstart
+You may already pay for Claude, ChatGPT or another AI service. Many of them come with a tool that can work on your computer: read files, write code, search the web, run programs. Each one lives in its own terminal window, and each one has its own usage limit.
 
-From `git clone` to a running skill with operator-card delivery in about 30 minutes.
+Personal Agent OS puts them behind **one simple inbox**:
+
+- **Ask once.** Type a request, or say it. You do not choose a tool unless you want to.
+- **Run several jobs at once.** Each request is its own conversation.
+- **Keep going when a limit is hit.** If one AI tool runs out of allowance, the next one on your list takes the task.
+- **Use it from your laptop or your phone.**
+
+It is free and open source. You only pay for the AI tools you use, and their own limits and terms still apply.
+
+## What using it looks like
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/phones-dark.webp">
+    <img src="docs/images/phones-light.webp" alt="Three phone screens: a task in progress, a question from the assistant, and a finished answer" width="820">
+  </picture>
+</p>
+
+1. **You ask, and it shows its progress.** You can ask "how far along is it?" while it works.
+2. **It asks when it needs you.** You tap an answer, and it carries on.
+3. **You get a clear answer.** You can reply to it and continue.
+
+## Which AI tools work
+
+An AI tool that runs in a terminal and can act on your computer is often called a **harness**. Claude Code is one. You can use **any harness you like, with any model that harness offers**.
+
+**Work without extra setup, once you have installed them and signed in**
+
+- Claude Code
+- OpenAI Codex
+
+**Ready-made settings included, which you copy into one file**
+
+- Antigravity
+- Devin CLI
+- OpenCode and Kilo Code (these run only when you pick them)
+
+**Any other one**
+
+You can add any tool that takes a request in the terminal and prints its answer. That takes a few lines in one settings file: [add your own AI tool](docs/WORKERS_GUIDE.md#add-another-ai-tool).
+
+**Choosing a model.** Leave it on automatic, or pick a model for a message in the app. If a tool gets a new model, you use it through that tool.
+
+## It works on its own
+
+This runs in **autonomous mode**. Once you send a request, the AI tool does the whole job without stopping to ask permission for each step. That is what makes it useful while you are away. It also means you should know what you are switching on.
+
+> [!WARNING]
+> The AI tools start with their own permission prompts **turned off**. They can read, change and delete files, run programs and use the internet, with the same access your user account has. Keep a backup of anything you cannot afford to lose.
+
+- **It still asks you some things.** It is told to ask when it needs a choice, a password or a file. This is an instruction to the AI, not a lock.
+- **You can block specific actions.** For example, you can stop Claude Code from running a certain command. See [set limits](docs/WORKERS_GUIDE.md#set-limits-on-what-it-can-do).
+- **You can keep it apart.** The safest setup is a separate user account or a spare computer that holds only what you want it to reach.
+- **You can stop it.** Press stop on the task in the app, then close the window the app runs in. No new task starts until you open it again.
+
+Nothing runs on a schedule until you set that up.
+
+## Get started
+
+**You need**
+
+- a Mac, Windows or Linux computer
+- [Node.js](https://nodejs.org/en/download) 22 or newer, [Git](https://git-scm.com/downloads) and [Python 3](https://www.python.org/downloads/)
+- at least one AI tool from the list above, installed and signed in
+
+### The easy way: let your AI tool install it
+
+Open Claude Code, Codex or a similar tool and paste this. It installs software on your computer, so read what it asks before you agree.
+
+```text
+Install https://github.com/coderexpert123/personal-agent-os on this computer.
+Follow docs/INSTALL.md in that repository step by step,
+ask me before changing anything I already have,
+and explain each step in plain language.
+```
+
+### Or do it yourself
+
+Type these commands in a terminal: the Terminal app on a Mac, or [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows) on Windows. The [step-by-step guide](docs/QUICKSTART.md) explains each one.
+
+**1. Download and build it**
 
 ```bash
-git clone https://github.com/<owner>/personal-agent-os.git pa-framework
-cd pa-framework
+git clone https://github.com/coderexpert123/personal-agent-os.git
+cd personal-agent-os
+
+cd pa && npm install && npm run build && cd ..
+cd projects/voice-inbox && npm install && npm run build && cd ../..
 ```
 
-Then follow [`docs/QUICKSTART.md`](docs/QUICKSTART.md) — the one canonical setup path (build `pa` and the voice-inbox app, `pa init`, secrets, workers, first skill, scheduling, open the PWA).
-
-Short on time, or want the computer to do the setup? Hand [`docs/INSTALL.md`](docs/INSTALL.md) to your AI assistant — its first section explains the install in plain language and the rest is a checked, step-by-step runbook the assistant follows and verifies itself.
-
----
-
-## 🌟 Key Features
-
-**Multi-worker dispatcher** — cascading failover across Antigravity/Claude/OpenAI Codex/zClaude with rate-limit awareness. **Routing policy as prose** — describe routing rules in plain language; the system compiles, simulates, and applies them with one-tap undo. **Quota-aware routing** — tracks each worker's remaining allowance and demotes a low-quota worker instead of failing hard. **Voice transcription** — cloud (Groq/Deepgram/OpenAI) or fully offline Whisper. **WhatsApp drafter** — voice/text dictation to polished messages with `wa.me` links.
-
-**Reminders** — natural-language parsing with timezone-aware scheduling. **Daily mail brief** — Gmail triage → AI executive summary. **Per-topic brains** — nightly memory consolidation per conversation. **Project brains** — `CLAUDE.md` sweeps keep architecture fresh. **Self-improver** — autonomous analysis loop proposes and validates fixes.
-
-**Weekly digest** — executive summary of metrics, failures, and costs. **Ops watchdogs** — worker capability, rate-limit retrospective, human-gated blocker alerts. **pa status** — one-screen overview of health, git, skills, claims, DLQ, maintenance.
-
-Full inventory with per-feature guides: [`docs/FEATURES.md`](docs/FEATURES.md).
-
----
-
-## 🏗️ Architecture (5 Layers)
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│  1. Communication    projects/voice-inbox/                  │
-│  (PWA inbox, typed widgets, Google sign-in, task lanes)     │
-└────────────────────────┬────────────────────────────────────┘
-                         │
-┌────────────────────────┴────────────────────────────────────┐
-│  2. Skill Substrate  ~/.pa/skills/<name>/skill.md           │
-│  (YAML frontmatter + Markdown body, PA_META action chain)   │
-└────────────────────────┬────────────────────────────────────┘
-                         │
-┌────────────────────────┴────────────────────────────────────┐
-│  3. Orchestrator     pa/src/{scheduler,blackboard,...}      │
-│  (cron eval, locking, structured logging, dedup notify)     │
-└────────────────────────┬────────────────────────────────────┘
-                         │
-┌────────────────────────┴────────────────────────────────────┐
-│  4. Worker Pool      pa/src/{workers,worker-exec,...}       │
-│  (agy / claude / codex / zclaude failover, rate limits)     │
-└────────────────────────┬────────────────────────────────────┘
-                         │
-┌────────────────────────┴────────────────────────────────────┐
-│  5. Auth Substrate   ~/.pa/google_auth.py + OAuth reauth    │
-│  (desktop + web Google OAuth recovery)                      │
-└─────────────────────────────────────────────────────────────┘
-```
-
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for complete technical architecture documentation.
-
----
-
-## 📁 Repository Structure
-
-- **`pa/`** — Core CLI dispatcher and orchestrator: `pa run`, `pa list`, `pa schedules`, `pa health`, `pa notify`.
-- **`projects/voice-inbox/`** — Voice-task inbox PWA: typed input widgets, Google sign-in, task lanes, and operator delivery cards.
-- **WhatsApp one-click reply** — installed integration package (dictation to a polished draft plus a `wa.me` link); see `docs/integrations.md`.
-- **`projects/reminders/`** — Scheduled natural-language reminder system with atomic storage.
-- **`projects/daily-mail-brief/`** — Gmail triage → LLM summary → operator-card briefing.
-- **`.env.example`** & **`config.example.yaml`** — Root-level turnkey configuration templates for environment and workers.
-- **`examples/`** — Sample skills, OAuth helpers, and topic structures + ops watchdogs, injection redteam, brain audit.
-- **`docs/`** — Detailed guides: quickstart, development, configuration, skills development, workers, and deployment.
-
----
-
-## 💻 Platform Support
-
-The framework runs natively on **Windows, macOS, and Linux**.
-
-| Feature | Windows | macOS | Linux |
-|---|---|---|---|
-| Catchup watchdog | Task Scheduler (`pa schedules sync`) | `crontab` | `crontab` |
-| Scheduler Sync | Windows Task Scheduler (`pa schedules sync`) | `crontab` | `crontab` |
-| Background Tasks | PowerShell + CIM | `ps` / `pgrep` | `ps` / `pgrep` |
-
-For detailed per-OS installation instructions and troubleshooting, see [`docs/QUICKSTART.md`](docs/QUICKSTART.md) and [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
-
----
-
-## 🧑‍💻 Development
+**2. Set it up**
 
 ```bash
-cd pa && npm install && npm run build && npm test
+node pa/dist/bin/pa.js init
 ```
 
-Working on the framework? Both packages' `npm run build` and `npm test` take a shared `@build` reservation automatically. When several terminals or AI agents share one checkout, builds and test suites serialize instead of rewriting `dist/` under each other. A `waiting for @build` line is that coordination working; the run continues on its own.
+This creates a folder called `.pa` in your home folder. Folders that start with a dot are often hidden, so open the settings file with a command:
 
-Build, test, and scoped-run workflow: [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md). Full multi-session protocol: [`docs/multi-session-protocol.md`](docs/multi-session-protocol.md).
+```bash
+open -e ~/.pa/secrets.env          # Mac
+notepad $HOME\.pa\secrets.env      # Windows
+nano ~/.pa/secrets.env             # Linux
+```
 
----
+Add this line and save. It is your name inside the app, and any short name works.
 
-## 📄 License
+```text
+PA_OPERATOR_USER_ID=me
+```
 
-[MIT](LICENSE).
+**3. Start the app**
+
+```bash
+node projects/voice-inbox/dist/server.js
+```
+
+Leave this window open. The app runs as long as the window does.
+
+**4. Sign in**
+
+Open a second terminal window and ask for a sign-in code. If you downloaded the project somewhere other than your home folder, use that path in the first line.
+
+```bash
+cd ~/personal-agent-os
+node pa/dist/bin/pa.js pair
+```
+
+Open <http://127.0.0.1:8787> in your browser. This address works only on your own computer. Enter the code and send your first request. Try: *"What are the five biggest files in my Downloads folder?"*
+
+Something not working? See [the step-by-step guide](docs/QUICKSTART.md) or [common problems](docs/TROUBLESHOOTING.md).
+
+## Use it from your phone
+
+The app starts on your laptop only. To reach it from anywhere, you give it its own web address through your free Cloudflare account. Only people with a sign-in code can get in. One command sets this up: [use it from your phone](docs/QUICKSTART.md#6-use-it-from-your-phone).
+
+Your laptop must be on and awake, because that is where the work happens.
+
+## Good to know
+
+- **Your data.** Conversations are stored on your computer, in the `.pa` folder. What you ask is sent to the AI tool that does the work, the same as when you use that tool directly.
+- **Voice.** Typing works straight away. Speaking needs a key from a speech-to-text service, which can be free: [turn on voice](docs/QUICKSTART.md#4-configure-secrets).
+- **Windows, Mac and Linux.** It is tested on all three. Linux has the least everyday use so far.
+- **It is young.** Expect rough edges.
+
+## Learn more
+
+- [Step-by-step setup](docs/QUICKSTART.md)
+- [Everything it can do](docs/FEATURES.md)
+- [AI tools, models and limits](docs/WORKERS_GUIDE.md)
+- [Make it do something every day](docs/SKILLS_GUIDE.md)
+- [Common problems](docs/TROUBLESHOOTING.md)
+- For developers: [how it is built](docs/ARCHITECTURE.md), [all settings](docs/CONFIGURATION.md), [working on the code](docs/DEVELOPMENT.md)
+
+## License
+
+[MIT](LICENSE). Free to use, change and share.

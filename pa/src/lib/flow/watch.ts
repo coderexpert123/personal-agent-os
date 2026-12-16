@@ -58,6 +58,69 @@ export function lastSunday1200(now: Date): Date {
 
 const names = (alarms: Alarm[]): string => alarms.map((a) => a.reason).join(',');
 
+type Line = (check: string, kind: 'OK' | 'ALARM' | 'SKIP' | 'DONE', detail: string) => void;
+
+/** The machine that runs the owner-only rules check (the rulesets with their bypass lists, and the deploy keys):
+ *  `flow.owner_checks_machine`, else the publisher machine; undefined when neither is set. */
+export function ownerChecksMachine(ctx: FlowContext): string | undefined {
+  return ctx.flow.owner_checks_machine ?? ctx.flow.publisher_machine;
+}
+
+/** The rules check, run by both cycles. Off its machine it prints `SKIP owner-checks-on-<machine>` and drops the
+ *  alarm and failure count the check leaves, so a machine that hands the check over keeps no standing alarm. On
+ *  its machine (with neither key set: the publisher role), twelve unreadable cycles in a row are `cannot-check`
+ *  and a difference pages at once. `seen`/`changed` count the expected rulesets and an edit since the last look. */
+export function rulesetsStep(ctx: FlowContext, st: DetectorState, now: Date, today: string, line: Line): { ran: boolean; seen: number; changed: boolean } {
+  const owner = ownerChecksMachine(ctx);
+  const here = owner !== undefined ? owner === ctx.refs.machine : ctx.flow.role === 'publisher';
+  if (!here) {
+    countFailure(st, 'rulesets', false, 12);
+    clearAlarms(st, 'rulesets', []);
+    line('rulesets', 'SKIP', `owner-checks-on-${owner ?? 'publisher'}`);
+    return { ran: false, seen: 0, changed: false };
+  }
+  let seen = 0;
+  let changed = false;
+  const ev = evalRulesets(ctx);
+  const n = countFailure(st, 'rulesets', !!ev.cannotCheck, 12);
+  if (ev.cannotCheck && !n) { line('rulesets', 'SKIP', `cannot-check ${st.failedFetches['rulesets']}/12`); return { ran: true, seen, changed }; }
+  if (ev.live) {
+    for (const e of expectedRulesets(ctx.refs)) {
+      const l = ev.live.rulesets.find((r) => r.name === e.name);
+      const u = typeof l?.updated_at === 'string' ? l.updated_at : undefined;
+      if (u !== undefined) { seen++; if (st.rulesetsUpdatedAt[e.short] !== u) { changed = true; st.rulesetsUpdatedAt[e.short] = u; } }
+    }
+  }
+  ladderAll(ctx, st, now, 'rulesets', ev, {
+    night: today, major: (r) => r.startsWith('differ:'),
+    subject: (r) => (r.startsWith('differ:') ? FLOW_SUBJECTS.rulesets(r) : FLOW_SUBJECTS.alarm(`rulesets ${r}`)),
+    dedup: (r) => (r.startsWith('differ:') ? `flow:rulesets:${today}` : `flow:alarm:rulesets-${r}:${today}`),
+  });
+  if (ev.alarms.length > 0) line('rulesets', 'ALARM', names(ev.alarms)); else line('rulesets', 'OK', 'EQUAL');
+  return { ran: true, seen, changed };
+}
+
+/** The expected rulesets seen, and an edit since the last look, from the ruleset list alone (a contributor can
+ *  read it): the write-path probe's trigger on a machine that does not run the rules check. Unreadable = none seen. */
+export function listRulesetStamps(ctx: FlowContext, st: DetectorState): { seen: number; changed: boolean } {
+  const none = { seen: 0, changed: false };
+  const repo = ctx.flow.public_repo;
+  if (!repo) return none;
+  const r = runGh(ctx, ['api', `repos/${repo}/rulesets`]);
+  if (r.code !== 0) return none;
+  let list: unknown;
+  try { list = JSON.parse(r.stdout); } catch { return none; }
+  if (!Array.isArray(list)) return none;
+  let seen = 0;
+  let changed = false;
+  for (const e of expectedRulesets(ctx.refs)) {
+    const l = (list as Array<Record<string, unknown> | null>).find((x) => x?.name === e.name);
+    const u = typeof l?.updated_at === 'string' ? l.updated_at : undefined;
+    if (u !== undefined) { seen++; if (st.rulesetsUpdatedAt[e.short] !== u) { changed = true; st.rulesetsUpdatedAt[e.short] = u; } }
+  }
+  return { seen, changed };
+}
+
 /** Apply the ladder to an evaluation of a non-window detector. Returns the printed kind and detail. */
 function ladderAll(ctx: FlowContext, st: DetectorState, now: Date, detector: string, ev: Evaluation, opts: {
   night: string; major?: (reason: string) => boolean; recover?: (reason: string) => (() => void) | undefined;
@@ -146,26 +209,13 @@ export async function watchCycle(ctx: FlowContext, emit: Emit): Promise<void> {
       if (eff.length > 0) line('public-state', 'ALARM', names(eff)); else line('public-state', 'OK', 'tips explained');
     });
 
-    // (6) rulesets
+    // (6) rulesets: the owner-only rules check runs on flow.owner_checks_machine; elsewhere the probe's
+    // trigger comes from the ruleset list, which a contributor can read
     let rulesetsChanged = false;
     let rulesetsSeen = 0;
     await step('rulesets', () => {
-      const ev = evalRulesets(ctx);
-      const n = countFailure(st, 'rulesets', !!ev.cannotCheck, 12);
-      if (ev.cannotCheck && !n) { line('rulesets', 'SKIP', `cannot-check ${st.failedFetches['rulesets']}/12`); return; }
-      if (ev.live) {
-        for (const e of expectedRulesets(ctx.refs)) {
-          const l = ev.live.rulesets.find((r) => r.name === e.name);
-          const u = typeof l?.updated_at === 'string' ? l.updated_at : undefined;
-          if (u !== undefined) { rulesetsSeen++; if (st.rulesetsUpdatedAt[e.short] !== u) { rulesetsChanged = true; st.rulesetsUpdatedAt[e.short] = u; } }
-        }
-      }
-      ladderAll(ctx, st, now, 'rulesets', ev, {
-        night: today, major: (r) => r.startsWith('differ:'),
-        subject: (r) => (r.startsWith('differ:') ? FLOW_SUBJECTS.rulesets(r) : FLOW_SUBJECTS.alarm(`rulesets ${r}`)),
-        dedup: (r) => (r.startsWith('differ:') ? `flow:rulesets:${today}` : `flow:alarm:rulesets-${r}:${today}`),
-      });
-      if (ev.alarms.length > 0) line('rulesets', 'ALARM', names(ev.alarms)); else line('rulesets', 'OK', 'EQUAL');
+      const r = rulesetsStep(ctx, st, now, today, line);
+      ({ seen: rulesetsSeen, changed: rulesetsChanged } = r.ran ? r : listRulesetStamps(ctx, st));
     });
 
     // (7) queue age: an approval with no outcome older than 24 hours pages at once

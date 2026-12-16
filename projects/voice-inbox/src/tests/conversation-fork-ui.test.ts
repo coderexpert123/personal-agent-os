@@ -2,11 +2,13 @@
  * Fork + Rename — the PWA side (2026-12-07). Real slices of public/app.js
  * against a stub DOM (the pinned-conversations harness style):
  *   - both conversation sheets carry Fork conversation + Rename, in order;
- *   - the fork sheet: prefilled title, Continue opens the composer in Fork
- *     mode (never createTask), a blank title is refused;
+ *   - Fork conversation opens the composer in Fork mode directly (2026-12-14:
+ *     no title sheet), placeholder "What should the fork do?";
  *   - the composer's Fork mode: state, pill, target line; a plain reply is
  *     unchanged; sending follows the new conversation, never the feedback path;
- *   - createTask carries fork_of + fork_title on both body shapes;
+ *   - createTask still carries fork_of (+ fork_title when a caller passes it) on
+ *     both body shapes; the composer sends fork_of only;
+ *   - the list row's Fork chip (FU9);
  *   - rename: optimistic write everywhere, settle/revert/401, the sheet's
  *     prefill and blank refusal;
  *   - the fork origin banner and its place before the feedback banner;
@@ -144,9 +146,8 @@ describe('fork + rename — the menu entries (FU1)', () => {
       armSheetKeyboard: () => {},
       closeSheet: () => { events.push('close'); },
       openFeedbackSheet: (o: unknown) => { events.push('feedback:' + JSON.stringify(o)); },
-      openForkSheet: (o: unknown) => { events.push('fork:' + JSON.stringify(o)); },
       openRenameSheet: (c: unknown) => { events.push('rename:' + (c as { conversation_id: string }).conversation_id); },
-      openComposer: () => {},
+      openComposer: (o: unknown) => { events.push('composer:' + JSON.stringify(o)); },
       openStopConfirmSheet: () => {},
       retryConversations: () => {},
       openCancelThreadsSheet: () => {},
@@ -181,11 +182,11 @@ describe('fork + rename — the menu entries (FU1)', () => {
     const wanted = ['Give feedback', 'Fork conversation', 'Rename', 'Pin'];
     assert.deepEqual(wanted.map((w) => labels.findIndex((l) => l === w)), [0, 1, 2, 3],
       `row-sheet order must be ${wanted.join(', ')}; got ${labels.join(' | ')}`);
-    // Fork hands the conversation id + title to the fork sheet; Rename to the rename sheet.
+    // Fork hands the conversation id + title straight to the composer; Rename to the rename sheet.
     (findByText([rowSheet], 'Fork conversation') as FakeEl).handlers.click[0]();
     (findByText([rowSheet], 'Rename') as FakeEl).handlers.click[0]();
     assert.deepEqual(events, [
-      'close', 'fork:{"about":"vi-x","title":"Parent conversation"}',
+      'close', 'composer:{"fork":{"about":"vi-x","title":"Parent conversation"}}',
       'close', 'rename:vi-x',
     ]);
 
@@ -201,42 +202,16 @@ describe('fork + rename — the menu entries (FU1)', () => {
   });
 });
 
-describe('fork + rename — the fork sheet (FU2)', () => {
-  it('FU2: the input holds the title; Continue closes the sheet and opens the composer in Fork mode; a blank title shows a notice and opens no composer', () => {
-    const events: string[] = [];
-    const notices: string[] = [];
-    const h = makeH();
-    const appended: unknown[] = [];
-    const composerCalls: unknown[] = [];
-    const createTaskCalls: unknown[] = [];
-    const sandbox: Record<string, unknown> = {
-      h, sheetEl: null, scrimEl: null, sheetTrigger: null,
-      document: docStub(appended), armSheetKeyboard: () => {},
-      closeSheet: () => { events.push('close'); },
-      showNotice: (t: string) => { notices.push(t); },
-      openComposer: (o: unknown) => { composerCalls.push(o); },
-      createTask: (o: unknown) => { createTaskCalls.push(o); return Promise.resolve({}); },
-      crossIcon: iconStub('cross'),
-    };
-    const openForkSheet = new Function(...Object.keys(sandbox),
-      `${sliceFn('openForkSheet')}\nreturn openForkSheet;`)(...Object.values(sandbox)) as (o: unknown) => void;
-    openForkSheet({ about: 'vi-x', title: 'Parent conversation' });
-    const sheet = appended[appended.length - 1] as FakeEl;
-    const input = findByAria([sheet], 'Title for the new conversation') as FakeEl;
-    assert.equal(input.value, 'Parent conversation', 'the title is prefilled');
-    // Blank: refused, the sheet stays up, no composer.
-    input.value = '   ';
-    (findByText([sheet], 'Continue') as FakeEl).handlers.click[0]();
-    assert.deepEqual(notices, ['Give the new conversation a title.']);
-    assert.deepEqual(events, [], 'a blank title closes nothing');
-    assert.deepEqual(composerCalls, [], 'a blank title opens no composer');
-    assert.deepEqual(createTaskCalls, [], 'the fork sheet never creates a task itself');
-    // Edited value: the sheet closes and the composer opens in Fork mode.
-    input.value = 'The child thread';
-    (findByText([sheet], 'Continue') as FakeEl).handlers.click[0]();
-    assert.deepEqual(events, ['close']);
-    assert.deepEqual(composerCalls, [{ fork: { about: 'vi-x', title: 'The child thread' } }]);
-    assert.deepEqual(createTaskCalls, []);
+describe('fork + rename — no title sheet (FU2)', () => {
+  it('FU2: Fork conversation opens the composer in Fork mode directly; no title sheet exists; the field asks "What should the fork do?"', () => {
+    assert.equal(src.includes('openForkSheet'), false, 'the fork title sheet is gone');
+    assert.equal(src.includes('Title for the new conversation'), false);
+    assert.equal(src.includes('Give the new conversation a title'), false);
+    const out = runComposer({ fork: { about: 'vi-x', title: 'Parent conversation' } });
+    assert.equal(out.ui.field.attrsMap.get('placeholder'), 'What should the fork do?');
+    assert.equal(textOf(findByClass([out.sheet], 'cap-bar-target') as FakeEl), 'Fork of: Parent conversation');
+    const plain = runComposer({});
+    assert.equal(plain.ui.field.attrsMap.get('placeholder'), 'Type a message…', 'a plain composer keeps its placeholder');
   });
 });
 
@@ -341,7 +316,7 @@ describe('fork + rename — sending in Fork mode (FU4)', () => {
     assert.equal(out.created.length, 1, 'exactly one createTask');
     const args = out.created[0];
     assert.equal(args.forkOf, 'vi-x');
-    assert.equal(args.forkTitle, 'The child thread');
+    assert.equal('forkTitle' in args && args.forkTitle !== undefined, false, 'the composer never names the fork');
     assert.equal(args.continuesTaskId, undefined);
     assert.equal(args.feedbackAbout, undefined);
     assert.ok(out.notices.includes('Fork started.'), 'the send says Fork started.');
@@ -381,7 +356,7 @@ describe('fork + rename — createTask carries the fork (FU5)', () => {
     return { createTask, calls, parts };
   }
 
-  it('FU5: fork_of + fork_title ride the JSON body and the FormData parts when given, and neither when not', async () => {
+  it('FU5: createTask still sends fork_of (and fork_title for a caller that passes one) on both body shapes; a fork_of-only send carries no fork_title; neither when not a fork', async () => {
     const withFork = await createTaskHarness();
     await withFork.createTask({ text: 'pick this up', forkOf: 'vi-x', forkTitle: 'The child thread' });
     const jsonBody = JSON.parse(String(withFork.calls[0].opts.body)) as Record<string, unknown>;
@@ -394,6 +369,16 @@ describe('fork + rename — createTask carries the fork (FU5)', () => {
     assert.ok(keys.includes('fork_of') && keys.includes('fork_title'), 'the FormData body carries both');
     assert.equal(formFork.parts.find((p) => p[0] === 'fork_of')?.[1], 'vi-x');
     assert.equal(formFork.parts.find((p) => p[0] === 'fork_title')?.[1], 'The child thread');
+
+    const bare = await createTaskHarness();
+    await bare.createTask({ text: 'pick this up', forkOf: 'vi-x' });
+    const bareBody = JSON.parse(String(bare.calls[0].opts.body)) as Record<string, unknown>;
+    assert.equal(bareBody.fork_of, 'vi-x');
+    assert.equal('fork_title' in bareBody, false, 'no fork_title when no caller names the fork');
+    const bareForm = await createTaskHarness();
+    await bareForm.createTask({ text: 'pick this up', blob: { size: 2 }, forkOf: 'vi-x' });
+    assert.equal(bareForm.parts.some((p) => p[0] === 'fork_title'), false);
+    assert.equal(bareForm.parts.find((p) => p[0] === 'fork_of')?.[1], 'vi-x');
 
     const plainJson = await createTaskHarness();
     await plainJson.createTask({ text: 'plain' });
@@ -568,6 +553,59 @@ describe('fork + rename — the fork origin banner (FU7)', () => {
   });
 });
 
+describe('fork + rename — the Fork chip on a list row (FU9)', () => {
+  /** Runs the REAL conversationRow slice with every collaborator stubbed. */
+  function renderRow(conv: Record<string, unknown>): FakeEl {
+    const h = makeH();
+    const sandbox: Record<string, unknown> = {
+      h,
+      state: { selected: null, conversationId: '', view: 'list' },
+      statusToneClass: () => 'status-ok', queuedCountLabel: () => '', phaseFromStep: () => null,
+      spineClass: () => '', compactAge: () => '1d', relativeTime: () => 'a day ago',
+      notesGlyph: iconStub('pin'), ORCHESTRATION_TURN_LABEL: 'Background work',
+      threadStatusWord: () => 'Done', statusDetailText: () => '',
+      conversationLines: (c: { title: string }) => ({ title: c.title, recap: '' }),
+      sourceMark: iconStub('source'), forkIcon: (size: number) => ({ tag: 'svg', attrsMap: new Map([['data-size', String(size)]]), handlers: {}, children: [] }),
+      firstSentence: (t: string) => t, stripInternalLogLines: (t: string) => t,
+      isSplitViewport: () => false, renderListBody: () => {}, renderView: () => {}, navigate: () => {},
+      openRowActionsSheet: () => {}, wireFeedbackGestures: () => {}, flagIcon: iconStub('flag'),
+      failedRowActions: () => null,
+    };
+    return new Function(...Object.keys(sandbox), 'conv',
+      `let suppressClickOnce = false;\n${sliceFn('conversationRow')}\nreturn conversationRow(conv);`)(
+      ...Object.values(sandbox), conv) as FakeEl;
+  }
+  const base = { conversation_id: 'vi-f', title: 'Fork: Redo the Gmail figure', status: 'done', task_count: 1,
+    created_at: '2026-12-14T00:00:00Z', updated_at: '2026-12-14T00:00:00Z', pinned_at: null, queued_count: 0 };
+
+  it('FU9: a forked row carries a .fork-chip reading Fork, BEFORE the title, titled with the curly-quoted parent; a non-fork row has none; a parentless fork says earlier conversation', () => {
+    const forked = renderRow({ ...base, forked: true, fork_of_title: 'Manifest gap estimates' });
+    const said = findByClass([forked], 'row-said') as FakeEl;
+    const chip = findByClass([forked], 'fork-chip') as FakeEl;
+    assert.ok(chip, 'the chip renders');
+    assert.equal(textOf(chip), 'Fork');
+    assert.equal(chip.attrsMap.get('title'), 'Forked from \u201cManifest gap estimates\u201d');
+    const kids = said.children as FakeEl[];
+    const chipAt = kids.indexOf(chip);
+    const titleAt = kids.findIndex((k) => k && k.attrsMap && (k.attrsMap.get('class') ?? '').includes('row-title'));
+    assert.ok(chipAt !== -1 && titleAt !== -1 && chipAt < titleAt, 'the chip sits immediately before the title');
+    assert.equal(titleAt - chipAt, 1);
+    const orphan = findByClass([renderRow({ ...base, forked: true, fork_of_title: null })], 'fork-chip') as FakeEl;
+    assert.equal(orphan.attrsMap.get('title'), 'Forked from an earlier conversation');
+    assert.equal(findByClass([renderRow({ ...base, forked: false, fork_of_title: null })], 'fork-chip'), undefined);
+    assert.equal(findByClass([renderRow({ ...base })], 'fork-chip'), undefined, 'a row without the field has none');
+  });
+
+  it('FU9b: styles.css defines .fork-chip with no hard-coded colour', () => {
+    const css = readFileSync(join(PKG_ROOT, 'public', 'styles.css'), 'utf8');
+    const at = css.indexOf('.fork-chip {');
+    assert.ok(at !== -1);
+    const rule = css.slice(at, css.indexOf('}', at));
+    assert.equal(/#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/.test(rule), false, 'only CSS variables');
+    assert.match(rule, /var\(--/);
+  });
+});
+
 describe('fork + rename — the list re-renders on a rename (FU8)', () => {
   it('FU8: listSignature moves when only title moves', () => {
     const { listSignature } = new Function('Date', `${sliceFn('listSignature')}\n; return { listSignature };`)(
@@ -577,5 +615,8 @@ describe('fork + rename — the list re-renders on a rename (FU8)', () => {
     const sig = listSignature([base]);
     assert.equal(listSignature([{ ...base }]), sig);
     assert.notEqual(listSignature([{ ...base, title: 'New title' }]), sig);
+    // The fork mark rides the signature too (2026-12-14).
+    assert.notEqual(listSignature([{ ...base, forked: true }]), sig);
+    assert.notEqual(listSignature([{ ...base, forked: true, fork_of_title: 'A' }]), listSignature([{ ...base, forked: true, fork_of_title: 'B' }]));
   });
 });

@@ -3,7 +3,10 @@
 // and every public commit message, and no other machine starts a read.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createWorld, World, PRIVATE_TOKEN } from './helpers/flow-world.js';
+import { existsSync, readFileSync, writeFileSync } from 'fs';
+import { join } from 'path';
+import { parse as yamlParse, stringify as yamlStringify } from 'yaml';
+import { createWorld, launcherPath, standInWorker, World, PRIVATE_TOKEN } from './helpers/flow-world.js';
 
 const T = { timeout: 300_000 };
 const MSG = 'Add a helper file\n\nAdds one new helper file.\n';
@@ -62,6 +65,49 @@ test('a private string in a publication message stops the nightly read', T, () =
   assert.match(r.last, /^FLOW PRIVACY HIT locations=\d+$/);
   assert.equal(r.status, 6);
   assertNoLeak(w, true);
+}));
+
+test('a read whose engine is refused names the reason, so the nightly alert says why', T, () => world(async (w) => {
+  await published(w, { 'lib/x.txt': 'clean file\n' });
+  const engine = launcherPath(join(w.root, 'bin'), 'strict-engine');
+  writeFileSync(engine, process.platform === 'win32'
+    ? '@echo off\r\necho 429 rate limit\r\nexit /b 1\r\n'
+    : '#!/bin/sh\necho "429 rate limit"\nexit 1\n');
+  const r = await nightlyRead(w);
+  assert.match(r.last, /^FLOW PRIVACY FAILED reason=scan-incomplete detail=strict judged 0\/\d+, stopped class=quota$/);
+  assert.equal(r.status, 1);
+}));
+
+/** A second CLI in front of the stand-in one, answering with `sh` (POSIX) or `cmd` (Windows) lines. */
+function addFirstCli(w: World, sh: string, cmd: string): void {
+  const bin = launcherPath(join(w.root, 'bin'), 'first-cli');
+  writeFileSync(bin, process.platform === 'win32' ? `@echo off\r\n${cmd}\r\n` : `#!/bin/sh\n${sh}\n`, { mode: 0o755 });
+  const cfgFile = join(w.mac.home, 'config.yaml');
+  const cfg = yamlParse(readFileSync(cfgFile, 'utf8'));
+  cfg.workers.unshift(standInWorker(w.root, 'first-cli', 'first-cli'));
+  writeFileSync(cfgFile, yamlStringify(cfg));
+}
+const judgedBy = (w: World): Set<string> => new Set(
+  readFileSync(join(w.mac.home, 'flow', 'strict', 'results.jsonl'), 'utf8').split('\n').filter(Boolean)
+    .map((l) => JSON.parse(l)).filter((r) => r.chunk).map((r) => r.engine));
+
+test('a CLI without quota hands the read to the next CLI', T, () => world(async (w) => {
+  await published(w, { 'lib/x.txt': 'clean file\n' });
+  addFirstCli(w, 'echo "429 rate limit"; exit 1', 'echo 429 rate limit\r\nexit /b 1');
+  const r = await nightlyRead(w);
+  assert.equal(r.last, 'FLOW PRIVACY CLEAN commits=1');
+  assert.deepEqual([...judgedBy(w)], ['stand-in']);
+}));
+
+test('a CLI that is switched off in Settings is never asked', T, () => world(async (w) => {
+  await published(w, { 'lib/x.txt': 'clean file\n' });
+  const asked = join(w.root, 'first-cli-asked');
+  addFirstCli(w, `echo x >> "${asked}"; echo CLEAN`, `echo x>>"${asked}"\r\necho CLEAN`);
+  writeFileSync(join(w.mac.home, 'model-prefs.json'), JSON.stringify({ cli: { 'first-cli': false }, model: {} }));
+  const r = await nightlyRead(w);
+  assert.equal(r.last, 'FLOW PRIVACY CLEAN commits=1');
+  assert.ok(!existsSync(asked), 'a switched-off CLI was asked');
+  assert.deepEqual([...judgedBy(w)], ['stand-in']);
 }));
 
 test('the Windows peer starts no privacy read', T, () => world(async (w) => {

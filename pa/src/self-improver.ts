@@ -6,8 +6,10 @@
  * 1. Roll back any autonomous change from a prior night that's now causing elevated failures.
  * 2. Sweep stale pending drafts (proposed_at >14 days ago) — reject them so the same idea can
  *    be re-proposed fresh rather than accumulating forever (Phase D thrash control).
- * 3. Analyze the last N days of conversations, skill failures, and explicit user feedback for
- *    improvement proposals. Before persisting each as a pending draft: skip (don't even save)
+ * 3. Analyze skill failures, explicit user feedback, systemic findings and the alert census for
+ *    fix proposals. Conversation-pattern (new-skill) analysis was removed on 2026-12-11 by
+ *    operator decision: the loop covers infrastructure fixes only.
+ *    Before persisting each proposal as a pending draft: skip (don't even save)
  *    a fix proposal whose target already has a pending draft, or was changed within the last
  *    3 days — one change at a time per skill keeps rollback attribution and evals clean.
  * 4. Gate each surviving proposal: the ONLY hard block is the self-improver protecting itself
@@ -30,10 +32,7 @@
  */
 import { randomUUID } from 'crypto';
 import { bindSqliteDriver } from './lib/sqlite-driver.js';
-import { analyzeConversationPatterns } from './analyzer.js';
-import { runWithFailover } from './workers.js';
-import { readTaskLaneActivity, enrichTaskLaneActivity, formatTaskLanePromptSection, formatTaskLaneReportLine } from './lib/task-lane-activity.js';
-import type { TaskLaneActivity } from './lib/task-lane-activity.js';
+import { readTaskLaneActivity, enrichTaskLaneActivity, formatTaskLaneReportLine } from './lib/task-lane-activity.js';
 import { lookupTraceByTaskRef } from './lib/ref-lookup.js';
 import { analyzeFailurePatterns, checkForRollbacks, readRecentFailures, censusProposals } from './failure-analyzer.js';
 import type { FailureRecord } from './failure-analyzer.js';
@@ -195,11 +194,10 @@ async function maybeCreatePostmortem(
     console.error(`[self-improver] Failed to create postmortem stub: ${err}`);
   }
 }
-// Not 1 day: analyzeConversationPatterns/analyzeFailurePatterns require a pattern to repeat
-// across *different* days (2-3+ occurrences) to qualify — a 1-day window would make that
-// structurally impossible. "Nightly" describes run *cadence*, not the analysis window; the
-// analyzers' own dedup (isDuplicate/fingerprint) already prevents re-proposing something
-// already handled on a prior night. Matches the existing `pa learn` command's own default.
+// Not 1 day: a pattern has to repeat across *different* days to be worth fixing, so a 1-day
+// window would make that structurally impossible. "Nightly" describes run *cadence*, not the
+// analysis window; the analyzers' own dedup (isDuplicate/fingerprint) already prevents
+// re-proposing something already handled on a prior night.
 const ANALYSIS_DAYS = 14;
 
 // Thrash control (Phase D, 2026-07-11): a fix proposal for a target that already has a
@@ -448,27 +446,24 @@ interface GeneratedProposals {
 
 /**
  * `census`, when provided, feeds `censusProposals` (deterministic, no LLM) into the same
- * tagged/toGate pipeline as the three LLM-driven analyzers below — thrash control
+ * tagged/toGate pipeline as the two LLM-driven analyzers below — thrash control
  * (hasPendingDraftForTarget / wasRecentlyChanged / saveDraft) applies to census proposals
  * unchanged (decision (g), the 2026-08-23 alerts-wave spec §3). Census proposals are
  * tagged sourceType 'failure' (decision (h) — they ARE failure evidence; a new sourceType
  * union member would ripple into types.ts/drafts.ts/improvement-audit.ts for no gain).
  */
-async function generateProposals(census?: AlertCensus, taskLane?: TaskLaneActivity, systemicInput?: SystemicProposalInput): Promise<GeneratedProposals> {
-  const [conversationProposals, failureProposals, feedbackProposals] = await Promise.all([
-    analyzeConversationPatterns(ANALYSIS_DAYS, runWithFailover, formatTaskLanePromptSection(taskLane)),
+export async function generateProposals(census?: AlertCensus, systemicInput?: SystemicProposalInput): Promise<GeneratedProposals> {
+  const [failureProposals, feedbackProposals] = await Promise.all([
     analyzeFailurePatterns(),
     analyzeFeedbackPatterns(ANALYSIS_DAYS),
   ]);
 
   // Belt-and-suspenders: never let a proposal targeting the self-improver itself reach the
   // validator, even though isCriticalChange's hardcoded PROTECTED_SKILLS check would also
-  // catch it. conversation-based proposals never carry target_skill, so only failure/feedback
-  // proposals need this filter.
+  // catch it.
   const excludesSelf = (p: DraftProposal) => p.name !== SELF_NAME && p.target_skill !== SELF_NAME;
 
   const tagged: GeneratedProposals['toGate'] = [
-    ...conversationProposals.map((proposal) => ({ proposal, sourceType: 'conversation' as const })),
     ...failureProposals.filter(excludesSelf).map((proposal) => ({ proposal, sourceType: 'failure' as const })),
     ...feedbackProposals.filter(excludesSelf).map((proposal) => ({ proposal, sourceType: 'feedback' as const })),
   ];
@@ -522,10 +517,11 @@ async function generateProposals(census?: AlertCensus, taskLane?: TaskLaneActivi
 
 // Per-run bounds for autonomous code fixes (2026-08-23 F5 rework — the global
 // one-fix-per-night cap is gone, see the code-fix multi-per-night spec).
-// PA_SELF_IMPROVER_CODE_FIX_BUDGET_MS: wall-clock budget for code-fix attempts in one run
-// (default 40 min, comfortably inside the 60-min skill timeout given observed 12-20 min/fix).
+// PA_SELF_IMPROVER_CODE_FIX_BUDGET_MS: optional wall-clock budget for code-fix attempts in
+// one run. Unset/non-positive/non-finite = unlimited.
 export function readCodeFixBudgetMs(): number {
-  return Number(process.env.PA_SELF_IMPROVER_CODE_FIX_BUDGET_MS) || 40 * 60_000;
+  const n = Number(process.env.PA_SELF_IMPROVER_CODE_FIX_BUDGET_MS);
+  return Number.isFinite(n) && n > 0 ? n : Infinity;
 }
 
 // PA_SELF_IMPROVER_MAX_CODE_FIXES: optional hard cap on code-fix attempts per run.
@@ -597,9 +593,8 @@ export async function gateAndApprove(
   // one-fix-per-night cap is gone. Blast radius + rollback attribution are now bounded by,
   // per run: one attempt per target skill (attemptedTargets), disjoint files across every
   // applied fix so each stays independently git-revertable (sameRunAppliedFiles, enforced by
-  // code-fixer's same-run-overlap guard), and a wall-clock budget (runStartedAt/codeFixBudgetMs)
-  // so a fix is never started that the skill timeout could kill mid-verification. An optional
-  // hard count cap (maxCodeFixes, default unlimited) is kept as a belt-and-suspenders knob.
+  // code-fixer's same-run-overlap guard). A wall-clock budget (runStartedAt/codeFixBudgetMs) and
+  // a hard count cap (maxCodeFixes) are optional knobs, both unlimited by default.
   const runStartedAt = nowFn();
   const attemptedTargets = new Set<string>();
   const sameRunAppliedFiles: string[] = [];
@@ -1349,9 +1344,9 @@ async function nightlyRun() {
   const staleCount = await sweepStaleDrafts();
   const purgedCount = await cleanRejected();
 
-  // AI-197: task-lane activity (the topic-event log) as the fifth analyzer input —
+  // AI-197: task-lane activity (the topic-event log), rendered as one report line —
   // same never-abort discipline as the census above: a read or trace-join failure
-  // degrades to an unrendered prompt section / no report line, never a failed run.
+  // degrades to no report line, never a failed run.
   const taskLane = await readTaskLaneActivity({ days: ANALYSIS_DAYS }).then((a) => enrichTaskLaneActivity(a, lookupTraceByTaskRef)).catch(() => undefined);
 
   // Systemic-failure stage, PRE-gate half (2026-09-28, the systemic-failure spec §5.8): RCA
@@ -1371,7 +1366,7 @@ async function nightlyRun() {
       })
     : undefined;
 
-  const { toGate, skipped } = await generateProposals(census, taskLane, prepared?.proposalInput);
+  const { toGate, skipped } = await generateProposals(census, prepared?.proposalInput);
   const gateEntries = await gateAndApprove(toGate, {
     regenerateProposalFn: regenerateProposal,
     reportOnlyPaths: systemicCfg.reportOnlyPaths,

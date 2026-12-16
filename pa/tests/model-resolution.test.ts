@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveHopModel, loadModelResolutionDeps } from '../src/lib/model-router/model-resolution.js';
+import { modelTag } from '../src/lib/model-concurrency.js';
 import type { ModelResolutionDeps } from '../src/lib/model-router/model-resolution.js';
 import type { ModelCatalogFile } from '../src/lib/model-catalog.js';
 import type { ModelCapabilitiesFile } from '../src/lib/model-capabilities.js';
@@ -407,5 +408,113 @@ describe('loadModelResolutionDeps — wires the bench seam (end-to-end)', () => 
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Score-band rule (2026-12-14): overlay scoreBand picks the model per effort score.
+
+type Prof = ModelCapabilitiesFile['models'][string];
+function bandProf(over: Partial<Prof>): Prof {
+  return {
+    aliases: [], strengths: { reasoning: 0.9 }, latency: 'medium', quotaBurn: 'light',
+    cost: { kind: 'flat', basis: 'subscription' }, asOf: '2026-12-14', ...over,
+  };
+}
+function claudeCatalog(): ModelCatalogFile {
+  return {
+    version: 1, generatedAt: '2026-12-14T00:00:00Z',
+    workers: { claude: { live: ['m-opus', 'm-fable', 'm-sonnet', 'm-haiku'], source: 'spec-fixture', probed: true, default: 'm-opus', aliases: [] } },
+    deprecated: {},
+  };
+}
+function bandOverlay(bands: Record<string, unknown>): ModelCapabilitiesFile {
+  const mk = (id: string, extra: Partial<Prof>): Prof => bandProf({ ...extra, ...(id in bands ? { scoreBand: bands[id] as never } : {}) });
+  return { version: 1, models: {
+    'm-opus': mk('m-opus', {}),
+    'm-fable': mk('m-fable', { strengths: { reasoning: 0.95 } }),
+    'm-sonnet': mk('m-sonnet', {}),
+    'm-haiku': mk('m-haiku', { latency: 'fast', strengths: { speed: 1 } }),
+  } };
+}
+const GOOD_BANDS = { 'm-haiku': [1, 1], 'm-sonnet': [2, 2], 'm-opus': [3, 4], 'm-fable': [5, 5] };
+const needsAt = (score: 1 | 2 | 3 | 4 | 5) => ({ tier: 'quick_lookup' as const, score });
+const bandDeps = (bands: Record<string, unknown>, prefs: ModelPrefs = EMPTY_PREFS): ModelResolutionDeps =>
+  ({ catalog: claudeCatalog(), prefs, runtime: bandOverlay(bands) });
+
+describe('resolveHopModel — R3 score band', () => {
+  it('a: bands haiku[1,1] sonnet[2,2] opus[3,4] fable[5,5] map scores 1..5', () => {
+    const got = ([1, 2, 3, 4, 5] as const).map((s) => resolveHopModel('claude', needsAt(s), bandDeps(GOOD_BANDS)).model);
+    assert.deepEqual(got, ['m-haiku', 'm-sonnet', 'm-opus', 'm-opus', 'm-fable']);
+    assert.equal(resolveHopModel('claude', needsAt(2), bandDeps(GOOD_BANDS)).source, 'tier-rule');
+  });
+
+  it('b: effortScore overrides needs.score', () => {
+    const r = resolveHopModel('claude', needsAt(1), bandDeps(GOOD_BANDS), 4);
+    assert.equal(r.model, 'm-opus');
+  });
+
+  it('c: no bands anywhere keeps the pre-band rules', () => {
+    const deps = bandDeps({});
+    assert.equal(resolveHopModel('claude', needsAt(1), deps).model, 'm-haiku', 'fast model');
+    assert.equal(resolveHopModel('claude', needsAt(3), deps).model, 'm-opus', 'catalog default');
+    assert.equal(resolveHopModel('claude', needsAt(5), deps).model, 'm-opus', 'first strong in pool order');
+  });
+
+  it('d: a prefs-disabled banded model leaves the pool and the old rule applies', () => {
+    const prefs: ModelPrefs = { cli: {}, model: { 'claude/m-haiku': false } };
+    const r = resolveHopModel('claude', needsAt(1), bandDeps(GOOD_BANDS, prefs));
+    assert.ok(!r.candidates.includes('m-haiku'));
+    // No exact band left for score 1: the nearest level (sonnet, level 2) wins, not candidates[0].
+    assert.equal(r.model, 'm-sonnet');
+    assert.equal(r.source, 'tier-rule');
+  });
+
+  it('g: nearest level when the exact level is unavailable (disabled / benched), ties go higher', () => {
+    const off = (id: string): ModelPrefs => ({ cli: {}, model: { [`claude/${id}`]: false } });
+    assert.equal(resolveHopModel('claude', needsAt(1), bandDeps(GOOD_BANDS, off('m-haiku'))).model, 'm-sonnet');
+    // sonnet gone, score 2: haiku and opus both at distance 1 -> the higher band (opus).
+    assert.equal(resolveHopModel('claude', needsAt(2), bandDeps(GOOD_BANDS, off('m-sonnet'))).model, 'm-opus');
+    // fable disabled, score 5 -> opus (distance 1).
+    assert.equal(resolveHopModel('claude', needsAt(5), bandDeps(GOOD_BANDS, off('m-fable'))).model, 'm-opus');
+    // fable benched (model tag), score 5 -> opus.
+    const benched: ModelResolutionDeps = {
+      ...bandDeps(GOOD_BANDS),
+      benches: { cli: new Set(), models: new Set([modelTag('claude', 'm-fable')]) },
+    };
+    assert.equal(resolveHopModel('claude', needsAt(5), benched).model, 'm-opus');
+    // held effort feeds the same rule.
+    assert.equal(resolveHopModel('claude', needsAt(3), bandDeps(GOOD_BANDS, off('m-fable')), 5).model, 'm-opus');
+  });
+
+  it('h: no bands anywhere stays byte-identical for scores 1, 3, 5 (regression guard)', () => {
+    const deps = bandDeps({});
+    const got = ([1, 3, 5] as const).map((s) => { const r = resolveHopModel('claude', needsAt(s), deps); return [r.model, r.source]; });
+    assert.deepEqual(got, [['m-haiku', 'tier-rule'], ['m-opus', 'catalog-default'], ['m-opus', 'tier-rule']]);
+  });
+
+  it('e: two banded candidates for one score: cheaper per-token wins; equal flat keeps pool order', () => {
+    const cheap = { ...GOOD_BANDS, 'm-sonnet': [5, 5] };
+    const overlayModels = bandOverlay(cheap);
+    overlayModels.models['m-fable'] = { ...overlayModels.models['m-fable'], cost: { kind: 'per-token', inputPerM: 10, outputPerM: 50 } };
+    overlayModels.models['m-sonnet'] = { ...overlayModels.models['m-sonnet'], cost: { kind: 'per-token', inputPerM: 3, outputPerM: 15 } };
+    const priced: ModelResolutionDeps = { catalog: claudeCatalog(), prefs: EMPTY_PREFS, runtime: overlayModels };
+    assert.equal(resolveHopModel('claude', needsAt(5), priced).model, 'm-sonnet', 'cheaper per-token wins');
+    const flat = bandDeps({ ...GOOD_BANDS, 'm-sonnet': [5, 5] });
+    assert.equal(resolveHopModel('claude', needsAt(5), flat).model, 'm-fable', 'equal flat cost: pool order (fable before sonnet)');
+  });
+
+  it('f: malformed bands are ignored without throwing', () => {
+    for (const bad of [[3], [4, 2], 'x', [1, 'a'], [Number.NaN, 5]]) {
+      const deps = bandDeps({ 'm-haiku': bad });
+      const r = resolveHopModel('claude', needsAt(1), deps);
+      assert.equal(r.model, 'm-haiku', 'old fast rule still picks haiku (not via band)');
+      const r5 = resolveHopModel('claude', needsAt(5), deps);
+      assert.equal(r5.model, 'm-opus');
+    }
+    // Discriminating: a malformed band on sonnet must not capture score 2 via the band path.
+    const r = resolveHopModel('claude', needsAt(3), bandDeps({ 'm-sonnet': [3] }));
+    assert.equal(r.source, 'catalog-default');
+    assert.equal(r.model, 'm-opus');
   });
 });

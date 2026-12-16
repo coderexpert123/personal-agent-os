@@ -43,7 +43,7 @@ export function serializeSkillMd(frontmatter: Partial<SkillFrontmatter>, prompt:
   if (frontmatter.on_missed) fm.on_missed = frontmatter.on_missed;
   if (frontmatter.cwd) fm.cwd = frontmatter.cwd;
   if (frontmatter.secrets) fm.secrets = frontmatter.secrets;
-  if (frontmatter.timeout) fm.timeout = frontmatter.timeout;
+  if (frontmatter.timeout || frontmatter.timeout === 0) fm.timeout = frontmatter.timeout; // 0 = no limit, must survive
   if (frontmatter.idle_timeout) fm.idle_timeout = frontmatter.idle_timeout;
   if (frontmatter.trigger_description) fm.trigger_description = frontmatter.trigger_description;
   if (frontmatter.inject_triggers) fm.inject_triggers = frontmatter.inject_triggers;
@@ -136,7 +136,7 @@ export async function loadDraft(name: string): Promise<{ skill: Skill; meta: Dra
     on_missed: fm.on_missed || 'latest',
     cwd: fm.cwd,
     secrets: fm.secrets,
-    timeout: fm.timeout || DEFAULT_TIMEOUT,
+    timeout: fm.timeout === 0 ? 0 : (fm.timeout || DEFAULT_TIMEOUT), // 0 = no limit
     idle_timeout: fm.idle_timeout || DEFAULT_IDLE_TIMEOUT,
     trigger_description: fm.trigger_description,
     inject_triggers: !!fm.inject_triggers,

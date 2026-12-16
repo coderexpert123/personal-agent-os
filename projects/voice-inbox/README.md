@@ -1,93 +1,70 @@
-# voice-inbox
+# The app
 
-A voice-and-text task inbox for the pa assistant, served as a PWA. You speak or type a
-request on the phone. The app stores it as a task in a tenant-scoped SQLite ledger and
-hands it to the Telegram bot, which routes it to the right topic and dispatches a worker
-there. Progress arrives back as telemetry events in the app. Anything secret the worker
-needs is collected through typed input widgets — never chat messages.
+This is the app you use to talk to your assistant. It runs on your own computer and opens in a browser, on your laptop or your phone. You type or say what you need, watch the progress and get the answer in the same place.
 
-## Why typed widgets
+New here? Follow [the setup guide](../../docs/QUICKSTART.md). This page explains the app itself.
 
-An assistant that asks for a password in chat writes that password into the conversation
-archive. Voice inbox inverts the flow. The worker opens a typed card in the app — secret,
-text, choice, confirm, file upload, or Google consent — and the answer is stored as a file
-on the server. The worker receives only the file path, with an instruction never to repeat
-the value in chat. The ledger stores pointers, not values.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../docs/images/phones-dark.webp">
+    <img src="../../docs/images/phones-light.webp" alt="Three phone screens: a task in progress, a question from the assistant, and a finished answer" width="820">
+  </picture>
+</p>
 
-## How a task flows
+## What you can do in it
 
-1. You submit text or a voice note in the PWA. A voice note is stored and transcribed
-   by the topic worker before the task routes.
-2. The API writes the task and appends a route entry to `route-queue.jsonl`.
-3. The bot drains that queue and injects the entry into the inbox topic as a synthetic
-   turn. The worker there picks the best topic and calls `scripts/route_task.py`.
-4. That moves the task to the target topic. The worker executes it, emits progress events,
-   and finishes with `scripts/task_complete.py`.
-5. The PWA timeline renders every event with its ref-ID. Re-route and cancel are one tap.
+- **Ask for something** by typing or speaking. You can attach photos and files.
+- **Watch the work.** Open the progress line to see each step.
+- **Ask while it works,** for example "how far along is it?". The work keeps going.
+- **Answer its questions** with a tap, or in your own words.
+- **Reply to an answer** to continue the same conversation.
+- **Keep a to-do list** above your conversations.
 
-## Running it
+## What happens to a request
 
-- Config: add a `voice_inbox:` block to `~/.pa/config.yaml` — see `docs/CONFIGURATION.md`,
-  section "Voice inbox app". `inbox_topic` is required; the server refuses to start
-  without it.
-- Build: `npm ci && npm run build` in this directory.
-- Check: `node dist/server.js --check` prints
-  `voice-inbox: config ok, ledger ok (schema v9)`.
-- Start: `node dist/server.js` (binds `127.0.0.1` only), or detach with
-  `powershell -File scripts\run_server.ps1` (logs land under `~/.pa/voice-inbox/logs`).
-- Pair: `node scripts/mint_pairing.mjs --user-id <telegram user id> --chat-id <chat id>`
-  mints an 8-char code (the bot's `/pair` command writes the same file), then enter the
-  code in the PWA. The session lasts 7 days.
-- Smoke: `node scripts/smoke_local.mjs` boots the real server in a temp `PA_HOME` and
-  prints `SMOKE OK: exchange=1 task=received routed-entry=1 events>=1`.
-- Remote: for anything beyond localhost, follow "Self-setup" below — one command on a
-  free Cloudflare account.
-- Migrate stored answers: `python scripts/migrate_answer_format.py --dry-run` finds
-  `result_summary` rows still in the pre-2026-09-09 flat/legacy shape, reformats each
-  through an LLM command, and writes a reviewable preview under
-  `~/.pa/voice-inbox/migrations/`; `--apply` snapshots the ledger first, then applies
-  only the rows that pass the equivalence and shape gates.
+1. You send it. A voice note is turned into text first.
+2. The app saves it on your computer and passes it to one of your AI tools.
+3. The tool works and reports its progress.
+4. If it needs something from you, a question appears. Otherwise, you get the answer.
 
-## Exposure
+**Passwords.** When the assistant needs a password or a key, it opens a separate field for it. What you type there is saved in a file on your computer and does not appear in the conversation. The AI tool is told never to repeat it.
 
-The server binds `127.0.0.1` only. Remote access runs through the edge relay (next
-section) — a stable workers.dev URL backed by the home machine's outbound-only
-poller. The only app-side gate is the bearer session; putting Cloudflare Access in
-front of the hostname is the named hardening follow-up. The quick tunnel
-(`scripts/quick_tunnel.ps1`) remains the documented fallback.
+## Start, check and sign in
 
-## Self-setup: a stable URL on the free tier
+Run these in the project's main folder, after [building the project](../../docs/QUICKSTART.md#2-download-and-build).
 
-The edge relay gives the PWA a stable HTTPS URL on a free Cloudflare account — no
-domain, no tunnel. The home machine makes outbound connections only. Component detail,
-auth model, and limits: `relay/README.md`.
-
-Prerequisites:
-
-- Node 22 or newer
-- This repo cloned, with `npm ci && npm run build` run in this directory
-- The app running per "Running it" above
-- A free Cloudflare account
-
-The one command:
-
+```bash
+node projects/voice-inbox/dist/server.js --check   # checks your settings
+node projects/voice-inbox/dist/server.js           # starts the app
+node pa/dist/bin/pa.js pair                        # gives you a sign-in code
 ```
+
+Then open <http://127.0.0.1:8787>. A code works once and lasts 10 minutes. You stay signed in for 7 days.
+
+The app's settings are described in [`docs/voice-inbox-config.md`](../../docs/voice-inbox-config.md).
+
+## Use it from your phone
+
+By default, only your own computer can open the app. To use it from your phone, you give it a web address on your own free Cloudflare account. Your computer connects out to that address, so you do not open a port on your home network and you do not need to buy a domain.
+
+**You need** a free Cloudflare account, and the app built and running.
+
+Run this in `projects/voice-inbox`:
+
+```bash
 node scripts/relay_setup.mjs
 ```
 
-The command is idempotent — a re-run continues where the previous run stopped. It:
+The command signs you in to Cloudflare, sets everything up there and prints your web address. If it stops halfway, run it again and it continues.
 
-1. Preflights Node, dependencies, and the app config in `~/.pa/config.yaml`
-2. Authenticates to Cloudflare (token or browser login — see below)
-3. Generates `relay/wrangler.toml.live` from the tracked example
-4. Creates the R2 bucket (or reuses an existing one)
-5. Creates (or reuses) `VOICE_INBOX_RELAY_SECRET` in `~/.pa/secrets.env`
-6. Deploys the worker and reads the stable workers.dev URL
-7. Stores `RELAY_SECRET` on the worker
-8. Writes `~/.pa/voice-inbox/relay.json` for the poller
-9. Registers the `PA-VoiceInbox-RelayPoller` scheduled task (Windows, every minute)
-10. Starts the poller now and verifies `/healthz` plus the poller log
-11. Prints the stable URL and the pairing instructions
+**Keep the connection running:**
+
+- **Windows:** it starts by itself.
+- **Mac and Linux:** run `node scripts/relay_poller.mjs` and leave it running.
+
+**Who can get in.** Anyone with the address can see the sign-in page. Only someone with a sign-in code can go further. For extra protection, you can put Cloudflare Access in front of the address.
+
+How the connection works in detail: [`relay/README.md`](relay/README.md).
 
 ### One Cloudflare account? Just log in.
 
@@ -107,8 +84,8 @@ CF_RELAY_API_TOKEN=<token>
 CF_RELAY_ACCOUNT_ID=<account id>
 ```
 
-Setup verifies the token's account before deploying. Never run a bare
-`npx wrangler deploy` — deploy always through the setup script, which scopes the
+Setup verifies the token's account before deploying. Never run
+`npx wrangler deploy` yourself. Always deploy through the setup script, which scopes the
 credentials and asserts the account.
 
 ### If the deploy reports a missing subdomain
@@ -130,6 +107,8 @@ Expected final output (the URL and limits reflect your config):
 Setup complete — now pair your phone.
 ```
 
+The printed pairing command is an older one. Use `node pa/dist/bin/pa.js pair` from the main folder instead.
+
 Limits: uploads ride the app's `max_upload_mb` (default 25 MiB). A request must
 finish within 55 s or the app shows a retryable error. Idle polling uses about 3.5%
 per claim loop (three loops by default, about 10%) of Cloudflare's free 100,000
@@ -150,21 +129,22 @@ re-run:
 | `That API token belongs to a different Cloudflare account. Point CF_RELAY_ACCOUNT_ID at the token's account, or create the token on the relay account.` | Point `CF_RELAY_ACCOUNT_ID` at the token's account. |
 | `The relay API token is missing permissions. It needs exactly: Workers Scripts Edit, Workers R2 Storage Edit, Account Settings Read.` | Edit the token's permission set to the recipe above. |
 
-The old quick tunnel (`scripts/quick_tunnel.ps1`) remains as a fallback.
 
-## Data locations
 
-All runtime state lives under `~/.pa/voice-inbox/` — user runtime state stays outside the
-repo by convention:
+---
 
-| Path | Contents |
-|---|---|
-| `ledger.sqlite` | Task ledger: tenants, tasks, input requests, telemetry events, sessions, consumed pairing codes |
-| `route-queue.jsonl` | Cross-process route entries consumed by the bot drain |
-| `pairing-codes.json` | Pending one-time pairing codes, consumed on exchange |
-| `answers/<task_id>/` | Submitted widget answers, one file per request |
-| `files/<task_id>/` | Uploaded files |
-| `logs/` | Server stdout/stderr from the detached launcher |
+# Reference for developers
+
+## Where data is kept
+
+Everything is in `~/.pa/voice-inbox/`, outside the code:
+
+- `ledger.sqlite`: conversations, tasks, questions, progress and sign-ins
+- `answers/<task_id>/`: what you typed into answer fields
+- `files/<task_id>/`: recordings and uploaded files
+- `pairing-codes.json`: sign-in codes that are not used yet
+- `route-queue-pwa.jsonl`: requests on their way to an AI tool
+- `logs/`: the app's logs
 
 ## API summary
 

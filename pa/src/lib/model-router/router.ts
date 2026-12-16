@@ -137,6 +137,8 @@ export interface RouteTurnResult {
   resume?: { choice: 'resume' | 'fresh'; health?: number };
   outcome: 'routed' | 'fail-open';
   reason: string;
+  /** The ratcheted held score this turn projected with (live 'routed' only). */
+  effortScore?: EffortScore;
   /** Router-decline logging (2026-10-16): WHY a fail-open happened, when
    *  knowable (undefined = honestly unknown). Absent on 'routed'. */
   decline?: RoutingDeclineCause;
@@ -703,6 +705,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
       ...(needs.union ? { union: needs.union } : {}),
       ...(steerWait ? { steerWait } : {}),
       ...(needs.resume ? { resume: needs.resume } : {}),
+      effortScore: effectiveScore,
       outcome: 'routed',
       reason,
     };

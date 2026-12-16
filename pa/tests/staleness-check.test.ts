@@ -213,16 +213,16 @@ describe('ledger freshness and stall drain (2026-09-16)', () => {
     assert.equal(stale14.length, 0);
   });
 
-  it('ledger freshness: a weekly job whose last skip is 16 min old IS stale (every pass writes a skip)', () => {
+  it('ledger freshness: a long-cadence job whose last skip is 16 min old IS stale (every pass writes a skip)', () => {
     const now = Date.now();
-    const job = findJob('weekly-learn')!;
+    const job = findJob('skill-engagement-audit')!;
     const ledger: MaintenanceLedger = {
       version: 1,
       jobs: { [job.name]: { firstSeenAt: new Date(now - 3600_000).toISOString(), lastSkipAt: new Date(now - 16 * 60_000).toISOString(), consecutiveFailures: 0, consecutiveSkips: 1 } },
     };
     const stale = findStaleLedgerJobs(ledger, [job], {}, now);
     assert.equal(stale.length, 1);
-    assert.deepEqual({ name: stale[0].name, host: stale[0].host }, { name: 'weekly-learn', host: 'pa' });
+    assert.deepEqual({ name: stale[0].name, host: stale[0].host }, { name: 'skill-engagement-audit', host: 'pa' });
   });
 
   it('ledger freshness: disabled-by-override and row-less jobs are never stale; a lastRunAt-only row counts', () => {
@@ -294,7 +294,7 @@ describe('ledger freshness and stall drain (2026-09-16)', () => {
     // exclusion mechanism is exercised with a synthetic bot row (the mechanism stays
     // live in code for the bot tree until WP-12 removes it).
     const botJob: MaintenanceJob = { ...findJob('watch-jobs-runner')!, host: 'bot' };
-    const paJob = findJob('weekly-learn')!;            // host 'pa'
+    const paJob = findJob('skill-engagement-audit')!;            // host 'pa'
     const ledger: MaintenanceLedger = {
       version: 1,
       jobs: {
@@ -304,9 +304,9 @@ describe('ledger freshness and stall drain (2026-09-16)', () => {
     };
     // Control: without the exclusion BOTH stale rows flag.
     const unfiltered = findStaleLedgerJobs(ledger, [botJob, paJob], {}, now);
-    assert.deepEqual(unfiltered.map((s) => `${s.host}/${s.name}`).sort(), ['bot/watch-jobs-runner', 'pa/weekly-learn']);
+    assert.deepEqual(unfiltered.map((s) => `${s.host}/${s.name}`).sort(), ['bot/watch-jobs-runner', 'pa/skill-engagement-audit']);
     const excluded = findStaleLedgerJobs(ledger, [botJob, paJob], {}, now, ['bot']);
-    assert.deepEqual(excluded.map((s) => `${s.host}/${s.name}`), ['pa/weekly-learn']);
+    assert.deepEqual(excluded.map((s) => `${s.host}/${s.name}`), ['pa/skill-engagement-audit']);
   });
 
   // (the two W5 D9 bot-mode exclusion tests died with the bot-mode gate at WP-12)

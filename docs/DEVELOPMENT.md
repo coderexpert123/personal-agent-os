@@ -1,5 +1,3 @@
-> **Post-WP-12 note (2026-11-15): the Telegram bot tree (`projects/telegram-bot/`) was removed. Sections describing bot setup, the bot process, the Task Scheduler task, `pa bot` verbs, TELEGRAM_* envs and the bot log describe FROZEN HISTORY only — the live operator surface is the voice-inbox pwa card + the `pa notify` outbox floor.
-
 # Development Guide
 
 Working on the framework itself: building the packages, running the test suites, and sharing one checkout across several terminals or AI agents. The full multi-session protocol — path reservations, git discipline, clobber recovery — lives in [docs/multi-session-protocol.md](multi-session-protocol.md).
@@ -10,22 +8,22 @@ The two TypeScript packages build independently, each in place:
 
 ```bash
 cd pa && npm install && npm run build && cd ..
-cd projects/telegram-bot && npm install && npm run build && cd ../..
+cd projects/voice-inbox && npm install && npm run build && cd ../..
 ```
 
-`pa/scripts/build.mjs` and the bot's copy compile each package into its own `dist/`. Both take the `@build` reservation described below before they run.
+Each package's build script compiles it into its own `dist/`. Both take the `@build` reservation described below before they run.
 
 ## Running tests
 
 ```bash
 cd pa && npm test                        # full pa suite
-cd projects/telegram-bot && npm test     # full bot suite
+cd projects/voice-inbox && npm test     # full app suite
 npm test -- build-lock                   # one file, matched by basename
 npm run test:quarantined                 # only quarantined tests
 ```
 
 - Tests execute from each package's compiled `dist/`, so build first after changing source.
-- A positional filter matches a test file's EXACT basename (no substring): `close-resume` matches nothing while `close-resume-e2e` runs. A filter that matches nothing can look like a pass, so check the test count. The bot runner does not rebuild `pa/dist` when only bot sources changed. Quarantined files are never run by name — use `npm run test:quarantined` for those.
+- A positional filter matches a test file's EXACT basename (no substring): `close-resume` matches nothing while `close-resume-e2e` runs. A filter that matches nothing can look like a pass, so check the test count. The app runner does not rebuild `pa/dist` when only app sources changed. Quarantined files are never run by name — use `npm run test:quarantined` for those.
 - The runner fails the suite if any test file reports zero tests (the "dark file" guard). A silently skipped file reads as a failure, never as a pass.
 - Prefer the package's own `npm test` over a hand-built `node --test` command. The wrapper preloads a setup file that isolates tests from a real `~/.pa` installation.
 - The spawned tests' `TMP`/`TEMP` point at `PA_TEST_TMP_DIR` when that directory exists — see [docs/CONFIGURATION.md](CONFIGURATION.md) if your system temp sits on a slow disk.

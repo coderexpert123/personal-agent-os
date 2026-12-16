@@ -14,8 +14,18 @@
  * each live child's URL onto the run record (`publishRunLink`); this reads
  * it back and rotates it into the card.
  *
+ * A card minted by `pa auth request --url` carries `params.link_owner =
+ * 'caller'`: the worker that passed the URL runs the login in its own pty and
+ * holds the PKCE verifier, so the stored URL is the only valid link. Such a
+ * card is served from its own params — a pending card answers `refreshed`
+ * with the stored URL, a resolved card answers `answered` — and run state is
+ * never consulted and no relogin is ever started for it. Cards minted by the
+ * relogin driver carry no `link_owner` and follow the live-run path.
+ *
  * Outcome contract (the HTTP layer maps these, it does not infer them):
- *   refreshed       — a live run's `https://` URL was written into the card
+ *   refreshed       — a live run's `https://` URL was written into the card,
+ *                     or the card's own stored URL is served as is when the
+ *                     card is caller-owned (below)
  *   starting        — either no live run (a relogin run was started, and the
  *                     driver's own mint will publish a card shortly) or a
  *                     live run mid-re-drive, whose link lands in seconds
@@ -30,7 +40,7 @@
  */
 
 import { readRow } from './store.js';
-import { updateRequestAuthUrl, type BrokerDeps } from './broker-api.js';
+import { readCallerOwnedLink, updateRequestAuthUrl, type BrokerDeps } from './broker-api.js';
 import {
   readRunState,
   verifyRunLive,
@@ -97,6 +107,21 @@ export async function refreshAuthLink(
   }
 
   const provider = brokerRow.provider ?? '';
+
+  // Caller-owned link: serve the stored URL, never consult run state.
+  const owned = await readCallerOwnedLink(brokerRow.tenant_id, brokerRow.task_id, requestId, deps);
+  if (owned !== undefined) {
+    if (owned.status !== 'pending') {
+      return { ok: true, status: 'answered' };
+    }
+    return {
+      ok: true,
+      status: 'refreshed',
+      url: owned.url,
+      rotatedAt: owned.createdAt ?? new Date().toISOString(),
+    };
+  }
+
   const readState = opts.readRunState ?? readRunState;
   let rec: ReloginRunRecord | undefined;
   try {

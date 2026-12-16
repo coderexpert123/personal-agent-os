@@ -46,12 +46,12 @@ function tokenize(s: string): string[] {
 
 function r4Args(mutate?: (s: string) => string): string[] {
   const r4 = TURN_COMPLETION_RULES[3]!;
-  const m = /`(python3 [^`]*)`/.exec(r4);
-  assert.ok(m, 'R4 has a backticked python3 command');
+  const m = /`(python [^`]*)`/.exec(r4);
+  assert.ok(m, 'R4 has a backticked python command');
   let cmd = m![1]!.split(' || ')[0]!;
   if (mutate) cmd = mutate(cmd);
   const toks = tokenize(cmd);
-  assert.equal(toks[0], 'python3');
+  assert.equal(toks[0], 'python');
   const root = repoRoot();
   return toks.slice(1).map((t) =>
     t.replace('<repo>', root)
@@ -115,14 +115,14 @@ describe('turn-completion-rules', () => {
   });
   // Turn parts (2026-11-30, slice C): the 5th bullet teaches the non-closing part call.
   function partArgs(file: string, mutate?: (s: string) => string): string[] {
-    const m = /`(python3 [^`]*)`/.exec(TURN_COMPLETION_RULES[4]!);
-    assert.ok(m, 'R5 has a backticked python3 command');
+    const m = /`(python [^`]*)`/.exec(TURN_COMPLETION_RULES[4]!);
+    assert.ok(m, 'R5 has a backticked python command');
     let cmd = m![1]!.split(' || ')[0]!;
     if (mutate) cmd = mutate(cmd);
     // The unquoted multi-word placeholder is filled before tokenizing.
     cmd = cmd.replace('<file with the text>', file);
     const toks = tokenize(cmd);
-    assert.equal(toks[0], 'python3');
+    assert.equal(toks[0], 'python');
     const root = repoRoot();
     return toks.slice(1).map((t) =>
       t.replace('<repo>', root)

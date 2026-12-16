@@ -41,6 +41,7 @@ import {
   mintRequestId,
   mintTaskId,
   openLedger,
+  priorConversationPicks,
   renameConversation,
   resolveConversationShareToken,
   revokeConversationShare,
@@ -3719,6 +3720,41 @@ describe('schema v24 — manual_select', () => {
   });
 });
 
+describe('priorConversationPicks — every earlier pick of THIS conversation (2026-12-15)', () => {
+  it('newest first, duplicates dropped, no age window; later turns, other conversations and other tenants never count', () => {
+    const f = makeLedger();
+    try {
+      const A = JSON.stringify({ cli: 'aclaude' });
+      const B = JSON.stringify({ cli: 'codex' });
+      const C = JSON.stringify({ cli: 'devin' });
+      const at = (id: string, ts: string) => f.db.prepare('UPDATE tasks SET created_at = ? WHERE task_id = ?').run(ts, id);
+      const root = createTask(f.db, T_A, { source: 'text', requestText: 'first', manualSelectOverride: A });
+      at(root.task_id, '2026-12-01T08:00:00.000Z'); // two weeks old: still counts
+      const turn = (ts: string, pick?: string) => {
+        const t = createTask(f.db, T_A, {
+          source: 'text', requestText: 'turn', conversationId: root.task_id,
+          ...(pick !== undefined ? { manualSelectOverride: pick } : {}),
+        });
+        at(t.task_id, ts);
+        return t.task_id;
+      };
+      turn('2026-12-14T08:00:00.000Z', B);
+      turn('2026-12-14T09:00:00.000Z', A);
+      turn('2026-12-14T10:00:00.000Z'); // an Auto turn hides nothing
+      const now = turn('2026-12-15T08:00:00.000Z');
+      turn('2026-12-15T09:00:00.000Z', C); // later than the asking turn
+      const other = createTask(f.db, T_A, { source: 'text', requestText: 'another thread', manualSelectOverride: C });
+      at(other.task_id, '2026-12-14T11:00:00.000Z');
+      assert.deepEqual(priorConversationPicks(f.db, T_A, [now]), [A, B]);
+      assert.deepEqual(priorConversationPicks(f.db, T_A, [other.task_id]), [], 'picks stay in their own thread');
+      assert.deepEqual(priorConversationPicks(f.db, T_B, [now]), []);
+      assert.deepEqual(priorConversationPicks(f.db, T_A, []), []);
+    } finally {
+      f.cleanup();
+    }
+  });
+});
+
 describe('schema v25 — tenants sso identity', () => {
   it('V25-1: a v24 file (the tenants columns + index dropped) gains all THREE columns on open, backfills role=operator, reads NULL google_* on old rows, reopen is idempotent, tail order asserted', () => {
     const dir = mkdtempSync(join(tmpdir(), 'voice-inbox-ledger-v25-'));
@@ -4125,7 +4161,7 @@ describe('schema v30 — fork lineage + summary refresh', () => {
       const keptMeta = getConversationMeta(f.db, T_A, 'vi-a00000000001');
       assert.equal(keptMeta?.title, 'ACS pack');
       assert.equal(keptMeta?.title_updated_at, null);
-      assert.equal(keptMeta?.recap, 'Letters done.');
+      assert.equal(keptMeta?.recap, 'Forked from "ACS pack". Letters done.');
       assert.equal(keptMeta?.recap_updated_at, null);
       assert.equal(keptMeta?.forked_from, parent.task_id);
       assert.equal(keptMeta?.recap_refresh_at, null);
@@ -4141,7 +4177,7 @@ describe('schema v30 — fork lineage + summary refresh', () => {
       const lone = seedForkConversation(f.db, T_A, 'vi-a00000000003', { from: 'vi-0000000000ff', title: 'Lone fork' }, t1);
       assert.deepEqual(lone, { title: 'Lone fork', summaryRefresh: true });
       const loneMeta = getConversationMeta(f.db, T_A, 'vi-a00000000003');
-      assert.equal(loneMeta?.recap, null);
+      assert.equal(loneMeta?.recap, 'Forked from an earlier conversation.');
       assert.equal(loneMeta?.forked_from, 'vi-0000000000ff');
       // (d) seeding never moves an EXISTING row's updated_at.
       setConversationMeta(f.db, T_A, 'vi-a00000000004', { title: 'Prior title' }, t0);
@@ -4149,6 +4185,13 @@ describe('schema v30 — fork lineage + summary refresh', () => {
       const priorMeta = getConversationMeta(f.db, T_A, 'vi-a00000000004');
       assert.equal(priorMeta?.updated_at, t0);
       assert.equal(priorMeta?.forked_from, parent.task_id);
+      // (e) no title given (2026-12-14): provisional title, no stamp, no refresh marker.
+      const unnamed = seedForkConversation(f.db, T_A, 'vi-a00000000005', { from: parent.task_id, requestText: 'Do the EPFO leg' }, t1);
+      assert.deepEqual(unnamed, { title: 'Fork: Do the EPFO leg', summaryRefresh: false });
+      const unnamedMeta = getConversationMeta(f.db, T_A, 'vi-a00000000005');
+      assert.equal(unnamedMeta?.title_updated_at, null);
+      assert.equal(unnamedMeta?.recap_refresh_at, null);
+      assert.equal(unnamedMeta?.recap, 'Forked from "ACS pack". Letters done.');
     } finally {
       f.cleanup();
     }

@@ -853,4 +853,146 @@ export const detectD12: DetectorFactory = (ctx) => ({
   },
 });
 
-export const LEDGER_DETECTORS: DetectorFactory[] = [detectD1, detectD2, detectD6, detectD7, detectD10, detectD12];
+// D13 — model corrections (2026-12-14): a model whose answers are corrected by the operator's
+// very next message markedly more often than all other models pooled. Detector-only: no routing change.
+const D13_FOLLOWUP_MS = 15 * 60_000;
+const D13_MIN_ANSWERS = 8;
+const D13_MIN_CORRECTIONS = 3;
+const D13_START_CUES: RegExp[] = [
+  /^no\b/, /^wait\b/, /^why\b/, /^that['\u2019]s not\b/, /^thats not\b/,
+];
+const D13_CONTAINS_CUES: RegExp[] = [
+  /\byou didn['\u2019]?t\b/, /\byou did not\b/, /\bdid you\b/, /\bi said\b/, /\bi meant\b/, /\bhe meant\b/, /\bshe meant\b/,
+  /\bnot what i\b/, /\bwrong\b/, /\bstill not\b/, /\bagain\b/, /\bdidn['\u2019]?t understand\b/, /\bdid not understand\b/,
+  /\bhow are you planning\b/, /\bidiot\b/,
+];
+
+export function isD13Correction(text: string): boolean {
+  const t = text.trim().toLowerCase();
+  return D13_START_CUES.some((re) => re.test(t)) || D13_CONTAINS_CUES.some((re) => re.test(t));
+}
+
+interface D13Row { task_id: string; state: string; created_at: string; updated_at: string; request_text: string | null; worker_model: string | null; conv: string }
+
+export const detectD13: DetectorFactory = (ctx) => ({
+  id: 'D13',
+  finish: async (): Promise<DetectorOutput> => {
+    const db = openLedger(ctx.paHome);
+    if (!db) return { findings: [], minor: [] };
+    try {
+      const cols = (db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>).map((c) => c.name);
+      if (!cols.includes('worker_model')) return { findings: [], minor: [] };
+      const sinceIso = new Date(ctx.sinceMs).toISOString();
+      const untilIso = new Date(ctx.untilMs + D13_FOLLOWUP_MS).toISOString();
+      const stmt = db.prepare(`
+        SELECT task_id, state, created_at, updated_at, request_text, worker_model,
+               COALESCE(NULLIF(conversation_id, ''), task_id) AS conv
+        FROM tasks
+        WHERE updated_at >= ? AND created_at <= ?${tenantsHaveRoleColumn(db) ? ` AND ${OPERATOR_TENANT_IN}` : ''}
+        ORDER BY created_at
+      `);
+      const { rows, partial } = collectRows<D13Row>(stmt, [sinceIso, untilIso], ctx);
+
+      const byConv = new Map<string, Array<D13Row & { createdMs: number }>>();
+      for (const r of rows) {
+        const createdMs = Date.parse(r.created_at);
+        if (!Number.isFinite(createdMs)) continue;
+        const arr = byConv.get(r.conv) ?? [];
+        arr.push({ ...r, createdMs });
+        byConv.set(r.conv, arr);
+      }
+
+      const stat = new Map<string, { n: number; c: number }>();
+      const corrections: Array<{ model: string; answerId: string; at: string; text: string }> = [];
+      for (const convRows of byConv.values()) {
+        for (const a of convRows) {
+          if (a.state !== 'done' || !a.worker_model || a.worker_model.trim() === '') continue;
+          const answerMs = Date.parse(a.updated_at);
+          if (!Number.isFinite(answerMs) || answerMs < ctx.sinceMs || answerMs > ctx.untilMs) continue;
+          const model = a.worker_model;
+          const s = stat.get(model) ?? { n: 0, c: 0 };
+          s.n += 1;
+          let follow: (D13Row & { createdMs: number }) | undefined;
+          for (const f of convRows) {
+            if (f.task_id === a.task_id || f.createdMs <= answerMs || f.createdMs > answerMs + D13_FOLLOWUP_MS) continue;
+            if (follow === undefined || f.createdMs < follow.createdMs) follow = f;
+          }
+          // A follow-up belongs only to the LATEST answer before it: another answer finishing in
+          // between owns it (verify 2026-12-14 — one message was counted against two answers).
+          if (follow !== undefined) {
+            const fMs = follow.createdMs;
+            const owned = convRows.some((b) => b.task_id !== a.task_id && b.state === 'done' && !!b.worker_model
+              && Date.parse(b.updated_at) > answerMs && Date.parse(b.updated_at) < fMs);
+            if (owned) follow = undefined;
+          }
+          if (follow !== undefined && isD13Correction(follow.request_text ?? '')) {
+            s.c += 1;
+            corrections.push({ model, answerId: a.task_id, at: follow.created_at, text: follow.request_text ?? '' });
+          }
+          stat.set(model, s);
+        }
+      }
+
+      const considered = [...stat.entries()].filter(([, s]) => s.n >= D13_MIN_ANSWERS);
+      const partialFlag = partial ? { partial: true as const } : {};
+      if (considered.length < 2) return { findings: [], minor: [], ...partialFlag };
+      // Baseline = the pooled rate of every OTHER considered model (verify 2026-12-14: a lowest-rate
+      // baseline let an 11-answer model with 0 corrections flag every busy model nightly). Compare by
+      // cross-multiplication (exact, no float drift).
+      const others = (m: string): { n: number; c: number } => considered.filter(([o]) => o !== m)
+        .reduce((t, [, s]) => ({ n: t.n + s.n, c: t.c + s.c }), { n: 0, c: 0 });
+      const flagged = considered.filter(([m, s]) => {
+        const b = others(m);
+        return b.n >= D13_MIN_ANSWERS && s.c >= D13_MIN_CORRECTIONS && s.c * b.n > b.c * s.n && 2 * s.c * b.n >= 3 * b.c * s.n;
+      });
+      let best = considered[0][1];
+      for (const [, s] of considered) if (s.c * best.n < best.c * s.n) best = s;
+      if (flagged.length === 0) return { findings: [], minor: [], ...partialFlag };
+
+      const flaggedNames = new Set(flagged.map(([m]) => m));
+      const hits = corrections.filter((x) => flaggedNames.has(x.model)).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+      const pct = (s: { n: number; c: number }): string => `${Math.round((s.c / s.n) * 100)}%`;
+      // Summary order: flagged models first, then the best-rate model, then the rest, so the
+      // 60+ char cut below never drops the models the finding is about.
+      const rank = (m: string, s: { n: number; c: number }): number => (flaggedNames.has(m) ? 0 : s === best ? 1 : 2);
+      const summary = [...considered]
+        .sort((a, b) => rank(a[0], a[1]) - rank(b[0], b[1]))
+        .map(([m, s]) => `${m} n=${s.n} c=${s.c} ${pct(s)}`).join('; ');
+      const evidence: Evidence[] = hits.slice(0, 10).map((h) => ({
+        kind: 'ledger-task' as const,
+        ref: h.answerId,
+        at: h.at,
+        excerpt: `${h.model} answer, then: ${h.text.slice(0, 120)}`,
+      }));
+      evidence[0] = { ...evidence[0], excerpt: `[${summary.slice(0, 100)}] ${evidence[0].excerpt}` };
+      return {
+        findings: [{
+          detector: 'D13',
+          family: SYSTEMIC_FAMILY.modelCorrections,
+          mode: 'new',
+          owner: 'model-router',
+          majorRule: MAJOR_RULE.modelCorrections,
+          count: hits.length,
+          firstSeen: hits[0].at,
+          lastSeen: hits[hits.length - 1].at,
+          severity: 'warn',
+          evidence,
+          stats: {
+            flaggedModels: flagged.length,
+            answers: flagged.reduce((t, [, s]) => t + s.n, 0),
+            corrections: hits.length,
+            bestAnswers: best.n,
+            bestCorrections: best.c,
+          },
+          ...(partial ? { partial: true } : {}),
+        }],
+        minor: [],
+        ...partialFlag,
+      };
+    } finally {
+      db.close();
+    }
+  },
+});
+
+export const LEDGER_DETECTORS: DetectorFactory[] = [detectD1, detectD2, detectD6, detectD7, detectD10, detectD12, detectD13];

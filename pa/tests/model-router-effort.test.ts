@@ -36,6 +36,15 @@ describe('model-router effort projection', () => {
     }
   });
 
+  it('aclaude (API-credit mirror of claude) projects exactly like claude', () => {
+    assert.equal(DEFAULT_EFFORT_PROJECTION.aclaude.tunable, 'effort');
+    for (const s of [1, 2, 3, 4, 5] as EffortScore[]) {
+      assert.equal(appliedValue(s, 'aclaude'), appliedValue(s, 'claude'), `S${s} differs from claude`);
+    }
+    assert.equal(appliedValue(5, 'aclaude'), 'max');
+    assert.equal(appliedValue(1, 'aclaude'), 'low');
+  });
+
   it('the family-less manual kgclaude is never dispatched -> explicit nearest', () => {
     assert.equal(outcomeOf(5, 'kgclaude').outcome, 'nearest');
     assert.ok(!('kgclaude' in DEFAULT_EFFORT_PROJECTION),

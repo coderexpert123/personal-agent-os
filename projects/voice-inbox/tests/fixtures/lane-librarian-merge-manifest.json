@@ -1,0 +1,152 @@
+{
+  "version": 1,
+  "wave": "lane-librarian wave 2026-11-18",
+  "merges": [
+    {
+      "from_key": "-1000000000000_1040",
+      "into": "0_71",
+      "name": "Travel"
+    },
+    {
+      "from_key": "-1000000000000_4120",
+      "into": "0_72",
+      "name": "Frozen lane 4120"
+    },
+    {
+      "from_key": "-1000000000000_7366",
+      "into": "0_68",
+      "name": "Credit Cards And Transfers",
+      "create_row": true
+    },
+    {
+      "from_key": "-1000000000000_16729",
+      "into": "0_6",
+      "name": "Frozen lane 16729"
+    },
+    {
+      "from_key": "-1000000000000_16741",
+      "into": "0_61",
+      "name": "Frozen lane 16741"
+    },
+    {
+      "from_key": "-1000000000000_16751",
+      "into": "0_60",
+      "name": "Frozen lane 16751"
+    },
+    {
+      "from_key": "-1000000000000_16804",
+      "into": "0_60",
+      "name": "Frozen lane 16804"
+    },
+    {
+      "from_key": "-1000000000000_17009",
+      "into": "0_61",
+      "name": "Frozen lane 17009"
+    },
+    {
+      "from_key": "-1000000000000_17347",
+      "into": "0_6",
+      "name": "Frozen lane 17347"
+    },
+    {
+      "from_key": "-1000000000000_17741",
+      "into": "0_70",
+      "name": "Frozen lane 17741"
+    },
+    {
+      "from_key": "-1000000000000_17743",
+      "into": "0_6",
+      "name": "Frozen lane 17743"
+    },
+    {
+      "from_key": "-1000000000000_17791",
+      "into": "0_70",
+      "name": "Frozen lane 17791"
+    },
+    {
+      "from_key": "-1000000000000_17792",
+      "into": "0_6",
+      "name": "Frozen lane 17792"
+    },
+    {
+      "from_key": "-1000000000000_17813",
+      "into": "0_6",
+      "name": "Frozen lane 17813"
+    },
+    {
+      "from_key": "-1000000000000_17844",
+      "into": "0_6",
+      "name": "Frozen lane 17844"
+    },
+    {
+      "from_key": "-1000000000000_17906",
+      "into": "0_70",
+      "name": "Frozen lane 17906"
+    },
+    {
+      "from_key": "-1000000000000_18055",
+      "into": "0_61",
+      "name": "Frozen lane 18055"
+    },
+    {
+      "from_key": "-1000000000000_19218",
+      "into": "0_6",
+      "name": "Frozen lane 19218"
+    },
+    {
+      "from_key": "-1000000000000_19230",
+      "into": "0_6",
+      "name": "Frozen lane 19230"
+    },
+    {
+      "from_key": "-1000000000000_19235",
+      "into": "0_6",
+      "name": "Frozen lane 19235"
+    },
+    {
+      "from_key": "-1000000000000_19236",
+      "into": "0_6",
+      "name": "Frozen lane 19236"
+    },
+    {
+      "from_key": "-1000000000000_19251",
+      "into": "0_6",
+      "name": "Frozen lane 19251"
+    },
+    {
+      "from_key": "-1000000000000_19253",
+      "into": "0_6",
+      "name": "Frozen lane 19253"
+    },
+    {
+      "from_key": "-1000000000000_19267",
+      "into": "0_6",
+      "name": "Frozen lane 19267"
+    },
+    {
+      "from_key": "-1000000000000_19356",
+      "into": "0_70",
+      "name": "Frozen lane 19356"
+    },
+    {
+      "from_key": "-1000000000000_19412",
+      "into": "0_6",
+      "name": "Frozen lane 19412"
+    },
+    {
+      "from_key": "-1000000000000_19413",
+      "into": "0_6",
+      "name": "Frozen lane 19413"
+    },
+    {
+      "from_key": "-1000000000000_19448",
+      "into": "0_68",
+      "name": "Frozen lane 19448"
+    },
+    {
+      "from_key": "-1000000000000_19466",
+      "into": "0_70",
+      "name": "Frozen lane 19466"
+    }
+  ]
+}

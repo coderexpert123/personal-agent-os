@@ -373,13 +373,13 @@ test('W5 WP-5: hermetic telegram-disabled install-shape E2E', async (t) => {
 
   await t.test('step 10: staleness scan flags the stale pa-host job under the disabled-channel config (bot-host exclusion is vacuous post-WP-07)', () => {
     // Seed maintenance-state.json: a STALE pa-host job + a FRESH pa job.
-    // WP-07 re-home (2026-11-15): weekly-learn is a pa-host job; zero bot-host
+    // WP-07 re-home (2026-11-15): skill-engagement-audit is a pa-host job; zero bot-host
     // rows exist, so excludeHosts:['bot'] no longer shapes the flagged list.
     const nowMs = Date.now();
     const ledger = {
       version: 1,
       jobs: {
-        'weekly-learn': { lastRunAt: new Date(nowMs - 60 * 60 * 1000).toISOString() },
+        'skill-engagement-audit': { lastRunAt: new Date(nowMs - 60 * 60 * 1000).toISOString() },
         'bus-prune': { lastRunAt: new Date(nowMs - 60 * 1000).toISOString() },
       },
     };
@@ -410,7 +410,7 @@ test('W5 WP-5: hermetic telegram-disabled install-shape E2E', async (t) => {
     // findStaleLedgerJobs returns ROWS ({name, host, ageMs}) — compare as ids.
     assert.deepEqual(
       (json.flagged as Array<{ host: string; name: string }>).map((r) => `${r.host}/${r.name}`),
-      ['pa/weekly-learn'],
+      ['pa/skill-engagement-audit'],
       `flagged is exactly the stale pa job (got ${JSON.stringify(json.flagged)})`,
     );
   });

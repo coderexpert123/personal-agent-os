@@ -231,6 +231,7 @@ async function defaultRunSkill(name: string): Promise<{ output: string }> {
       }
       const { stdout, stderr } = await execP(skill.frontmatter.cmd, {
         cwd: skill.frontmatter.cwd ?? root,
+        // A skill's `timeout: 0` stays 0 here, which Node reads as no timeout.
         timeout: (skill.frontmatter.timeout ?? 300) * 1000,
         windowsHide: true,
         maxBuffer: 16 * 1024 * 1024,

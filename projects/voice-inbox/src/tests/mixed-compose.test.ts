@@ -39,7 +39,7 @@ describe('mixed compose: createTask carries the audio name (WP4)', () => {
   const create = sliceFn(APP_SRC, 'createTask');
 
   it('audioName is in the destructured opts', () => {
-    assert.match(APP_SRC, /\nasync function createTask\(\{ text, blob, files, audioName, continuesTaskId, steer, intent, feedbackAbout, modelSelect, forkOf, forkTitle \}\) \{/,
+    assert.match(APP_SRC, /\nasync function createTask\(\{ text, blob, files, audioName, continuesTaskId, steer, intent, feedbackAbout, modelSelect, modelPin, forkOf, forkTitle \}\) \{/,
       'createTask must accept audioName alongside the other multipart opts (forkOf/forkTitle appended 2026-12-07)');
   });
 

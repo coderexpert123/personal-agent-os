@@ -131,6 +131,17 @@ describe('release-nightly (2.9)', () => {
     assert.equal(spawns.length, 1, 'never twice in a night');
   });
 
+  it('dispatches the wrapper with --force (the dispatched row is the once-per-night guard)', async () => {
+    const flow = flowCtx();
+    const extras: string[][] = [];
+    const r = await runReleaseNightly(ctxAt(IN_WINDOW), {
+      flowContextFn: () => flow,
+      spawnCadenceFn: (_ctx: FlowContext, extra: string[]) => { extras.push(extra); return true; },
+    });
+    assert.equal(r.touched, 1, JSON.stringify(r.detail));
+    assert.deepEqual(extras, [['--force']]);
+  });
+
   it('a window that crosses midnight dispatches for the night it started (past 00:00)', async () => {
     const flow = flowCtx();
     const { spawns, deps } = harness(flow);

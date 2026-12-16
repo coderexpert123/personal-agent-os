@@ -151,7 +151,7 @@ export function isDegenerate(refs: TrunkRefs): boolean {
 }
 
 export interface ResolvedFlow extends Omit<FlowConfig, 'scan' | 'disk_floor_gb' | 'gh_bin' | 'python_bin'> {
-  scan: { engine: 'agy' | 'zclaude'; engine_cmd?: string; jobs: number };
+  scan: { jobs: number };
   disk_floor_gb: number;
   gh_bin: string;
   python_bin: string;
@@ -163,8 +163,6 @@ export function resolveFlow(c: GitWorkflowConfig | undefined): ResolvedFlow {
   const out: ResolvedFlow = {
     ...f,
     scan: {
-      engine: f.scan?.engine ?? 'agy',
-      ...(f.scan?.engine_cmd !== undefined ? { engine_cmd: f.scan.engine_cmd } : {}),
       jobs: f.scan?.jobs ?? 4,
     },
     disk_floor_gb: f.disk_floor_gb ?? 8,

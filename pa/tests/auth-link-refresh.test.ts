@@ -1264,3 +1264,119 @@ describe('waitRequest — an aborted poll stops instead of running to its deadli
     assert.deepEqual(await waitRequest(expired.requestId, 300, testDeps()), { status: 'expired' });
   });
 });
+
+
+/* ====== caller-owned link: a card minted by `pa auth request --url` ====== */
+/**
+ * A worker that runs a CLI login in its own pty holds the PKCE verifier for
+ * the URL it passes to `pa auth request --url`. That URL is the only valid
+ * link, and no relogin run exists for the provider, so a tap must serve the
+ * stored URL and never start an unrelated relogin.
+ */
+describe('refreshAuthLink — caller-owned link (link_owner=caller)', () => {
+  const OWNED_URL = 'https://claude.ai/oauth/authorize?code=true&state=WORKER-1';
+
+  beforeEach(async () => {
+    dir = await createTempPaHome();
+    mkdirSync(join(dir, 'voice-inbox'), { recursive: true });
+    ledgerFile = join(dir, 'voice-inbox', 'ledger.sqlite');
+    requestCounter = 0;
+    mintTaskSeq = 0;
+    mintRequestSeq = 0;
+  });
+
+  afterEach(async () => {
+    await cleanup(dir);
+  });
+
+  const quietDeps = (): BrokerDeps => ({
+    ...testDeps(),
+    notifyFn: async () => ({ ok: true }),
+  });
+
+  it('T1 serves the minted url with no run state and never spawns a relogin', async () => {
+    const minted = await mintRequest(
+      { shape: 'S3', provider: 'claude', url: OWNED_URL, tenantId: 't-tenant01', linkOwnedByCaller: true } as any,
+      quietDeps()
+    );
+    assert.equal(JSON.parse(readLedgerRow(minted.requestId).params_json).link_owner, 'caller');
+    const spawns: string[] = [];
+    const res = await refreshAuthLink(
+      minted.requestId,
+      {
+        tenantId: 't-tenant01',
+        readRunState: fakeRunState({}),
+        snapshotFn: selfReliveSnap(),
+        spawnAutoRelogin: async (p) => {
+          spawns.push(p);
+          return true;
+        },
+      },
+      quietDeps()
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.ok && res.status, 'refreshed');
+    assert.equal(res.ok && res.status === 'refreshed' ? res.url : undefined, OWNED_URL);
+    assert.deepEqual(spawns, [], 'a caller-owned link must never start a relogin');
+    assert.equal(JSON.parse(readLedgerRow(minted.requestId).params_json).auth_url, OWNED_URL);
+  });
+
+  it('T2 an answered caller-owned card answers "answered" and never spawns', async () => {
+    const minted = await mintRequest(
+      { shape: 'S3', provider: 'claude', url: OWNED_URL, tenantId: 't-tenant01', linkOwnedByCaller: true } as any,
+      quietDeps()
+    );
+    const db = openFakeLedger(ledgerFile);
+    try {
+      db.prepare("UPDATE input_requests SET status = 'answered' WHERE request_id = ?").run(minted.requestId);
+    } finally {
+      db.close();
+    }
+    let spawns = 0;
+    const res = await refreshAuthLink(
+      minted.requestId,
+      {
+        tenantId: 't-tenant01',
+        readRunState: fakeRunState({}),
+        spawnAutoRelogin: async () => {
+          spawns++;
+          return true;
+        },
+      },
+      quietDeps()
+    );
+    assert.deepEqual(res, { ok: true, status: 'answered' });
+    assert.equal(spawns, 0);
+    assert.equal(readLedgerRow(minted.requestId).status, 'answered', 'an answered card is left alone');
+  });
+
+  it('T3 a url card minted WITHOUT linkOwnedByCaller keeps the dead-run behaviour', async () => {
+    const minted = await mintRequest(
+      { shape: 'S3', provider: 'claude', url: OWNED_URL, tenantId: 't-tenant01' },
+      quietDeps()
+    );
+    assert.equal(JSON.parse(readLedgerRow(minted.requestId).params_json).link_owner, undefined);
+    const spawns: string[] = [];
+    const started = await refreshAuthLink(
+      minted.requestId,
+      {
+        tenantId: 't-tenant01',
+        readRunState: fakeRunState({}),
+        spawnAutoRelogin: async (p) => {
+          spawns.push(p);
+          return true;
+        },
+      },
+      quietDeps()
+    );
+    assert.deepEqual(started, { ok: true, status: 'starting' });
+    assert.deepEqual(spawns, ['claude']);
+    const failed = await refreshAuthLink(
+      minted.requestId,
+      { tenantId: 't-tenant01', readRunState: fakeRunState({}), spawnAutoRelogin: async () => false },
+      quietDeps()
+    );
+    assert.equal(failed.ok, false);
+    assert.equal(!failed.ok && failed.status, 'spawn-failed');
+  });
+});

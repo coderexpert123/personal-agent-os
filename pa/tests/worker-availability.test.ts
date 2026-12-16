@@ -275,6 +275,9 @@ describe('compat delegations (rate-limits.ts readers)', () => {
 
   it('autoDispatchEligibility: manual_only / excluded / cooling words byte-identical', async () => {
     assert.deepEqual(await autoDispatchEligibility(worker('m', { manual_only: true })), { eligible: false, reason: 'manual_only' });
+    // Carried picks (2026-12-15): a worker picked earlier in the conversation is released; another name is not.
+    assert.deepEqual(await autoDispatchEligibility(worker('m', { manual_only: true }), { releasedWorkers: ['m'] }), { eligible: true });
+    assert.deepEqual(await autoDispatchEligibility(worker('m', { manual_only: true }), { releasedWorkers: ['other'] }), { eligible: false, reason: 'manual_only' });
     assert.deepEqual(
       await autoDispatchEligibility(worker(), { excludeWorkers: new Set(['w1']) }),
       { eligible: false, reason: 'excluded' },

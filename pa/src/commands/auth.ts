@@ -314,12 +314,14 @@ async function requestSubcommand(args: string[], deps: Partial<AuthCommandDeps>)
 
   const expiresFlag = parsed.values['--expires'];
   try {
-    const minted = await mintRequest(
+    const minted = await (deps.mintRequestFn ?? mintRequest)(
       {
         shape,
         provider,
         prompt: parsed.values['--prompt'],
         url: parsed.values['--url'],
+        // The worker that passes --url holds the PKCE verifier for it.
+        linkOwnedByCaller: parsed.values['--url'] ? true : undefined,
         userCode: parsed.values['--code'],
         options: collectRepeated(args, '--option'),
         confirmable: args.includes('--confirmable') ? true : undefined,

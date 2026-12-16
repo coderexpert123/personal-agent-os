@@ -1,4 +1,4 @@
-> **Post-WP-12 note (2026-11-15): the Telegram bot tree (`projects/telegram-bot/`) was removed. Sections describing bot setup, the bot process, the Task Scheduler task, `pa bot` verbs, TELEGRAM_* envs and the bot log describe FROZEN HISTORY only — the live operator surface is the voice-inbox pwa card + the `pa notify` outbox floor.
+> **Note:** an earlier version of this project used a Telegram bot, which has been removed. Any text below about the bot or `TELEGRAM_*` settings is history. Answers now arrive in the app.
 
 # Topic taxonomy (fixed)
 

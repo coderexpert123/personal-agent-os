@@ -698,3 +698,30 @@ describe('pa auth — subcommands, exit codes, and value silence', () => {
     assert.equal(bad2, 2, 'redrive-max outside 0-24 is a usage error');
   });
 });
+
+
+describe('pa auth request --url marks the link caller-owned', () => {
+  it('T4 --url passes linkOwnedByCaller:true to mintRequest; no --url does not', async () => {
+    const d = await createTempPaHome();
+    const seen: any[] = [];
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      const deps: Partial<AuthCommandDeps> = {
+        ...testDeps(),
+        mintRequestFn: (async (input: any) => {
+          seen.push(input);
+          return { requestId: 'ir-x', taskId: 'vi-x', tenantId: 't-x', expiresAt: new Date().toISOString(), conversationId: 'cv-x' };
+        }) as any,
+      };
+      await authCommand(['request', '--shape', 'S3', '--provider', 'claude', '--url', 'https://claude.ai/oauth/authorize?s=1'], deps);
+      await authCommand(['request', '--shape', 'S3', '--provider', 'claude'], deps);
+    } finally {
+      console.log = origLog;
+      await cleanup(d);
+    }
+    assert.equal(seen.length, 2, 'the request path goes through the injected mint');
+    assert.equal(seen[0].linkOwnedByCaller, true);
+    assert.notEqual(seen[1].linkOwnedByCaller, true);
+  });
+});

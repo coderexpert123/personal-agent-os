@@ -10,7 +10,7 @@
 //   mac/ , win/  one machine each: trunk/ (clone of the seed, branch mac|windows, remotes private +
 //                public with a disabled push address), home/ (PA_HOME with config.yaml carrying the
 //                2.1 `refs` and `flow` blocks, pii-tripwires.txt, skills)
-//   bin/         per-world wrapper scripts (gh_bin and the strict engine command)
+//   bin/         per-world wrapper scripts (gh_bin and the stand-in CLI that judges the privacy read)
 //   pages.jsonl  one JSON line per page (page-recorder.mjs)
 //   gh-state.json, gate-calls.log, fixer-calls.log, verifier-calls.log, fixer-mode.txt
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
@@ -78,7 +78,7 @@ export function killProcessTree(pid: number): void {
 }
 
 /** The platform filename of a per-world launcher (`gh` / `gh.cmd`). */
-function launcherPath(dir: string, name: string): string {
+export function launcherPath(dir: string, name: string): string {
   return join(dir, IS_WIN ? `${name}.cmd` : name);
 }
 
@@ -519,8 +519,15 @@ function buildMachine(w: { root: string; pub: string; priv: string }, name: Mach
   return { name, dir, trunk, home, branch };
 }
 
+/** A worker whose command is the launcher `bin/<bin>` of the world; it gets the prompt as `@<file>`. */
+export function standInWorker(root: string, name: string, bin: string): Record<string, unknown> {
+  return {
+    name, command: launcherPath(join(root, 'bin'), bin), args: ['{prompt}'], input_mode: 'arg', output_format: 'plain-text',
+    check: 'node --version', rate_limit_patterns: ['rate limit', '429'],
+  };
+}
+
 function writeConfig(w: World, m: Machine, role: 'publisher' | 'peer'): void {
-  const wrapperEngine = launcherPath(join(w.root, 'bin'), 'strict-engine');
   const flow: Record<string, unknown> = {
     role,
     public_repo: 'example-owner/personal-agent-os',
@@ -528,7 +535,7 @@ function writeConfig(w: World, m: Machine, role: 'publisher' | 'peer'): void {
     public_identity: { name: PUBLIC_NAME, email: PUBLIC_EMAIL },
     machines: ['mac', 'windows'],
     publisher_machine: 'mac',
-    scan: { engine: 'zclaude', engine_cmd: wrapperEngine, jobs: 2 },
+    scan: { jobs: 2 },
     disk_floor_gb: role === 'publisher' ? 8 : 3,
     python_bin: FLOW_PY,
     nightly: { start: '23:00', deadline: '06:00' },
@@ -539,7 +546,8 @@ function writeConfig(w: World, m: Machine, role: 'publisher' | 'peer'): void {
     flow.gh_bin = launcherPath(join(w.root, 'bin'), 'gh');
   }
   const cfg = {
-    workers: [{ name: 'stand-in', command: 'true', args: [], check: 'true' }],
+    // The privacy read asks the assistant's own CLI picker, so the stand-in engine is this machine's one CLI.
+    workers: [standInWorker(w.root, 'stand-in', 'strict-engine')],
     git_workflow: {
       refs: { machine: m.name, private_remote: 'private', machine_branch: m.branch, public_remote: 'public', merge_branch: 'merge', release_branch: 'main' },
       flow,

@@ -10,7 +10,6 @@ import { stalenessCheckJob } from './jobs/staleness-check.js';
 import { skillLogRotateJob } from './jobs/skill-log-rotate.js';
 import { archivePruneJob } from './jobs/archive-prune.js';
 import { alertStateGcJob } from './jobs/alert-state-gc.js';
-import { weeklyLearnJob } from './jobs/weekly-learn.js';
 import { sessionGcJob } from './jobs/session-gc.js';
 import { voiceAttachmentGcJob } from './jobs/voice-attachment-gc.js';
 import { workerTeeGcJob } from './jobs/worker-tee-gc.js';
@@ -168,7 +167,6 @@ export const MAINTENANCE_JOBS: readonly MaintenanceJob[] = [
   skillLogRotateJob,
   archivePruneJob,
   alertStateGcJob,
-  weeklyLearnJob,
   sessionGcJob,
   voiceAttachmentGcJob,
   workerTeeGcJob,

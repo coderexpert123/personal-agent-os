@@ -1,4 +1,4 @@
-> **Post-WP-12 note (2026-11-15): the Telegram bot tree (`projects/telegram-bot/`) was removed. Sections describing bot setup, the bot process, the Task Scheduler task, `pa bot` verbs, TELEGRAM_* envs and the bot log describe FROZEN HISTORY only — the live operator surface is the voice-inbox pwa card + the `pa notify` outbox floor.
+> **Note:** an earlier version of this project used a Telegram bot, which has been removed. Any text below about the bot or `TELEGRAM_*` settings is history. Answers now arrive in the app.
 
 # pa-framework — Architecture
 
@@ -43,7 +43,7 @@ The YAML frontmatter (between `---` markers) declares scheduling and execution b
 | `cwd` | string | — | Working directory for the worker process. `~` expands to homedir. `${VAR}` env-interpolated. |
 | `worktree_cwd` | boolean | false | Linked-worktree `pa run` callers spawn the worker in their own toplevel (equal `--git-common-dir`; `resolveWorkerTreeRoot`); foreign/nested/non-repo callers keep `cwd`. Off by default — push/ref-inspecting skills must stay pinned to the declared checkout. |
 | `secrets` | string[] | — | Env vars to inject into the worker process from `~/.pa/secrets.env`. |
-| `timeout` | number (sec) | 3600 | Max total execution time. |
+| `timeout` | number (sec) | 3600 | Max total execution time. `0` = no limit for `cmd` skills (LLM-worker skills keep the 3600 s worker ceiling). |
 | `idle_timeout` | number (sec) | 300 | Max silence (no stdout) before kill. |
 | `trigger_description` | string | — | LLM-readable description for skill chaining (`run_skill` PA_META action); doubles as roster text on every `run_skill`-bearing lane (`renderSkillRoster`). |
 | `description` | string | — | Human-readable one-liner shown in /skills and pa surfaces; roster fallback when no `trigger_description`. |
@@ -257,7 +257,7 @@ prompt (`projects/telegram-bot/src/context.ts`).
 
 ## Feedback rules (AI-165, 2026-08-27)
 
-Store: `~/.pa/feedback-rules.yaml` (add-only, supersede-by-key). Nightly triage compiles from corrections + ≥2 👎 decisions. Deterministic → active; semantic → pending until `pa rules accept`. Injection: fresh yaml per `buildPrompt` (12-rule/1500-char cap).
+Store: `~/.pa/feedback-rules.yaml` (add-only, supersede-by-key). Nightly triage compiles from corrections + ≥2 👎 decisions. Deterministic → active; semantic → pending until `pa rules accept`. Injection: fresh yaml per `buildPrompt` (40-rule/6000-char cap; a drop is logged).
 
 Per-reply critic: `rules-critic.ts` at the `main.ts` send seam (O(regex), never blocks/throws). Violations land in `rules-violations.jsonl`; weekly digest via `pa rules weekly`. Store/critic/analyzer are code-fixer-protected.
 

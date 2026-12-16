@@ -128,7 +128,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from route_task import open_ledger, begin_immediate  # noqa: E402
+from route_task import open_ledger, begin_immediate, TERMINAL_TASK_STATES  # noqa: E402
 from task_complete import resolve_tenant  # noqa: E402
 import machine_noise  # noqa: E402  (2026-12-06: the ONE noise table — gate and purge share it)
 
@@ -468,7 +468,6 @@ TASK_KEY_TABLES = frozenset((
     "events", "input_requests", "attachment_download_tokens",
     "followup_actions", "task_client_requests",
 ))
-THREAD_TERMINAL_TASK_STATES = ("done", "failed", "cancelled", "transcribe_failed")
 # Twin of FOLLOWUP_TERMINAL_STATES in src/followups.ts: every state NOT
 # terminal there still has a worker behind it.
 LIVE_FOLLOWUP_STATES = (
@@ -625,7 +624,7 @@ def refusal_reasons(conn, tenant_id: str, entry: dict) -> list[str]:
     if root is not None and root["source"] != "skill":
         reasons.append("operator-thread")
     for task in tasks:
-        if task["state"] not in THREAD_TERMINAL_TASK_STATES:
+        if task["state"] not in TERMINAL_TASK_STATES:
             reasons.append(f"live-task:{task['task_id']}:{task['state']}")
     for row in thread_rows(conn, tenant_id, "input_requests", [conversation_id],
                            task_ids, columns="task_id, status"):

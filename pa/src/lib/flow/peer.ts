@@ -1,6 +1,7 @@
 /** The Windows peer cycle (build-spec 2.9): each check one output line `FLOW PEER <check> <OK|ALARM|SKIP|DONE> <detail>`.
  *  It watches the Mac's nightly run from outside (off-host detector, O14/O18), checks the daily freshness of the
- *  Mac's status, and writes `peer-alive` at most once an hour. It starts no privacy read (operator decision
+ *  Mac's status, runs the owner-only rules check when `flow.owner_checks_machine` names it, and writes
+ *  `peer-alive` at most once an hour. It starts no privacy read (operator decision
  *  2026-12-10: the one read runs on the publisher before merge moves to the release branch). */
 import { spawn } from 'child_process';
 import { existsSync, mkdirSync, rmSync } from 'fs';
@@ -12,9 +13,10 @@ import {
 } from './detectors.js';
 import { isoOf, parseApprovalName, outcomeName, verdictName } from './records.js';
 import { setStatus, StatusError } from './status.js';
-import { diskBelowFloor, evalDue, type Emit } from './watch.js';
+import { diskBelowFloor, evalDue, rulesetsStep, type Emit } from './watch.js';
 import { flowNow, runGit, scriptsDir, type FlowContext } from './run-git.js';
 import { pidAlive } from './lock.js';
+import { readPieceCommand } from './read-piece.js';
 
 export const scanMirrorPath = (paHome: string): string => join(paHome, 'flow', 'scan-repo.git');
 const MIN = 60_000;
@@ -58,8 +60,7 @@ export function refreshScanMirror(ctx: FlowContext): boolean {
 export function spawnScan(ctx: FlowContext, approval: string): boolean {
   const mirror = scanMirrorPath(ctx.paHome);
   const args = [join(scriptsDir(), 'scan_verdict.py'), '--repo', mirror, '--approval', approval, '--scanner', ctx.refs.machine, '--record-tag', ctx.refs.private_remote,
-    '--engine', ctx.flow.scan.engine, '--jobs', String(ctx.flow.scan.jobs)];
-  if (ctx.flow.scan.engine_cmd) args.push('--engine-cmd', ctx.flow.scan.engine_cmd);
+    '--engine', 'auto', '--engine-cmd', readPieceCommand(), '--jobs', String(ctx.flow.scan.jobs)];
   try {
     const c = spawn(ctx.flow.python_bin, args, { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, PA_HOME: ctx.paHome } });
     c.on('error', () => undefined);
@@ -126,6 +127,10 @@ export async function peerCycle(ctx: FlowContext, emit: Emit): Promise<void> {
       clearAlarms(st, 'freshness', ev.alarms.map((a) => a.reason));
       if (ev.alarms.length > 0) line('freshness', 'ALARM', ev.alarms.map((a) => a.reason).join(',')); else line('freshness', 'OK', 'fresh');
     });
+
+    // (5b) the owner-only rules check, when flow.owner_checks_machine names this machine (it signs in as the
+    // public repository's owner, the only account GitHub shows the bypass lists and deploy keys to)
+    await step('rulesets', () => { rulesetsStep(ctx, st, now, today, line); });
 
     // (6) peer-alive, at most once an hour
     await step('peer-alive', () => {

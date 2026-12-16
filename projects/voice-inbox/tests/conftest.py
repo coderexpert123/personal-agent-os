@@ -5,3 +5,6 @@ import os
 import tempfile
 
 os.environ["PA_HOME"] = tempfile.mkdtemp(prefix="vi-pytest-")
+# Worker shells export the operator's user id; task_complete.py resolves the
+# tenant from it, so a leaked value names a tenant the scratch ledger lacks.
+os.environ.pop("PA_OPERATOR_USER_ID", None)

@@ -475,6 +475,7 @@ function parseGitFlow(raw: unknown): GitWorkflowConfig['flow'] {
   str('publisher_clone', raw, out, 'flow.', abs, 'an absolute path');
   str('publisher_push_url', raw, out, 'flow.');
   str('publisher_machine', raw, out, 'flow.');
+  str('owner_checks_machine', raw, out, 'flow.');
   str('gh_bin', raw, out, 'flow.');
   str('python_bin', raw, out, 'flow.');
   if (raw.public_identity !== undefined && raw.public_identity !== null) {
@@ -494,12 +495,7 @@ function parseGitFlow(raw: unknown): GitWorkflowConfig['flow'] {
     if (!isMap(raw.scan)) gwWarn('flow.scan', 'a mapping', raw.scan);
     else {
       const scan: Record<string, any> = {};
-      const e = raw.scan.engine;
-      if (e !== undefined && e !== null) {
-        if (e === 'agy' || e === 'zclaude') scan.engine = e;
-        else gwWarn('flow.scan.engine', 'agy or zclaude', e);
-      }
-      str('engine_cmd', raw.scan, scan, 'flow.scan.');
+      // `engine` and `engine_cmd` (retired 2026-12-16) pinned the read to one CLI; a leftover key is ignored.
       const j = raw.scan.jobs;
       if (j !== undefined && j !== null) {
         if (Number.isInteger(j) && j >= 1 && j <= 8) scan.jobs = j;

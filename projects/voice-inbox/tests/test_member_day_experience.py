@@ -165,12 +165,12 @@ class Base(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 def extract_taught_commands(rules: str) -> list[tuple[str, str]]:
-    """[(script basename, full `A || B` command line)] for every backtick span in
+    """[(script basename, full command line)] for every backtick span in
     the member rules that runs a repo script."""
     out = []
     for span in re.findall(r"`([^`]+)`", rules):
         m = re.search(r"<repo>/(?:projects/[\w\-/]+/)?([\w\-]+\.py)", span)
-        if m and span.startswith("python3 "):
+        if m and span.startswith("python "):
             out.append((m.group(1), span))
     return out
 
@@ -204,7 +204,7 @@ def argv_of(half: str) -> tuple[str, list[str]]:
 class MemberDayFlows(Base):
     def test_rules_teach_the_expected_scripts(self) -> None:
         taught = {n for n, _ in extract_taught_commands(member_rules_text())}
-        self.assertEqual(taught, {"condition_resume.py", "task_telemetry.py", "check_routed_work.py"},
+        self.assertEqual(taught, {"condition_resume.py", "task_telemetry.py", "check_routed_work.py", "task_complete.py"},
                          "the member rules' taught scripts changed - update this suite")
 
     def test_every_taught_command_line_passes_the_hook(self) -> None:

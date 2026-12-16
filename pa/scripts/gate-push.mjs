@@ -103,8 +103,8 @@ function pythonBin(env = process.env) {
 // Order mirrors CI's DAG — see the header comment. Do NOT reorder.
 // (The bot-build/bot-test phases died with projects/telegram-bot at WP-12.)
 const PHASES = [
-  { name: 'pa-build', cwd: 'pa', command: 'npm run build' },
-  { name: 'vi-build', cwd: 'projects/voice-inbox', command: 'npm run build' },
+  { name: 'pa-build', cwd: 'pa', command: 'npm run build', output: 'pa/dist' },
+  { name: 'vi-build', cwd: 'projects/voice-inbox', command: 'npm run build', output: 'projects/voice-inbox/dist' },
   { name: 'pa-test', cwd: 'pa', command: 'npm test' },
   { name: 'vi-test', cwd: 'projects/voice-inbox', command: 'npm test' },
   { name: 'py-test', cwd: '.', command: `${pythonBin()} -m unittest discover -s pa/scripts/tests -p "test_*.py"` },
@@ -475,6 +475,16 @@ export function docReaderRadius(testSources) {
   return { pa: dedupeSorted(split.pa), vi: dedupeSorted(split.vi), py: dedupeSorted(split.py) };
 }
 
+// A journaled green BUILD is honored only while its output still exists in
+// THIS worktree (2026-12-13). The release flow recreates its worktree every
+// run, so a green pa-build journaled for the same sha by an earlier run left
+// the fresh tree with no pa/dist: pa-test and vi-test found no dist/tests and
+// py-test's release-flow tests loaded no compiled modules (nights of
+// 2026-12-08 and 2026-12-12 went red that way). Test phases carry no output.
+export function buildOutputMissing(worktree, phase) {
+  return typeof phase.output === 'string' && !existsSync(join(worktree, phase.output));
+}
+
 /** Decide whether a journaled phase entry satisfies the command about to run.
  *  Only a green entry recorded under the SAME effective command counts (a
  *  scoped-lane green must not satisfy a later full run of the same sha). An
@@ -778,7 +788,7 @@ async function runGate(args) {
     const extrasOwns = extras.length > 0 && laneSkip;
     if (laneSkip && !extrasOwns) {
       // A green recorded earlier (any command) is at least as strong as a skip.
-      if (prev) {
+      if (prev && !buildOutputMissing(worktree, phase)) {
         console.log(`journal-skip: ${phase.name} (green at ${prev.endedAt})`);
         phaseEntries.push(prev);
         continue;
@@ -796,7 +806,11 @@ async function runGate(args) {
       spec = { ...spec, command: appendExtrasCommand(phase, spec.command, extras) };
       console.log(`gate: ${phase.name} EXTRA ${extras.length} file(s) red on base`);
     }
-    if (journalEntryHonored(prev, phase, spec.command)) {
+    const outputGone = buildOutputMissing(worktree, phase);
+    if (outputGone && journalEntryHonored(prev, phase, spec.command)) {
+      console.log(`journal-skip refused: ${phase.name} (green at ${prev.endedAt}, but ${phase.output} is missing in this worktree)`);
+    }
+    if (!outputGone && journalEntryHonored(prev, phase, spec.command)) {
       console.log(`journal-skip: ${phase.name} (green at ${prev.endedAt})`);
       phaseEntries.push(prev);
       continue;

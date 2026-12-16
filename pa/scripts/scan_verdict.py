@@ -440,12 +440,27 @@ def write_guard_log(state: str, rc: int, out: str, err: str) -> None:
         pass
 
 
+# `auto` = the assistant's own CLI picker; the other two name one CLI for a read by hand.
+ENGINE_CMD_ENV = {"auto": "PA_SCAN_READ_CMD", "agy": "AGY_CMD", "zclaude": "ZCLAUDE_CMD"}
+
+
+def results_file(pa_home: str) -> str:
+    """The one results file of the read, whichever CLI judged a piece. Until 2026-12-16 each engine had its own
+    file; the newest of those is taken over once, so a CLI change never reads a judged piece again."""
+    folder = os.path.join(pa_home, "flow", "strict")
+    path = os.path.join(folder, "results.jsonl")
+    old = [p for p in (os.path.join(folder, n + ".jsonl") for n in ("agy", "zclaude")) if os.path.isfile(p)]
+    if old and not os.path.exists(path):
+        os.replace(max(old, key=os.path.getmtime), path)
+    return path
+
+
 def run_strict(run: Runner, py: str, tools_root: str, snap: str, pa_home: str, base_env: dict, state: str,
                jobs: int, engine: str, engine_cmd: str | None, locations: list[str]) -> dict:
     guard = os.path.join(tools_root, "pa", "scripts", "git-hooks", "pre-push-pii-guard")
     env = dict(base_env, PA_HOME=pa_home)
     if engine_cmd:
-        env["ZCLAUDE_CMD" if engine == "zclaude" else "AGY_CMD"] = engine_cmd
+        env[ENGINE_CMD_ENV[engine]] = engine_cmd
     os.makedirs(os.path.dirname(os.path.abspath(state)), exist_ok=True)
     cmd = [py, guard, "--full", "--strict", "--repo", snap, "--commit", "HEAD", "--state", state,
            "--jobs", str(jobs), "--engine", engine]
@@ -479,7 +494,7 @@ def run_strict(run: Runner, py: str, tools_root: str, snap: str, pa_home: str, b
     elif rc == 3:
         # the guard's stderr is never echoed (its git errors can name private paths); only messages
         # that carry no tree data pass through
-        safe = re.compile(r"^strict: (engine (agy|zclaude) not found \(set (AGY|ZCLAUDE)_CMD\)"
+        safe = re.compile(r"^strict: (engine (auto|agy|zclaude) not found \(set (PA_SCAN_READ|AGY|ZCLAUDE)_CMD\)"
                           r"|--jobs must be 1\.\.8|state file has rows but no header; refusing to resume)$")
         first = next((ln for ln in run.last_stderr.splitlines() if safe.match(ln)), "")
         raise Setup(first or "strict guard setup failure exit 3")
@@ -565,7 +580,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--approval")
     p.add_argument("--tools-root", default=DEFAULT_TOOLS_ROOT)
     p.add_argument("--state")
-    p.add_argument("--engine", choices=("agy", "zclaude"))
+    p.add_argument("--engine", choices=tuple(ENGINE_CMD_ENV), default="auto")
     p.add_argument("--engine-cmd")
     p.add_argument("--jobs", type=int)
     p.add_argument("--regex-only", action="store_true")
@@ -644,12 +659,10 @@ def main(argv: list[str]) -> int:
         doc["message_sha256"] = sha256_bytes(message)
         # step 1
         doc["content_id"] = content_id(repo, commit)
-        engine = args.engine or config_scan_value(pa_home, "engine") or "agy"
-        if engine not in ("agy", "zclaude"):
-            raise Setup("unknown engine " + engine)
+        engine = args.engine
         jobs = args.jobs or int(config_scan_value(pa_home, "jobs") or 4)
-        engine_cmd = args.engine_cmd or config_scan_value(pa_home, "engine_cmd")
-        state = os.path.abspath(args.state or os.path.join(pa_home, "flow", "strict", engine + ".jsonl"))
+        engine_cmd = args.engine_cmd
+        state = os.path.abspath(args.state or results_file(pa_home))
         tools_root = os.path.abspath(args.tools_root)
         # step 6 liveness
         scans_dir = os.path.join(pa_home, "flow", "scans")

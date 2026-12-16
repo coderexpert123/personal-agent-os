@@ -10,7 +10,6 @@ The framework ships scripts that depend on Google OAuth at `~/.pa/google_auth.py
 |---|---|
 | `google_auth.py` | Shared module — exposes `get_credentials()`, `get_gmail_service()`, `get_drive_service()`, `get_docs_service()`. Auto-refreshes tokens with retry on transient errors. |
 | `reauth_google.py` | One-time browser-based desktop authentication. Run when token is missing or revoked. |
-(WP-12, 2026-11-15: `telegram_oauth_resume_hook.example.py` was deleted — the bot's /auth resume hook died with the bot tree; the widget sign-in flow needs no hook.)
 | `requirements.txt` | Python dependencies (`google-auth`, `google-auth-oauthlib`, `google-api-python-client`). |
 
 ## One-time setup

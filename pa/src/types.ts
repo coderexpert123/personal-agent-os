@@ -330,7 +330,12 @@ export interface FlowConfig {
    *  shares its branch through the 15-minute exchange only, with no nightly push of its own. */
   backup_machines?: string[];
   publisher_machine?: string;
-  scan?: { engine?: 'agy' | 'zclaude'; engine_cmd?: string; jobs?: number };
+  /** The machine that runs the owner-only rules check: the rulesets with their bypass lists, and the deploy keys
+   *  (default: publisher_machine). GitHub shows those settings only to a repository's owner or admins, and a
+   *  repository owned by a personal account has no admin role, so the check runs where the owner signs in. */
+  owner_checks_machine?: string;
+  /** Pieces the privacy read judges side by side. No CLI is named here: the read uses the assistant's own picker. */
+  scan?: { jobs?: number };
   disk_floor_gb?: number;
   gh_bin?: string;
   python_bin?: string;
@@ -624,6 +629,9 @@ export interface RunOptions {
   onCeilingArm?: (kill: (reason: string) => void, info: { worker: string }) => void;
   checkAvailable?: (worker: WorkerConfig) => Promise<boolean>;
   preferredWorker?: string;  // preferred worker name (e.g. "codex") to try first
+  // Carried picks (operator, 2026-12-15): manual_only workers picked earlier
+  // in the same conversation — eligible on this dispatch's Auto order too.
+  releasedWorkers?: string[];
   candidateOrder?: string[];  // decision 20: routed turns — replaces the static priority order
   ignoreWorkerPin?: boolean;  // decision 25: skip config.worker_pin reordering on this dispatch
   excludeWorkers?: Set<string>; // workers to skip (already failed in earlier dispatch phases)

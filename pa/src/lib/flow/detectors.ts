@@ -457,7 +457,8 @@ export function spawnCadence(ctx: FlowContext, extra: string[]): boolean {
 
 /** Safe recovery of `not-dispatched`: dispatch the run now and record the `dispatched` row. */
 export function dispatchNow(ctx: FlowContext, night: string, now: Date): boolean {
-  if (!spawnCadence(ctx, [])) return false;
+  // --force: the nights.jsonl dispatched row is the once-per-night guard; the wrapper's per-day check must not swallow it (incident 11 Dec).
+  if (!spawnCadence(ctx, ['--force'])) return false;
   appendNight(ctx.paHome, { v: 1, night, event: 'dispatched', at: isoOf(now), runId: `detector-${isoOf(now)}`, result: null, class: null, reason: null, detail: 'detector-dispatch' });
   return true;
 }

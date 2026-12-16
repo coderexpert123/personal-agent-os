@@ -339,6 +339,13 @@ export interface LaneExecutorDeps {
    *  the position fallback. OPTIONAL like every seam — absent, the ask
    *  carries no taskCreatedAt and the dispatch is byte-identical. */
   readTaskCreatedAt?: (taskIds: readonly string[]) => Promise<Record<string, string | number>>;
+  /** Carried picks (operator, 2026-12-15): the raw picks of the
+   *  conversation's earlier turns, newest first. Read only when this
+   *  dispatch's own tasks carry no pick (Auto); decideLaneDispatch adds the
+   *  picked workers the brain did not rank as backups behind its order, and
+   *  the cascade may use them even when "only when picked".
+   *  OPTIONAL — absent, dispatch is unchanged. */
+  readPriorPicks?: (taskIds: readonly string[]) => Promise<string[] | undefined>;
 }
 
 export type LaneLog = (level: 'info' | 'warn' | 'error', msg: string, ctx?: Record<string, unknown>) => void;
@@ -714,6 +721,7 @@ export interface LaneRetry {
   apply: (
     bag: NonNullable<PaLaneDecision['bag']>,
     excluded: ReadonlyArray<{ worker: string; model?: string }>,
+    effortScore?: PaLaneDecision['effortScore'],
   ) => { bag: NonNullable<PaLaneDecision['bag']>; changed: boolean; exhaustedAll: boolean; head?: { worker: string; model?: string } };
   onApplied?: (r: { changed: boolean; exhaustedAll: boolean; head?: { worker: string; model?: string } }) => void;
 }
@@ -890,6 +898,19 @@ export async function prepareLaneDispatch(
       taskCreatedAt = undefined;
     }
   }
+  // Carried picks (operator, 2026-12-15): only when no task of this dispatch
+  // carries its own pick. Fail-open: a throwing read is "nothing carried".
+  let priorManualSelects: string[] | undefined;
+  const ownPick = manualSelects !== undefined
+    && Object.values(manualSelects).some((v) => typeof v === 'string' && v.length > 0);
+  if (deps.readPriorPicks !== undefined && job.task_ids.length > 0 && !ownPick) {
+    try {
+      priorManualSelects = await deps.readPriorPicks(job.task_ids);
+    } catch (err) {
+      log('warn', `prior-pick read failed for ${resource}: ${(err as Error).message}`, { resource, key: job.key });
+      priorManualSelects = undefined;
+    }
+  }
   // A redirect or an answer routes like a regular prompt (operator,
   // 2026-12-09): the stored carry answered the OLD words, so it is only the
   // fallback. A redirect's new words lead the ask text when they ride
@@ -931,6 +952,7 @@ export async function prepareLaneDispatch(
           ...(taskCreatedAt !== undefined && Object.keys(taskCreatedAt).length > 0
             ? { taskCreatedAt }
             : {}),
+          ...(priorManualSelects !== undefined && priorManualSelects.length > 0 ? { priorManualSelects } : {}),
           // Phase B: a validated carry REPLACES the ask — one work item, one
           // classification. An unusable carry (validator returned undefined)
           // simply leaves it off, and the lane asks exactly as before.
@@ -966,7 +988,7 @@ export async function prepareLaneDispatch(
   // helper in the chain. Applied to the bag BEFORE the resume premise gate so
   // the gate's head hop is the hop that will actually run.
   if (retry !== undefined && retry.excluded.length > 0 && bag !== undefined) {
-    const applied = retry.apply(bag, retry.excluded);
+    const applied = retry.apply(bag, retry.excluded, decision?.effortScore);
     bag = applied.bag;
     retry.onApplied?.(applied);
   }
@@ -1415,6 +1437,12 @@ ${resume.drainedText}`,
         onWorkerSwitch: async (p: { from: string; kind: string; classification?: string }) => { failoverHops.onWorkerSwitch(p); },
       } : {}),
       ...(preferredWorker !== undefined ? { preferredWorker } : {}),
+      // Carried picks (2026-12-15): every worker the operator picked earlier
+      // in this conversation may serve this Auto turn, "only when picked"
+      // ones included — for this conversation's dispatch only.
+      ...(!strictOperatorPick && decision?.carriedPicks !== undefined && decision.carriedPicks.length > 0
+        ? { releasedWorkers: decision.carriedPicks.map((p) => p.cli) }
+        : {}),
       ...(strictOperatorPick ? { noFallback: true } : {}),
       // Apply the router's decision. `ignoreWorkerPin` is required, not
       // optional: without it `runWithFailover` would treat a deprecated

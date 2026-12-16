@@ -18,7 +18,7 @@ import { mergeTunableArgs, resolveTunableArgs } from '../tunables.js';
 import type { TunableOverrides } from '../tunables.js';
 import { projectEffort } from './effort-projection.js';
 import { TIER_ORDER } from './policy-table.js';
-import { resolveHopModel } from './model-resolution.js';
+import { resolveHopModel, modelScoreBand, nearestBandModel } from './model-resolution.js';
 import type { ModelResolutionDeps, ModelResolution } from './model-resolution.js';
 
 /** What ONE candidate worker should run with. Absent keys are omitted rather
@@ -163,6 +163,29 @@ export const BUDGET_MODEL_RE = /flash|haiku|mini|nano|fast/i;
  *  `prefer`) is byte-identical to the pre-WP-B behavior. */
 export interface ApplyHopExclusionsOpts {
   prefer?: 'strong';
+  /** The held per-topic effort score; the band rule reads it before needs.score. */
+  effortScore?: EffortScore;
+}
+
+/** Replacement by level: among the non-excluded candidates with a valid
+ *  scoreBand, the one nearest the wanted score (distance 0 inside the band);
+ *  ties go to the higher band, then pool order. The wanted score is the held
+ *  effort, else the needs score, else the midpoint of the excluded model's own
+ *  band. undefined when no score or no banded survivor (caller keeps pool order). */
+function nearestBandCandidate(
+  candidates: readonly string[],
+  banned: ReadonlySet<string>,
+  excludedModel: string | undefined,
+  score: number | undefined,
+  deps: ModelResolutionDeps,
+): string | undefined {
+  let s = score;
+  if (s === undefined && excludedModel !== undefined) {
+    const own = modelScoreBand(excludedModel, deps);
+    if (own) s = (own[0] + own[1]) / 2;
+  }
+  if (typeof s !== 'number') return undefined;
+  return nearestBandModel(candidates, s, deps, banned);
 }
 
 /**
@@ -205,10 +228,11 @@ export function applyHopExclusions(
       continue;
     }
     changed = true;
-    const res = deps ? resolveHopModel(worker, needs, deps) : undefined;
+    const res = deps ? resolveHopModel(worker, needs, deps, opts?.effortScore) : undefined;
     const pick = res?.model !== undefined && !banned.has(res.model)
       ? res.model
-      : res?.candidates.find((id) => !banned.has(id));
+      : (deps && res ? nearestBandCandidate(res.candidates, banned, hop.model, opts?.effortScore ?? needs?.score, deps) : undefined)
+        ?? res?.candidates.find((id) => !banned.has(id));
     if (pick !== undefined) hops.push({ ...hop, model: pick });
   }
   if (hops.length === 0) return { bag, changed: false, exhaustedAll: true, head: bag.hops.find((h) => h.worker === bag.candidateOrder[0]) };

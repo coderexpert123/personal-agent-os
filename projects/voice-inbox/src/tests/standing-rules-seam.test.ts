@@ -19,8 +19,9 @@
  *   legacy §1.6 skeleton — no section, no blank-line drift;
  * - seam PRESENT ⇒ the section lands immediately BEFORE the `## Rules`
  *   block (rules read first);
- * - the section bytes come from pa's composed export — the 12-rule/1500-char
- *   caps of the standing half and the 20-line/2500-char caps of the shared
+ * - the section bytes come from pa's composed export — the 40-rule/6000-char
+ *   caps (STANDING_RULES_MAX_COUNT / STANDING_RULES_MAX_CHARS) of the
+ *   standing half and the 20-line/2500-char caps of the shared
  *   half are the ONE implementation the bot uses too.
  *
  * Can-fail: built against the unwired lane-executor the compile fails (no
@@ -34,7 +35,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildPwaPrompt } from '../lane-executor.js';
-import { renderStandingRulesSection } from '../../../../pa/dist/src/lib/feedback-rules.js';
+import { renderStandingRulesSection, STANDING_RULES_MAX_COUNT, STANDING_RULES_MAX_CHARS } from '../../../../pa/dist/src/lib/feedback-rules.js';
 // @ts-ignore — WP-04 red-first accommodation: standingRulesSectionFor does not
 // exist on pa/dist feedback-rules until WP-04 lands; TS2305 suppressed so the
 // red run fails at runtime, not at compile time.
@@ -90,23 +91,38 @@ describe('buildPwaPrompt — standing-rules seam (2026-11-12 unification)', () =
     );
   });
 
-  it('the renderer honors the 12-rule cap', () => {
-    const rules = Array.from({ length: 20 }, (_, i) => ({ text: `rule ${String(i).padStart(2, '0')}` }));
+  it('the renderer honors the STANDING_RULES_MAX_COUNT cap', () => {
+    const rules = Array.from({ length: STANDING_RULES_MAX_COUNT + 8 }, (_, i) => ({ text: `rule ${String(i).padStart(2, '0')}` }));
     const section = renderStandingRulesSection(rules);
-    assert.ok(!section.includes('- rule 12'), 'only the first 12 rules render (recency-first order preserved)');
-    assert.ok(section.includes('- rule 11'), 'the 12th rule (index 11) renders');
+    const lastIncluded = `rule ${String(STANDING_RULES_MAX_COUNT - 1).padStart(2, '0')}`;
+    const firstDropped = `rule ${String(STANDING_RULES_MAX_COUNT).padStart(2, '0')}`;
+    assert.ok(section.includes(`- ${lastIncluded}`), 'the last included rule (index STANDING_RULES_MAX_COUNT - 1) renders');
+    assert.ok(!section.includes(`- ${firstDropped}`), 'the next rule (index STANDING_RULES_MAX_COUNT) does not render');
     assert.ok(section.includes('(+8 older — pa rules list)'), 'overflow line names the remainder');
   });
 
-  it('the renderer honors the 1500-char cumulative cap', () => {
-    // 11 rules of 140 chars each fit (11 × 141 = 1551 > 1500 — the 11th
-    // candidate breaches), so 10 render and the rest overflow.
-    const long = 'x'.repeat(139); // '- ' + 139 = 141 chars per line, +1 newline = 142
-    const rules = Array.from({ length: 15 }, () => ({ text: long }));
+  it('the renderer honors the STANDING_RULES_MAX_CHARS cumulative cap', () => {
+    // 397-char rule texts: '- ' + 397 = 399 chars per line, +1 newline = 400
+    // per candidate. floor(STANDING_RULES_MAX_CHARS / 400) = 15 render (the
+    // 16th would reach 6400 > 6000); build 20 so the overflow is 5.
+    const long = 'x'.repeat(397); // 400 chars per line incl. joining newline
+    const rules = Array.from({ length: 20 }, () => ({ text: long }));
     const section = renderStandingRulesSection(rules);
     const bulletCount = section.split(`- ${long}`).length - 1;
-    assert.equal(bulletCount, 10, '10 × 142 = 1420 ≤ 1500; the 11th (1562) breaches the cap');
+    const expected = Math.floor(STANDING_RULES_MAX_CHARS / 400);
+    assert.equal(bulletCount, expected, '15 x 400 = 6000 <= STANDING_RULES_MAX_CHARS; the 16th (6400) breaches the cap');
     assert.ok(section.includes('(+5 older — pa rules list)'), 'overflow line counts the dropped rules');
+  });
+
+  it('15 rules of 166 chars each (the live size) all render with no overflow line', () => {
+    // 15 x (2 + 166 + 1) = 2535 chars total — under the old caps this dropped
+    // rules; every confirmed rule must reach the prompt.
+    const text = 'x'.repeat(166);
+    const rules = Array.from({ length: 15 }, () => ({ text }));
+    const section = renderStandingRulesSection(rules);
+    const bulletCount = section.split(`- ${text}`).length - 1;
+    assert.equal(bulletCount, 15, 'all 15 rules render');
+    assert.ok(!section.includes('older — pa rules list'), 'no overflow line when nothing is dropped');
   });
 
   it('the renderer returns empty string for zero rules (no section)', () => {

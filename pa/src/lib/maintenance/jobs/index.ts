@@ -4,7 +4,6 @@ export * from './staleness-check.js';
 export * from './skill-log-rotate.js';
 export * from './archive-prune.js';
 export * from './alert-state-gc.js';
-export * from './weekly-learn.js';
 export * from './session-gc.js';
 export * from './voice-attachment-gc.js';
 export * from './reservation-gc.js';

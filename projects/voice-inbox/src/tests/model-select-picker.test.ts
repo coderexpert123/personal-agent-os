@@ -182,6 +182,14 @@ function displaySlices(): string {
   return `${plainWorkerSlice}\n${workerModelSlice}\n${splitSlice}\n${modelDisplaySlice}\n${prettifySlice}`;
 }
 
+/** The split collaborators the sheet's effort-in-the-name grouping reads
+ *  (SUFFIX_EFFORT_CLIS / EFFORT_WORDS / splitModelEffort + settingsVariantLabel). */
+function splitSlices(): string {
+  const splitStart = APP_SRC.indexOf('const SUFFIX_EFFORT_CLIS = new Set');
+  const splitEnd = APP_SRC.indexOf('\nfunction ', APP_SRC.indexOf('function splitModelEffort(') + 1);
+  return `${APP_SRC.slice(splitStart, splitEnd)}\n${sliceFn(APP_SRC, 'settingsVariantLabel')}`;
+}
+
 // ---------------------------------------------------------------------------
 // The chip: manualSelectChipLabel + composerModelChip
 // ---------------------------------------------------------------------------
@@ -189,19 +197,19 @@ function displaySlices(): string {
 interface ChipApi {
   manualSelectChipLabel: (sel: unknown) => string;
   composerModelChip: (holder: { conv?: unknown }, onChange?: (sel: unknown) => void) => FakeNode;
-  sheetCalls: Array<{ conv: unknown; opts: { onPicked?: (sel: unknown) => void } | undefined }>;
+  sheetCalls: Array<{ conv: unknown; opts: { onPicked?: (sel: unknown, pin?: boolean) => void; pinnedLabel?: string; heldLabel?: string; heldPinned?: boolean } | undefined }>;
 }
 
 function chipApi(): ChipApi {
   const labelSlice = sliceFn(APP_SRC, 'manualSelectChipLabel');
   const chipSlice = sliceFn(APP_SRC, 'composerModelChip');
   const sheetCalls: ChipApi['sheetCalls'] = [];
-  const openModelSelectSheet = (conv: unknown, opts?: { onPicked?: (sel: unknown) => void }) => {
+  const openModelSelectSheet = (conv: unknown, opts?: { onPicked?: (sel: unknown, pin?: boolean) => void }) => {
     sheetCalls.push({ conv, opts });
   };
   const factory = new Function(
     'h', 'openModelSelectSheet',
-    `${displaySlices()}\n${labelSlice}\n${chipSlice}\n; return { manualSelectChipLabel, composerModelChip };`,
+    `const notesGlyph = () => h('svg', {});\n${displaySlices()}\n${labelSlice}\n${chipSlice}\n; return { manualSelectChipLabel, composerModelChip };`,
   );
   const api = factory(fakeH, openModelSelectSheet) as ChipApi;
   return { ...api, sheetCalls };
@@ -241,10 +249,9 @@ describe('model select chip (WP-G)', () => {
     const conv = { conversation_id: 'vi-0123456789abcdef', manual_select: { cli: 'zclaude' } };
     const chip = api.composerModelChip({ conv });
     assert.equal(chip.getAttribute('aria-label'),
-      'Model for this message: Z-Claude — tap to change',
-      'the aria label names the CURRENT pick — turn-scoped wording (2026-12-07)');
-    assert.equal(chip.getAttribute('title'), 'Model for this message',
-      'the title says this message, never a conversation default');
+      'Model pinned to this conversation: Z-Claude — tap to change',
+      'the aria label names the pinned model and says it is pinned');
+    assert.equal(findBy(chip, 'composer-model-chip-pin')!.hidden, false, 'the pin mark shows');
     fire(chip);
     assert.equal(api.sheetCalls.length, 1, 'one tap opens one sheet');
     assert.equal(api.sheetCalls[0].conv, conv, 'the sheet gets the holder conv, never a copy');
@@ -420,7 +427,7 @@ function sheetApi(fixture: {
   const factory = new Function(
     'h', 'document', 'state', 'api', 'adaptSettingsSnapshot',
     'sheetEl', 'scrimEl', 'sheetTrigger', 'closeSheet', 'armSheetKeyboard',
-    `${clearMarkerDecl()}\n${sliceFn(APP_SRC, 'plainWorkerLabel')}\n${sliceFn(APP_SRC, 'openModelSelectSheet')}\n${sliceFn(APP_SRC, 'awaitModelSelectClear')}\n; return { openModelSelectSheet, awaitModelSelectClear };`,
+    `${clearMarkerDecl()}\n${splitSlices()}\n${sliceFn(APP_SRC, 'plainWorkerLabel')}\n${sliceFn(APP_SRC, 'openModelSelectSheet')}\n${sliceFn(APP_SRC, 'awaitModelSelectClear')}\n; return { openModelSelectSheet, awaitModelSelectClear };`,
   );
   const api = factory(fakeH, doc, state, apiImpl, adaptSettingsSnapshot,
     null, null, null, closeSheet, armSheetKeyboard) as
@@ -521,6 +528,8 @@ function composerSheetApi(opts: { deferredPut?: boolean } = {}): ComposerSheetAp
       + `${clearMarkerDecl()}
 `
       + `${sliceFn(APP_SRC, 'plainWorkerLabel')}
+`
+      + `${splitSlices()}
 `
       + `${sliceFn(APP_SRC, 'closeSheet')}
 `
@@ -763,6 +772,40 @@ describe('model select sheet (WP-G)', () => {
       model: 'fusion-claude-opus-5-5-medium-sidekick-swe-2-medium-0',
       effort: 'medium',
     }, 'the nested grouping is display-only — the exact model/effort envelope is unchanged');
+  });
+
+  it('Devin lists each model once, not once per effort — the effort level lists its own efforts (2026-12-15)', async () => {
+    const row = (id: string, name: string, family?: string) => ({ id, name, ...(family ? { family } : {}), free: false, enabled: true, retired: false, selectable: true, limitedUntil: null, limited: null });
+    const s = sheetApi({
+      settingsModels: [{ id: 'devin', enabled: true, selectable: true, statusKind: 'ready', statusText: 'Ready', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: [
+        row('deepseek-v4-1-flash-1017-none', 'DeepSeek V4.1 Flash 1017 No Thinking', 'DeepSeek V4.1 Flash 1017'),
+        row('deepseek-v4-1-flash-1017-high', 'DeepSeek V4.1 Flash 1017 High', 'DeepSeek V4.1 Flash 1017'),
+        row('deepseek-v4-1-flash-1017-max', 'DeepSeek V4.1 Flash 1017 Max', 'DeepSeek V4.1 Flash 1017'),
+        row('deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1017'),
+        row('swe-2-1-high-lightning', 'SWE-2.1 Ultrafast High', 'SWE-2.1'),
+        row('swe-2-1-max-lightning', 'SWE-2.1 Ultrafast Max', 'SWE-2.1'),
+        row('swe-2-1-high', 'SWE-2.1 High', 'SWE-2.1'),
+      ] }],
+    });
+    s.open({ conversation_id: 'c1' });
+    fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Devin'))!);
+    const models = levelRows(s.sheet()!).map(rowText);
+    assert.deepEqual(models, ['Auto', 'DeepSeek V4.1 Flash 1017', 'SWE-2.1 (ultrafast)', 'SWE-2.1 High'],
+      'one row per model (ultrafast stays its own row); no effort word in a grouped name; a lone effort id is unchanged');
+    fire(levelRows(s.sheet()!).find((r) => rowText(r) === 'DeepSeek V4.1 Flash 1017')!);
+    assert.deepEqual(levelRows(s.sheet()!).map(rowText), ['Auto', 'none', 'high', 'max'],
+      "the effort level lists that model's own efforts, not the worker vocabulary");
+    await fireAsync(levelRows(s.sheet()!).find((r) => rowText(r) === 'max')!);
+    assert.deepEqual(s.picks[0], { cli: 'devin', model: 'deepseek-v4-1-flash-1017-max', effort: 'max' },
+      'the envelope is the picked effort id plus its effort word (resolver contract unchanged)');
+
+    const s2 = sheetApi({ settingsModels: s.state.settingsModels });
+    s2.open({ conversation_id: 'c1' });
+    fire(levelRows(s2.sheet()!).find((r) => rowText(r).includes('Devin'))!);
+    fire(levelRows(s2.sheet()!).find((r) => rowText(r) === 'DeepSeek V4.1 Flash 1017')!);
+    await fireAsync(levelRows(s2.sheet()!)[0]);
+    assert.deepEqual(s2.picks[0], { cli: 'devin', model: 'deepseek-v4.1-flash-1017' },
+      'Auto effort picks the plain model id');
   });
 
   it('the model picker is a real vertical scroll surface on sheet and level', () => {
@@ -1019,19 +1062,89 @@ describe('the Your pick provenance line (WP-G)', () => {
 // Held modes: per-prompt + creation selector (WP3, SPEC §2.3)
 // ---------------------------------------------------------------------------
 
+describe('pin to this conversation (2026-12-15)', () => {
+  const pinOpt = (sheet: FakeNode) => (findBy(sheet, 'model-select-scope')!.children as FakeNode[])[1];
+  const pinRows = (sheet: FakeNode) => findBy(sheet, 'model-select-pin-rows')!.children as FakeNode[];
+
+  it('pinning on an existing conversation PUTs the pick at once and arms no one-shot hold', async () => {
+    const s = sheetApi({});
+    const conv: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c1' };
+    s.open(conv);
+    fire(pinOpt(s.sheet()!));
+    assert.equal(pinOpt(s.sheet()!).getAttribute('aria-checked'), 'true');
+    fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Claude'))!);
+    fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Opus 5.5'))!);
+    fire(levelRows(s.sheet()!).find((r) => rowText(r) === 'medium')!);
+    await tick();
+    const puts = s.calls.filter((c) => c.init.method === 'PUT');
+    assert.equal(puts.length, 1);
+    assert.equal(puts[0].path, '/conversations/c1/model-select');
+    assert.deepEqual(JSON.parse(puts[0].init.body as string).manual_select,
+      { cli: 'claude', model: 'claude-opus-5-5', effort: 'medium' });
+    assert.deepEqual(s.picks, [{ cli: 'claude', model: 'claude-opus-5-5', effort: 'medium' }].map(() => null), 'the hold is empty: the pin serves');
+    assert.equal(s.closes, 1);
+  });
+
+  it('a pinned conversation offers Unpin, which PUTs null', async () => {
+    const s = sheetApi({});
+    const conv: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c1', manual_select: { cli: 'zclaude' } };
+    s.open(conv, { pinnedLabel: 'Z-Claude' } as never);
+    const rows = pinRows(s.sheet()!);
+    assert.equal(rows.length, 1);
+    assert.ok(textOf(rows[0]).includes('Unpin Z-Claude'));
+    fire(rows[0]);
+    await tick();
+    const put = s.calls.find((c) => c.init.method === 'PUT')!;
+    assert.equal(JSON.parse(put.init.body as string).manual_select, null);
+    assert.equal(conv.manual_select, null);
+  });
+
+  it('the pick already armed for the next message can be pinned in one tap', async () => {
+    const s = sheetApi({});
+    s.open({ conversation_id: 'c1' }, { currentSel: { cli: 'claude' }, heldLabel: 'Claude' } as never);
+    assert.equal(pinRows(s.sheet()!).length, 0, 'offered only in pin mode');
+    fire(pinOpt(s.sheet()!));
+    fire(pinRows(s.sheet()!)[0]);
+    await tick();
+    assert.deepEqual(JSON.parse(s.calls.find((c) => c.init.method === 'PUT')!.init.body as string).manual_select, { cli: 'claude' });
+  });
+
+  it('on a new conversation the pin is held, then rides the first send as model_pin', async () => {
+    const api = chipApi();
+    const holder: { conv?: unknown; promptSelect?: unknown; creationSelect?: unknown; creationPin?: boolean } = {};
+    const chip = api.composerModelChip(holder);
+    assert.equal(findBy(chip, 'composer-model-chip-pin')!.hidden, true);
+    fire(chip);
+    api.sheetCalls[0].opts!.onPicked!({ cli: 'claude' }, true);
+    assert.equal(holder.creationPin, true);
+    assert.equal(findBy(chip, 'composer-model-chip-pin')!.hidden, false);
+    fire(chip);
+    assert.equal(api.sheetCalls[1].opts!.heldPinned, true, 'a reopened sheet keeps the scope');
+    api.sheetCalls[1].opts!.onPicked!(null, false);
+    assert.equal(holder.creationPin, false, 'Auto drops the pin too');
+
+    const s = sendApi();
+    await s.createTask({ text: 'x', modelSelect: { cli: 'claude' }, modelPin: true } as never);
+    await s.createTask({ text: 'x', modelSelect: { cli: 'claude' } } as never);
+    await s.createTask({ text: 'x', modelPin: true } as never);
+    const sent = s.posts.map((p) => JSON.parse(p.init.body as string));
+    assert.equal(sent[0].model_pin, true);
+    assert.ok(!('model_pin' in sent[1]));
+    assert.ok(!('model_pin' in sent[2]), 'a pin without a pick is nothing');
+  });
+});
+
 describe('held modes (reply / creation — one pathway, 2026-12-07 ruling)', () => {
 
-  it('the reply sheet reads exactly like the creation sheet — this message, next send, no default wording', () => {
+  it('the sheet offers both scopes, one message first', () => {
     const s = sheetApi({});
     const conv = { conversation_id: 'c1' };
     s.openModelSelectSheet(conv);
     const sheet = s.sheet()!;
-    assert.equal(sheet.getAttribute('aria-label'), 'Model for this message',
-      'the reply path carries the turn-scoped title');
-    assert.ok(textOf(sheet).includes('applies to the next message you send'),
-      'the secondary says the pick applies to the next message');
-    assert.ok(!textOf(sheet).includes('conversation'),
-      'no conversation-default wording is reachable anywhere in the sheet');
+    const scope = findBy(sheet, 'model-select-scope')!.children as FakeNode[];
+    assert.ok(textOf(scope[0]).includes('Just this message'));
+    assert.equal(scope[0].getAttribute('aria-checked'), 'true', 'one message is the default');
+    assert.ok(textOf(scope[1]).includes('Pin to this conversation'));
   });
 
   it('the creation sheet carries the same copy and never PUTs', () => {
@@ -1039,9 +1152,7 @@ describe('held modes (reply / creation — one pathway, 2026-12-07 ruling)', () 
     const conv = { conversation_id: 'c1' };
     s.openModelSelectSheet(conv, { mode: 'creation' });
     const sheet = s.sheet()!;
-    assert.equal(sheet.getAttribute('aria-label'), 'Model for this message');
-    assert.ok(textOf(sheet).includes('applies to the next message you send'),
-      'creation secondary text');
+    assert.ok(textOf(sheet).includes('Just this message'));
     assert.equal(s.calls.filter((c) => c.init.method === 'PUT').length, 0,
       'creation mode never PUTs');
   });
@@ -1133,7 +1244,7 @@ describe('the ride: a held pick reaches the /tasks wire (WP3 §2.3)', () => {
       'the reply chip arms the one-shot slot (never the conv)');
     assert.match(chipSlice, /holder\.creationSelect = sel;/,
       'the creation chip keeps its own slot');
-    assert.doesNotMatch(chipSlice, /conv\.manual_select\s*=/,
+    assert.doesNotMatch(chipSlice, /conv\.manual_select\s*=[^=]/,
       'the chip never writes the conversation default');
   });
 });

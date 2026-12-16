@@ -81,7 +81,7 @@ class Base(unittest.TestCase):
         open(self.calls, "w").close()
         self.engine = self.make_engine(0)
         env = {k: v for k, v in os.environ.items()
-               if k not in ("PA_HOME", "ZCLAUDE_CMD", "AGY_CMD", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+               if k not in ("PA_HOME", "ZCLAUDE_CMD", "AGY_CMD", "PA_SCAN_READ_CMD", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
                and not k.startswith("PA_PII_") and not k.startswith("PA_FLOW_")}
         fakehome = os.path.join(self.tmp, "fakehome")
         env.update({
@@ -268,13 +268,24 @@ class TestScanVerdict(Base):
         self.assertRegex(r.stdout, r"SCAN RESULT INCOMPLETE reason=\S.*\n")
         self.assertEqual(self.verdict_json(r)["result"], "INCOMPLETE")
 
+    def test_results_of_a_retired_engine_file_are_taken_over_not_read_again(self):
+        self.commit(self.plain_files())
+        self.assertEqual(self.scan().returncode, 0)
+        first = self.engine_calls()
+        folder = os.path.join(self.home, "flow", "strict")
+        os.replace(os.path.join(folder, "results.jsonl"), os.path.join(folder, "zclaude.jsonl"))
+        r = self.scan()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.engine_calls(), first)
+        self.assertFalse(os.path.exists(os.path.join(folder, "zclaude.jsonl")))
+
     def test_tripwire_change_retires_state_and_rereads(self):
         self.commit(self.plain_files())
         r1 = self.scan()
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
         first = self.engine_calls()
         self.assertGreater(first, 0)
-        state = os.path.join(self.home, "flow", "strict", "zclaude.jsonl")
+        state = os.path.join(self.home, "flow", "strict", "results.jsonl")
         self.assertTrue(os.path.isfile(state))
         self.write(os.path.join(self.home, "pii-tripwires.txt"), TOKEN + "\nZZOTHERZZ\n")
         r2 = self.scan()
@@ -466,7 +477,7 @@ class TestScanVerdict(Base):
         self.assertEqual(set(seen), {"pid", "started", "approval", "state", "progress"})
         self.assertEqual(seen["pid"], p.pid)
         self.assertEqual(seen["approval"], APPROVAL)
-        self.assertTrue(seen["state"].endswith(os.path.join("flow", "strict", "zclaude.jsonl")), seen)
+        self.assertTrue(seen["state"].endswith(os.path.join("flow", "strict", "results.jsonl")), seen)
         self.assertFalse(os.path.exists(running))
         self.assertEqual(os.listdir(os.path.join(self.scans_dir(), "running")), [])
 
@@ -762,7 +773,7 @@ class TestScanVerdictStrictStop(Base):
         return root
 
     def guard_log(self):
-        return os.path.join(self.home, "flow", "strict", "zclaude.jsonl.guard.log")
+        return os.path.join(self.home, "flow", "strict", "results.jsonl.guard.log")
 
     def test_crash_with_progress_names_class_and_keeps_guard_log(self):
         self.commit(self.plain_files())

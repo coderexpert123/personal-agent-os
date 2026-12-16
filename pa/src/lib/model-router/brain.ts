@@ -32,7 +32,7 @@ export const DEFAULT_CONFIDENCE_FLOOR = 0.9;
 export const BRAIN_CARRY_VERSION = 1;
 export const BRAIN_CARRY_MAX_CHARS = 2000;
 const CARRY_TIERS: readonly string[] = ['quick_lookup', 'standard', 'deep_reasoning', 'rich_toolchain'];
-const CARRY_KEYS: readonly string[] = ['v', 'tier', 'score', 'chain', 'hops', 'confidence', 'effort_proj', 'rung'];
+const CARRY_KEYS: readonly string[] = ['v', 'tier', 'score', 'chain', 'hops', 'confidence', 'effort_proj', 'rung', 'effortScore'];
 const WORKER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 export interface BrainCarry {
@@ -45,6 +45,8 @@ export interface BrainCarry {
   effort_proj?: 'applied' | 'nearest' | 'recategorize';
   /** Phase C: 2 = the backup judge (rung 2) decided; absent = rung 1. */
   rung?: 2;
+  /** The held per-topic effort score the turn projected with (1..5). */
+  effortScore?: EffortScore;
 }
 
 export interface WorkItem {
@@ -150,6 +152,7 @@ export function carryFromRouteTurnResult(routed: RouteTurnResult, confidenceFloo
     ...(label !== undefined ? { confidence: label } : {}),
     ...(proj === 'applied' || proj === 'nearest' || proj === 'recategorize' ? { effort_proj: proj } : {}),
     ...(rung === 2 ? { rung: 2 as const } : {}),
+    ...(routed.effortScore !== undefined ? { effortScore: routed.effortScore } : {}),
   };
   return serializeBrainCarry(carry).length > BRAIN_CARRY_MAX_CHARS ? undefined : carry;
 }
@@ -160,6 +163,7 @@ export function serializeBrainCarry(c: BrainCarry): string {
   if (c.confidence !== undefined) out.confidence = c.confidence;
   if (c.effort_proj !== undefined) out.effort_proj = c.effort_proj;
   if (c.rung !== undefined) out.rung = c.rung;
+  if (c.effortScore !== undefined) out.effortScore = c.effortScore;
   return JSON.stringify(out);
 }
 
@@ -207,6 +211,8 @@ export function parseBrainCarry(raw: unknown): BrainCarry | undefined {
       ...(r.confidence !== undefined ? { confidence: r.confidence as 'high' | 'low' } : {}),
       ...(r.effort_proj !== undefined ? { effort_proj: r.effort_proj as 'applied' | 'nearest' | 'recategorize' } : {}),
       ...(r.rung === 2 ? { rung: 2 as const } : {}),
+      ...(typeof r.effortScore === 'number' && Number.isInteger(r.effortScore) && r.effortScore >= 1 && r.effortScore <= 5
+        ? { effortScore: r.effortScore as EffortScore } : {}),
     };
   } catch {
     return undefined;
@@ -227,6 +233,7 @@ export function routeTurnResultFromCarry(c: BrainCarry): RouteTurnResult {
     },
     chain: c.chain.map((worker) => ({ worker })),
     hops: c.hops.map((h) => ({ ...h })),
+    ...(c.effortScore !== undefined ? { effortScore: c.effortScore } : {}),
     outcome: 'routed',
     reason: 'brain-carry',
   };

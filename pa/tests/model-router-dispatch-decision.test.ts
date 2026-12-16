@@ -1275,3 +1275,79 @@ describe('operator model select — never throws on a faulting deps read', () =>
     assert.equal(noPick.preferredWorker, undefined);
   });
 });
+
+
+// ---------------------------------------------------------------------------
+// Carried pick (operator, 2026-12-15): the previous turn's pick joins the
+// next turn's routing as a backup behind the brain's order, never strict.
+// ---------------------------------------------------------------------------
+
+describe('carried picks — earlier picks are backups on Auto (2026-12-15)', () => {
+  const CARRY: BrainCarry = { v: 1, tier: 'standard', score: 3, chain: ['agy', 'codex'], hops: [{ worker: 'agy', model: 'm-agy' }], effortScore: 3 };
+  const base = (over: Partial<LaneDispatchInput>): Partial<LaneDispatchInput> => Object.assign(
+    { laneText: 'lane fallback text', carry: CARRY, depsFn: () => G1_DEPS, pickAvailabilityFn: async () => true,
+      config: { workers: G1_WORKERS, model_router: LIVE } },
+    over,
+  );
+
+  it('CP1: no pick on this turn + an earlier pick -> it joins BEHIND the brain order with its model, no preferredWorker, no strict carrier', async () => {
+    const { decision } = await run(base({ priorManualSelects: [JSON.stringify({ cli: 'wc', model: 'mx' })] }), ROUTED);
+    assert.deepEqual(decision.bag!.candidateOrder, ['agy', 'codex', 'wc'], 'Auto decides: the brain order leads, the earlier pick is the backup');
+    assert.deepEqual(decision.bag!.hops[2], { worker: 'wc', model: 'mx' });
+    assert.deepEqual(decision.bag!.hops[0], { worker: 'agy', model: 'm-agy' }, 'hops stay parallel to the order');
+    assert.ok(!('preferredWorker' in decision), 'preferredWorker would put the backup first');
+    assert.deepEqual(decision.carriedPicks, [{ cli: 'wc', model: 'mx' }]);
+    assert.ok(!('manualSelect' in decision), 'a carried pick is not an exact pick: no strict carrier, no operator stamp');
+  });
+
+  it('CP2: this turn\'s own pick wins over the carried one', async () => {
+    const { decision } = await run(base({
+      manualSelects: { [TASK]: JSON.stringify({ cli: 'codex' }) },
+      priorManualSelects: [JSON.stringify({ cli: 'wc', model: 'mx' })],
+    }), ROUTED);
+    assert.equal(decision.bag!.candidateOrder[0], 'codex');
+    assert.ok(!('carriedPicks' in decision));
+  });
+
+  it('CP3: a turn that needs more than the carried model covers releases it (capability-up escape)', async () => {
+    const deps = { ...G1_DEPS, runtime: { models: { mx: { scoreBand: [1, 2] } } } } as unknown as ModelResolutionDeps;
+    const { decision } = await run(base({ depsFn: () => deps, priorManualSelects: [JSON.stringify({ cli: 'wc', model: 'mx' })] }), ROUTED);
+    assert.deepEqual(decision.bag!.candidateOrder, ['agy', 'codex'], 'held level 3 is above the band top 2: the brain order stands');
+    assert.ok(!('carriedPicks' in decision));
+  });
+
+  it('CP4: a lower-need turn keeps the carried model (no downward escape)', async () => {
+    const deps = { ...G1_DEPS, runtime: { models: { mx: { scoreBand: [4, 5] } } } } as unknown as ModelResolutionDeps;
+    const { decision } = await run(base({ depsFn: () => deps, priorManualSelects: [JSON.stringify({ cli: 'wc', model: 'mx' })] }), ROUTED);
+    assert.deepEqual(decision.bag!.candidateOrder, ['agy', 'codex', 'wc']);
+  });
+
+  it('CP5: a carried pick whose worker is cooling or unresolvable changes nothing', async () => {
+    const cooling = await run(base({ pickAvailabilityFn: async () => false, priorManualSelects: [JSON.stringify({ cli: 'wc', model: 'mx' })] }), ROUTED);
+    assert.deepEqual(cooling.decision.bag!.candidateOrder, ['agy', 'codex']);
+    const gone = await run(base({ priorManualSelects: [JSON.stringify({ cli: 'wc', model: 'retired-model' })] }), ROUTED);
+    assert.deepEqual(gone.decision.bag!.candidateOrder, ['agy', 'codex']);
+    assert.ok(!('carriedPicks' in gone.decision));
+  });
+
+  it('CP6: a worker the brain ranked keeps its place and model; the others join once each, behind it', async () => {
+    const { decision } = await run(base({ priorManualSelects: [
+      JSON.stringify({ cli: 'wc', model: 'mx' }),
+      JSON.stringify({ cli: 'codex' }),
+      JSON.stringify({ cli: 'wc' }),
+    ] }), ROUTED);
+    assert.deepEqual(decision.bag!.candidateOrder, ['agy', 'codex', 'wc']);
+    assert.deepEqual(decision.bag!.hops[2], { worker: 'wc', model: 'mx' }, 'the newest pick of a worker decides its model');
+    assert.deepEqual(decision.carriedPicks!.map((p) => p.cli), ['wc'], 'only the joined worker is released');
+  });
+
+  it('CP7: the capability-up escape drops only the pick whose model is too small', async () => {
+    const deps = { ...G1_DEPS, runtime: { models: { mx: { scoreBand: [1, 2] } } } } as unknown as ModelResolutionDeps;
+    const { decision } = await run(base({ depsFn: () => deps, priorManualSelects: [
+      JSON.stringify({ cli: 'wc', model: 'mx' }),
+      JSON.stringify({ cli: 'codex' }),
+    ] }), ROUTED);
+    assert.deepEqual(decision.bag!.candidateOrder, ['agy', 'codex']);
+    assert.ok(!('carriedPicks' in decision));
+  });
+});

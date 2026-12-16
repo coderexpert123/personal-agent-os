@@ -785,6 +785,10 @@ export interface AutoDispatchEligibilityOpts {
   preferredWorker?: string;
   workerPin?: string;
   excludeWorkers?: Set<string>;
+  /** manual_only workers this dispatch may use without naming them first —
+   *  the workers the operator picked earlier in the same conversation
+   *  (carried picks, 2026-12-15). */
+  releasedWorkers?: readonly string[];
 }
 
 /**
@@ -797,7 +801,12 @@ export async function autoDispatchEligibility(
   worker: WorkerConfig,
   opts: AutoDispatchEligibilityOpts = {},
 ): Promise<{ eligible: true } | { eligible: false; reason: AutoDispatchIneligibility }> {
-  if (worker.manual_only && opts.preferredWorker !== worker.name && opts.workerPin !== worker.name) {
+  if (
+    worker.manual_only
+    && opts.preferredWorker !== worker.name
+    && opts.workerPin !== worker.name
+    && !(opts.releasedWorkers ?? []).includes(worker.name)
+  ) {
     return { eligible: false, reason: 'manual_only' };
   }
   if (opts.excludeWorkers?.has(worker.name)) {

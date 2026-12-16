@@ -73,8 +73,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * the foreground notice stays ONE (id SERVICE_NOTIFICATION_ID).
  *
  * The service owns its notification state: a conversation seen for the first
- * time only seeds the map (no backlog storm), and nothing is posted while the
- * app UI is visible (the app already shows the change in place).
+ * time only seeds the map (no backlog storm) unless it arrives failed or with an
+ * open question, and while the app UI is visible only questions in other
+ * conversations are posted (the app already shows the rest in place).
  *
  * Notices are grouped WhatsApp-style (vi-0d9eb15ddf3c, 2026-10-16, refining
  * vi-4612a44ad338): one silent summary row when collapsed, one tappable child
@@ -104,6 +105,9 @@ public class NotificationService extends Service {
   private static final long NO_TOKEN_MS = 30_000;
   /** Signed out: probe slowly for a fresh token the app may have synced. */
   private static final long SIGNED_OUT_MS = 60_000;
+  /** How long a question alert waits for the page to say which conversation is
+   *  on screen; no reply in time means the alert is posted. */
+  private static final long OPEN_CONVERSATION_WAIT_MS = 1_000;
   /** The ONE foreground "connection" notice, shared by every watcher. */
   private static final int SERVICE_NOTIFICATION_ID = 1;
 
@@ -144,8 +148,8 @@ public class NotificationService extends Service {
     }
   }
 
-  /** The app UI became visible/hidden. While visible nothing is posted; the
-   *  seen-maps keep updating. On hide, poll immediately so a transition that
+  /** The app UI became visible/hidden. While visible only questions are
+   *  posted; the seen-maps keep updating. On hide, poll immediately so a transition that
    *  landed while the app was open is still noticed. */
   static void setUiVisible(boolean visible) {
     uiVisible = visible;
@@ -450,8 +454,9 @@ public class NotificationService extends Service {
         Log.w(TAG, "conversations payload unreadable", e);
         return bumpBackoff();
       }
-      boolean emit = !firstScan && !uiVisible;
-      NotificationPlanner.Plan plan = NotificationPlanner.plan(seen, conversations, emit);
+      boolean visible = uiVisible;
+      NotificationPlanner.Plan plan =
+          NotificationPlanner.plan(seen, conversations, !firstScan, visible);
       seen = plan.seen;
       firstScan = false;
       // One notification slot, many events: a notification that is no longer in
@@ -469,7 +474,7 @@ public class NotificationService extends Service {
       if (nm != null) {
         java.util.Set<String> dismissed = new java.util.HashSet<>();
         for (NotificationPlanner.Conv c : conversations) {
-          if (!NotificationPlanner.isViewedCurrent(c)) continue;
+          if (!NotificationPlanner.autoDismiss(c)) continue;
           boolean hasChild = false;
           for (NotificationPlanner.Notice n : updates.items()) {
             if (n.conversationId.equals(c.id)) {
@@ -491,8 +496,15 @@ public class NotificationService extends Service {
         }
       }
 
-      for (NotificationPlanner.Notice n : plan.notices) postChild(n);
-      if (!plan.notices.isEmpty()) postSummary();
+      List<NotificationPlanner.Notice> notices = plan.notices;
+      if (visible && !notices.isEmpty()) {
+        // The app is on screen: a question still alerts, unless it is in the
+        // very conversation being read.
+        notices = NotificationPlanner.withoutOpen(notices,
+            MainActivity.conversationOnScreen(key, OPEN_CONVERSATION_WAIT_MS));
+      }
+      for (NotificationPlanner.Notice n : notices) postChild(n);
+      if (!notices.isEmpty()) postSummary();
       backoff = POLL_MS_DISCONNECTED;
       return wsConnected() ? WS_IDLE_POLL_MS : POLL_MS_DISCONNECTED;
     }
@@ -830,7 +842,8 @@ public class NotificationService extends Service {
           str(o, "result_summary"),
           str(o, "next_action"),
           str(o, "viewed_at"),
-          str(o, "answer_landed_at")));
+          str(o, "answer_landed_at"),
+          str(o, "latest_task_id")));
     }
     return out;
   }

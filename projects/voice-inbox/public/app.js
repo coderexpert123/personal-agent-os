@@ -169,7 +169,12 @@ const INPUT_KINDS = ['secret', 'text', 'choice', 'oauth', 'file', 'confirm', 'fo
 // v321: the phone app's place-keeping is sturdier - a reload from the bottom of a conversation comes back on the newest turn even if the page got shorter, the desktop split reloads as before, Settings and the Notes/Ask tabs remember their scroll place, and signing out forgets it (app.js, sw.js).
 // v322: a button or a form on an answer now sends its request as the next turn of that conversation; it used to be marked as feedback, so the assistant investigated instead of doing the work (app.js, sw.js).
 // v323: conversations can be forked and renamed, a fork shows where it came from, and stopping a delayed conversation cancels it and clears overdue scheduled follow-ups (built on Windows, merged 2026-12-09) (app.js, sw.js).
-const SHELL_VERSION = 'v324';
+// v325: the multi-step form on a question now has a tidy layout - Back and Next sit on one row, the answer options are bordered cards with the chosen one highlighted, and the step number is shown once instead of twice (app.js, sw.js, styles.css).
+// v326: the Attach button in the multi-step form is back to its normal size and the empty recording status no longer leaves a gap (app.js, sw.js, styles.css).
+// v327: Fork conversation now goes straight to the message box (no naming step), the fork is named from your first message, and a forked conversation shows a Fork mark in the list (app.js, sw.js, styles.css).
+// v328: picking a model now carries into the next message of that conversation (it is tried first unless the work needs a stronger model), and the Devin model list shows each model once instead of once per effort level (app.js, sw.js).
+// v330: you can pin a model to a conversation from the model picker, so every message there uses it until you unpin it; the model button shows a pin mark while one is pinned (app.js, sw.js, styles.css).
+const SHELL_VERSION = 'v330';
 /** WP-5 recap pagination: folded earlier turns render in pages of this size. */
 const RECAP_PAGE = 10;
 
@@ -6696,7 +6701,10 @@ function conversationRow(conv) {
   // it only renders when it IS the pending ask, so a stale instruction can
   // never pose as the thing to do.
   const lines = conversationLines(conv);
+  const forkChip = conv.forked ? h('span', { class: 'fork-chip', title: conv.fork_of_title ? 'Forked from “' + conv.fork_of_title + '”' : 'Forked from an earlier conversation' },
+                                forkIcon(12), 'Fork') : null;
   const body = [h('div', { class: 'row-said' }, sourceMark(conv, 14, 'currentColor', 3, toneClass),
+                  forkChip,
                   h('div', { class: 'row-title clamp2' }, lines.title))];
   if (lines.recap) body.push(h('p', { class: 'answer clamp1 row-answer' + (muted ? ' quiet' : '') }, lines.recap));
   const latest = conv.recap && conv.result_summary
@@ -7560,11 +7568,11 @@ function forkIcon(size, tone) {
 }
 
 /** The Fork entry both conversation sheets carry (2026-12-07): opens the
- *  fork sheet about this conversation. The sheet closes first. */
+ *  composer in Fork mode directly. No title sheet. */
 function forkMenuRow(conv) {
   return h('button', {
     class: 'menu-row', type: 'button',
-    onclick: () => { closeSheet(); openForkSheet({ about: conv.conversation_id, title: conversationLines(conv).title }); },
+    onclick: () => { closeSheet(); openComposer({ fork: { about: conv.conversation_id, title: conversationLines(conv).title } }); },
   }, forkIcon(18), h('span', {}, 'Fork conversation'));
 }
 
@@ -15386,9 +15394,10 @@ function openBulkRedirectConfirmSheet(count, runningKnown, onAnswer) {
 }
 
 /**
- * The composer model picker (operator model select, 2026-11-13; TURN-SCOPED
- * per the operator ruling 2026-12-07 — the pick is "just the model for the
- * turn"; there is no conversation-default concept in the UI): a cascading
+ * The composer model picker (operator model select, 2026-11-13). Two scopes,
+ * chosen by the control at the top (operator, 2026-12-15): "Just this message"
+ * (the default) and "Pin to this conversation" — every message uses the pinned
+ * model until it is unpinned. A cascading
  * sheet — one level at a time (assistant → model → effort, with a
  * provider/type category level inserted for very large catalogs and a
  * lead-model subheading level inside Fusion), Auto first
@@ -15400,14 +15409,12 @@ function openBulkRedirectConfirmSheet(count, runningKnown, onAnswer) {
  * and the armed one-shot pick must survive its close. Every path is HELD:
  * the pick rides the NEXT send's POST
  * /tasks `model_select` field (SPEC §2.3) and the composer clears it after
- * that send — later turns follow the previous turn as before. The ONE
- * exception is Auto at level 1 over a conversation that ALREADY carries a
- * standing default (conversation_meta.manual_select, written by an older
- * build or the API): Auto then CLEARS it through the PUT endpoint
- * (manual_select: null) so Auto really means automatic again — the endpoint
- * stays for the API; the UI never writes a PICK through it. A held pick
- * resolves locally (no failure path); only the Auto-clear PUT can fail, and
- * failure keeps the sheet open with a plain notice. The sheet is
+ * that send. The PIN is conversation_meta.manual_select: on an existing
+ * conversation it is written (and, by Unpin or Auto at level 1, cleared)
+ * through the PUT endpoint at once; on a new conversation it rides the first
+ * send as `model_pin`. A held pick resolves locally (no failure path); only
+ * the PUT can fail, and failure keeps the sheet open with a plain notice. The
+ * sheet is
  * deliberately SILENT about switch latency (operator decision 3). Roster
  * data: the settings cache only — a cold cache fills ONCE through the same
  * /settings/models read the settings page uses, never a second roster read.
@@ -15418,7 +15425,11 @@ function openBulkRedirectConfirmSheet(count, runningKnown, onAnswer) {
  * armSheetKeyboard shape as openStopConfirmSheet.
  *
  * opts.currentSel — the chip's current effective pick (the armed hold, else
- * the conversation's standing default), preseeded into the levels.
+ * the conversation's pinned model), preseeded into the levels.
+ * opts.pinnedLabel / opts.heldLabel — display labels of the pinned model and
+ * of the pick armed for the next message ('' = none).
+ * opts.onPicked(sel, pinned) — `pinned` is true only for a new conversation's
+ * pinned pick; an existing conversation's pin is already saved by then.
  */
 function openModelSelectSheet(conv, opts) {
   const o = opts || {};
@@ -15440,14 +15451,30 @@ function openModelSelectSheet(conv, opts) {
   scrimEl.addEventListener('click', closeSheet);
   const notice = h('p', { class: 'sheet-secondary model-select-notice', 'aria-live': 'polite', hidden: true });
   const bodyEl = h('div', { class: 'menu-rows model-select-levels' });
+  const hasConversation = !!(conv && conv.conversation_id);
+  let pinMode = !hasConversation && !!o.heldPinned;
+  const scopeOpt = (pin, labelText, hint) => h('button', {
+    class: 'seg-opt', type: 'button', role: 'radio', 'aria-checked': String(pinMode === pin),
+    onclick: () => {
+      pinMode = pin;
+      scopeThis.setAttribute('aria-checked', String(!pin));
+      scopePin.setAttribute('aria-checked', String(pin));
+      renderPinRows();
+    },
+  }, h('span', { class: 'seg-label' }, labelText), h('span', { class: 'seg-hint' }, hint));
+  const scopeThis = scopeOpt(false, 'Just this message', o.pinnedLabel ? 'Then back to the pinned model' : 'Then back to Auto');
+  const scopePin = scopeOpt(true, 'Pin to this conversation', 'Every message, until you unpin');
+  const scopeEl = h('div', { class: 'seg model-select-scope', role: 'radiogroup', 'aria-label': 'Use this model for' }, scopeThis, scopePin);
+  const pinRowsEl = h('div', { class: 'menu-rows model-select-pin-rows' });
   const mySheet = h('div', {
     class: 'sheet model-select-sheet', role: 'dialog', 'aria-modal': 'true',
-    'aria-label': 'Model for this message', tabindex: '-1',
+    'aria-label': 'Choose a model', tabindex: '-1',
   },
     h('div', { class: 'pill-row' },
-      h('span', { class: 'pill' }, 'Model for this message'),
-      h('span', { class: 'sheet-secondary' }, 'applies to the next message you send')),
+      h('span', { class: 'pill' }, 'Choose a model')),
+    scopeEl,
     notice,
+    pinRowsEl,
     bodyEl);
   sheetEl = mySheet;
   document.body.append(scrimEl, mySheet);
@@ -15461,30 +15488,28 @@ function openModelSelectSheet(conv, opts) {
   let pickedModel = (startSel && startSel.model) ? String(startSel.model) : null;
   let pickedCategory = null;
   let pickedFusionGroup = null;
+  let pickedEffortMembers = null;
+  let pickedPlainId = null;
   let currentLevel = 1;
 
-  // A standing default only exists when the caller handed a conversation AND
-  // that conversation carries one (older build / API write).
+  // A pinned model only exists on a conversation that carries one.
   const hasStandingDefault = !!(conv && conv.manual_select && typeof conv.manual_select === 'object');
 
   async function write(envelope) {
-    // The pick is HELD: it rides the NEXT send's POST /tasks `model_select`
-    // field (SPEC §2.3) — never a PUT, and the conversation default is
-    // never written by the UI. Local resolve: no failure path, so the
-    // notice stays unused on this branch.
-    if (envelope !== null || !hasStandingDefault) {
+    const savesPin = envelope !== null ? (pinMode && hasConversation) : hasStandingDefault;
+    // Not a pin change: the pick is HELD and rides the NEXT send's POST
+    // /tasks `model_select` field (SPEC §2.3). Local resolve, no failure path.
+    if (!savesPin) {
       closeSheet();
-      if (onPicked) onPicked(envelope);
+      if (onPicked) onPicked(envelope, pinMode && envelope !== null);
       return;
     }
-    // Auto at level 1 over a STANDING default: clear it through the PUT
-    // endpoint's ONE writer so Auto really means automatic again. This is
-    // the UI's only PUT, and it writes null, never a pick. The promise is
-    // also the module-level in-flight marker (pendingModelSelectClear): the
-    // send path awaits it before POSTing /tasks, so a send tapped while the
-    // clear is still in flight (sheet dismissed mid-PUT) can never create
-    // the task under the old default (the Auto-then-send race, WP3c
-    // 2026-12-07). The PUT is NOT awaited here — the sheet closes through
+    // Pin (a pick) or unpin (null) an existing conversation, through the PUT
+    // endpoint's ONE writer. The promise is also the module-level in-flight
+    // marker (pendingModelSelectClear): the send path awaits it before
+    // POSTing /tasks, so a send tapped while the save is still in flight
+    // (sheet dismissed mid-PUT) can never create the task under the old pin
+    // (the Auto-then-send race, WP3c 2026-12-07). The PUT is NOT awaited here — the sheet closes through
     // the promise's own success path, and a failure shows its plain notice
     // right here while the marker still reports the failure to the send.
     const clear = (async () => {
@@ -15492,9 +15517,13 @@ function openModelSelectSheet(conv, opts) {
         const res = await api('/conversations/' + encodeURIComponent(conv.conversation_id) + '/model-select', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ manual_select: null }),
+          body: JSON.stringify({ manual_select: envelope }),
         });
         conv.manual_select = (res && res.manual_select !== undefined) ? res.manual_select : null;
+        // The composer can hold an older copy of the conversation than the page.
+        if (state.conversation && state.conversation.conversation_id === conv.conversation_id) {
+          state.conversation.manual_select = conv.manual_select;
+        }
         // The operator may have dismissed the picker while this clear was in
         // flight. At that point closeSheet has already restored the composer
         // into the shared sheet slot; an unguarded second close would discard
@@ -15518,14 +15547,75 @@ function openModelSelectSheet(conv, opts) {
       h('span', {}, labelText, secondary ? h('span', { class: 'sheet-secondary' }, ' — ' + secondary) : null));
   }
 
+  // Above the list: take the pin off, or pin what is already chosen for the
+  // next message without walking the levels again.
+  function renderPinRows() {
+    const rows = [];
+    if (hasStandingDefault) {
+      rows.push(optionRow('Unpin ' + (o.pinnedLabel || 'the model'), 'back to Auto', () => write(null)));
+    }
+    if (pinMode && o.heldLabel && o.currentSel) {
+      rows.push(optionRow('Pin ' + o.heldLabel, '', () => write(o.currentSel)));
+    }
+    pinRowsEl.replaceChildren(...rows);
+    pinRowsEl.hidden = rows.length === 0;
+  }
+  renderPinRows();
+
   function autoRow(envelope) {
     return h('button', { class: 'menu-row', type: 'button', onclick: () => write(envelope) },
       h('span', {}, 'Auto'));
   }
 
   function pickerModels(worker) {
-    return ((worker && worker.models) || []).filter((m) =>
-      !(m.retired || m.enabled === false || m.selectable === false));
+    return pickerEffortGroups(worker, ((worker && worker.models) || []).filter((m) =>
+      !(m.retired || m.enabled === false || m.selectable === false)));
+  }
+
+  // Effort-in-the-name catalogs (devin, agy — operator 2026-12-15): the
+  // catalog lists one id per effort ("… High", "… Max"), so the model level
+  // used to show the effort in the model name and then ask for the effort
+  // again. Ids that differ only by the effort word collapse into ONE model
+  // row (normal and fast/priority/ultrafast stay apart — different prices);
+  // the effort level then lists that model's own effort words. The envelope
+  // is unchanged: the picked effort's own id plus the effort word.
+  function pickerEffortGroups(worker, models) {
+    if (!worker || !SUFFIX_EFFORT_CLIS.has(String(worker.id || '').toLowerCase())) return models;
+    const groups = [];
+    const byKey = new Map();
+    for (const m of models) {
+      const sp = splitModelEffort(worker.id, m.id, '');
+      const key = String(sp.model).replace(/\./g, '-').toLowerCase() + '\u0000' + sp.variant;
+      let g = byKey.get(key);
+      if (!g) {
+        g = { first: m, plain: null, members: [], variant: sp.variant };
+        byKey.set(key, g);
+        groups.push(g);
+      }
+      if (sp.effort) g.members.push({ m, effort: sp.effort });
+      else if (!g.plain) g.plain = m;
+    }
+    const rank = (w) => { const i = [...EFFORT_WORDS].indexOf(w); return i < 0 ? 99 : i; };
+    const out = [];
+    for (const g of groups) {
+      if (g.members.length === 0) { out.push(g.plain || g.first); continue; }
+      if (g.members.length === 1 && !g.plain) { out.push(g.first); continue; }
+      g.members.sort((a, b) => rank(a.effort) - rank(b.effort));
+      const base = g.plain || g.members[0].m;
+      const variantWord = g.variant === 'lightning' ? 'ultrafast' : settingsVariantLabel(g.variant);
+      const family = String(base.family || g.members[0].m.family || '').trim();
+      const name = (g.plain && g.plain.name && g.plain.name !== g.plain.id)
+        ? g.plain.name
+        : (family ? family + (variantWord ? ' (' + variantWord + ')' : '') : (base.name || base.id));
+      out.push(Object.assign({}, base, {
+        id: base.id,
+        name,
+        free: g.members.some((x) => x.m.free) || !!(g.plain && g.plain.free),
+        effortMembers: g.members.map((x) => ({ id: x.m.id, effort: x.effort })),
+        plainId: g.plain ? g.plain.id : null,
+      }));
+    }
+    return out;
   }
 
   function hiddenModelCount(worker) {
@@ -15633,6 +15723,13 @@ function openModelSelectSheet(conv, opts) {
 
   function chooseModel(worker, m) {
     pickedModel = m.id;
+    pickedEffortMembers = null;
+    if (m && Array.isArray(m.effortMembers)) {
+      pickedEffortMembers = m.effortMembers;
+      pickedPlainId = m.plainId || null;
+      renderLevel(effortLevelFor(worker));
+      return;
+    }
     const efforts = (worker && Array.isArray(worker.efforts)) ? worker.efforts : [];
     if (efforts.length === 0) {
       write({ cli: pickedCli, model: pickedModel });
@@ -15655,6 +15752,17 @@ function openModelSelectSheet(conv, opts) {
   }
 
   function effortRows(worker) {
+    if (pickedEffortMembers) {
+      // A collapsed effort-in-the-name model: Auto is its plain id when the
+      // catalog has one, else its medium (or first) effort id as listed.
+      const mid = pickedEffortMembers.find((x) => x.effort === 'medium') || pickedEffortMembers[0];
+      const out = [autoRow({ cli: pickedCli, model: pickedPlainId || mid.id })];
+      for (const x of pickedEffortMembers) {
+        out.push(optionRow(String(x.effort), '',
+          () => write({ cli: pickedCli, model: x.id, effort: x.effort })));
+      }
+      return out;
+    }
     const rows = [autoRow({ cli: pickedCli, model: pickedModel })];
     const efforts = (worker && Array.isArray(worker.efforts)) ? worker.efforts : [];
     for (const word of efforts) {
@@ -15820,7 +15928,11 @@ function listSignature(conversations) {
     // A mid-run progress event (planning -> building) does not bump the
     // task's updated_at (ledger.ts appendEvent), so latest_step must be its
     // own signature field or a phase change would never re-render the row.
-    c.latest_step || ''].join('~')).join(';');
+    c.latest_step || '',
+    // v30 fork mark: whether this is a fork conversation
+    c.forked || '',
+    // v30 fork mark: the parent's current title
+    c.fork_of_title || ''].join('~')).join(';');
 }
 
 // ---------------------------------------------------------------------------
@@ -17223,7 +17335,6 @@ case 'form': {
             }, 'Back')
           );
         }
-        navEl.append(h('span', { class: 'wizard-step-cur' }, 'Step ' + (index + 1) + ' of ' + steps.length));
         if (!isLast) {
           navEl.append(
             h('button', {
@@ -17564,7 +17675,7 @@ function newClientRequestId() {
   return '';
 }
 
-async function createTask({ text, blob, files, audioName, continuesTaskId, steer, intent, feedbackAbout, modelSelect, forkOf, forkTitle }) {
+async function createTask({ text, blob, files, audioName, continuesTaskId, steer, intent, feedbackAbout, modelSelect, modelPin, forkOf, forkTitle }) {
   // P6: the surface hint — which device class the operator ASKED from, read
   // once here because this is the only moment it is knowable. `<= 680` is the
   // CSS phone breakpoint (`@media (max-width: 680px)`), not a second number:
@@ -17599,6 +17710,7 @@ async function createTask({ text, blob, files, audioName, continuesTaskId, steer
       if (intent) fd.append('intent', intent);
       if (modelSelect && typeof modelSelect === 'object' && modelSelect.cli) {
         fd.append('model_select', JSON.stringify(modelSelect));
+        if (modelPin) fd.append('model_pin', 'true');
       }
       fd.append('shell', SHELL_VERSION);
       if (feedbackAbout) fd.append('feedback_about', feedbackAbout);
@@ -17628,6 +17740,7 @@ async function createTask({ text, blob, files, audioName, continuesTaskId, steer
     if (intent) payload.intent = intent;
     if (modelSelect && typeof modelSelect === 'object' && modelSelect.cli) {
       payload.model_select = modelSelect;
+      if (modelPin) payload.model_pin = true;
     }
     payload.shell = SHELL_VERSION;
     if (feedbackAbout) payload.feedback_about = feedbackAbout;
@@ -18640,8 +18753,8 @@ function manualSelectChipLabel(sel) {
   return parts.join(' · ');
 }
 
-// The ONE in-flight conversation-default clear (the Auto-over-standing-default
-// PUT, the UI's only write through the /model-select endpoint). Set by the
+// The ONE in-flight pin change (pin or unpin, the PUT through the
+// /model-select endpoint). Set by the
 // sheet's write path, consumed by the send path (WP3c, 2026-12-07).
 let pendingModelSelectClear = null;
 
@@ -18657,14 +18770,14 @@ function composerHeldPick(composer) {
 function clearComposerHeldPick(composer) {
   composer.promptSelect = null;
   composer.creationSelect = null;
+  composer.creationPin = false;
 }
 
-/** The send path's gate on the in-flight default clear (WP3c, 2026-12-07):
- *  a send tapped while the Auto-over-standing-default PUT is still in flight
- *  (sheet dismissed mid-PUT) WAITS here, so the task can never be created
- *  under the old default. Resolves null when nothing is pending, the clear
- *  succeeded, or the session layer owns the failure (401); resolves the
- *  plain failure notice text when the clear failed — the caller surfaces it
+/** The send path's gate on an in-flight pin change (WP3c, 2026-12-07): a send
+ *  tapped while the PUT is still in flight (sheet dismissed mid-PUT) WAITS
+ *  here, so the task can never be created under the old pin. Resolves null
+ *  when nothing is pending, the save succeeded, or the session layer owns the
+ *  failure (401); resolves the plain failure notice text when it failed — the caller surfaces it
  *  and the send proceeds either way. The marker is consumed on the read. */
 async function awaitModelSelectClear() {
   if (!pendingModelSelectClear) return null;
@@ -18674,8 +18787,8 @@ async function awaitModelSelectClear() {
 }
 
 /**
- * The composer's model chip (operator model select, 2026-11-13; TURN-SCOPED
- * per the operator ruling 2026-12-07): shows what the NEXT send will use and
+ * The composer's model chip (operator model select, 2026-11-13): shows what
+ * the NEXT send will use, with a pin mark when that is a pinned model, and
  * opens the cascade sheet on tap. `holder` is the mutable composer object —
  * the chip repaints from the sheet's onPicked hook, never a local copy.
  * onChange fires after every pick (the composer's repaint hook).
@@ -18683,46 +18796,55 @@ async function awaitModelSelectClear() {
  * The pick is held ONE-SHOT on the composer and rides the next send's POST
  * /tasks `model_select` field (SPEC §2.3); the composer clears it after the
  * send. A NEW conversation holds it on creationSelect; an existing one holds
- * it on promptSelect (the per-prompt slot) — the conversation default is
- * never written by the UI. With nothing armed the label falls back to the
- * conversation's standing default (conversation_meta.manual_select, from an
- * older build or the API), so it always names what the next turn will use.
+ * it on promptSelect (the per-prompt slot). With nothing armed the label falls
+ * back to the conversation's pinned model (conversation_meta.manual_select),
+ * so it always names what the next turn will use. Pinning from the sheet saves
+ * at once on an existing conversation; on a new one creationPin rides the
+ * first send.
  */
 function composerModelChip(holder, onChange) {
   const conv = holder.conv || null;
   const creation = !(conv && conv.conversation_id);
   const current = () => (creation ? holder.creationSelect
     : (holder.promptSelect || (conv && conv.manual_select)));
+  const pinned = () => (creation ? !!(holder.creationPin && holder.creationSelect)
+    : !!(!holder.promptSelect && conv.manual_select && conv.manual_select.cli));
   const label = h('span', { class: 'composer-model-chip-label' },
     manualSelectChipLabel(current()));
-  const paint = (sel) => {
-    label.textContent = manualSelectChipLabel(sel);
-    chip.setAttribute('aria-label', 'Model for this message: ' + label.textContent + ' — tap to change');
+  const mark = h('span', { class: 'composer-model-chip-pin', 'aria-hidden': 'true', hidden: !pinned() }, notesGlyph('pin', 12));
+  const aria = () => (pinned() ? 'Model pinned to this conversation: ' : 'Model for this message: ')
+    + label.textContent + ' — tap to change';
+  const paint = () => {
+    label.textContent = manualSelectChipLabel(current());
+    mark.hidden = !pinned();
+    chip.setAttribute('aria-label', aria());
   };
   const chip = h('button', {
     class: 'composer-model-chip cap-bar-steer', type: 'button',
-    'aria-label': 'Model for this message: ' + label.textContent + ' — tap to change',
-    title: 'Model for this message',
+    'aria-label': aria(),
+    title: 'Model',
     onclick: () => {
       // The slot's value when THIS sheet opened: a late resolution from an
-      // in-flight default clear (Auto over a standing default, sheet dismissed
-      // mid-PUT — WP3c 2026-12-07) applies its null only when the slot still
-      // holds what it held then, so a pick armed through a later sheet
-      // survives the stale clear.
+      // in-flight pin change (sheet dismissed mid-PUT — WP3c 2026-12-07)
+      // applies its null only when the slot still holds what it held then, so
+      // a pick armed through a later sheet survives it.
       const heldAtOpen = creation ? holder.creationSelect : holder.promptSelect;
       openModelSelectSheet(conv, {
         currentSel: current(),
-        onPicked: (sel) => {
+        pinnedLabel: !creation && conv.manual_select && conv.manual_select.cli ? manualSelectChipLabel(conv.manual_select) : '',
+        heldLabel: heldAtOpen ? manualSelectChipLabel(heldAtOpen) : '',
+        heldPinned: creation && !!holder.creationPin,
+        onPicked: (sel, pin) => {
           if (sel === null
-            && heldAtOpen !== (creation ? holder.creationSelect : holder.promptSelect)) return;
-          if (creation) holder.creationSelect = sel;
+            && heldAtOpen !== (creation ? holder.creationSelect : holder.promptSelect)) { paint(); return; }
+          if (creation) { holder.creationSelect = sel; holder.creationPin = !!(sel && pin); }
           else holder.promptSelect = sel;
-          paint(sel);
+          paint();
           if (onChange) onChange(sel);
         },
       });
     },
-  }, label);
+  }, mark, label);
   return chip;
 }
 
@@ -18776,6 +18898,7 @@ function openComposer(opts) {
     // clears both slots after success.
     promptSelect: null,
     creationSelect: null,
+    creationPin: false, // keep the creation pick for the whole conversation
     steer: steerable ? (o.steer || replySteerMode(o.conv)) : undefined,
     intent: fuMode ? 'auto' : undefined,
     steerPicked: false,
@@ -18913,7 +19036,7 @@ function openComposer(opts) {
   // --- the field ----------------------------------------------------------
   const field = h('textarea', {
     class: 'field composer-field', rows: '1',
-    placeholder: 'Type a message…', 'aria-label': 'Your message',
+    placeholder: fk ? 'What should the fork do?' : 'Type a message…', 'aria-label': 'Your message',
   });
   const addNote = h('button', {
     class: 'linkish icon-btn composer-add', type: 'button', hidden: true,
@@ -19099,12 +19222,10 @@ function openComposer(opts) {
   // pill, context, model chip, prompt chip, steer chip, close.
   let modelChip = null;
   if (!capture) {
-    // ONE model button per composer (operator rulings 2026-12-07): the pick
-    // is TURN-SCOPED — held one-shot for the NEXT send (promptSelect on a
-    // reply, creationSelect on a new conversation), never a standing
-    // default. With nothing armed the chip names what the next turn will
-    // use anyway: the conversation's standing default, if an older build or
-    // the API wrote one.
+    // ONE model button per composer (operator ruling 2026-12-07): a pick is
+    // held one-shot for the NEXT send (promptSelect on a reply, creationSelect
+    // on a new conversation) unless the operator pins it (2026-12-15). With
+    // nothing armed the chip names the pinned model, else Auto.
     modelChip = composerModelChip(composer);
     pillChildren.push(modelChip);
   }
@@ -19264,8 +19385,8 @@ function openComposer(opts) {
         // only — the per-prompt pick on a reply, the creation pick on a new
         // conversation. Exactly one can be armed; both clear after the send.
         modelSelect: composerHeldPick(composer),
+        modelPin: composer.creationPin,
         forkOf: composer.fork ? composer.fork.about : undefined,
-        forkTitle: composer.fork ? composer.fork.title : undefined,
       });
       const wasFeedback = !!composer.feedback;
       const wasFork = !!composer.fork;
@@ -20298,47 +20419,6 @@ function openFeedbackSheet({ about, title }) {
   document.body.append(scrimEl, sheetEl);
   armSheetKeyboard();
   textarea.focus();
-}
-
-/**
- * The fork sheet (2026-12-07): the operator names the new conversation, then
- * the composer opens in Fork mode — the first message (typed or recorded)
- * opens the new conversation with the original's history and notes. The
- * original is never changed.
- */
-function openForkSheet({ about, title }) {
-  if (sheetEl) closeSheet();
-  sheetTrigger = document.activeElement;
-  const input = h('input', {
-    class: 'field', type: 'text', maxlength: '60', value: String(title || '').slice(0, 60),
-    'aria-label': 'Title for the new conversation',
-  });
-  const cancel = h('button', {
-    class: 'act act-quiet icon-btn', type: 'button', 'aria-label': 'Cancel', title: 'Cancel',
-  }, crossIcon(18, 'currentColor'));
-  const go = h('button', { class: 'act act-primary', type: 'button' }, 'Continue');
-  scrimEl = h('div', { class: 'scrim' });
-  scrimEl.addEventListener('click', closeSheet);
-  sheetEl = h('div', {
-    class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Fork conversation',
-  },
-    h('div', { class: 'pill-row' }, h('span', { class: 'pill' }, 'Fork conversation')),
-    h('p', { class: 'sheet-secondary' }, 'Starts a new conversation with the same history and notes. The original stays as it is.'),
-    input,
-    h('div', { class: 'act-row' }, go, cancel));
-  cancel.addEventListener('click', closeSheet);
-  const start = () => {
-    const value = input.value.trim();
-    if (!value) { showNotice('Give the new conversation a title.'); input.focus(); return; }
-    closeSheet();
-    openComposer({ fork: { about, title: value } });
-  };
-  go.addEventListener('click', start);
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); start(); } });
-  document.body.append(scrimEl, sheetEl);
-  armSheetKeyboard();
-  input.focus();
-  input.select();
 }
 
 // ---------------------------------------------------------------------------

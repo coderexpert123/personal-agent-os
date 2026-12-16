@@ -22,10 +22,11 @@ import { page } from '../lib/flow/page.js';
 import { peerCycle } from '../lib/flow/peer.js';
 import { probeNames, writePathProbe } from '../lib/flow/probe.js';
 import { CannotCheck, checkRulesets } from '../lib/flow/rulesets.js';
+import { readPiece } from '../lib/flow/read-piece.js';
 import { watchCycle } from '../lib/flow/watch.js';
 
 export const FLOW_USAGE =
-  'Usage: pa flow <config --json | handover | publish | promote | lock | recover | status | privacy-check | setup-publisher | detect | ruleset-check | probe | watch | peer>';
+  'Usage: pa flow <config --json | handover | publish | promote | lock | recover | status | privacy-check | read-piece | setup-publisher | detect | ruleset-check | probe | watch | peer>';
 
 /** Trunk root (O10): PA_FRAMEWORK_ROOT, else `git rev-parse --show-toplevel`
  *  of the cwd, else the framework root the pa install resolves. */
@@ -287,6 +288,14 @@ async function probeVerb(args: string[]): Promise<number> {
   return 8;
 }
 
+async function readPieceVerb(args: string[]): Promise<number> {
+  const p = parseArgs(args, { values: ['--prompt-file'] });
+  if (!p || p.pos.length > 0 || !p.v['--prompt-file']) return usage('Usage: pa flow read-piece --prompt-file <f>');
+  const r = await readPiece(readFileSync(p.v['--prompt-file'], 'utf8'));
+  console.log(r.line);
+  return r.code;
+}
+
 async function watchVerb(args: string[]): Promise<number> {
   if (args.length !== 0) return usage('Usage: pa flow watch');
   await watchCycle(await loadFlowContext(), (l) => console.log(l));
@@ -319,6 +328,7 @@ const FLOW_VERBS: Record<string, (args: string[]) => Promise<number>> = {
   recover: guarded('recover', recoverVerb),
   status: guarded('status', statusVerb),
   'privacy-check': guarded('privacy-check', privacyVerb),
+  'read-piece': guarded('read-piece', readPieceVerb),
   'setup-publisher': guarded('setup-publisher', setupPublisherVerb),
   detect: guarded('detect', detectVerb),
   'ruleset-check': guarded('ruleset-check', rulesetCheckVerb),

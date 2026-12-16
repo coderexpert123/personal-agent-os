@@ -15,7 +15,7 @@
 //     here degrades a routing decision into a floor, never into a dead lane.
 
 import { join } from 'node:path';
-import type { CapabilityTier, ModelRouterConfig, PaConfig } from '../../types.js';
+import type { CapabilityTier, EffortScore, ModelRouterConfig, PaConfig } from '../../types.js';
 import { paHome } from '../../paths.js';
 import { logger } from '../log.js';
 import { deriveRoutingDecision } from '../routing-provenance.js';
@@ -34,7 +34,7 @@ import { constraintSetsAt, resolveConstraintRules } from '../constraint-rules.js
 import { isWorkerCoolingDown } from '../../rate-limits.js';
 import { applyManualSelect, parseManualSelect, resolveManualSelect } from './manual-select.js';
 import type { ManualSelectEnvelope, ManualSelectResolved } from './manual-select.js';
-import { loadModelResolutionDeps } from './model-resolution.js';
+import { loadModelResolutionDeps, modelScoreBand } from './model-resolution.js';
 import type { ModelResolutionDeps } from './model-resolution.js';
 import { routeTurn } from './router.js';
 import type { RouteTurnInput, RouteTurnResult } from './router.js';
@@ -94,6 +94,17 @@ export interface LaneDispatchInput {
    *  resolved, so a no-pick turn pays no reads; a fault reads as available
    *  (today's behavior). */
   pickAvailabilityFn?: (worker: string) => Promise<boolean>;
+  /** Carried picks (operator, 2026-12-15): the raw JSON-TEXT picks of this
+   *  conversation's EARLIER turns (tasks.manual_select), newest first,
+   *  supplied by the lane executor. Read ONLY when this dispatch carries no
+   *  pick of its own (Auto): the brain still classifies and orders the chain,
+   *  then every distinct picked worker (newest pick per worker) the brain did
+   *  not rank joins as a backup behind its order, newest first — including a
+   *  worker that is "only when picked" (manual_only) — unless it cannot serve
+   *  (unresolvable, cooling, banned) or the held effort score is ABOVE its
+   *  model's scoreBand (a capability-up escape). Never strict: failover
+   *  through the rest of the order stays open. */
+  priorManualSelects?: readonly string[];
 }
 
 export interface LaneDispatchDecision {
@@ -105,6 +116,8 @@ export interface LaneDispatchDecision {
    *  surface (phase C: rung 3's chain). */
   bag?: DispatchBag;
   effortProj?: 'applied' | 'nearest' | 'recategorize';
+  /** The held per-topic effort score the router/carry projected with; feeds the Try-again replacement. */
+  effortScore?: EffortScore;
   /** Phase B: the carry's placement-confidence label, stamped as PA_ROUTING_CONFIDENCE. */
   confidence?: 'high' | 'low';
   /** WP-J (2026-11-05): the ask/carry's CLASSIFIED NEED TIER — what the work
@@ -126,6 +139,11 @@ export interface LaneDispatchDecision {
    *  provenance word is corrected. Absent when no pick exists or the pick is
    *  servable — byte-identical then. */
   manualSelectUnavailable?: true;
+  /** Carried picks (2026-12-15): the conversation's earlier picks that joined
+   *  this dispatch's order as backups, newest first. Their
+   *  workers are released from manual_only for this dispatch only
+   *  (runWithFailover releasedWorkers). Absent when none joined. */
+  carriedPicks?: ManualSelectResolved[];
   /** 'no-block' | 'error' | 'dispatch-live' | routeTurn's own fail-open reason. */
   reason: string;
 }
@@ -312,6 +330,81 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
     }
   }
 
+  // Carried picks (operator, 2026-12-15): "when I pick a model, let it also
+  // be part of the routing brain call for the next turn" and then "when auto
+  // is there for that conversation, consider all the CLIs that have been
+  // picked, including the one asked to be picked only on selection ... for
+  // that thread only". Every distinct worker picked earlier in THIS
+  // conversation (newest pick per worker) is resolved ONCE here, only when
+  // this dispatch has no pick of its own; applied below to the brain's order
+  // on the live and floor rows.
+  const carried: Array<{ pick: ManualSelectEnvelope; sel: ManualSelectResolved; deps: ModelResolutionDeps }> = [];
+  const priorRaw = Array.isArray(input.priorManualSelects) ? input.priorManualSelects : [];
+  if (!manualPick && priorRaw.length > 0) {
+    let deps: ModelResolutionDeps | undefined;
+    const seen = new Set<string>();
+    for (const raw of priorRaw) {
+      try {
+        if (typeof raw !== 'string' || raw.length === 0) continue;
+        const pick = parseManualSelect(raw);
+        if (!pick) continue;
+        deps ??= (input.depsFn ?? loadModelResolutionDeps)();
+        const resolved = resolveManualSelect(pick, deps, { workerNames, effortProjection: mr?.effort_projection });
+        if (!resolved || seen.has(resolved.cli)) continue;
+        seen.add(resolved.cli);
+        const available = await (input.pickAvailabilityFn ?? defaultPickAvailable)(resolved.cli);
+        const banned = constraintSetsAt(resolveConstraintRules(input.config), input.now ?? new Date())
+          .banned.has(resolved.cli);
+        if (available !== false && !banned) carried.push({ pick, sel: resolved, deps });
+      } catch {
+        // one unreadable pick never drops the others
+      }
+    }
+  }
+  // Auto decides; a pin insists (operator, 2026-12-15, later the same day:
+  // "when Claude is active what is the need ... instead of having the model
+  // auto select it ... if they really want that model they should sticky it").
+  // So a carried pick is a BACKUP on Auto: a worker the brain already ranked
+  // keeps the brain's place and model, and one it did not rank (an "only when
+  // picked" worker) joins BEHIND the brain's order, newest pick first. It is
+  // left out when the turn needs MORE than its model covers (held effort score
+  // above the model's scoreBand top); a model without a band always joins.
+  // Insisting is the pin: conversation_meta.manual_select, snapshotted onto
+  // every turn as its own exact pick, so it never reaches this path.
+  const applyCarried = (
+    order: string[],
+    hops: DispatchHop[],
+    effortScore: EffortScore | undefined,
+  ): { order: string[]; hops: DispatchHop[]; applied: ManualSelectResolved[] } => {
+    const applied: ManualSelectResolved[] = [];
+    if (carried.length === 0 || !mr) return { order, hops, applied };
+    for (const c of carried) {
+      try {
+        if (order.includes(c.sel.cli)) continue;
+        const band = c.sel.model !== undefined ? modelScoreBand(c.sel.model, c.deps) : undefined;
+        if (band !== undefined && effortScore !== undefined && effortScore > band[1]) {
+          logger.info('dispatch-decision', `carried pick ${c.sel.cli}/${c.sel.model ?? ''} released: turn needs level ${effortScore}, model covers up to ${band[1]}`, { laneKey: input.laneKey });
+          continue;
+        }
+        const a = applyManualSelect(order, hops, c.pick, c.deps, {
+          workerNames,
+          effortProjection: mr.effort_projection,
+        });
+        if (!a.honored) continue;
+        // applyManualSelect builds the worker's hop at the head; move it last.
+        order = [...a.order.slice(1), a.order[0]];
+        hops = [...a.hops.slice(1), a.hops[0]];
+        applied.push(c.sel);
+      } catch {
+        // a faulting pick leaves the order as it was
+      }
+    }
+    if (applied.length > 0) {
+      logger.info('dispatch-decision', `conversation picks join as backups: ${applied.map((s) => s.cli).join(', ')} (newest first)`, { laneKey: input.laneKey });
+    }
+    return { order, hops, applied };
+  };
+
   // 1. No model_router block -> there is no brain to ask. Today's behavior
   //    exactly: a lane pin serves, otherwise the static floor. An operator
   //    pick counts as a pin (it needs no brain either).
@@ -417,6 +510,7 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
     });
     const floorLive = floor.length > 0;
     let floorBag: DispatchBag | undefined;
+    let floorCarried: ManualSelectResolved[] = [];
     if (floorLive) {
       // WP-3 launcher pin applies to the floor's order too — the fail-open
       // destination is still a conversation dispatch for the same task.
@@ -437,6 +531,11 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
         });
         order = applied.order;
         hops = applied.hops;
+      } else {
+        const c = applyCarried(order, hops, result.effortScore);
+        order = c.order;
+        hops = c.hops;
+        floorCarried = c.applied;
       }
       floorBag = { candidateOrder: order, hops };
     }
@@ -456,11 +555,16 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
     return {
       decision: deriveRoutingDecision({ command: false, routed: false, applied: false, rung: 3 }),
       ...(floorBag ? { bag: floorBag } : {}),
+      // Carried picks: the lane passes their workers as releasedWorkers (the
+      // manual_only release at the cascade). Never preferredWorker: that would
+      // put a backup ahead of the order.
+      ...(floorCarried.length > 0 ? { carriedPicks: floorCarried } : {}),
       // Ruling 1 (2026-11-14): the floor-live arm carries the resolved pick
       // too — an honored pick whose turn stamps no word would be a
       // provenance lie by omission (WP-F's stamp reads this carrier).
       ...(sel && floorLive ? { manualSelect: sel } : {}),
       ...(sel && floorLive && selUnavailable ? { manualSelectUnavailable: true as const } : {}),
+      ...(result.effortScore !== undefined ? { effortScore: result.effortScore } : {}),
       ...(result.tier ? { tier: result.tier } : {}),
       reason: result.reason,
     };
@@ -498,11 +602,20 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
     order = applied.order;
     row4Hops = applied.hops;
   }
+  let row4Carried: ManualSelectResolved[] = [];
+  if (!sel) {
+    const c = applyCarried(order, row4Hops, result.effortScore);
+    order = c.order;
+    row4Hops = c.hops;
+    row4Carried = c.applied;
+  }
   const effortProj = result.chosen?.outcome;
   return {
     decision: deriveRoutingDecision({ command: false, routed: true, applied: true, rung: input.carry?.rung === 2 ? 2 : 1 }),
     bag: { candidateOrder: order, hops: row4Hops },
+    ...(row4Carried.length > 0 ? { carriedPicks: row4Carried } : {}),
     ...(effortProj ? { effortProj: effortProj as 'applied' | 'nearest' | 'recategorize' } : {}),
+    ...(result.effortScore !== undefined ? { effortScore: result.effortScore } : {}),
     ...(input.carry?.confidence ? { confidence: input.carry.confidence } : {}),
     // Operator pick: the chain path's resolved values for the executor's
     // stamp (the envelope went to routeTurn above; WP-B applies it there).

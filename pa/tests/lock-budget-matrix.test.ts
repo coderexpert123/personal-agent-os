@@ -62,6 +62,13 @@ describe('lock-budget matrix (wait floor x reap window x renewal cap)', () => {
     });
   });
 
+  it('timeout 0 (no limit): positive wait floor, no renewal cap', async () => {
+    await withDefaultEnv(() => {
+      assert.equal(lockWaitBudgetMs(0), 540_000);
+      assert.equal(lockRenewalMaxMs(0), Number.POSITIVE_INFINITY);
+    });
+  });
+
   it('renewal maxMs backstop is bounded at ~2x skill timeout, floor 30 min', async () => {
     await withDefaultEnv(() => {
       assert.equal(lockRenewalMaxMs(undefined), 1_800_000); // default 300s x 2 < 30min floor

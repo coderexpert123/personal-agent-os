@@ -3,10 +3,11 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChildProcess } from 'child_process';
 import { join } from 'path';
-import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { exclusiveLockKey } from '../src/commands/run.js';
-import { updateCommand, type GitCallResult, type UpdateDeps } from '../src/commands/update.js';
+import { repoRootFromModule } from '../src/lib/git-root.js';
+import { updateBuildDirs, updateCommand, type GitCallResult, type UpdateDeps } from '../src/commands/update.js';
 
 // ---- fake git: canned results keyed by `args.join(' ')`, every call logged ----
 
@@ -283,9 +284,11 @@ describe('pa update', () => {
       },
     }));
     assert.strictEqual(r.code, 0, `stderr: ${r.err.join('\n')}`);
-    assert.strictEqual(spawns.length, 2, 'default build + default sync both spawn');
+    const builds = spawns.slice(0, -1);
+    assert.deepStrictEqual(builds.map((s) => s.opts.cwd), updateBuildDirs(await repoRootFromModule(__filename)), 'one build per installed package, pa first');
+    assert.ok(builds.every((s) => s.args.join(' ') === 'run build' && s.opts.windowsHide === true && s.opts.shell === true));
     const build = spawns[0];
-    const sync = spawns[1];
+    const sync = spawns[spawns.length - 1];
     assert.ok(build.opts.windowsHide === true, 'build spawn must carry windowsHide (console-flash rule)');
     assert.ok(sync.opts.windowsHide === true, 'sync spawn must carry windowsHide');
     assert.ok(build.opts.stdio === 'inherit', 'build stdio is inherited');
@@ -296,6 +299,21 @@ describe('pa update', () => {
     assert.ok(sync.args[1] === 'integration' && sync.args[2] === 'sync', `sync args: ${sync.args.join(' ')}`);
     const optsAny = sync.opts as Record<string, unknown>;
     assert.ok(optsAny.detached === undefined, 'sync is NOT detached (fast, local, awaited)');
+  });
+
+  it('updateBuildDirs: pa, then the inbox server when installed; an inbox without its dependencies is skipped', () => {
+    const root = mkdtempSync(join(tmpdir(), 'pa-update-dirs-'));
+    try {
+      const inbox = join(root, 'projects', 'voice-inbox');
+      assert.deepStrictEqual(updateBuildDirs(root), [join(root, 'pa')]);
+      mkdirSync(join(inbox, 'node_modules', 'typescript', 'bin'), { recursive: true });
+      writeFileSync(join(inbox, 'package.json'), '{}');
+      assert.deepStrictEqual(updateBuildDirs(root), [join(root, 'pa')]);
+      writeFileSync(join(inbox, 'node_modules', 'typescript', 'bin', 'tsc'), '');
+      assert.deepStrictEqual(updateBuildDirs(root), [join(root, 'pa'), inbox]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('refuses outside a git work tree (exit 1) and rejects usage errors with exit 2', async () => {

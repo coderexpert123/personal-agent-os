@@ -2,7 +2,7 @@
 
 > Audience: anyone setting up their own pa-framework deployment — most users (Pattern A), or contributors who maintain substrate (Pattern B).
 
-The framework is published as `<owner>/personal-agent-os`. To use it for your own assistant, you'll want a deployment that:
+The framework is published as `coderexpert123/personal-agent-os`. To use it for your own assistant, you'll want a deployment that:
 
 - Lets you add personal projects, skills, and data without leaking them to the public framework.
 - Stays in sync with substrate updates from the canonical repo.
@@ -28,11 +28,11 @@ This doc covers two patterns. Pick one based on how you'll work.
 
 ## §2 Pattern A: Simple fork (recommended for most)
 
-A single private repo seeded with the framework. You commit everything (substrate + personal) to it. To pull upstream substrate updates, add `<owner>/personal-agent-os` as a remote and merge.
+A single private repo seeded with the framework. You commit everything (substrate + personal) to it. To pull upstream substrate updates, add `coderexpert123/personal-agent-os` as a remote and merge.
 
 ### Option A1 — Fork-then-private (fork the public repository)
 
-1. Visit `https://github.com/<owner>/personal-agent-os` and click **Fork**.
+1. Visit `https://github.com/coderexpert123/personal-agent-os` and click **Fork**.
 2. The fork is created as PUBLIC (GitHub's default for forks of public repos).
 3. Go to your fork's **Settings → Danger Zone → Change repository visibility → Make private** and confirm.
 4. Clone locally:
@@ -48,7 +48,7 @@ Use this if you want a clean independent repo rather than a fork:
 1. Create a new empty PRIVATE repo on GitHub (e.g., `<you>/my-pa`). Don't initialize with a README.
 2. Clone the framework locally as a starting point:
    ```powershell
-   git clone https://github.com/<owner>/personal-agent-os.git my-pa
+   git clone https://github.com/coderexpert123/personal-agent-os.git my-pa
    cd my-pa
    ```
 3. Repoint origin to your new private repo:
@@ -72,7 +72,7 @@ Now you have an independent private repo seeded with the framework's current sta
 Add the canonical pa-framework as an `upstream` remote, then merge updates:
 
 ```powershell
-git remote add upstream https://github.com/<owner>/personal-agent-os.git
+git remote add upstream https://github.com/coderexpert123/personal-agent-os.git
 git fetch upstream
 git merge upstream/main
 ```
@@ -116,7 +116,7 @@ Two `.git` directories in the same working tree. Substrate files tracked by BOTH
 
 1. **Clone the framework as your `.git/`** (your working tree's primary remote = public substrate):
    ```powershell
-   git clone https://github.com/<owner>/personal-agent-os.git pa-framework
+   git clone https://github.com/coderexpert123/personal-agent-os.git pa-framework
    cd pa-framework
    ```
 

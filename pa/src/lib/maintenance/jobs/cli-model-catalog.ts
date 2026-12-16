@@ -32,11 +32,11 @@
  *     PROBED_CLIS. Corrupt cache ⇒ previous-catalog carry, then declared values.
  *     The same table is applied once per build to `*-coding-plan` ids on the
  *     opencode/kilo rows; the docs fetch happens AT MOST ONCE per build.
- *  3. CLI CATALOG read (claude): read the model catalog cache Claude Code
+ *  3. CLI CATALOG read (claude and its auth-only mirrors, e.g. aclaude): read the model catalog cache Claude Code
  *     itself keeps at `~/.claude/cache/model-catalog/<account>-cc.json`, with
  *     an installed-version gate from `.last-update-result.json`. Unreadable ⇒
  *     the settings.json class below as a fallback.
- *  4. SETTINGS read (claude fallback): re-read `~/.claude/settings.json`
+ *  4. SETTINGS read (claude fallback, and its auth-only mirrors): re-read `~/.claude/settings.json`
  *     modelSettings keys every run, minus the alias ladder exclusions, plus the
  *     Claude Code alias ladder. Unreadable ⇒ previous-catalog carry, then ladder-only.
  *  5. STATIC DATED CATALOG for any remaining documented lineup. Every static
@@ -149,6 +149,13 @@ export const MODELS_DEV_WORKERS = ['opencode', 'kilo'] as const;
 const CTX_SUFFIXES = ['', '[1m]'] as const;
 /** Operator display rule: only full-1M rows are live; ladder words dispatch via aliases. */
 const ZCLAUDE_ALIAS_LADDER = ['fable', 'opus', 'sonnet', 'haiku'];
+/** Workers that ARE plain Claude Code with only auth swapped — `aclaude` bills
+ * Anthropic API credits instead of the subscription, and shares the binary,
+ * the config dir and the model catalog cache. Their model surface is claude's,
+ * so they read the SAME Claude Code catalog cache (never a probe of their own).
+ */
+export const CLAUDE_CATALOG_CLIS: ReadonlySet<string> = new Set(['claude', 'aclaude']);
+
 /** Claude Code alias ladder, --help-verified 2026-07-22. */
 const CLAUDE_LADDER = ['opus', 'sonnet', 'fable', 'haiku', 'opusplan'];
 /** Claude Code built-in plan-mode alias, --help-verified 2026-07-22. */
@@ -1152,7 +1159,7 @@ export function readClaudeModelCatalog(dir?: string, versionFile?: string): Clau
 }
 
 /** Build one claude entry from a parsed Claude Code catalog cache. */
-function buildClaudeCatalogEntry(catalog: ClaudeModelCatalog, now: number): CatalogWorkerEntry {
+function buildClaudeCatalogEntry(catalog: ClaudeModelCatalog, now: number, name: string = 'claude'): CatalogWorkerEntry {
   const live = dedup([...catalog.models.map((m) => m['id']), ...catalog.aliasWords, ...CLAUDE_BUILTIN_ALIASES]);
   const aliases = dedup([...catalog.aliasWords, ...CLAUDE_BUILTIN_ALIASES]);
   const opusTarget = catalog.aliasTargets['opus']?.[0];
@@ -1203,7 +1210,7 @@ function buildClaudeCatalogEntry(catalog: ClaudeModelCatalog, now: number): Cata
   const stale = now > catalog.staleAt + 7 * DAY_MS;
   return {
     live,
-    source: `Claude Code model catalog ~/.claude/cache/model-catalog/${catalog.fileName} (fetched ${new Date(catalog.fetchedAt).toISOString()})`,
+    source: `Claude Code model catalog ~/.claude/cache/model-catalog/${catalog.fileName} (fetched ${new Date(catalog.fetchedAt).toISOString()})${name === 'claude' ? '' : `; ${name} is plain Claude Code with API-credit auth, so it shares this lineup`}`,
     probed: false,
     ...(selected !== undefined ? { default: selected } : {}),
     aliases,
@@ -1676,10 +1683,10 @@ async function resolveEntry(
   // 3. CLI-catalog class (claude): the model catalog cache Claude Code itself
   //    keeps. Unreadable ⇒ previous-catalog carry, then the settings.json class
   //    below as a fallback — never an empty live set.
-  if (entry.name === 'claude') {
+  if (CLAUDE_CATALOG_CLIS.has(entry.name)) {
     const catalog = readClaudeModelCatalog(opts.claudeCatalogDir, opts.claudeVersionFile);
     if (catalog) {
-      return { entry: buildClaudeCatalogEntry(catalog, now) };
+      return { entry: buildClaudeCatalogEntry(catalog, now, entry.name) };
     }
     if (previous && Array.isArray(previous.live) && previous.live.length > 0) {
       return {
@@ -1694,7 +1701,7 @@ async function resolveEntry(
   }
 
   // 4. Settings-dynamic class (claude fallback): fresh read every run.
-  if (entry.name === 'claude') {
+  if (CLAUDE_CATALOG_CLIS.has(entry.name)) {
     const settingsPath = opts.claudeSettingsPath ?? join(homedir(), '.claude', 'settings.json');
     let text: string | null = null;
     try {
@@ -1707,7 +1714,7 @@ async function resolveEntry(
       return {
         entry: {
           live: dedup([...keys, ...CLAUDE_LADDER]),
-          source: `~/.claude/settings.json modelSettings (read ${new Date(now).toISOString()}) + Claude Code alias ladder (--help-verified 2026-07-22); bonsai-2-27b excluded (never a real model)`,
+          source: `~/.claude/settings.json modelSettings (read ${new Date(now).toISOString()})${entry.name === 'claude' ? '' : `; ${entry.name} is plain Claude Code with API-credit auth, so it shares this lineup`} + Claude Code alias ladder (--help-verified 2026-07-22); bonsai-2-27b excluded (never a real model)`,
           probed: false,
           default: 'opus',
         },
@@ -1725,7 +1732,7 @@ async function resolveEntry(
     return {
       entry: {
         live: [...CLAUDE_LADDER],
-        source: `Claude Code alias ladder (--help-verified 2026-07-22); settings.json unreadable ${new Date(now).toISOString()}`,
+        source: `Claude Code alias ladder (--help-verified 2026-07-22); settings.json unreadable ${new Date(now).toISOString()}${entry.name === 'claude' ? '' : `; ${entry.name} is plain Claude Code with API-credit auth, so it shares this lineup`}`,
         probed: false,
         default: 'opus',
         note: 'settings.json unreadable',

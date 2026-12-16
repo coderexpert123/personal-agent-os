@@ -453,6 +453,7 @@ describe('detail and share payloads (v24 fields)', () => {
           'share', 'skill', 'source', 'status', 'status_detail', 'status_rank',
           'task_count', 'tasks', 'title', 'updated_at', 'pinned_at', // v29 pinned conversations: every summary row carries pinned_at
           'viewed_at', 'state', 'conversation_id',
+          'forked', 'fork_of_title', // v30 fork mark: every summary row carries both
         ].sort();
         assert.deepEqual(
           Object.keys(conv).filter((k) => k !== 'manual_select').sort(),
@@ -606,13 +607,13 @@ describe('POST /tasks model_select — the per-prompt pick (prompt-model-steerin
     return { status: res.status, body: res.body as Row };
   }
 
-  it('a valid pick rides the new task RAW and — on a NEW conversation — writes the meta default through the ONE writer', async () => {
+  it('a PINNED pick on a NEW conversation rides the task RAW and writes the conversation pin through the ONE writer', async () => {
     const home = makeHome();
     const fx = makeFixture(home);
     try {
       await withHome(home, async () => {
         const pick = { cli: 'agy', model: 'gemini-3.8-flash-medium' };
-        const res = await postTask(fx, { text: 'first turn with a pick', model_select: pick });
+        const res = await postTask(fx, { text: 'first turn with a pick', model_select: pick, model_pin: true });
         assert.equal(res.status, 200);
         const taskId = res.body.task_id as string;
         assert.equal(getTask(fx.db, TENANT, taskId)?.manual_select, JSON.stringify(pick),
@@ -622,7 +623,7 @@ describe('POST /tasks model_select — the per-prompt pick (prompt-model-steerin
         assert.equal(
           getConversationMeta(fx.db, TENANT, taskId)?.manual_select,
           JSON.stringify(pick),
-          'a new-conversation pick lands as the conversation default too',
+          'the pin lands on the conversation',
         );
         // And the default governs the NEXT turn's snapshot (continues, no
         // payload pick): the meta write is a real writer, not a dead letter.
@@ -633,6 +634,30 @@ describe('POST /tasks model_select — the per-prompt pick (prompt-model-steerin
           JSON.stringify(pick),
           'the conversation default snapshots onto the next turn',
         );
+      });
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('an unpinned pick on a NEW conversation serves its own message only: the next turn is Auto, the list row carries no pin', async () => {
+    const home = makeHome();
+    const fx = makeFixture(home);
+    try {
+      await withHome(home, async () => {
+        const pick = { cli: 'agy', model: 'gemini-3.8-flash-medium' };
+        const first = await postTask(fx, { text: 'one-off', model_select: pick });
+        const taskId = first.body.task_id as string;
+        assert.equal(getTask(fx.db, TENANT, taskId)?.manual_select, JSON.stringify(pick));
+        assert.equal(getConversationMeta(fx.db, TENANT, taskId)?.manual_select ?? null, null, 'nothing pinned');
+        const second = await postTask(fx, { text: 'next', continues: taskId });
+        assert.equal(getTask(fx.db, TENANT, second.body.task_id as string)?.manual_select, null);
+        const pinned = await postTask(fx, { text: 'pinned one', model_select: pick, model_pin: true });
+        const list = await fx.handle(req(fx, 'GET', '/api/v1/conversations?view=recent'));
+        const rows = (list.body as Row).conversations as Row[];
+        const row = (id: unknown) => rows.find((r) => r.conversation_id === id)!;
+        assert.ok(!('manual_select' in row(taskId)), 'no pin, no key');
+        assert.deepEqual(row(pinned.body.task_id).manual_select, pick, 'the list row names the pin');
       });
     } finally {
       fx.cleanup();

@@ -75,7 +75,7 @@ A conflict is never left behind. The scratch merge is aborted, the trunk stays a
 
 Publication to the public repository is not part of the exchange. It stays with the publisher machine's own flow and the operator's approval.
 
-On a merge that lands commits, `pa update --from` rebuilds `pa` and runs `verify-install`, exactly as the plain `pa update` path does. Without `--from`, `pa update` behaves as it always has.
+On a merge that lands commits, `pa update --from` rebuilds `pa` and, where it is installed, the voice-inbox server, and runs `verify-install`, exactly as the plain `pa update` path does. Without `--from`, `pa update` behaves as it always has.
 
 ## The nightly release
 
@@ -108,12 +108,14 @@ The run ends with one terminal line: `RELEASE QUIET`, `RELEASE PROMOTED`, `RELEA
 |---|---|---|
 | `end-of-day-commit` | both machines, 22:30, idle-gated | the nightly commit, and the push arm that starts the backup or release flow |
 | `release-nightly` | Mac, every 5 minutes in the nightly window | dispatches the release once per night and records `dispatched` |
-| `flow-watch` | Mac, every 5 minutes | one watch cycle: disk, recover, pending publications, pull requests, public state, rulesets, queue age, detectors, morning note |
+| `flow-watch` | both machines, every 5 minutes | the Mac's watch cycle: disk, recover, pending publications, pull requests, public state, rulesets, queue age, detectors, morning note; on Windows the peer cycle |
 | `flow-pullback` | Mac, hourly when idle | pulls `main` back into the trunk when promotion has left it behind |
 | `flow-exchange` | both machines, every 15 minutes | runs `pa update --from peers` when this branch is unshared or another machine has new commits; pages when exchanges have kept failing for over 2 hours while there is something to exchange |
 | `push-flow-resume` | both machines, every 15 minutes | resumes a journal whose runner is gone |
 
 The Windows peer job starts no privacy read. It feeds the off-host detector, which watches the Mac's nightly run from outside, and reports its own liveness.
+
+The rulesets check runs on `flow.owner_checks_machine` (default: the publisher). GitHub shows bypass lists and deploy keys only to a repository's owner or admins, and a personal-account repository has no admin role. Here the owner's assistant runs on Windows, so both machines set `owner_checks_machine: windows` and Windows signs gh in as the owner. The other machine prints `SKIP owner-checks-on-<machine>` and drops the check's alarm. The Mac keeps the write-path probe, triggered from the ruleset list a contributor can read.
 
 ## Supervision
 
@@ -125,7 +127,7 @@ Eight detectors cover the unattended runs. Each one prints `FLOW DETECT <name> O
 | off-host | the Mac's status ref shows the run starting, staying alive and finishing | `not-started`, `heartbeat-stale`, `no-terminal`, `cannot-check` |
 | freshness | the other machine's status ref is under 26 hours old | `stale:<machine>` |
 | public-state | public tips match the ledger, `main` is an ancestor of `merge`, and no extra branch exists | `unexplained:<ref>`, `main-not-ancestor`, `extra-branch:<name>` |
-| rulesets | the live rulesets and deploy keys match the expected set | `differ:<keys>`, `probe-accepted:<names>` |
+| rulesets | the live rulesets and deploy keys match the expected set, checked on `flow.owner_checks_machine` | `differ:<keys>`, `cannot-check`, `probe-accepted:<names>` |
 | morning | last night has a terminal row and every machine in `flow.backup_machines` (default: every machine) ran its backup | `no-terminal`, `backup-missing:<machine>` |
 | scans | every running scan still has a live pid and fresh progress | `scan-stalled:<label>` |
 | queue | no approval waits longer than 24 hours for an outcome | `FLOW DETECT queue ALARM approval=<tag> ageH=<n>` |

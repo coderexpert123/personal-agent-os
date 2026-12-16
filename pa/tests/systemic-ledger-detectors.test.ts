@@ -6,7 +6,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import Database from 'better-sqlite3';
 import {
-  detectD1, detectD2, detectD6, detectD7, detectD10, detectD12,
+  detectD1, detectD2, detectD6, detectD7, detectD10, detectD12, detectD13, isD13Correction,
   D6_RECEIPT_MARKER_RE, D12_QUEUE_WAIT_MAJOR_SECS,
 } from '../src/lib/systemic-ledger-detectors.js';
 import { createFixtureLedger, seedTask, seedEvent, isoAgo, detectorCtx } from './systemic-fixture.js';
@@ -28,9 +28,9 @@ describe('systemic-ledger-detectors (the 2026-09-28 systemic-failure spec, §4/�
   });
 
   describe('ledger detectors return zero output when the ledger file is missing', () => {
-    it('D1, D2, D6, D7, D10, D12 all return empty findings/minor', async () => {
+    it('D1, D2, D6, D7, D10, D12, D13 all return empty findings/minor', async () => {
       const ctx = detectorCtx(ph, NOW);
-      for (const factory of [detectD1, detectD2, detectD6, detectD7, detectD10, detectD12]) {
+      for (const factory of [detectD1, detectD2, detectD6, detectD7, detectD10, detectD12, detectD13]) {
         const out = await factory(ctx).finish();
         assert.deepEqual(out.findings, []);
         assert.deepEqual(out.minor, []);
@@ -463,6 +463,269 @@ describe('systemic-ledger-detectors (the 2026-09-28 systemic-failure spec, §4/�
       const ctx = detectorCtx(ph, NOW);
       const out = await detectD12(ctx).finish();
       assert.deepEqual(out.findings, []);
+    });
+  });
+
+  describe('D13 — model corrections (2026-12-14)', () => {
+    const MIN = 60_000;
+    const HAIKU = 'claude-haiku-4-5';
+    const OPUS = 'claude-opus-4-5';
+
+    async function ledger(): Promise<Database.Database> {
+      const db = await createFixtureLedger(ph);
+      db.exec('ALTER TABLE tasks ADD COLUMN worker_model TEXT');
+      return db;
+    }
+    const setModel = (db: Database.Database, id: string, model: string): void => {
+      db.prepare('UPDATE tasks SET worker_model = ? WHERE task_id = ?').run(model, id);
+    };
+    /** n answered tasks for a model (each in its own conversation), the first `corrected` followed by a
+     *  correction 2 min after the answer, the rest by a neutral follow-up. Returns the answer ids. */
+    function seedModel(db: Database.Database, tag: string, model: string, n: number, corrected: number, opts?: { gapMin?: number; tenant?: string; followText?: string; sameConv?: boolean; spacingMin?: number }): string[] {
+      const ids: string[] = [];
+      for (let i = 0; i < n; i++) {
+        const id = `vi-${tag}a${String(i).padStart(2, '0')}`;
+        const conv = `conv-${tag}-${i}`;
+        const tenant = opts?.tenant ?? 'default';
+        const answerAt = NOW - 5 * H - i * (opts?.spacingMin ?? 10) * MIN;
+        seedTask(db, { task_id: id, tenant_id: tenant, state: 'done', created_at: isoAgo(answerAt, 3 * MIN), updated_at: new Date(answerAt).toISOString(), conversation_id: conv, request_text: 'do the thing' });
+        setModel(db, id, model);
+        seedTask(db, {
+          task_id: `vi-${tag}f${String(i).padStart(2, '0')}`, tenant_id: tenant, state: 'done',
+          created_at: new Date(answerAt + (opts?.gapMin ?? 2) * MIN).toISOString(), updated_at: new Date(answerAt + (opts?.gapMin ?? 2) * MIN + MIN).toISOString(),
+          conversation_id: opts?.sameConv === false ? `other-${tag}-${i}` : conv,
+          request_text: i < corrected ? (opts?.followText ?? 'No, I meant Billy') : 'thanks, now schedule it',
+        });
+        ids.push(id);
+      }
+      return ids;
+    }
+
+    it('a. flags the model with a far higher correction rate (Haiku 5/10 vs Opus 1/10)', async () => {
+      const db = await ledger();
+      const haikuIds = seedModel(db, 'h', HAIKU, 10, 5);
+      seedModel(db, 'o', OPUS, 10, 1);
+      db.close();
+      const out = await detectD13(detectorCtx(ph, NOW)).finish();
+      assert.equal(out.findings.length, 1, JSON.stringify(out.findings));
+      const f = out.findings[0];
+      assert.equal(f.detector, 'D13');
+      assert.equal(f.family, 'sys-model-corrections');
+      assert.equal(f.majorRule, 'model-corrections');
+      assert.equal(f.mode, 'new');
+      assert.equal(f.owner, 'model-router');
+      assert.equal(f.severity, 'warn');
+      assert.equal(f.count, 5);
+      assert.equal(f.evidence.length, 5);
+      for (const e of f.evidence) {
+        assert.equal(e.kind, 'ledger-task');
+        assert.ok(haikuIds.includes(e.ref), e.ref);
+        assert.ok(e.excerpt?.includes(`${HAIKU} answer, then: No, I meant Billy`), e.excerpt);
+      }
+      assert.ok(f.evidence[0].excerpt?.includes(`${HAIKU} n=10 c=5 50%`), f.evidence[0].excerpt);
+      assert.ok(f.firstSeen <= f.lastSeen);
+    });
+
+    it('a2. the first excerpt summary leads with the flagged model even when long-named models were seen first', async () => {
+      const db = await ledger();
+      seedModel(db, 'd', 'deepseek-v4.1-flash-long-name', 8, 0);
+      seedModel(db, 'g', 'glm-5.3-flash[1m]', 10, 1);
+      seedModel(db, 'h', HAIKU, 10, 5);
+      db.close();
+      const out = await detectD13(detectorCtx(ph, NOW)).finish();
+      assert.equal(out.findings.length, 1, JSON.stringify(out.findings));
+      const first = out.findings[0].evidence[0].excerpt ?? '';
+      assert.ok(first.startsWith(`[${HAIKU} n=10 c=5 50%; deepseek-v4.1-flash-long-name n=8 c=0 0%`), first);
+    });
+
+    it('b. a follow-up 20 minutes after the answer is not counted', async () => {
+      const db = await ledger();
+      seedModel(db, 'h', HAIKU, 10, 5, { gapMin: 20 });
+      seedModel(db, 'o', OPUS, 10, 1);
+      db.close();
+      const out = await detectD13(detectorCtx(ph, NOW)).finish();
+      assert.deepEqual(out.findings, []);
+    });
+
+    it('c. word-boundary cues: "now do it" and "I know" are not corrections; "No, I meant Billy" and "Why did it fail?" are', async () => {
+      const db = await ledger();
+      // Haiku: 8 answers, followed by the four texts twice → 4 corrections (No..., Why...) vs Opus 0.
+      const texts = ['now do it', 'I know', 'No, I meant Billy', 'Why did it fail?', 'now do it', 'I know', 'No, I meant Billy', 'Why did it fail?'];
+      for (let i = 0; i < 8; i++) {
+        const id = `vi-c0a${i}`;
+        const at = NOW - 4 * H - i * 20 * MIN;
+        seedTask(db, { task_id: id, state: 'done', created_at: isoAgo(at, MIN), updated_at: new Date(at).toISOString(), conversation_id: `cc-${i}` });
+        setModel(db, id, HAIKU);
+        seedTask(db, { task_id: `vi-c0f${i}`, state: 'done', created_at: new Date(at + MIN).toISOString(), updated_at: new Date(at + 2 * MIN).toISOString(), conversation_id: `cc-${i}`, request_text: texts[i] });
+      }
+      seedModel(db, 'o', OPUS, 8, 0);
+      db.close();
+      const out = await detectD13(detectorCtx(ph, NOW)).finish();
+      assert.equal(out.findings.length, 1, JSON.stringify(out.findings));
+      assert.equal(out.findings[0].count, 4);
+      const texts2 = out.findings[0].evidence.map((e: { excerpt?: string }) => e.excerpt ?? '').join('|');
+      assert.ok(!texts2.includes('now do it') && !texts2.includes('I know'), texts2);
+    });
+
+    it('d. models under 8 answers are ignored; a single qualifying model gives no finding', async () => {
+      const db = await ledger();
+      seedModel(db, 'h', HAIKU, 7, 7);   // 100% corrected but only 7 answers → ignored
+      seedModel(db, 'o', OPUS, 10, 1);
+      db.close();
+      assert.deepEqual((await detectD13(detectorCtx(ph, NOW)).finish()).findings, []);
+
+      const ph2 = await mkdtemp(join(tmpdir(), 'pa-systemic-ledger-'));
+      try {
+        const db2 = await createFixtureLedger(ph2);
+        db2.exec('ALTER TABLE tasks ADD COLUMN worker_model TEXT');
+        seedModel(db2, 'h', HAIKU, 10, 6);   // the only model with >= 8 answers
+        db2.close();
+        assert.deepEqual((await detectD13(detectorCtx(ph2, NOW)).finish()).findings, []);
+      } finally {
+        await rm(ph2, { recursive: true, force: true });
+      }
+    });
+
+    it('h. the 1.5x threshold: 1.4x the best rate is not flagged, exactly 1.5x is', async () => {
+      const build = async (dir: string, haikuC: number, opusC: number): Promise<void> => {
+        const d = await createFixtureLedger(dir);
+        d.exec('ALTER TABLE tasks ADD COLUMN worker_model TEXT');
+        seedModel(d, 'h', HAIKU, 20, haikuC);
+        seedModel(d, 'o', OPUS, 20, opusC);
+        d.close();
+      };
+      await build(ph, 7, 5);
+      assert.deepEqual((await detectD13(detectorCtx(ph, NOW)).finish()).findings, [], '35% vs 25% = 1.4x');
+      const ph2 = await mkdtemp(join(tmpdir(), 'pa-systemic-ledger-h-'));
+      try {
+        await build(ph2, 6, 4);
+        const out = await detectD13(detectorCtx(ph2, NOW)).finish();
+        assert.equal(out.findings.length, 1, '30% vs 20% = exactly 1.5x');
+        assert.equal(out.findings[0].count, 6);
+      } finally {
+        await rm(ph2, { recursive: true, force: true });
+      }
+    });
+
+    it('l. baseline is all other models pooled: a small perfect model does not make two similar busy models flag', async () => {
+      const db = await ledger();
+      seedModel(db, 'h', HAIKU, 40, 4, { spacingMin: 3 });
+      seedModel(db, 'o', OPUS, 40, 4, { spacingMin: 3 });
+      seedModel(db, 'd', 'deepseek-v4.1-flash', 10, 0);
+      db.close();
+      assert.deepEqual((await detectD13(detectorCtx(ph, NOW)).finish()).findings, [], '10% vs 8% pooled others is not 1.5x (old lowest-rate baseline flagged both)');
+    });
+
+    it('m. one follow-up is paired only with the latest answer before it', async () => {
+      const db = await ledger();
+      seedModel(db, 'o', OPUS, 10, 0);
+      // Haiku: 10 answers in one conversation, pairs of answers 1 min apart; each pair is followed by ONE
+      // correction, so only the second answer of each pair may own it (5 corrections, not 10).
+      const t0 = NOW - 5 * H;
+      for (let i = 0; i < 5; i++) {
+        const base = t0 - i * 30 * MIN;
+        for (const k of [0, 1]) {
+          const id = `vi-hm${i}${k}`;
+          seedTask(db, { task_id: id, tenant_id: 'default', state: 'done', created_at: new Date(base + k * MIN - 2 * MIN).toISOString(), updated_at: new Date(base + k * MIN).toISOString(), conversation_id: 'conv-hm', request_text: 'do the thing' });
+          setModel(db, id, HAIKU);
+        }
+        seedTask(db, { task_id: `vi-hmf${i}`, tenant_id: 'default', state: 'done', created_at: new Date(base + 3 * MIN).toISOString(), updated_at: new Date(base + 4 * MIN).toISOString(), conversation_id: 'conv-hm', request_text: 'No, I meant Billy' });
+      }
+      db.close();
+      const out = await detectD13(detectorCtx(ph, NOW)).finish();
+      assert.equal(out.findings.length, 1, JSON.stringify(out.findings));
+      assert.equal(out.findings[0].count, 5);
+      assert.ok(out.findings[0].evidence.every((e) => /^vi-hm\d1$/.test(e.ref)), JSON.stringify(out.findings[0].evidence.map((e) => e.ref)));
+    });
+
+    it('i. only the earliest follow-up counts: a later correction after a neutral follow-up is not paired', async () => {
+      const db = await ledger();
+      const ids = seedModel(db, 'h', HAIKU, 10, 0);
+      ids.forEach((id, i) => {
+        const ans = db.prepare('SELECT updated_at FROM tasks WHERE task_id = ?').get(id) as { updated_at: string };
+        const at = Date.parse(ans.updated_at) + 5 * MIN;
+        seedTask(db, { task_id: `vi-hlate${i}`, tenant_id: 'default', state: 'done', created_at: new Date(at).toISOString(), updated_at: new Date(at + MIN).toISOString(), conversation_id: `conv-h-${i}`, request_text: 'No, that is wrong' });
+      });
+      seedModel(db, 'o', OPUS, 10, 0);
+      db.close();
+      assert.deepEqual((await detectD13(detectorCtx(ph, NOW)).finish()).findings, []);
+    });
+
+    it('j. a follow-up created at exactly the answer time is not a follow-up (interval is open at the start)', async () => {
+      const db = await ledger();
+      seedModel(db, 'h', HAIKU, 10, 5, { gapMin: 0 });
+      seedModel(db, 'o', OPUS, 10, 1);
+      db.close();
+      assert.deepEqual((await detectD13(detectorCtx(ph, NOW)).finish()).findings, []);
+    });
+
+    it('k. cue matcher: every brief cue matches, near-miss words do not', () => {
+      for (const t of ['No', 'no, wait', 'Wait what', 'Why did it fail?', "That's not it", 'thats not it', 'That\u2019s not it',
+        "you didn't send it", 'you did not send it', 'Did you check?', 'I said Billy', 'I meant Billy', 'he meant Billy', 'she meant Billy',
+        'not what I asked', 'this is wrong', 'still not working', 'try that again', "I didn't understand", 'I did not understand',
+        'how are you planning to do it', 'you idiot']) assert.equal(isD13Correction(t), true, t);
+      for (const t of ['now do it', 'I know', 'Go ahead', 'Nothing else', 'whylist', 'waiting', 'againstthe grain', 'rewrong', 'thanks', '']) {
+        assert.equal(isD13Correction(t), false, t);
+      }
+    });
+
+    it('e. equal rates give no finding', async () => {
+      const db = await ledger();
+      seedModel(db, 'h', HAIKU, 10, 4);
+      seedModel(db, 'o', OPUS, 10, 4);
+      db.close();
+      assert.deepEqual((await detectD13(detectorCtx(ph, NOW)).finish()).findings, []);
+    });
+
+    it('f. a follow-up in a different conversation is never paired', async () => {
+      const db = await ledger();
+      seedModel(db, 'h', HAIKU, 10, 5, { sameConv: false, spacingMin: 40 });
+      seedModel(db, 'o', OPUS, 10, 1);
+      db.close();
+      assert.deepEqual((await detectD13(detectorCtx(ph, NOW)).finish()).findings, []);
+    });
+
+    it('g. non-operator tenant tasks are ignored when the tenants table has a role column', async () => {
+      const db = await ledger();
+      db.exec("CREATE TABLE tenants (tenant_id TEXT PRIMARY KEY, role TEXT)");
+      db.exec("INSERT INTO tenants VALUES ('default','operator'), ('member1','member')");
+      seedModel(db, 'h', HAIKU, 10, 6, { tenant: 'member1' });
+      seedModel(db, 'o', OPUS, 10, 1);
+      db.close();
+      assert.deepEqual((await detectD13(detectorCtx(ph, NOW)).finish()).findings, []);
+    });
+
+    it('g2. the same Haiku rows under the operator tenant are flagged (the filter is what silenced g)', async () => {
+      const db = await ledger();
+      db.exec("CREATE TABLE tenants (tenant_id TEXT PRIMARY KEY, role TEXT)");
+      db.exec("INSERT INTO tenants VALUES ('default','operator'), ('member1','member')");
+      seedModel(db, 'h', HAIKU, 10, 6);
+      seedModel(db, 'o', OPUS, 10, 1);
+      db.close();
+      const out = await detectD13(detectorCtx(ph, NOW)).finish();
+      assert.equal(out.findings.length, 1);
+      assert.equal(out.findings[0].count, 6);
+    });
+
+    it('returns partial: true when the row budget trips, and nothing when worker_model is absent', async () => {
+      const db = await ledger();
+      seedModel(db, 'h', HAIKU, 10, 5);
+      seedModel(db, 'o', OPUS, 10, 1);
+      // collectRows only checks the budget every 256 rows, so pad the window past that.
+      for (let i = 0; i < 260; i++) seedTask(db, { task_id: `vi-pad${i}`, state: 'done', created_at: isoAgo(NOW, 2 * H), updated_at: isoAgo(NOW, 2 * H) });
+      db.close();
+      const out = await detectD13(detectorCtx(ph, NOW, { overBudget: () => true })).finish();
+      assert.equal(out.partial, true);
+
+      const ph3 = await mkdtemp(join(tmpdir(), 'pa-systemic-ledger-'));
+      try {
+        const db3 = await createFixtureLedger(ph3);
+        seedTask(db3, { task_id: 'vi-nomodel', state: 'done', created_at: isoAgo(NOW, H), updated_at: isoAgo(NOW, H) });
+        db3.close();
+        assert.deepEqual(await detectD13(detectorCtx(ph3, NOW)).finish(), { findings: [], minor: [] });
+      } finally {
+        await rm(ph3, { recursive: true, force: true });
+      }
     });
   });
 });

@@ -26,7 +26,7 @@ const ROUTING_PREFERENCE_BULLET =
 // stack whatever surface triggered them — lane workers run outside the repo,
 // so the repo CLAUDE.md never reaches them; the prompt must carry the rule.
 const FREE_STACK_BULLET =
-  '- Code changes to the PA framework or infrastructure (anything under `<repo>/pa/` or `<repo>/projects/`, skills, scripts), whatever surface asked for them, run on the free execution stack: you orchestrate and verify, you do not hand-edit the code or spawn paid builder subagents. Write one self-contained brief per job under `${PA_PROFILE_ROOT}/plans/<date>-<topic>-briefs/` (the profile root is the `profile=` path on the `roots:` line of `pa doctor`; with `mode=single` it is this checkout, whose `plans/` git ignores) (absolute paths, exact gate commands, a running REPORT file that ends with one `VERDICT:` line), launch it detached, preferably with the launcher `powershell -NoProfile -File <repo>/pa/scripts/free-stack/launch-lane.ps1 -Briefs <dir> -Queue <queue-file> -Label <short-label> -LaneTaskId <the voice task id this work belongs to>` (each lane milestone then posts a plain progress update into that task\'s thread, and a reboot or crash is relaunched into the same task); a direct `BRIEFS_DIR=<dir> bash <repo>/pa/scripts/free-stack/lane.sh <queue-file>` run (on Windows use Git Bash, never WSL `bash`; pass `LANE_TASK_ID=<the voice task id this work belongs to>` on that line) registers itself for relaunch too, register a `watch_job` on the REPORT file, and check the real diff and gates yourself before reporting. When the lane writes an ESCALATE line for a brief (every free candidate rate-limited or down across all rounds), fall back to the regular global waterfall — the orchestrating session owns that fallback itself.';
+  '- Code changes to the PA framework or infrastructure (anything under `<repo>/pa/` or `<repo>/projects/`, skills, scripts), whatever surface asked for them, run on the free execution stack: you orchestrate and verify, you do not hand-edit the code or spawn paid builder subagents. Write one self-contained brief per job under `${PA_PROFILE_ROOT}/plans/<date>-<topic>-briefs/` (the profile root is the `profile=` path on the `roots:` line of `pa doctor`; with `mode=single` it is this checkout, whose `plans/` git ignores): absolute paths, exact gate commands, and a running REPORT file that ends with one `VERDICT:` line. Launch it detached with `powershell -NoProfile -File <repo>/pa/scripts/free-stack/launch-lane.ps1 -Briefs <dir> -Queue <queue-file> -Label <short-label> -LaneTaskId <the voice task id this work belongs to>`: each milestone is posted into that task, the finished run comes back as a new turn, and a reboot or crash is relaunched. Without PowerShell, `LANE_TASK_ID=<that task id> BRIEFS_DIR=<dir> bash <repo>/pa/scripts/free-stack/lane.sh <queue-file>` does the same (on Windows use Git Bash, never WSL `bash`). Check the real diff and gates yourself before reporting. When the lane writes an ESCALATE line for a brief (every free candidate rate-limited or down), fall back to the regular global waterfall; the orchestrating session owns that fallback itself.';
 
 // Named-entity lookup rule (RG-prompt, 2026-10-28). Apostrophe-free by rule.
 const NAMED_ENTITY_BULLET =
@@ -43,7 +43,7 @@ const NAMED_ENTITY_BULLET =
 // Tracked-run wrapper (brief 05, 2026-10-29): pa run-tracked writes registry
 // rows that the close seam and completion arm read.
 const TRACKED_RUN_BULLET =
-  '- Launch any background work through `pa run-tracked --task <vi-id> -- <command...>` — the close seam and the completion wake only see tracked runs in the async-work registry, so an untracked launch is the one launch that can strand silently and never wake the conversation when it finishes.';
+  '- Launch any background work through `pa run-tracked --task <vi-id> <command...>` (no bare double dash before the command: shells strip it): the close seam and the completion wake see only tracked runs in the async-work registry, so an untracked launch can strand silently and never wake the conversation.';
 
 describe('PWA_WORKER_RULES turn-completion rules (single source)', () => {
   it('carries every TURN_COMPLETION_RULES bullet verbatim as its own line', () => {
@@ -113,7 +113,7 @@ describe('PWA_WORKER_RULES adapted and omitted bullets', () => {
   it('carries the check-before-redo bullet verbatim', () => {
     assert.ok(
       PWA_WORKER_RULES.includes(
-        '- Before stating that routed voice-inbox work did not run, or queueing a redo, run `python3 <repo>/projects/voice-inbox/scripts/check_routed_work.py --task <task_id> || python <repo>/projects/voice-inbox/scripts/check_routed_work.py --task <task_id>` — only a `"ran": "no"` verdict permits a redo; `"yes"` or `"unknown"` means the work already happened or the evidence is unclear, so read the evidence list instead of redoing it. Never write the voice-inbox ledger with raw SQL — task_complete.py (including `--replace-routing-receipt`) is the only writer; if it refuses, report the refusal instead of working around it.',
+        '- Before stating that routed voice-inbox work did not run, or queueing a redo, run `python <repo>/projects/voice-inbox/scripts/check_routed_work.py --task <task_id>` — only a `"ran": "no"` verdict permits a redo; `"yes"` or `"unknown"` means the work already happened or the evidence is unclear, so read the evidence list instead of redoing it. Never write the voice-inbox ledger with raw SQL — task_complete.py (including `--replace-routing-receipt`) is the only writer; if it refuses, report the refusal instead of working around it.',
       ),
       'PWA_WORKER_RULES must carry the check-before-redo bullet verbatim',
     );
@@ -271,8 +271,8 @@ describe('PWA_WORKER_RULES_MEMBER (member-tenant variant)', () => {
     const memberLines = PWA_WORKER_RULES_MEMBER!.split('\n');
     const memberSet = new Set(memberLines);
     const operatorSet = new Set(operatorLines);
-    // Every member line is either an operator line verbatim or one of the seven
-    // member-only prefixes (recall bullet + six new member-only lines).
+    // Every member line is either an operator line verbatim or one of the eight
+    // member-only prefixes (recall bullet + seven new member-only lines).
     const memberOnly = memberLines.filter((l) => !operatorSet.has(l));
     const memberOnlyPrefixes = [
       '- Named people, companies and accounts:',
@@ -282,8 +282,9 @@ describe('PWA_WORKER_RULES_MEMBER (member-tenant variant)', () => {
       '- Notifications and watches:',
       '- Machine actions ride the PA_META envelope:',
       '- You-tag scoping:',
+      '- Launch any background work through',
     ];
-    assert.equal(memberOnly.length, memberOnlyPrefixes.length, 'exactly the seven member-only lines');
+    assert.equal(memberOnly.length, memberOnlyPrefixes.length, 'exactly the eight member-only lines');
     for (const pre of memberOnlyPrefixes) {
       assert.equal(memberOnly.filter((l) => l.startsWith(pre)).length, 1, `one member-only line opens with ${pre}`);
     }
@@ -307,6 +308,15 @@ describe('PWA_WORKER_RULES_MEMBER (member-tenant variant)', () => {
       'members run tracked background jobs: TC_TRACKED_RUN is present');
   });
 
+  it('member launch bullet uses the -- form the guard accepts; operator uses the bare form', () => {
+    const memberForm = 'pa run-tracked --task <vi-id> -- <command...>';
+    const operatorForm = 'pa run-tracked --task <vi-id> <command...>';
+    assert.equal(PWA_WORKER_RULES_MEMBER!.split(memberForm).length - 1, 1, 'member block must contain the member run-tracked form exactly once');
+    assert.ok(!PWA_WORKER_RULES_MEMBER!.includes(operatorForm), 'member block must not contain the operator run-tracked form');
+    assert.equal(PWA_WORKER_RULES.split(operatorForm).length - 1, 1, 'operator block must contain the operator run-tracked form exactly once');
+    assert.ok(!PWA_WORKER_RULES.includes(memberForm), 'operator block must not contain the member run-tracked form');
+  });
+
   it('leaves the operator rules untouched (recall bullet survives there)', () => {
     assert.ok(PWA_WORKER_RULES.includes('Run `pa recall'),
       'PWA_WORKER_RULES (operator) must keep its recall command');
@@ -328,7 +338,7 @@ describe('PWA_WORKER_RULES_MEMBER seam: every taught command line is runnable by
   // closing backtick with the next opening one). `<repo>` is filled QUOTED,
   // as a worker must type it for a path with a space — an unquoted fill
   // re-splits the path outside the repo and both halves pass vacuously.
-  const taught = [...PWA_WORKER_RULES_MEMBER.matchAll(/`(python3? [^`]*\.py\b[^`]*)`/g)]
+  const taught = [...PWA_WORKER_RULES_MEMBER.matchAll(/`(python [^`]*\.py\b[^`]*)`/g)]
     .map((m) => m[1].split(' || ')[0]
       .replace(/<repo>(\S*)/g, (_s, tail: string) => `"${repoFwd}${tail}"`)
       .replace(/<task_id>/g, 'vi-a1b2c3d4e5f6')
@@ -432,11 +442,18 @@ describe('PWA_WORKER_RULES_MEMBER seam: every taught command line is runnable by
 });
 
 // Operator byte-identity pin (spec §2.11, F11): the built PWA_WORKER_RULES
-// sha256 must match the pinned value for the member capabilities wave (re-pinned on the Mac trunk after its operator-rules change in 04b8833). Re-pinned 2026-12-06 after the same-thread follow-up guidance change (operator ruling 2026-12-06). Re-pinned 2026-12-10 for the cross-profile turn bullet (operator ask 2026-12-10).
+// sha256 must match the pinned value for the member capabilities wave (re-pinned on the Mac trunk after its operator-rules change in 04b8833). Re-pinned 2026-12-06 after the same-thread follow-up guidance change (operator ruling 2026-12-06). Re-pinned 2026-12-10 for the cross-profile turn bullet (operator ask 2026-12-10). Re-pinned 2026-12-11 for the risk-based other-profile rule (operator feedback 2026-12-11). Re-pinned again 2026-12-11 for the approval-location and ask-override wording (verifier W1/W2). Re-pinned 2026-12-15 for the prompt dedupe (operator vi-5f920d4ccfa0).
 describe('PWA_WORKER_RULES operator byte-identity (member capabilities wave)', () => {
   it('has the pinned sha256 hash', () => {
     const hash = createHash('sha256').update(PWA_WORKER_RULES, 'utf8').digest('hex');
-    assert.equal(hash, '467a721e99a00fa151ee2aa87f87164c8f4d7d9d9eeac233281c601f3eb34154');
+    assert.equal(hash, '2c7afc9ee5f1cf59ad354a94cb4c4fa144bfeefd82c41a3d838d970153470720');
+  });
+
+  it('prompt dedupe: no bullet contains " || python " and length is at most 16500', () => {
+    for (const bullet of PWA_WORKER_RULES.split('\n')) {
+      assert.ok(!bullet.includes(' || python '), `bullet must not contain a doubled python command: ${bullet.slice(0, 80)}`);
+    }
+    assert.ok(PWA_WORKER_RULES.length <= 16500, `PWA_WORKER_RULES.length ${PWA_WORKER_RULES.length} exceeds 16500`);
   });
 });
 

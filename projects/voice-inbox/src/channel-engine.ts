@@ -42,7 +42,7 @@ import {
   type PwaThreadDeps,
 } from './pwa-thread-adapter.js';
 import { handlePwaThreadCancel, steerIntoPwaThreads, type PwaThreadSteerDeps } from './pwa-thread-steer.js';
-import { manualSelectsForTasks, openLedger, tenantRoleCached, type TenantRole } from './ledger.js';
+import { manualSelectsForTasks, openLedger, priorConversationPicks, tenantRoleCached, type TenantRole } from './ledger.js';
 import { briefingForReleasedSteer } from './conversation-briefing.js';
 import { buildTargetInjectionText, type DeviceMetaInput } from './bridge-writer.js';
 import { dropRunningPwaThreads, isAdoptionWatched, listAdoptionWatched, scanRunningPwaThreads, type RestartAdoptionDeps } from './restart-adoption.js';
@@ -719,6 +719,33 @@ export async function readTaskCreatedAtFromLedger(
   }
 }
 
+/**
+ * Carried picks (operator, 2026-12-15): the raw picks of every earlier turn
+ * in the same conversation, newest first — the production body of
+ * `LaneExecutorDeps.readPriorPicks`. Same open/read/close, tenant-off-the-row,
+ * fail-open pattern as readManualSelectsFromLedger: any fault is "no carried
+ * picks", i.e. plain Auto.
+ */
+export async function readPriorPicksFromLedger(
+  viDir: string,
+  taskIds: readonly string[],
+): Promise<string[] | undefined> {
+  if (taskIds.length === 0) return undefined;
+  let db: ReturnType<typeof openLedger> | undefined;
+  try {
+    db = openLedger(join(viDir, 'ledger.sqlite'));
+    const row = db
+      .prepare('SELECT tenant_id FROM tasks WHERE task_id = ?')
+      .get(taskIds[0]) as { tenant_id: string } | undefined;
+    if (!row) return undefined;
+    return priorConversationPicks(db, row.tenant_id, taskIds);
+  } catch {
+    return undefined;
+  } finally {
+    try { db?.close(); } catch { /* already closed */ }
+  }
+}
+
 /** N-D1 / N-D2: the pwa thread store's caps (phase-D spec D-D4). */
 export const PWA_MAX_GOAL_CHARS = 1_000_000;
 export const PWA_MAX_VOICE_TASK_IDS = 200;
@@ -854,6 +881,7 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
     // decideLaneDispatch's clock-driven fold governance is LIVE (without
     // this line the WP1 fix is dead code on steer-folded paths).
     readTaskCreatedAt: (taskIds) => readTaskCreatedAtFromLedger(viDir, taskIds),
+    readPriorPicks: (taskIds) => readPriorPicksFromLedger(viDir, taskIds),
   };
   const threadDeps: PwaThreadDeps = {
     laneDeps: execDeps,

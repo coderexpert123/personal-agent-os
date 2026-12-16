@@ -182,7 +182,7 @@ export async function loadSkill(name: string): Promise<Skill> {
     on_missed: meta.on_missed || 'latest',
     cwd: cwdInterp ? resolvePath(cwdInterp) : undefined,
     secrets: meta.secrets,
-    timeout: meta.timeout || DEFAULT_TIMEOUT,
+    timeout: meta.timeout === 0 ? 0 : (meta.timeout || DEFAULT_TIMEOUT), // 0 = no limit
     idle_timeout: meta.idle_timeout || DEFAULT_IDLE_TIMEOUT,
     trigger_description: meta.trigger_description,
     description: meta.description,

@@ -19,14 +19,21 @@ import type { MaintenanceJob, MaintenanceJobContext, MaintenanceJobResult } from
  * one. A window that crosses midnight is matched through the previous day's
  * night (the same two-candidate walk `currentWindow` does).
  *
+ * The dispatch passes `--force` to the wrapper: the nights.jsonl `dispatched` row is the
+ * once-per-night guard, and the wrapper's per-calendar-day check would otherwise let a
+ * same-day morning recovery run swallow the 23:00 dispatch (incident 11 Dec).
+ *
  * Every guard return is a skip record, never a throw (the end-of-day arm's
  * shape): a dispatch that cannot start is recorded, not raised.
  */
 export interface ReleaseNightlyDeps {
   /** Production reads the live config (role, nightly window, machine, disk floor). */
   flowContextFn?: () => Promise<FlowContext> | FlowContext;
-  /** The detached wrapper dispatch — production `spawnCadence(ctx, [])`, i.e. exactly
-   *  `push-cadence.mjs --repo framework --flow release` with the flow's env. */
+  /** The detached wrapper dispatch — production `spawnCadence(ctx, ['--force'])`, i.e. exactly
+   *  `push-cadence.mjs --repo framework --flow release --force` with the flow's env. `--force`
+   *  because the nights.jsonl dispatched row is the once-per-night guard; the wrapper's
+   *  per-calendar-day check would otherwise let a same-day morning recovery run swallow the
+   *  23:00 dispatch (incident 11 Dec). */
   spawnCadenceFn?: (ctx: FlowContext, extra: string[]) => boolean;
 }
 
@@ -64,7 +71,7 @@ export async function runReleaseNightly(
   }
   if (diskBelowFloor(flow).below) return { touched: 0, detail: { skipped: 'disk-floor' } };
 
-  if (!spawnCadenceDep(flow, [])) return { touched: 0, detail: { dispatchFailed: true } };
+  if (!spawnCadenceDep(flow, ['--force'])) return { touched: 0, detail: { dispatchFailed: true } };
   appendNight(flow.paHome, {
     v: 1,
     night: w.night,

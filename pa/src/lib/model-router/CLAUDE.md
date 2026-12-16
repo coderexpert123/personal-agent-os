@@ -71,6 +71,7 @@ A routing row is healed only when exactly one level-matched next-generation cand
   wants pick-as-pin there). The pick NEVER rides BrainCarry or the route-queue line.
   `decideLaneDispatch` resolves once per decision but passes TWO shapes deliberately: row 7 hands
   routeTurn the raw ENVELOPE while the decision carries the RESOLVED pick.
+- **Pin vs Auto (operator, 2026-12-15)**: a model PINNED to a conversation (vi `conversation_meta.manual_select`) is snapshotted onto every turn as that turn's own exact pick (strict, no fallback). A turn with no pick (Auto) reads every earlier pick in its conversation (vi `priorConversationPicks` → lane-executor `readPriorPicks` → `decideLaneDispatch` `priorManualSelects`; whole conversation, no age window) and uses them as BACKUPS only: a worker the brain ranked keeps its place and model; one it did not rank (typically manual_only) is appended BEHIND the brain's order, newest first. The decision carries those as `carriedPicks`; the lane passes them as runWithFailover `releasedWorkers` (manual_only release for that dispatch only). Never `preferredWorker`, `manualSelect` or an `operator` stamp. Skipped when unresolvable, cooling, banned, or when the held effortScore is ABOVE its model's scoreBand top.
 - **Suffix-resolution contract (Ruling 7)**: an (model, effort) pick on a SUFFIX_EFFORT_WORKERS
   worker (agy, devin) resolves `model` to the SUFFIXED id — `resolveManualSelect` returns the
   suffixed id with the effort word kept, `applyManualSelect`'s hop carries the suffixed id and NO

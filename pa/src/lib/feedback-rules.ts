@@ -127,6 +127,9 @@ export function activeRulesFor(scope: { threadId?: number }): FeedbackRule[] {
   return active.sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
 
+export const STANDING_RULES_MAX_COUNT = 40;
+export const STANDING_RULES_MAX_CHARS = 6000;
+
 /**
  * Render the `## Standing rules` prompt section from a rules array.
  *
@@ -138,8 +141,9 @@ export function activeRulesFor(scope: { threadId?: number }): FeedbackRule[] {
  * Exact behavior (extracted verbatim from the bot's inline loop it replaces):
  * - `rules` is expected recency-first (activeRulesFor orders created_at DESC);
  *   input order is preserved.
- * - 12-rule cap and a 1500-char cumulative cap (each candidate line counts as
- *   its length + 1 for the joining newline).
+ * - STANDING_RULES_MAX_COUNT-rule cap and a STANDING_RULES_MAX_CHARS-char
+ *   cumulative cap (each candidate line counts as its length + 1 for the
+ *   joining newline).
  * - Truncation renders an overflow line `(+N older — pa rules list)`.
  * - Returns '' for an empty array (no section).
  * - The returned section starts with '\n' and ends with '\n' (section-concat
@@ -152,14 +156,17 @@ export function renderStandingRulesSection(rules: Array<{ text: string }>): stri
   const sectionLines: string[] = [];
   let included = 0;
   for (const rule of rules) {           // recency-first: activeRulesFor orders created_at DESC
-    if (included >= 12) break;
+    if (included >= STANDING_RULES_MAX_COUNT) break;
     const candidate = [...sectionLines, `- ${rule.text}`];
     const candidateLen = candidate.reduce((n, l) => n + l.length + 1, 0);
-    if (candidateLen > 1500) break;
+    if (candidateLen > STANDING_RULES_MAX_CHARS) break;
     sectionLines.push(`- ${rule.text}`);
     included++;
   }
   const overflow = rules.length - included;
+  if (overflow > 0) {
+    logger.warn('feedback-rules', 'standing rules dropped from the prompt by the size cap', { included, overflow });
+  }
   return `\n## Standing rules\nOperator-confirmed behavioral rules from past feedback. Obey them exactly.\n${sectionLines.join('\n')}${overflow > 0 ? `\n(+${overflow} older — pa rules list)` : ''}\n`;
 }
 

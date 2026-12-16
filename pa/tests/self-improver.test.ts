@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildReport, gateAndApprove, rollback, hasPendingDraftForTarget, wasRecentlyChanged, sweepStaleDrafts, getReportTopic, runSelfImprover } from '../src/self-improver.js';
+import { buildReport, gateAndApprove, rollback, hasPendingDraftForTarget, wasRecentlyChanged, sweepStaleDrafts, getReportTopic, runSelfImprover, readCodeFixBudgetMs, generateProposals } from '../src/self-improver.js';
 import type { ReportEntry } from '../src/self-improver.js';
 import { GIT_WORKFLOW_RESOURCE, GIT_LOCK_WAIT_MS } from '../src/code-fixer.js';
 import type { BlackboardLockClient } from '../src/code-fixer.js';
@@ -13,6 +13,7 @@ import { tmpdir } from 'os';
 import { exec as execCb } from 'child_process';
 import { promisify } from 'util';
 import { computeFingerprint } from '../src/drafts.js';
+import { _setHostSpawnHoldExecForTest } from '../src/workers.js';
 import { appendAuditRecord } from '../src/lib/improvement-audit.js';
 import type { DraftMeta, DraftProposal, RunMeta } from '../src/types.js';
 import type { AlertCensus, CensusFamily } from '../src/lib/alert-census.js';
@@ -2428,5 +2429,67 @@ describe('push retirement (self-improver, pushcad 2026-11-18)', () => {
     const compiled = await readFile(join(__dirname, '..', 'src', 'self-improver.js'), 'utf8');
     assert.equal(compiled.includes(`'run', 'push'`), false,
       'the nightly run must never spawn a push — commits ride the nightly end-of-day-commit push arm (operator directive 2026-11-12; pushcad wave)');
+  });
+});
+
+describe('readCodeFixBudgetMs', () => {
+  const KEY = 'PA_SELF_IMPROVER_CODE_FIX_BUDGET_MS';
+  let saved: string | undefined;
+  beforeEach(() => { saved = process.env[KEY]; });
+  afterEach(() => {
+    if (saved === undefined) delete process.env[KEY];
+    else process.env[KEY] = saved;
+  });
+
+  it('is unlimited with the env unset', () => {
+    delete process.env[KEY];
+    assert.equal(readCodeFixBudgetMs(), Infinity);
+  });
+
+  it('returns the env value when set to a positive number', () => {
+    process.env[KEY] = '90000';
+    assert.equal(readCodeFixBudgetMs(), 90_000);
+  });
+
+  it('is unlimited for a value that is not a finite positive number', () => {
+    for (const bad of ['', '0', '-5', 'abc', 'Infinity']) {
+      process.env[KEY] = bad;
+      assert.equal(readCodeFixBudgetMs(), Infinity, `env value ${JSON.stringify(bad)}`);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Infra-only scope (operator decision 2026-12-11): the nightly path never asks a
+// model to mine conversations for new skills.
+// ---------------------------------------------------------------------------
+describe('nightly proposal generation is infra-only', () => {
+  let dir: string;
+  beforeEach(async () => { dir = await createTempPaHome(); });
+  afterEach(async () => {
+    _setHostSpawnHoldExecForTest(null);
+    await cleanup(dir);
+  });
+
+  it('dispatches no skill-learner resource, with conversation history on file', async () => {
+    await createTempConfig(dir, [{ name: 'fake', command: process.execPath, args: [], check: 'echo ok', priority: 1, rate_limit_patterns: [] }]);
+    await createTempSecrets(dir, '');
+    const turns = [3, 2, 1].map((d) => JSON.stringify({
+      role: 'user', text: 'summarize my unread emails', message_id: String(d),
+      timestamp: new Date(Date.now() - d * 24 * 60 * 60 * 1000).toISOString(),
+    }));
+    await writeFile(join(dir, 'conversation-history.jsonl'), turns.join('\n'), 'utf8');
+
+    const resources: string[] = [];
+    _setHostSpawnHoldExecForTest(async (_worker, _prompt, options) => {
+      resources.push(String(options.resource));
+      return { success: true, output: '[]', exitCode: 0 };
+    });
+
+    await generateProposals();
+
+    // Positive control: the history is visible and dispatches are captured.
+    assert.ok(resources.includes('skill-feedback-analyzer'), `captured: ${resources.join(', ') || 'nothing'}`);
+    assert.deepEqual(resources.filter((r) => r.startsWith('skill-learner')), []);
   });
 });

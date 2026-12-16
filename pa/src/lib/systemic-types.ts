@@ -4,7 +4,7 @@
  * Types, constant strings and one pure config resolver. No IO. Every family key,
  * majorRule and minor-signal name used anywhere is defined HERE, never inline.
  */
-export type DetectorId = 'D1' | 'D2' | 'D3' | 'D4' | 'D5' | 'D6' | 'D7' | 'D8' | 'D9' | 'D10' | 'D11' | 'D12';
+export type DetectorId = 'D1' | 'D2' | 'D3' | 'D4' | 'D5' | 'D6' | 'D7' | 'D8' | 'D9' | 'D10' | 'D11' | 'D12' | 'D13';
 
 export const SUBSYSTEM_OWNERS = [
   'voice-inbox-fallback', 'voice-inbox-transcribe', 'voice-inbox-typed-route', 'model-router',
@@ -27,6 +27,7 @@ export const SYSTEMIC_FAMILY = {
   quotaContractDrift: 'quota-contract-drift',         // D11 new (AI-413)
   queueWait: 'sys-voice-queue-wait',                  // D12 new (audit §4b-5)
   steerDegraded: 'sys-steer-degraded',                // D12 new (audit §4b-5)
+  modelCorrections: 'sys-model-corrections',          // D13 new (2026-12-14)
 } as const;
 export type SystemicFamilyKey = (typeof SYSTEMIC_FAMILY)[keyof typeof SYSTEMIC_FAMILY];
 export const SYSTEMIC_FAMILY_KEYS: ReadonlySet<string> = new Set<string>(Object.values(SYSTEMIC_FAMILY));
@@ -49,6 +50,7 @@ export const MAJOR_RULE = {
   quotaContractDrift: 'quota-contract-drift',          // D11 (AI-413)
   queueWait: 'queue-wait',                             // D12 (audit §4b-5)
   steerDegraded: 'steer-degraded',                     // D12 (audit §4b-5)
+  modelCorrections: 'model-corrections',               // D13 (2026-12-14): a model's answers are corrected by the operator's next message at >= 1.5x the pooled rate of all other models
 } as const;
 
 export const MINOR_SIGNAL = {

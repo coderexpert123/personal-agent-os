@@ -823,3 +823,25 @@ function assertOptionsEquivalent(a: Record<string, unknown>, b: Record<string, u
     }
   }
 }
+
+describe('Try-again replacement follows the model levels: prepareLaneDispatch wiring', () => {
+  it('RE1: retry.apply receives the decision effortScore as its third argument', async () => {
+    const fx = makeFixture();
+    try {
+      const bag = { candidateOrder: ['pickw'], hops: [{ worker: 'pickw', model: 'm-opus' }] };
+      const pa = makeMsPa({ decision: 'router', bag, effortScore: 4, reason: 'dispatch-live' });
+      const deps = makeMsDeps(fx, pa);
+      const seen: Array<number | undefined> = [];
+      await prepareLaneDispatch(MS_JOB, deps, noopLog, undefined, {
+        excluded: [{ worker: 'pickw', model: 'm-opus' }],
+        apply: (b, _ex, effortScore) => {
+          seen.push(effortScore);
+          return { bag: b, changed: false, exhaustedAll: false };
+        },
+      });
+      assert.deepEqual(seen, [4], 'the held effort score of the decision reaches the replacement seam');
+    } finally {
+      fx.cleanup();
+    }
+  });
+});

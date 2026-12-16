@@ -1,8 +1,115 @@
-> **Post-WP-12 note (2026-11-15): the Telegram bot tree (`projects/telegram-bot/`) was removed. Sections describing bot setup, the bot process, the Task Scheduler task, `pa bot` verbs, TELEGRAM_* envs and the bot log describe FROZEN HISTORY only — the live operator surface is the voice-inbox pwa card + the `pa notify` outbox floor.
+# AI tools, models and limits
 
-# Workers Guide
+This guide explains how to choose the AI tools that work for you, pick their models, set limits on them and add new ones. The second half is reference for developers.
 
-> Audience: anyone adding a new worker CLI to the framework or debugging worker failures.
+Two words used here:
+
+- A **harness** is an AI tool that runs in a terminal and can act on your computer, such as Claude Code or Codex.
+- A **worker** is a harness that you have added to Personal Agent OS. The settings file uses this word.
+
+Your settings are in `config.yaml`, inside the `.pa` folder in your home folder. Save a copy before you change it. Commands below use `pa`. If you have not [installed that short form](QUICKSTART.md#8-make-it-do-things-regularly), type `node pa/dist/bin/pa.js` instead.
+
+## See and order your tools
+
+`pa workers` lists your tools and shows whether each one was found.
+
+- **Set up from the start:** Claude Code (`claude`) and OpenAI Codex (`codex`).
+- **Settings ready to copy:** Antigravity (`agy`), Devin CLI (`devin`), OpenCode (`opencode`) and Kilo Code (`kilo`). Copy the tool's block from [`config.example.yaml`](../config.example.yaml) into the `workers:` list in your own file.
+
+Install each tool and sign in to it first. Personal Agent OS uses the sign-in you already have.
+
+Each tool has a `priority`. The lowest number is tried first. A tool with `manual_only: true` runs only when you pick it. OpenCode and Kilo Code start that way.
+
+## What happens when a tool hits its limit
+
+1. The tool reports that it has reached its limit, or it fails.
+2. The same request goes to the next tool on your list.
+3. The limited tool is left alone for a while, then tried again.
+
+If no tool is available, the task waits or asks you what to do. It is not lost.
+
+## Choose a model
+
+You can use any model that the tool itself offers.
+
+- **In the app:** pick a model for a message, or leave it on automatic. The list is filled once a day when [scheduled runs](QUICKSTART.md#9-schedule-recurring-runs) are on. To fill it now, run `pa maintenance run cli-model-catalog`.
+- **In the settings file:** to always use one model, add the tool's own model option to its `args`. For Claude Code that is `"--model", "sonnet"`.
+
+## Set limits on what it can do
+
+The tools start with their own permission prompts switched off, so that they can finish a job without you. These are the options in `config.yaml` that do it:
+
+- Claude Code and Antigravity: `--dangerously-skip-permissions`
+- Codex: `--dangerously-bypass-approvals-and-sandbox`
+- Devin CLI: `--permission-mode dangerous`
+- OpenCode and Kilo Code: `--auto`
+
+A tool started this way has the same access as your user account. Here is how to limit it, safest first.
+
+**1. Give it its own space.** Run everything under a separate user account, or on a spare computer. Put only the files and sign-ins there that you want it to reach.
+
+**2. Use only the tools you trust.** Delete a tool's block from `config.yaml` and it is never started.
+
+**3. Block certain actions.** In Claude Code you can forbid commands by name. Add this option to the `args` of the `claude` block, right after `"--dangerously-skip-permissions"`:
+
+```yaml
+"--disallowedTools", "Bash(rm *)",
+```
+
+Claude Code then refuses to run commands that start with `rm`, and the rest of the job continues. This stops accidents. It is not a wall, because there is often another way to do the same thing.
+
+**Do not just remove the permission option.** The tool would then wait for an approval that nobody can give, and tasks would not finish.
+
+**To stop everything:** press stop on the task in the app, then close the window the app runs in. If you turned on scheduled runs, see [Turn off scheduled runs](TROUBLESHOOTING.md#turn-off-scheduled-runs).
+
+## Add another AI tool
+
+Any tool works if you can start it from a terminal, give it a request and get its answer as text.
+
+**1. Check that it works by itself.** This example uses [Ollama](https://ollama.com), which runs models on your own computer:
+
+```bash
+echo "What is 2 + 2?" | ollama run llama3
+```
+
+**2. Add it to `config.yaml`,** in the `workers:` list:
+
+```yaml
+  - name: ollama
+    command: ollama
+    args: ["run", "llama3"]
+    input_mode: stdin-text      # the request is sent as plain text
+    check: ollama --version     # how to test that it is installed
+    priority: 5                 # tried after tools with a lower number
+```
+
+**3. Check that it was found:** `pa workers`
+
+**4. Try it.** Create `~/.pa/skills/hello/skill.md`:
+
+```markdown
+---
+trigger_description: "Test an AI tool"
+---
+
+What is 2 + 2? Answer with just the number.
+```
+
+Then run `pa run hello --worker ollama`.
+
+A plain model such as this one can answer questions, but it cannot work with your files. To do real tasks from the app, the tool must be able to run commands.
+
+If the tool has usage limits, add the words it prints when it reaches one, so that the next tool takes over:
+
+```yaml
+    rate_limit_patterns: ["rate limit", "quota"]
+```
+
+For deeper support, `pa cli add <name>` walks through every option: [Onboarding a new tool](cli-onboarding.md).
+
+---
+
+# Reference for developers
 
 ## The worker contract
 
@@ -18,21 +125,17 @@ A "worker" is an external CLI process that the framework spawns to handle an LLM
 | **Exit code** | 0 = success, non-zero = failure (logged + alerted) |
 | **Process tree** | Children should die when parent dies — framework SIGKILLs the tree on timeout |
 
-## Built-in workers
+Use `input_mode: stdin-text` for a simple tool. With `input_mode: arg`, `{prompt}` becomes `@<file>` and `{prompt_file}` becomes the plain path of a temporary file that holds the request. The tool must be able to read it.
 
-| Worker | input_mode | output_format | Rate-limit detection | Notes |
-|---|---|---|---|---|
-| `zclaude` | `stdin-json` | `stream-json` | Session-mode | Claude wrapper with extra features |
-| `claude` | `stdin-json` | `stream-json` | Session-mode | Anthropic's Claude Code CLI |
-| `agy` | `arg` | `plain-text` | Google-API stderr classifier (RESOURCE_EXHAUSTED, 429) | Antigravity CLI — setup-required |
-| `codex` | `stdin-text` | `stream-json` | Text-pattern (`hit your usage limit`) | OpenAI Codex CLI |
-| `devin` | `arg` | `plain-text` | Devin stderr classifier (`devin-text`) | Devin CLI — setup-required |
-| `kgzclaude`, `kgqclaude` | `stdin-json` | `stream-json` | Text-pattern (`kgclaude:` resolver stderr) → default classifier | Kaggle TPU claude.exe wrappers, GLM / Qwen — `manual_only`, needs `kgtpu serve` first |
-| opencode | arg | plain-text | Text-pattern (none seeded — patterns must be observed phrases) | opencode run headless — manual_only until proven |
+### Input and output of the included tools
+
+- `claude`: `stdin-json` in, `stream-json` out
+- `codex`: `stdin-text` in, `stream-json` out
+- `agy`, `devin`, `opencode`, `kilo`: `arg` in. See their blocks in [`config.example.yaml`](../config.example.yaml)
 
 ## Wrapper scripts
 
-A worker's `command:` field is spawned verbatim — `worker-exec.ts` does no name-based rewriting or magic path resolution (removed 2026-07-10; see `pa/tests/worker-exec-command.test.ts`). If your CLI needs something the framework doesn't do for you, point `command:` at a small wrapper script instead of the bare CLI binary. Common reasons:
+A worker's `command:` field is spawned verbatim — `worker-exec.ts` does no name-based rewriting or magic path resolution. If your CLI needs something the framework doesn't do for you, point `command:` at a small wrapper script instead of the bare CLI binary. Common reasons:
 
 - **Env vars** the CLI needs set before it runs (e.g. a cloud project ID, an API base URL).
 - **Token refresh** — some CLIs need a credential refreshed before each invocation.
@@ -56,106 +159,27 @@ exec mycli "$@"
 
 Point the worker's `command:` at the wrapper's absolute path in `config.yaml`, e.g. `command: C:/Users/you/mycli-wrapper.cmd` or `command: ~/.local/bin/mycli-wrapper.sh`. Since `worker-exec.ts` spawns `command:` verbatim, this works for any worker without any framework changes.
 
-## Adding a new worker — walkthrough (Ollama example)
-
-Goal: add a local Ollama instance as a fallback worker for when external APIs are rate-limited or unavailable.
-
-### Step 1: Verify the CLI works manually
-
-```powershell
-ollama --version
-echo "what's the weather like" | ollama run llama3
-```
-
-If this works end-to-end, you can wrap it.
-
-### Step 2: Add to `~/.pa/config.yaml`
-
-```yaml
-workers:
-  # ... existing workers ...
-  - name: ollama
-    command: ollama
-    args:
-      - "run"
-      - "llama3"
-      - "{prompt}"
-    input_mode: arg          # prompt is passed as final arg
-    check: ollama --version
-    check_timeout: 5
-    rate_limit_patterns: []  # local model — no rate limits
-    priority: 5              # lowest priority (only used when others unavailable)
-    # manual_only: true      # OPTIONAL: exclude from automatic failover — the
-    #                         # worker then runs ONLY when a dispatch explicitly
-    #                         # names it (bot /agent <name>, skill `worker:`
-    #                         # frontmatter, or a global worker_pin).
-```
-
-### Step 3: Verify `pa workers`
-
-```
-node pa/dist/bin/pa.js workers
-```
-
-Should list `ollama` with status `OK`.
-
-### Step 4: Test execution
-
-Create a test skill at `~/.pa/skills/ollama-test/skill.md`:
-
-```yaml
----
-worker: ollama
-trigger_description: "Test the ollama worker"
----
-
-What is 2 + 2? Respond with just the number.
-```
-
-Run:
-
-```
-node pa/dist/bin/pa.js run ollama-test --worker ollama
-```
-
-Expected output: `4` (or with reasoning if the model adds it).
-
-### Step 5: Tune rate-limit patterns (if needed)
-
-Ollama doesn't rate-limit, but if you wrap a remote model:
-
-```yaml
-rate_limit_patterns:
-  - "context length exceeded"
-  - "model is loading"
-  - "timeout"
-```
-
-These substrings (case-insensitive) trigger a cooldown when matched in stdout/stderr.
-
 ## Failover behavior
 
-When the orchestrator needs to run a skill:
+When a skill runs:
 
-1. Build the list of "preferred" workers per the [skill's worker selection precedence](SKILLS_GUIDE.md#worker-selection-precedence).
-2. For each candidate (in priority order):
-   - Skip if its `check` command fails or it's in a rate-limit cooldown.
-   - Spawn it with the skill's prompt.
-   - If it exits 0 → return the output.
-   - If it exits non-zero → log, alert (`pa notify`), try next.
-   - If it stalls (no stdout for `idle_timeout` seconds) → consult the evaluator (if configured). The evaluator decides: extend, kill, or fail-over.
-   - If rate-limit pattern matched → set cooldown timer, fail-over.
-   - If it exits 0 with empty output on an `operator_output` skill → fail over to the next worker (silent no-op guard, 2026-08-21).
-   - A dispatch cancelled by the caller (`/stop`) never advances the cascade — the kill is not a worker failure (AI-092).
-3. If all candidates exhausted → return error, `pa notify` an "all workers failed" alert.
+1. The list of tools is built from the [skill's worker selection precedence](SKILLS_GUIDE.md#worker-selection-precedence).
+2. Each one is tried in priority order:
+   - It is skipped if its `check` fails or it is cooling down after a limit.
+   - Exit code 0 returns the output. Any other exit code is logged, and the next tool is tried.
+   - A matching `rate_limit_patterns` phrase starts a cooldown, and the next tool is tried.
+   - Silence for `idle_timeout` seconds asks the evaluator, if you configured one, whether to wait, stop or move on.
+   - An empty answer from a skill with `operator_output` also moves on to the next tool.
+   - A run that you cancel is not passed to another tool.
+3. If every tool fails, the run ends with an error and you get an alert.
 
-`no_fallback: true` on the skill disables steps 3 — once the preferred worker fails, the skill errors immediately.
+`no_fallback: true` on a skill stops after the preferred tool.
 
 ## Evaluator's role
 
 When a worker stalls (no stdout for `idle_timeout` seconds), the framework can ask another worker (the "evaluator") to decide what to do. The evaluator chain skips `manual_only` workers and workers in a rate-limit cooldown. An empty chain falls through to standard kill behavior — the stall is handled without a judge verdict, never blocked waiting for one.
 
-The evaluator judges from the stalled worker's usable conversation-state tail and returns a JSON verdict (`extend`, `kill`, or `done`). Judge prompts shed the bot-instructions system prompt. Evaluator timeout/idle scale 1–3x under governor pressure, floored at the configured values. A state file written inside the firing timer's window (≤60s) extends without consulting the judge.
+The evaluator judges from the stalled worker's usable conversation-state tail and returns a JSON verdict (`extend`, `kill`, or `done`). Evaluator timeout/idle scale 1–3x under governor pressure, floored at the configured values. A state file written inside the firing timer's window (≤60s) extends without consulting the judge.
 
 Configure in `config.yaml`:
 
@@ -188,7 +212,7 @@ Each worker maintains its own session-state directory:
 
 | Worker | Location | Format |
 |---|---|---|
-| claude, zclaude, kgzclaude, kgqclaude | `~/.claude/projects/<cwd-slug>/<session>.jsonl` | NDJSON |
+| claude | `~/.claude/projects/<cwd-slug>/<session>.jsonl` | NDJSON |
 | agy | `~/.gemini/antigravity-cli/conversations` | SQLite (*.db, WAL) |
 | codex | `~/.codex/state_5.sqlite` | SQLite (use `sqlite3` to inspect) |
 | opencode | ~/.local/share/opencode/opencode.db | SQLite (opencode session list/export) |
@@ -201,10 +225,10 @@ Reproduce the worker invocation manually:
 
 ```powershell
 # From the skill's cwd:
-echo "<the prompt>" | zclaude -p --dangerously-skip-permissions --output-format stream-json --input-format stream-json --verbose
+echo "<the prompt>" | claude -p --dangerously-skip-permissions --output-format stream-json --input-format stream-json --verbose
 ```
 
-This eliminates pa-framework as a variable.
+If this fails too, the problem is in the tool, not in Personal Agent OS.
 
 ### Step 4: Check `pa health`
 
@@ -224,25 +248,13 @@ Specifically the `workers` row — it shows which workers are available, which a
 | Rate-limit patterns never match | Patterns case-mismatch or use regex syntax | The framework does case-insensitive substring match, NOT regex |
 | Cooldown lingers forever | `rate-limit-state.json` corrupted | `rm ~/.pa/rate-limit-state.json` and restart |
 
-## The `pa run` runtime block
+## Context and skill names
 
-Every LLM-worker skill dispatch (`no cmd:`) gets a `## PA runtime (this run)` section appended to its prompt — it names the operator-facing pa commands the worker can call (`pa ping` to page the operator, `pa notify --topic-thread` for cross-topic delivery, `pa watch add` for completion watches, `pa topic-task add` to queue topic work, `pa ref`, `pa health`/`pa doctor`, `pa recall`, `pa claims`/`pa claim`). Always-on since 2026-09-16 (evangelism wave WP-6); `cmd:` skills bypass the LLM path and never see it. Source: `PA_RUNTIME_BLOCK` in `pa/src/commands/run.ts`.
+**Context.** Each run starts fresh. If a skill needs to remember something between runs, store it in a file in its folder.
 
-`pa run` dispatches also stamp worker provenance (2026-09-22): `RunOptions.getEnv` = `buildSkillProvenanceEnv` passes `PA_WORKER_CLI`/`PA_WORKER_MODEL`/`PA_WORKER_EFFORT` into the child env at both dispatch sites — `getEnv` is the provenance seam, evaluated per failover hop so the recorded worker is the hop that answered. Voice-inbox tasks read it into their `worker_*` ledger columns; before this, `pa run`-created tasks stamped nothing.
+**Codex skill names.** Codex writes skills as `$name`, not `/name`. The names listed in `~/.pa/codex-skill-translations.json` are translated for you.
 
-## Cross-worker context
-
-The framework doesn't share context across workers — each spawn is independent. If a skill needs context preserved across runs, store it in a JSON file in `cwd`.
-
-For the Telegram bot, per-topic conversation state is maintained in `~/.pa/telegram-bot-topic-<chatId>_<threadId>.json` and replayed on each new message.
-
-## Codex translation layer
-
-Codex's `/skill-name` slash-command syntax conflicts with pa's natural prompt syntax. The framework rewrites `/skill-name` to `$skill-name` before passing to codex.
-
-The list of recognized skill names lives in `~/.pa/codex-skill-translations.json` (scaffolded by `pa init`). Modify it to add custom skills you want auto-translated.
-
-The same list is also used by the bot's `PASS_THROUGH_PATTERN` in `projects/telegram-bot/src/logic.ts` to recognize commands that should not be routed to LLMs. For example, `/deep-plan` should reach the deep-plan skill, not be interpreted as bot conversation.
+**What `pa run` adds.** Each request gets a short section that names the `pa` commands the tool can use, for example `pa ping` to alert you.
 
 ## MCP integration
 
@@ -257,8 +269,8 @@ The pa CLI can run as a local MCP server, exposing read tools plus two claim too
 | `pa_claim` / `pa_release` | Explicit exclusivity claim / release (edits publish automatically) |
 | `pa_maintenance_status` | Show maintenance ledger (last run, outcome, consecutive failures/skips) |
 | `pa_costs` | Usage/cost rollup by worker, model, and skill |
-| `pa_slo_report` | SLO error budget report for bot-reply-delivery, daily-mail-brief, catchup-heartbeat (add your own services via `~/.pa/slo.yaml`) |
-| `pa_recall` | Full-text search over archived conversation turns, worker run traces, per-topic brains, the Ecosystem KB, pending review-digest conflicts, decision rows, and the operator profile (interests/preferences/history) (2026-08-24/27, profile 2026-09-16). `q` required; `thread`/`source`/`limit` optional (`limit` clamped to 50). |
+| `pa_slo_report` | SLO error budget report (add your own services via `~/.pa/slo.yaml`) |
+| `pa_recall` | Full-text search over archived conversation turns, worker run traces, per-topic brains, the Ecosystem KB, pending review-digest conflicts, decision rows, and the operator profile (interests/preferences/history). `q` required; `thread`/`source`/`limit` optional (`limit` clamped to 50). |
 | `bus_send` | Send a message to another agent CLI via the pa bus (durable file-based queue). `to`/`body` required; `from`/`reply_to` optional. |
 | `bus_inbox` | Pop the next message from a bus inbox (touches the cursor — the liveness record). `address` required; `peek` optional. |
 | `bus_wait` | Wait for a new message on a bus address (fs.watch inside the MCP process). `address` required; `timeout_ms` optional (default 30000). |
@@ -267,7 +279,7 @@ The pa CLI can run as a local MCP server, exposing read tools plus two claim too
 
 ### Searching past context
 
-`pa recall "<query>" [--thread <id>] [--source conversation|trace|brain|kb|review|decisions|profile] [--role user|assistant] [--since <YYYY-MM-DD>] [--until <YYYY-MM-DD>] [--limit <n>] [--json] [--reindex] [--rebuild]` searches everything a worker or the bot might otherwise re-ask about: past turns from any topic, past worker runs and their tool calls/commands/files/errors, topic brains, the Ecosystem KB, past judgment calls (decision rows, 2026-08-27), and the operator profile (interests, top-level preferences, live history rows, 2026-09-16). Precedent check before proposing: `pa recall "<intent>" --source decisions --json` returns past decisions with rationale and user reaction. `--reindex`/`--rebuild` alone (no query) run the incremental or full index pass and print a summary. Backed by `pa/src/lib/recall-store.ts` (FTS5 via `better-sqlite3`, in-process — no spawn); kept fresh every 10 minutes by the `recall-index` maintenance job (`docs/maintenance-jobs.md`). Full design: `docs/ARCHITECTURE.md` § "Recall (`pa recall`, 2026-08-24)".
+`pa recall "<query>" [--thread <id>] [--source conversation|trace|brain|kb|review|decisions|profile] [--role user|assistant] [--since <YYYY-MM-DD>] [--until <YYYY-MM-DD>] [--limit <n>] [--json] [--reindex] [--rebuild]` searches everything a worker might otherwise re-ask about: past turns from any topic, past worker runs and their tool calls/commands/files/errors, topic brains, the Ecosystem KB, past judgment calls (decision rows), and the operator profile (interests, top-level preferences, live history rows). Precedent check before proposing: `pa recall "<intent>" --source decisions --json` returns past decisions with rationale and user reaction. `--reindex`/`--rebuild` alone (no query) run the incremental or full index pass and print a summary. Backed by `pa/src/lib/recall-store.ts` (FTS5 via `better-sqlite3`, in-process — no spawn); kept fresh every 10 minutes by the `recall-index` maintenance job (`docs/maintenance-jobs.md`). Full design: `docs/ARCHITECTURE.md` § "Recall".
 
 ### Starting the server
 
@@ -337,7 +349,7 @@ Installed 1.18.31 honors flat `mcp.<name>` entries; the v2 `mcp.servers` nesting
 
 **Project-root `.mcp.json` (project-scope and external servers):**
 
-A repo can declare MCP servers at its root in a `.mcp.json` using the same `mcpServers` shape, with a per-entry `cwd` so the server runs from its own checkout. Claude Code picks these up per project and records the approval state in `~/.claude.json` (`enabledMcpjsonServers` / `disabledMcpjsonServers`). This deployment's repo carries one as a working precedent: it registers an external `brain` knowledge-store server — a `python -m` module run from that server's own checkout, selected via `cwd`, with an `--agent-id` argument scoping it to this deployment.
+A repo can declare MCP servers at its root in a `.mcp.json` using the same `mcpServers` shape, with a per-entry `cwd` so the server runs from its own checkout. Claude Code picks these up per project and records the approval state in `~/.claude.json` (`enabledMcpjsonServers` / `disabledMcpjsonServers`).
 
 The manifest file at `~/.pa/mcp.json` contains the full tool definitions for reference.
 
@@ -369,38 +381,24 @@ Returns:
 }
 ```
 
-### Browser automation (Playwright MCP)
+### Browser use
 
-Playwright MCP is the default browser tool for every headless worker session: `claude -p`, zclaude, codex `exec`, agy dispatches, `devin` dispatches, and `opencode run` dispatches. Interactive Claude Code sessions keep the Claude in Chrome extension instead. The server definition is identical in all six CLIs and version-pinned.
+AI tools can use a real Chrome browser through [Playwright MCP](https://github.com/microsoft/playwright-mcp). Register it once in each tool with that tool's own MCP settings, using this command:
 
-Registration points, one server everywhere (`npx -y @playwright/mcp@0.0.80 --browser chrome --user-data-dir <profile-dir>`):
+```text
+npx -y @playwright/mcp@0.0.80 --browser chrome --user-data-dir <folder for the browser profile>
+```
 
-| Worker | Config file | Notes |
-|---|---|---|
-| claude, zclaude | `~/.claude.json` (user scope) | WRAPPED 2026-09-22: entry is now `jev-browser-wingman with-chrome -- npx -y @playwright/mcp@0.0.80 --browser chrome` (shared Chrome, no `--user-data-dir`); `jev-browser-wingman mcp` also registered |
-| codex | `~/.codex/config.toml` | UNWRAPPED — codex usage quota exhausted 2026-09-22; wrap + re-smoke pending the Oct 6 reset. Plain entry: `[mcp_servers.playwright]`; pair with `--dangerously-bypass-approvals-and-sandbox` for unattended use |
-| agy | `~/.gemini/config/mcp_config.json` (live file; the fork ignores `~/.gemini/settings.json`, verified 2026-09-12) | WRAPPED 2026-09-22 (same entry shape as claude); doctor 9/9, smoke passed |
-| devin | `%APPDATA%/devin/mcp_config.json` (live file on Windows) | WRAPPED 2026-09-22 (same entry shape as claude); doctor 9/9, smoke passed. Devin's stdio MCP shape is `{command, args, env, cwd}` |
-| opencode | `~/.config/opencode/opencode.jsonc` (user scope) | WRAPPED 2026-09-22 (same entry shape as claude); doctor 9/9, smoke passed. `mcp.playwright` flat-map entry, same pinned server |
+- **Sign in yourself, once.** The profile starts empty. Sign-ins are kept for later runs.
+- **One browser at a time.** Two runs cannot share a profile. Add `exclusive_resource: browser-session` to a skill that uses the browser, and runs wait for each other.
+- **Tell the tool to wait.** Browser tools can appear a moment after a run starts. Ask the model to wait for them.
+- **Watch or take over.** The app can show the live page, and you can control it in full screen.
+- **Captchas stop the run.** The assistant asks you to solve them.
 
-The server runs headed by default and drives the installed Chrome stable binary, not a bundled Chromium. The persistent profile lives outside the repo under the user's PA home (default `~/.pa/browser-profile`), so signed-in sessions survive across runs.
-
-Operating rules:
-
-- **Print-mode tool timing.** In non-interactive (`-p` / `exec`) runs, MCP servers connect asynchronously: the first request round carries only built-in tools plus `WaitForMcpServers`, and browser tools join the toolset one to three rounds later. Any worker prompt that needs MCP tools must tell the model to call `WaitForMcpServers` first and not to fall back — models offered a "proceed without" path will bail and report the tools missing.
-
-**Onboarding rule (2026-09-13):** any NEW worker type ships with the same MCP server definition as part of its config — browser automation in headless mode is standard equipment for every agent type, not a per-worker afterthought. The prompt-side awareness line (TASK_RULES/context blocks) is part of the same onboarding. **The full new-CLI checklist — bus provider identity (four surfaces that must agree), hook event wiring, dispatch config, MCP, brain parity — is `docs/cli-onboarding.md`.**
-
-- **One profile, one browser.** Chrome locks the user-data-dir; concurrent browser sessions collide. Skills that use browser tools declare `exclusive_resource: browser-session` in frontmatter, and `pa run` serializes them. An ad-hoc dispatch that collides fails loudly with a profile-lock error — retry or report it.
-- **PA launches Chrome for browser-session dispatches.** When `pa run` acquires the `browser-session` lock it starts the headed Chrome itself — `--remote-debugging-port=<browser.cdp_port>` (default 9222) on `$PA_HOME/browser-profile` — and injects `PLAYWRIGHT_MCP_CDP_ENDPOINT` into the worker environment. Playwright MCP inherits that env and attaches to the running Chrome instead of launching its own (the registration's `--user-data-dir` is ignored on a CDP attach — no re-registration). The env also carries `PA_BROWSER_CDP_PORT`, `VOICE_INBOX_PORT` and `PA_SCREENCAST_INGEST_TOKEN` so the worker can stream the live screen to the voice-inbox app. Interactive sessions (no PA env) still launch their own profile Chrome; PA's Chrome is reused when the port already answers and torn down PID-tree-only on lock release.
-- **Operator take-over.** While a bridge streams the page, the operator can take it over in fullscreen — tap, type, scroll, navigate — from the voice-inbox live view; input is enabled only while the pane is fullscreen.
-- **Sign-ins are manual and once.** The profile starts empty. The first time a site needs a login, the headed window opens on the operator's desktop and the operator signs in by hand; cookies then persist.
-- **Never kill browsers by image name.** `taskkill /IM chrome.exe` takes down the operator's own browser. Kill only PIDs your own command spawned.
-- **Anti-bot posture.** Headed real Chrome, a persistent profile, and a residential IP pass passive checks. Interactive challenges (CAPTCHA, Turnstile) stop the worker — it escalates to the operator. A site that keeps bouncing automation is a signal to find its API, not to add stealth patches.
-- **jev-browser-wingman (optional step tool).** When the `wingman_do` and `wingman_check` tools are listed, a worker may hand one bounded step on the already-open page to them: pick a row, fill a form from values, click through a wizard. The tool attaches to the same Chrome over CDP, never navigates or opens tabs, falls back on sign-in, banking, mail and other sensitive pages, and returns `needs_confirmation` before any submit-like action. Playwright MCP stays the default and the fallback. Setup and the staged move of each CLI's Playwright registration onto the shared Chrome: `docs/pa-jev-browser-wingman.md`.
+Optional helper for single steps on a page: [browser wingman](pa-jev-browser-wingman.md).
 
 ## Related docs
 
-- [`CONFIGURATION.md`](CONFIGURATION.md) — `config.yaml` schema reference
-- [`SKILLS_GUIDE.md`](SKILLS_GUIDE.md) — writing skills that use workers
-- [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) — `pa health` failure recovery
+- [Every setting](CONFIGURATION.md)
+- [Writing skills](SKILLS_GUIDE.md)
+- [Common problems](TROUBLESHOOTING.md)

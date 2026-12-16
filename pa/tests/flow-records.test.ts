@@ -238,7 +238,7 @@ function verdictTag(gd: string, scanner: string, o: { candidate: string; cid: st
 const ctxOf = (paHome: string, machines: string[] | undefined): FlowContext => ({
   trunk: paHome, paHome, degenerate: false,
   refs: { machine: 'mac', private_remote: 'private', machine_branch: 'mac', public_remote: 'public', merge_branch: 'merge', release_branch: 'main' },
-  flow: { machines, scan: { engine: 'zclaude', jobs: 1 }, disk_floor_gb: 8, gh_bin: 'gh', python_bin: 'python3' },
+  flow: { machines, scan: { jobs: 1 }, disk_floor_gb: 8, gh_bin: 'gh', python_bin: 'python3' },
 } as FlowContext);
 
 const HOOK_CFG = 'git_workflow:\n  refs:\n    merge_branch: merge\n    release_branch: main\n  flow:\n    machines: [mac, windows]\n';

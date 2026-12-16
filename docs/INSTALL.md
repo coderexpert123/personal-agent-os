@@ -1,5 +1,3 @@
-> **Post-WP-12 note (2026-11-15): the Telegram bot tree (`projects/telegram-bot/`) was removed. Sections describing bot setup, the bot process, the Task Scheduler task, `pa bot` verbs, TELEGRAM_* envs and the bot log describe FROZEN HISTORY only — the live operator surface is the voice-inbox pwa card + the `pa notify` outbox floor.
-
 # Install
 
 One page to hand to your AI assistant. It installs this framework on your
@@ -16,31 +14,30 @@ it did.
 
 <!-- user-facing -->
 
-This framework lets you run your own helper software on your own computer.
-You talk to it in its built-in web inbox (a page it serves on your computer)
-or on the command line — a chat account is optional, never required — and it
-does recurring jobs for you: reminders, digests of your mail, and any routine
-you describe as a short instruction file. One copy of your instructions can
-run on any of several popular AI command-line helpers, so if one is busy or
-rate-limited, another does the work.
+This gives you one inbox for the AI tools you already use, such as Claude Code
+or Codex. You type or say what you need. Your own computer does the work with
+those tools, and the answer comes back to the inbox. If one tool reaches its
+usage limit, the next one takes over.
 
-What it needs: a computer you keep switched on, the free Node.js runtime
-(version 22 or newer), and at least one supported AI command-line helper. If
-you have none yet, the install can set up a free one with you.
+**What it needs:** a computer that stays on while it works, the free programs
+Node.js (version 22 or newer), Git and Python 3, and at least one AI tool that
+you have signed in to. If you have no AI tool yet, your assistant can help you
+set one up.
 
-What it will not do: it never changes your existing helper settings without
-telling you, and it never keeps a change it cannot undo. Every change it
-makes is written down in a running list, and one command restores your
-previous setup exactly.
+**What you should know first:** the AI tools work on their own. They start with
+their permission prompts switched off, so they can read, change and delete
+files and run programs with the same access as your user account. The front page
+explains [what that means and how to limit it](../README.md#it-works-on-its-own).
 
-Messaging is optional. Without any chat account, everything still works:
-answers land in the built-in web inbox (and as files in a folder on your
-computer). The one thing every install needs is a pairing step (section S5a)
-that links the inbox to your assistant — it takes under a minute and needs no
-accounts.
+**What the installer does not do:** it does not change the settings of your
+existing AI tools without asking. It writes down every change it makes to them,
+and one command (`pa coexistence restore`) puts them back.
 
-Some extra instruction packs (daily summaries, watchguards, and similar
-routines) are included but switched off. Nothing runs unless you turn it on.
+**What you need to do:** answer a few yes-or-no questions, then type one
+sign-in code into the app. It does not need a chat account.
+
+The included routines, such as reminders and daily summaries, stay switched off
+until you turn them on.
 
 <!-- /user-facing -->
 
@@ -58,7 +55,7 @@ routines) are included but switched off. Nothing runs unless you turn it on.
 |---|---|---|---|---|
 | P1 | OS | `$PSVersionTable.OS` / `%OS%` | `uname -s` | Windows, macOS, or Linux — all three supported |
 | P2 | Node | `node --version` | `node --version` | first line starts with `v22.` or higher (`v23.`, `v24.` fine) |
-| P3 | Python (optional) | `python --version` | `python3 --version` | `Python 3.11` or higher; absence is a WARN, not a stop (only Python-based sample skills need it) |
+| P3 | Python | `python --version` | `python3 --version` | `Python 3`. The app uses Python to deliver answers. Some sample skills need `3.11` or higher |
 | P4 | Worker CLIs on PATH | `where.exe claude,codex,opencode,devin 2>$null` | `for c in claude codex opencode devin; do command -v $c; done` | prints at least one hit, or nothing — either outcome is fine; the ladder (§3) adapts |
 
 If P2 fails: **"Your computer needs a free update named Node.js version 22 or
@@ -72,13 +69,13 @@ machine yet. I can set up a free one during install."**
 **S1 — Get the code.**
 
 ```powershell
-git clone https://github.com/<owner>/personal-agent-os.git pa-framework
+git clone https://github.com/coderexpert123/personal-agent-os.git pa-framework
 cd pa-framework
 git log -1 --format=%H
 ```
 
 ```bash
-git clone https://github.com/<owner>/personal-agent-os.git pa-framework
+git clone https://github.com/coderexpert123/personal-agent-os.git pa-framework
 cd pa-framework && git log -1 --format=%H
 ```
 
@@ -86,22 +83,17 @@ Expected: a 40-character commit id prints. If it fails: **"I could not
 download the code. The most common cause is no internet connection — may I
 retry?"**
 
-**S2 — Build the packages.** `pa` and `projects/voice-inbox` are REQUIRED
-(the web inbox is the default surface); `projects/telegram-bot` is needed
-ONLY when the user wants the Telegram surface or the ops-DM lifeline
-(`channels.telegram.enabled` or `.control` — both ship off on fresh
-installs).
+**S2 — Build the packages.** Build both `pa` (the engine) and
+`projects/voice-inbox` (the app). Both are required.
 
 ```powershell
 cd pa; npm install; npm run build; echo "PA_BUILD_EXIT=$LASTEXITCODE"; cd ..
 cd projects/voice-inbox; npm install; npm run build; echo "INBOX_BUILD_EXIT=$LASTEXITCODE"; cd ../..
-# Telegram/opt-in only: cd projects/telegram-bot; npm install; npm run build; echo "BOT_BUILD_EXIT=$LASTEXITCODE"; cd ../..
 ```
 
 ```bash
 (cd pa && npm install && npm run build && echo PA_BUILD_EXIT=0) || echo PA_BUILD_EXIT=1
 (cd projects/voice-inbox && npm install && npm run build && echo INBOX_BUILD_EXIT=0) || echo INBOX_BUILD_EXIT=1
-# Telegram/opt-in only: (cd projects/telegram-bot && npm install && npm run build && echo BOT_BUILD_EXIT=0) || echo BOT_BUILD_EXIT=1
 ```
 
 Expected: `PA_BUILD_EXIT=0` and `INBOX_BUILD_EXIT=0`, and the files
@@ -123,9 +115,8 @@ node pa/dist/bin/pa.js init
 Expected: `~/.pa/config.yaml`, `~/.pa/secrets.env` and `~/.pa/skills/`
 now exist, the command prints a "Next steps" block, and the topic registry
 gains the seeded `0_0` "Inbox" lane (`[+] Seeded pwa inbox lane 0_0` in the
-output). The scaffolded `channels:` block is PWA-primary by design —
-`telegram.enabled: false`, `control: false`, pwa on, mints to `0_<seq>` lanes
-— and `voice_inbox.inbox_topic: "0_0"`. If it fails:
+output). The
+scaffolded config sets `voice_inbox.inbox_topic: "0_0"`. If it fails:
 **"The first-run setup did not finish. Nothing was changed outside its own
 new folder, so retrying is safe."**
 
@@ -153,11 +144,8 @@ undone."**
 
 **S5 — Secrets floor.** Every install sets ONE required principal: add
 `PA_OPERATOR_USER_ID=<any stable id>` to `~/.pa/secrets.env` (the scaffold
-carries a commented placeholder line). On telegram-less installs any stable
-value works — it derives the voice-inbox tenant and is the id `pa pair`
-mints codes for. `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` are needed only
-when the user opted into the Telegram surface or the ops DM — set them and
-flip `channels.telegram.enabled`/`control` in `~/.pa/config.yaml` together.
+carries a commented placeholder line). Any short, stable value works, for
+example `me`. `pa pair` creates sign-in codes for this id.
 Delivery floor: `~/.pa/outbox/` is created by S4 regardless.
 
 **Bring your own key.** If the user has an API key from an AI provider and
@@ -167,8 +155,8 @@ wants the assistant to use it, they paste the key to you once. Write it as
 `secret_allowlist` of the matching worker row in `~/.pa/config.yaml`, so
 only that worker sees it. Never print the key back in your report.
 
-**S5a — Start the inbox and pair it.** The web inbox server is mandatory on
-a PWA-primary install (it serves the app, the API and the delivery cards).
+**S5a — Start the inbox and pair it.** The web inbox server is
+required. It serves the app and delivers the answers.
 
 ```powershell
 node projects/voice-inbox/dist/server.js --check   # config+ledger probe
@@ -201,12 +189,10 @@ node pa/dist/bin/pa.js health
 node pa/dist/bin/pa.js health
 ```
 
-Expected: on a PWA-primary install `bot-process` reads OK — "absent by
-design" (`resolveBotMode` `'exit'`); the `secrets` check must not FAIL once
-`PA_OPERATOR_USER_ID` is set (telegram secrets are not required when both
-telegram switches are off). Log-check rows may WARN until the inbox serves
-its first card. `verify-install` reclassifies any residual telegram-absence
-verdict as WARN, never a failure. If a different row fails:
+Expected: every row reads `OK` or `WARN`. The `secrets` row must not read
+`FAIL` once `PA_OPERATOR_USER_ID` is set. On a new install, rows about logs and
+the last scheduled run read `WARN` until there is something to report. If a row
+fails:
 **"The self-check found something it does not like. The report names the
 exact row — I will read it to you and we fix that one thing."**
 
@@ -288,24 +274,22 @@ text states this destination; nothing ever pushes directly.
 
 ## 5. Final acceptance checklist (the agent runs this itself)
 
-1. `pa health` — every row OK or WARN (a missing `PA_OPERATOR_USER_ID` is a
-   real FAIL, not a Telegram-absence WARN; `verify-install` counts residual
-   telegram-absence verdicts as WARN).
+1. `pa health` — every row reads OK or WARN. A missing `PA_OPERATOR_USER_ID`
+   is a real FAIL.
 2. The web inbox serves (`http://127.0.0.1:8787` answers, `--check` green)
    and one pairing completed: `pa pair` minted a code and the app exchanged
    it (a session exists in the ledger).
-3. One example skill fired end-to-end: non-empty outbox file (or chat
-   delivery if opted in).
-3. One real worker reply, or the verbatim floor message
+3. One example skill fired end-to-end: non-empty outbox file.
+4. One real worker reply, or the verbatim floor message
    `Your assistant runs but can't think yet`.
-4. Pre-existing helper configurations are byte-identical to their
+5. Pre-existing helper configurations are byte-identical to their
    snapshots except the registry's `addedKeys` — `pa coexistence list`
    shows every entry; `pa doctor` agrees.
-5. Restore path proven once on a scratch install: `pa coexistence restore`
+6. Restore path proven once on a scratch install: `pa coexistence restore`
    returns the file byte-identical.
-6. The user-facing report passes the jargon gate:
+7. The user-facing report passes the jargon gate:
    `pa docs-lint --jargon <report-file>` prints `jargon findings: 0`.
-7. Run `pa verify-install --json` — expected `"verdict": "PASS"`, with
+8. Run `pa verify-install --json` — expected `"verdict": "PASS"`, with
    `"degradedFloor": true` allowed alongside PASS. A FAIL names the failing
    check in `checks[].id` with a plain-language `detail`. The skill probe is
    `--skill <name>`; it defaults to `reminders`, so copy one example pack
@@ -321,14 +305,11 @@ hooks silently degrade. Pan-OS checklist (macOS, Windows, ubuntu):
 1. `secrets.env` — per-machine, never in any tree. Required keys are in
    `examples/secrets.env.example`; copy the VALUES from an existing machine
    over SSH, never through a transcript. The one that fails silently:
-   `TYPESAFE_API_KEY` — unset means every typed routing path fails open to the
-   floor worker and the routing brain never classifies (2026-12-06 Mac
-   incident: a week of turns all landed on one worker before anyone noticed).
+   `TYPESAFE_API_KEY` — without it, the automatic choice of tool and model is
+   off, and every request goes to the default tool.
 2. Interpreter — macOS/ubuntu ship `python3` only; Windows registers
    `python` only. Fleet/bus hooks resolve at runtime through
-   `$PYTHON` → `python3` → `python` (`pa-hook.sh`); anything still naming a
-   bare interpreter is a stale artifact of the pre-SPEC-3.9 generator —
-   regenerate or hand-fix it.
+   `$PYTHON` → `python3` → `python` (`pa-hook.sh`).
 3. `config.yaml`, `model-prefs.json`, `model-capabilities.json` — each machine
    owns its own; differences are expected. Check the Model Settings page
    reflects the CLIs actually installed.
@@ -339,6 +320,6 @@ hooks silently degrade. Pan-OS checklist (macOS, Windows, ubuntu):
 
 ## Provision ladder
 
-Agent-dev detail for §3's flow (implementation in `pa/src/lib/provision.ts`). All IO is injected (`ProvisionIo`), so the ladder is unit-testable headless; key collisions route into the ask stage from `KeyCollisionError` — never an overwrite. Generated config passes `assertNoOperatorPaths` (the A6 placeholder set, plus the real `~/.pa/operator-identifiers.txt` on re-gate — it reads the USER home, never PA_HOME). Scripted-drive gotcha (install trial 2026-09-18): the ask flow creates a fresh readline interface per question on shared stdin, so an all-at-once piped stdin is buffered by the first interface and every later ask starves (on Windows the ladder dies); `pa/scripts/install_trial.sh` paces one `no` per 0.4 s as the workaround. No headless provision path yet.
+Agent-dev detail for §3's flow (implementation in `pa/src/lib/provision.ts`). All IO is injected (`ProvisionIo`), so the ladder is unit-testable headless; key collisions route into the ask stage from `KeyCollisionError` — never an overwrite. Generated config passes `assertNoOperatorPaths`. Scripting note: the ask flow creates a fresh readline interface per question on shared stdin, so an all-at-once piped stdin is buffered by the first interface and every later ask starves (on Windows the ladder dies); `pa/scripts/install_trial.sh` paces one `no` per 0.4 s as the workaround. No headless provision path yet.
 
 Provision also offers claude hooks (one ask); `applyAdditive` appends arrays (`priorArrayLength`) and each apply keeps its own undo snapshot.

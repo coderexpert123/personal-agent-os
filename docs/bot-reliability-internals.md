@@ -283,8 +283,8 @@ the poll loop's merged env at bot start (a change needs `pa bot restart`). `0` d
 every timer — today's unbounded behavior.
 
 **Worker-run ceiling (2026-10-18, backlog P2).** The two worker-run exempt regions ride
-`guard.exemptWorker`: a generous finite ceiling (default **45 min**, precedent: the
-code-fixer's 40-min budget; `PA_TOPIC_LANE_WORKER_CEILING_MS` overrides, `0` disables)
+`guard.exemptWorker`: a generous finite ceiling (default **45 min**;
+`PA_TOPIC_LANE_WORKER_CEILING_MS` overrides, `0` disables)
 bounds the run. Precedence: per-dispatch `hintMs` (most specific; `0` disables for that
 run) > env > class registry (`push`/`build` 90 min — pushes/builds legitimately exceed
 40 min; `default` 45 min). At the breach the dispatch's armed kill handle

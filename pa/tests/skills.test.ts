@@ -2,7 +2,9 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { homedir } from 'os';
 import { join } from 'path';
-import { createTempPaHome, createTempSkill, cleanup } from './helpers.js';
+import { createTempPaHome, createTempSkill, createTempDraft, cleanup } from './helpers.js';
+import { serializeSkillMd, loadDraft } from '../src/drafts.js';
+import type { DraftMeta } from '../src/types.js';
 import { loadSkill, listSkills, interpolate } from '../src/skills.js';
 
 let tempDir: string;
@@ -13,6 +15,30 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await cleanup(tempDir);
+});
+
+describe('loadSkill timeout', () => {
+  it('keeps an explicit timeout: 0 (no limit) and defaults a missing timeout to 3600', async () => {
+    await createTempSkill(tempDir, 'no-limit', '---\ntimeout: 0  # no time limit\n---\nPrompt.');
+    await createTempSkill(tempDir, 'unset', '---\ncritical: true\n---\nPrompt.');
+    assert.equal((await loadSkill('no-limit')).frontmatter.timeout, 0);
+    assert.equal((await loadSkill('unset')).frontmatter.timeout, 3600);
+  });
+
+  it('keeps timeout: 0 through the serialize round-trip used by in-place skill fixes', async () => {
+    await createTempSkill(tempDir, 'no-limit', '---\ntimeout: 0\n---\nPrompt.');
+    const first = await loadSkill('no-limit');
+    await createTempSkill(tempDir, 'rewritten', serializeSkillMd(first.frontmatter, first.prompt));
+    assert.equal((await loadSkill('rewritten')).frontmatter.timeout, 0);
+  });
+
+  it('loads a draft with timeout: 0 as 0', async () => {
+    await createTempDraft(tempDir, 'draft-no-limit', '---\ntimeout: 0\n---\nPrompt.', {
+      name: 'draft-no-limit',
+      status: 'pending',
+    } as unknown as DraftMeta);
+    assert.equal((await loadDraft('draft-no-limit')).skill.frontmatter.timeout, 0);
+  });
 });
 
 describe('loadSkill', () => {

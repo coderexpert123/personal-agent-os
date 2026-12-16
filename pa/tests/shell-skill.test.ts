@@ -181,3 +181,34 @@ describe('runCommand — python skill stdout collection (AI-193)', () => {
     assert.equal(lines.length, 2, `expected 2 lines, got ${lines.length}: ${JSON.stringify(result.output)}`);
   });
 });
+
+describe('cmd skill timeout (end to end through runCommand)', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await createTempPaHome();
+    await createTempConfig(tempDir, []);
+    await createTempSecrets(tempDir, '');
+  });
+
+  afterEach(async () => {
+    await cleanup(tempDir);
+  });
+
+  // A node one-liner, so the same command works on every OS.
+  const sleeper = `cmd: node -e "setTimeout(() => console.log('finished'), 2000)"`;
+
+  it('does not kill a ~2 s command when timeout is 0', async () => {
+    await createTempSkill(tempDir, 'sleep-no-limit', ['---', sleeper, 'timeout: 0', '---', 'prompt'].join('\n'));
+    const result = await runCommand('sleep-no-limit');
+    assert.equal(result.success, true, JSON.stringify(result));
+    assert.equal(result.output, 'finished');
+  });
+
+  it('kills the same command when timeout is 1', async () => {
+    await createTempSkill(tempDir, 'sleep-limited', ['---', sleeper, 'timeout: 1', '---', 'prompt'].join('\n'));
+    const result = await runCommand('sleep-limited');
+    assert.equal(result.success, false);
+    assert.ok(result.output?.startsWith('[Timed out after 1s]'), JSON.stringify(result));
+  });
+});

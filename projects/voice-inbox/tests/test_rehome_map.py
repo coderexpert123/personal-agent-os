@@ -15,8 +15,9 @@ The contract, end to end through the REAL script against a temp registry:
   the marker row (shape-matched), stamping ``undoneAt`` into the record.
 
 Harness: test_route_dead_topic_remap conventions — real subprocess,
-per-test temp PA_HOME, the REAL §3 manifest from plans/ (the same bytes the
-landing gate drives). unittest-collectable; no pytest import.
+per-test temp PA_HOME, a vendored de-identified copy of the §3
+manifest (same 29 rows, threads, targets and marker row; synthetic frozen names)
+because plans/ is git-ignored. unittest-collectable; no pytest import.
 """
 
 from __future__ import annotations
@@ -36,8 +37,7 @@ sys.path.insert(0, str(_TESTS_DIR))
 import test_worker_scripts as tws  # noqa: E402
 
 REHOME = "rehome_telegram_topics.py"
-MANIFEST_PATH = (_TESTS_DIR.parent.parent.parent / "plans"
-                 / "2026-11-18-lane-librarian-briefs" / "merge-manifest.json")
+MANIFEST_PATH = _TESTS_DIR / "fixtures" / "lane-librarian-merge-manifest.json"
 
 WAVE_CHAT = "-1000000000000"
 INBOX_ROW = {"name": "Inbox", "description": "ops", "channel": "pwa",

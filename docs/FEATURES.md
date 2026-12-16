@@ -1,68 +1,55 @@
-# Features — pa-framework
+# Everything it can do
 
-Canonical inventory of what the framework does, with each feature linked to the guide section that shows it working.
+A plain list of what Personal Agent OS does today, with a link to the guide for each part. New here? Start with [the front page](../README.md) and [the setup guide](QUICKSTART.md).
 
-## Core dispatcher
+## Your AI tools
 
-| Feature | What it does | Try it | Go deeper |
-|---|---|---|---|
-| **Multi-worker failover** | Dispatches across Agnostic/Anthropic/OpenAI Codex/zClaude, auto-failing over on rate limits. | [§6](QUICKSTART.md#6-configure-workers) | [WORKERS_GUIDE](WORKERS_GUIDE.md) |
-| **Dynamic tunables** | Adjust model and reasoning effort per topic via `/model`, `/effort` — no restarts. | [§10](QUICKSTART.md#10-open-the-voice-inbox-app) | [CONFIGURATION.md](CONFIGURATION.md) |
-| **pa status** | One-screen overview: health, git, skills, next-due, claims, DLQ, maintenance. | Run `pa status` | — |
-| **pa health** | 11 checks covering bot, logs, workers, skills, secrets, catchup, disk logs, ref IDs. | [§9](QUICKSTART.md#9-health-check) | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| **pa recall / pa ref** | Search conversation-history and decision traces by query or ref-ID. | — | [ARCHITECTURE.md](ARCHITECTURE.md#decision-traces-2026-08-27) |
-| **pa costs** | Worker cost rollups by CLI/model/day. | — | — |
-| **Git-optional personas** | Run-only default (no commits/pushes) vs full git-optional with code-fix lane. | [§12](QUICKSTART.md#12-going-further-deploying-your-own-version) | [CONFIGURATION.md](CONFIGURATION.md#gitworkflowconfig) |
+- **Use several AI tools together.** Claude Code and Codex are set up for you. Settings for Antigravity, Devin CLI, OpenCode and Kilo Code are included, and you can add others. → [AI tools, models and limits](WORKERS_GUIDE.md)
+- **Switch when one runs out.** When a tool hits its usage limit or fails, the next one on your list takes the task. → [How switching works](WORKERS_GUIDE.md#what-happens-when-a-tool-hits-its-limit)
+- **Pick a model, or leave it on automatic.** Choose any model the tool offers, and how hard it should think if the tool supports that. → [Choose a model](WORKERS_GUIDE.md#choose-a-model)
+- **Set rules in plain language.** For example: "Use the fastest one for quick questions." You can undo a rule. → [Routing policy](routing-policy.md)
+- **Watch your remaining allowance.** For tools that report it, a tool that is running low is used later. → [Remaining allowance](routing-policy.md#remaining-allowance)
 
-## Routing
+## The app
 
-| Feature | What it does | Try it | Go deeper |
-|---|---|---|---|
-| **Model router** | One classification per turn picks the worker, model, and effort for the job — and every choice is logged, so you can audit what it decided. | — | [docs/model-router.md](model-router.md) |
-| **Routing policy as prose** | Describe routing rules in plain language; the system compiles them to config, simulates them against the router before applying, and gives every change a one-tap undo plus a nightly audit. | — | [docs/routing-policy.md](routing-policy.md) |
-| **Quota-aware routing** | Tracks each worker's remaining allowance from vendor quota reads or log estimates; a worker running low moves to the back of the queue instead of failing mid-task. | — | [docs/routing-policy.md](routing-policy.md#remaining-allowance) |
-| **Conversation continuation** | A follow-up message continues the same work instead of starting over. Telegram resumes a finished conversation's session; on the web app follow-ups queue behind running work, with full resume still in progress. | — | [CONFIGURATION.md](CONFIGURATION.md) |
-| **Unified lane engine** | One engine runs per-conversation background work for both chat surfaces — Telegram topics and the web app — with no engine switch. | — | [CONFIGURATION.md](CONFIGURATION.md#channelsconfig) |
+- **Type or speak a request,** and attach photos or files. → [The app's guide](../projects/voice-inbox/README.md)
+- **See progress while it works.** Ask how far along it is, add to the request, or stop it.
+- **Answer questions with a tap.** Passwords go into a separate field, not into the chat.
+- **Keep a to-do list** next to your conversations.
+- **Search old conversations** and continue them.
+- **Use it on your phone** through your own web address. → [Set up phone access](QUICKSTART.md#6-use-it-from-your-phone)
+- **Turn speech into text** with an online service or fully on your computer. → [Voice settings](CONFIGURATION.md#voice-transcription-env-vars)
 
-## Bot
+## Things it can do on a schedule
 
-| Feature | What it does | Try it | Go deeper |
-|---|---|---|---|
-| **Forum topics** | Long-poll bot with multi-topic conversation state and per-topic tunables. | [§10](QUICKSTART.md#10-open-the-voice-inbox-app) | [CONFIGURATION.md](CONFIGURATION.md) |
-| **Voice transcription** | Cloud (Groq/Deepgram/OpenAI) or fully offline Whisper — hands-free dictation. | [§10](QUICKSTART.md#10-open-the-voice-inbox-app) | [CONFIGURATION.md](CONFIGURATION.md#voice-transcription-env-vars) |
-| **Auto topic setup** | One-shot canonical topic creation (alerts, support, briefings, etc.). | [§10](QUICKSTART.md#10-open-the-voice-inbox-app) | [CONFIGURATION.md](CONFIGURATION.md) |
+These are sample **skills**: short text files that say what to do and when. None is switched on until you copy it. → [Make your first one](QUICKSTART.md#8-make-it-do-things-regularly) · [Use a sample](SKILLS_GUIDE.md#use-a-sample)
 
-## Example skills
+**For everyday use**
 
-| Feature | What it does | Try it | Go deeper |
-|---|---|---|---|
-| **pa-whatsapp** (integration) | Dictation → polished WhatsApp draft plus a one-tap `wa.me` link, installed from the integration catalog. | `pa integration show whatsapp` | [docs/integrations.md](integrations.md) |
-| **reminders** | Natural-language reminders with timezone-aware scheduling and delivery receipts. | [§7](QUICKSTART.md#7-register-your-first-skill) | [README](../README.md#-natural-language-reminders-projectsreminders) |
-| **daily-mail-brief** | Gmail triage → AI executive briefing sent to Telegram. | [§5](QUICKSTART.md#5-oauth-setup-if-using-gmail-based-skills) | [README](../README.md#-daily-email-briefing-projectsdaily-mail-brief) |
-| **daily-digest** | End-of-day summary of bot activity, skill runs, and system state. | — | [skill](../examples/skills/daily-digest/skill.md) |
-| **update-brain** | Nightly sweeps of enrolled `CLAUDE.md` files to keep architecture fresh. | [§13](QUICKSTART.md#13-your-assistant-has-a-brain) | [SKILLS_GUIDE.md](SKILLS_GUIDE.md) |
-| **topic-brain-distill** | Per-topic memory consolidation — distills facts and decisions into topic brains. | [§13](QUICKSTART.md#13-your-assistant-has-a-brain) | [SKILLS_GUIDE.md](SKILLS_GUIDE.md) |
-| **self-improver** | Autonomous analysis loop: proposes and applies fixes with validation floors. | — | [SKILLS_GUIDE.md](SKILLS_GUIDE.md#the-self-improvement-loop) |
-| **worker-capability-watch** | Ops watchdog — pages when worker CLIs disappear or version-drift. | — | [skill](../examples/skills/worker-capability-watch/skill.md) |
-| **human-gated-blocker-watch** | Ops watchdog — escalates human-gated faults (OAuth, billing) before they stale. | — | [skill](../examples/skills/human-gated-blocker-watch/skill.md) |
-| **injection-redteam** | Regression test — validates prompt-injection defenses across workers. | — | [skill](../examples/skills/injection-redteam/skill.md) |
-| **brain-recheck** | Brain audit — scans project CLAUDE.md files for outdated claims. | — | [skill](../examples/skills/brain-recheck/skill.md) |
+- [reminders](../examples/skills/reminders/skill.md): reminders at times you set. It needs [extra set-up](../examples/skills/reminders/skill.md) before they reach the app
+- [daily-mail-brief](../examples/skills/daily-mail-brief/skill.md): a daily summary of your Gmail
+- [daily-digest](../examples/skills/daily-digest/skill.md): an end-of-day summary of what your assistant did
 
-## Ops & safety
+**To remember more**
 
-| Feature | What it does | Try it | Go deeper |
-|---|---|---|---|
-| **Weekly digest** | Executive weekly: skill metrics, failures, worker costs, memory audits. | — | [README](../README.md#-weekly-operations-digest-pascriptsweekly_digestpy) |
-| **Dead letter queue** | Unsent bot replies persisted on failure — replay via `pa dlq replay`. | — | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| **Secret redaction** | Automatic redaction of secrets from logs and bot replies. | — | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| **Maintenance framework** | Declared jobs with failover ladders, evidence tracking, and ownership. | — | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| **docs/DEBUGGING.md** | Per-CLI transcript locations, file formats, resume semantics. | — | [DEBUGGING.md](DEBUGGING.md) |
+- [topic-brain-distill](../examples/skills/topic-brain-distill/skill.md): saves the main facts and decisions from each topic every night
+- [update-brain](../examples/skills/update-brain/skill.md): keeps the notes about your projects up to date
+- [brain-recheck](../examples/skills/brain-recheck/skill.md): looks for notes that are out of date
 
-## Knowledge & self-improvement
+**To look after itself**
 
-| Feature | What it does | Try it | Go deeper |
-|---|---|---|---|
-| **Per-topic brains** | Nightly distill of each conversation into its own `BRAIN.md` with pointer injection. | [§13](QUICKSTART.md#13-your-assistant-has-a-brain) | [ARCHITECTURE.md](ARCHITECTURE.md#five-intelligence-layers) |
-| **Project brains** | Enroll any `CLAUDE.md` for nightly sweeps — architecture decisions stay fresh. | [§13](QUICKSTART.md#13-your-assistant-has-a-brain) | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| **Self-improver loop** | Analyzes logs, failures, alert census → proposes and validates fixes. | — | [SKILLS_GUIDE.md](SKILLS_GUIDE.md#the-self-improvement-loop) |
-| **Memory consolidation** | Add-only fact extraction from conversation-history with temporal metadata. | — | [ARCHITECTURE.md](ARCHITECTURE.md) |
+- [self-improver](../examples/skills/self-improver/skill.md): studies failed runs, then suggests and applies fixes
+- [worker-capability-watch](../examples/skills/worker-capability-watch/skill.md): tells you when an AI tool disappears or changes version
+- [human-gated-blocker-watch](../examples/skills/human-gated-blocker-watch/skill.md): reminds you about problems only you can fix, such as an expired sign-in
+- [injection-redteam](../examples/skills/injection-redteam/skill.md): checks whether instructions hidden in a text can trick your AI tools
+
+**Ready-made connections.** `pa integration list` shows what you can add, such as a WhatsApp message drafter. → [Integrations](integrations.md)
+
+## Checks and control
+
+- **Health check.** `pa health` shows what works and what needs fixing. → [Common problems](TROUBLESHOOTING.md)
+- **Usage and cost.** `pa costs` shows use by tool and model.
+- **Search everything.** `pa recall "words"` looks through past conversations and notes. → [How search works](WORKERS_GUIDE.md#searching-past-context)
+- **Hidden keys.** Known keys and passwords are removed from logs.
+- **No surprise commits.** The included skills do not save or publish code with Git until you turn that on. → [Git settings](CONFIGURATION.md#gitworkflowconfig)
+- **More than one setup.** Keep separate home and work assistants on one computer. → [Profiles](INSTALL.md#multiple-installs-on-one-machine-profiles)

@@ -100,7 +100,9 @@ $testClasses = @(
   'ReturnWiringTest',
   # 2026-12-09: back guard - back stays inside the current profile's pages
   'ProfileHistoryPolicyTest',
-  'ProfileHistoryWiringTest'
+  'ProfileHistoryWiringTest',
+  # 2026-12-15: question alerts while the app is open / in a new conversation
+  'QuestionAlertWiringTest'
 )
 # GatewayContractPinTest reads <vi package>/relay/gateway-protocol.js (the WP-04
 # codec) through this property; the other suites ignore it.

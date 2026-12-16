@@ -11,7 +11,7 @@
  * abort paths are provable against canned producer output without a real repo
  * (same VerifyInstallIo pattern as commands/verify-install.ts). */
 import { spawn, spawnSync } from 'child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { paHome } from '../paths.js';
 import type { ChildProcess, SpawnOptions } from 'child_process';
 import { join } from 'path';
@@ -45,8 +45,9 @@ export interface UpdateDeps {
   /** Every git invocation, run in the repo root (fetch, rev-parse, diff,
    *  status, merge, merge --abort). Default: real git, windowsHide, piped. */
   gitFn?: (args: string[]) => Promise<GitCallResult>;
-  /** Step 5 rebuild (default: `npm run build` in <repoRoot>/pa, inherited
-   *  stdio; the build takes the @build lock itself — never claimed by hand).
+  /** Step 5 rebuild (default: `npm run build` in <repoRoot>/pa, then in
+   *  <repoRoot>/projects/voice-inbox when that package is installed; inherited
+   *  stdio; each build takes the @build lock itself — never claimed by hand).
    *  Returns the build exit code. */
   buildFn?: () => Promise<number>;
   /** Step 6 verify-install probe. Default: runVerifyInstall in-process,
@@ -99,16 +100,39 @@ function makeDefaultGitFn(repoRoot: string): NonNullable<UpdateDeps['gitFn']> {
     });
 }
 
-/** Step 5 default: `npm run build` in <repoRoot>/pa, inherited stdio. The
- *  build acquires the @build lock itself (never claimed by hand). */
+/** The packages an update rebuilds, in order. pa first: the inbox server loads
+ *  pa's dist. The inbox is skipped where its dependencies were never installed.
+ *  Building pa alone left the personal profile's inbox server on an old build
+ *  while the update reported success (2026-12-15). */
+export function updateBuildDirs(repoRoot: string): string[] {
+  const inbox = join(repoRoot, 'projects', 'voice-inbox');
+  const installed = existsSync(join(inbox, 'package.json'))
+    && existsSync(join(inbox, 'node_modules', 'typescript', 'bin', 'tsc'));
+  return [join(repoRoot, 'pa'), ...(installed ? [inbox] : [])];
+}
+
+/** Step 5 default: `npm run build` in each updateBuildDirs package, stopping at
+ *  the first failure. */
 function makeDefaultBuildFn(repoRoot: string, doSpawn: NonNullable<UpdateDeps['spawnFn']>): () => Promise<number> {
-  return () =>
+  return async () => {
+    for (const dir of updateBuildDirs(repoRoot)) {
+      const code = await buildPackage(dir, doSpawn);
+      if (code !== 0) return code;
+    }
+    return 0;
+  };
+}
+
+/** `npm run build` in one package, inherited stdio. The build acquires the
+ *  @build lock itself (never claimed by hand). */
+function buildPackage(dir: string, doSpawn: NonNullable<UpdateDeps['spawnFn']>): Promise<number> {
+  return (
     new Promise<number>((resolve) => {
       const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
       let child: ChildProcess;
       try {
         child = doSpawn(npm, ['run', 'build'], {
-          cwd: join(repoRoot, 'pa'),
+          cwd: dir,
           stdio: 'inherit',
           windowsHide: true,
           // .cmd shims need a shell to resolve on Windows (auth.ts precedent);
@@ -125,7 +149,8 @@ function makeDefaultBuildFn(repoRoot: string, doSpawn: NonNullable<UpdateDeps['s
         resolve(1);
       });
       child.on('close', (code) => resolve(code ?? 1));
-    });
+    })
+  );
 }
 
 /** Step 7 default: `pa integration sync` via the freshly built CLI (same dist

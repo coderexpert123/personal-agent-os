@@ -818,6 +818,7 @@ export async function runWithFailover(
         preferredWorker: options.preferredWorker,
         workerPin: config.worker_pin,
         excludeWorkers: options.excludeWorkers,
+        releasedWorkers: options.releasedWorkers,
       });
       if (!eligibility.eligible) continue;
       return true;
@@ -851,6 +852,7 @@ export async function runWithFailover(
       preferredWorker: options.preferredWorker,
       workerPin: config.worker_pin,
       excludeWorkers: options.excludeWorkers,
+      releasedWorkers: options.releasedWorkers,
     });
     if (!eligibility.eligible) {
       // manual_only workers never receive automatic failover traffic — they
@@ -1413,6 +1415,7 @@ export async function runWithFailover(
       preferredWorker: options.preferredWorker,
       workerPin: config.worker_pin,
       excludeWorkers: options.excludeWorkers,
+      releasedWorkers: options.releasedWorkers,
     });
     if (eligibility.eligible) {
       eligibleCandidates += 1;

@@ -2110,6 +2110,72 @@ describe('default field handling', () => {
 // ignoring `--format`) still falls back to the text parser, unchanged.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Brief 04 (2026-12-15): claude auth-only mirrors (aclaude)
+// ---------------------------------------------------------------------------
+
+describe('claude auth-only mirrors (aclaude)', () => {
+  const claudeCatalogDir = join(home, 'claude-model-catalog-empty');
+  beforeEach(async () => {
+    await mkdir(claudeCatalogDir, { recursive: true });
+  });
+
+  it('AC1 (catalog read): both claude and aclaude get the same live/aliases/default from the Claude Code catalog', async () => {
+    const mod = await loadCatalogMod();
+    await createTempConfig(home, [
+      worker('claude', undefined),
+      worker('aclaude', undefined),
+    ]);
+    const fixtures = await writeDynamicFixtures(home);
+    const catalog = await mod.buildModelCatalog(fixtureOpts(fixtures, {
+      claudeCatalogDir,
+    }));
+    const c = catalog.workers['claude'];
+    const a = catalog.workers['aclaude'];
+    assert.ok(c, 'claude present');
+    assert.ok(a, 'aclaude present');
+    assert.deepEqual(a.live, c.live, 'aclaude live matches claude live');
+    assert.deepEqual(a.aliases, c.aliases, 'aclaude aliases match claude aliases');
+    assert.equal(a.default, c.default, 'aclaude default matches claude default');
+    assert.equal(a.probed, false, 'aclaude not probed');
+    assert.ok(a.source.includes('aclaude is plain Claude Code with API-credit auth, so it shares this lineup'), 'aclaude source has mirror suffix');
+  });
+
+  it('AC2 (settings fallback): both claude and aclaude entries exist with settings keys + ladder when claude catalog is empty', async () => {
+    const mod = await loadCatalogMod();
+    await createTempConfig(home, [
+      worker('claude', undefined),
+      worker('aclaude', undefined),
+    ]);
+    const fixtures = await writeDynamicFixtures(home);
+    const catalog = await mod.buildModelCatalog(fixtureOpts(fixtures, {
+      claudeSettingsPath: join(home, 'claude-settings.json'),
+    }));
+    const c = catalog.workers['claude'];
+    const a = catalog.workers['aclaude'];
+    assert.ok(c, 'claude present');
+    assert.ok(a, 'aclaude present');
+    assert.deepEqual(a.live, c.live, 'aclaude live matches claude live (settings + ladder)');
+    assert.deepEqual(a.aliases, c.aliases, 'aclaude aliases match claude aliases (settings + ladder)');
+    assert.equal(a.default, c.default, 'aclaude default matches claude default (settings + ladder)');
+  });
+
+  it('AC3 (the set stays narrow): qwen4 with declared values never inherits the claude lineup', async () => {
+    const mod = await loadCatalogMod();
+    await createTempConfig(home, [
+      worker('claude', undefined),
+      worker('qwen4', ['qwen-4-max']),
+    ]);
+    const fixtures = await writeDynamicFixtures(home);
+    const catalog = await mod.buildModelCatalog(fixtureOpts(fixtures));
+    const q = catalog.workers['qwen4'];
+    assert.ok(q, 'qwen4 present');
+    assert.deepEqual(q.source, 'config values (unverified lineup)', 'qwen4 source is config values');
+    assert.deepEqual(q.live, ['qwen-4-max'], 'qwen4 live is declared values only');
+    assert.equal(q.default, undefined, 'qwen4 has no default');
+  });
+});
+
 /** Fixture JSON (brief RC1 §Tests; " · " separators are U+00B7). */
 const DEVIN_JSON_FIXTURE = JSON.stringify({
   families: [

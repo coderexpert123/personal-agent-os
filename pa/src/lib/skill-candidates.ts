@@ -4,8 +4,8 @@
  *
  *  - analyzer-state.json   — the incremental watermark (`covers_through`) that
  *    `analyzeConversationPatterns` (analyzer.ts) advances after a fully-successful
- *    keying pass, so the nightly self-improver run never re-reads turns it has
- *    already keyed.
+ *    keying pass, so a later incremental pass never re-reads turns it has
+ *    already keyed (no scheduled caller since 2026-12-11).
  *  - skill-candidates.json — the accumulating ledger of {key -> SkillCandidate},
  *    fed by Pass 1 (keying) and consumed by Pass 2 (proposal) once a key has
  *    been seen on SKILL_CANDIDATE_MIN_DAYS distinct days.

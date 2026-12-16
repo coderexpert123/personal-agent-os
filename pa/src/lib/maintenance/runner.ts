@@ -6,7 +6,7 @@ import type { OperatorActivityFn } from '../operator-activity.js';
 import { log } from '../log.js';
 import { notifyUser } from '../notify.js';
 import { validateRegistry } from './policy.js';
-import { readLedger, updateJobState, updateJobsState, migrateLastLearnState } from './state.js';
+import { readLedger, updateJobState, updateJobsState } from './state.js';
 import type { MaintenanceJobState } from './state.js';
 import type {
   JobOutcome,
@@ -343,10 +343,6 @@ export async function runDueJobs(
   const degraded = opts.degraded ?? false;
   const overrides = opts.overrides ?? {};
   const notify: NotifyFn = opts.notify ?? notifyUser;
-
-  if (jobs.some((j) => j.name === 'weekly-learn')) {
-    await migrateLastLearnState();
-  }
 
   const jobNames = new Set(jobs.map((j) => j.name));
   for (const key of Object.keys(overrides)) {
