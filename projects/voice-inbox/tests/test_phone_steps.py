@@ -320,7 +320,7 @@ def test_a_finished_step_hands_its_next_answers_on(phone, jev):
     assert "Vibrate" not in second["questions"]["target"]["instructions"]
 
 
-def test_the_raw_screen_shrinks_to_half_as_a_png():
+def test_the_raw_screen_shrinks_to_a_third_as_a_png():
     import os
     import struct
     import sys
@@ -330,10 +330,23 @@ def test_the_raw_screen_shrinks_to_half_as_a_png():
     pixels = bytearray([1, 2, 3, 255]) * (1080 * 2400)
     pixels[4:8] = bytes([9, 9, 9, 255])  # the second pixel is dropped
     made = phone_control.small_png(struct.pack("<IIII", 1080, 2400, 1, 0) + bytes(pixels))
-    assert struct.unpack(">II", made[16:24]) == (540, 1200)
+    assert struct.unpack(">II", made[16:24]) == (360, 800)  # Jev's token limit, 18 Dec 2026
     data = zlib.decompress(made[made.index(b"IDAT") + 4:made.index(b"IEND") - 8])
     assert data[:7] == b"\0" + bytes([1, 2, 3, 1, 2, 3])
     assert phone_control.small_png(b"\0" * 40) is None
+
+
+def test_with_a_picture_the_later_step_is_not_asked():
+    """Jev counts the picture once per question; eleven questions with one were refused."""
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+    items = [{"id": "e1", "line": 'Group "Battery"'}]
+    plain = phone_steps.questions_for(items, {}, lambda s: s, "open Battery")
+    seen = phone_steps.questions_for(items, {}, lambda s: s, "open Battery", picture=True)
+    assert any(k.startswith("next_") for k in plain)
+    assert not any(k.startswith("next_") for k in seen) and "target" in seen
 
 
 def test_a_search_word_stays_readable_in_the_results(phone, jev):

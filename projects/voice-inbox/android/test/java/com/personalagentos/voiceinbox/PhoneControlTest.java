@@ -68,7 +68,9 @@ public final class PhoneControlTest {
         "java", "com", "personalagentos", "voiceinbox", "PhoneScreenReader.java")));
     check("the reader does not consult BubbleDenylist", !reader.contains("BubbleDenylist"));
     check("what lies under our own banner is still read",
-        body.contains("bannerSpot()") && reader.contains("!banner.contains(r.centerX(), r.centerY())"));
+        body.contains("bannerSpot()") && reader.contains("banner.contains(r.centerX(), r.centerY())"));
+    check("with the keyboard up, what lies outside its keys is still read",
+        reader.contains("TYPE_INPUT_METHOD") && reader.contains("!keyboard.contains(r.centerX(), r.centerY())"));
     check("the go-ahead waits until the banner has left the spot",
         src.contains("!arrived()") && src.contains("\"not-moved\""));
     check("the banner shows its whole text", src.contains("new FitText(host)")

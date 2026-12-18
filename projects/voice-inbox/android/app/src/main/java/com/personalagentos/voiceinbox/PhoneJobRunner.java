@@ -253,7 +253,7 @@ final class PhoneJobRunner {
     }
 
     /**
-     * A half-size JPEG of the screen, taken by the dictation service (operator
+     * A small JPEG of the screen (longest side 800), taken by the dictation service (operator
      * order, 18 Dec 2026). Null, never an error, when Android refuses: a
      * protected (bank, payment) screen, too soon after the last picture, or
      * Android below 11. One retry for "too soon".
@@ -267,8 +267,17 @@ final class PhoneJobRunner {
         final HardwareBuffer[] buffer = {null};
         final ColorSpace[] colours = {null};
         final int[] problem = {0};
+        // The app's own window only (Android 14+): the banner, floating buttons and the
+        // keyboard stay out of the picture, so nothing of the app is covered (operator,
+        // 18 Dec 2026). A second try, or an older phone, takes the whole screen.
+        int window = -1;
+        if (attempt == 0 && Build.VERSION.SDK_INT >= 34) {
+          android.view.accessibility.AccessibilityNodeInfo root = service.getRootInActiveWindow();
+          if (root != null) window = root.getWindowId();
+        }
+        final boolean ownWindow = window >= 0;
         try {
-          service.takeScreenshot(Display.DEFAULT_DISPLAY, service.getMainExecutor(),
+          android.accessibilityservice.AccessibilityService.TakeScreenshotCallback reply =
               new android.accessibilityservice.AccessibilityService.TakeScreenshotCallback() {
                 @Override
                 public void onSuccess(android.accessibilityservice.AccessibilityService.ScreenshotResult shot) {
@@ -282,7 +291,12 @@ final class PhoneJobRunner {
                   problem[0] = code;
                   done.countDown();
                 }
-              });
+              };
+          if (ownWindow) {
+            service.takeScreenshotOfWindow(window, service.getMainExecutor(), reply);
+          } else {
+            service.takeScreenshot(Display.DEFAULT_DISPLAY, service.getMainExecutor(), reply);
+          }
           if (!done.await(3, TimeUnit.SECONDS)) {
             Log.w(TAG, "phone picture: no reply");
             return null;
@@ -292,11 +306,12 @@ final class PhoneJobRunner {
           return null;
         } catch (RuntimeException e) {
           Log.w(TAG, "phone picture failed: " + e.getClass().getSimpleName());
+          if (ownWindow && attempt == 0) continue; // the whole screen instead
           return null;
         }
         if (buffer[0] == null) {
           Log.w(TAG, "phone picture refused: " + problem[0]);
-          if (problem[0] == android.accessibilityservice.AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT
+          if ((ownWindow || problem[0] == android.accessibilityservice.AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT)
               && attempt == 0) {
             SystemClock.sleep(400);
             continue;
@@ -312,11 +327,13 @@ final class PhoneJobRunner {
           Bitmap wrapped = hardware.copy(Bitmap.Config.ARGB_8888, false);
           hardware.recycle();
           if (wrapped == null) return null;
-          // Half size, never over Jev's 1568 pixels a side nor under its 280, drawn
+          // A third of the screen's size, longest side 800 (Jev counts the picture once per
+          // question and refused six with 540x1200 as max_tokens_exceeded, 18 Dec 2026),
+          // never under its 280 pixels a side, drawn
           // into a plain sRGB picture: the screen's own wide-colour buffer is not
           // what a JPEG reader expects (a Settings picture was refused, 18 Dec 2026).
           int w = wrapped.getWidth(), h = wrapped.getHeight();
-          float scale = Math.min(0.5f, 1568f / Math.max(w, h));
+          float scale = Math.min(0.5f, 800f / Math.max(w, h));
           scale = Math.max(scale, 280f / Math.max(1, Math.min(w, h)));
           int sw = Math.max(1, Math.round(w * scale)), sh = Math.max(1, Math.round(h * scale));
           Bitmap small = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888,

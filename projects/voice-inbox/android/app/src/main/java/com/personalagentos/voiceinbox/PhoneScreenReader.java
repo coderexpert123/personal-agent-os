@@ -39,12 +39,35 @@ final class PhoneScreenReader {
   private final StringBuilder out = new StringBuilder(16_384);
 
   private final Rect banner;
+  /** The keyboard's own area while it is up (empty otherwise), and the window read. */
+  private final Rect keyboard;
+  private final Rect screen = new Rect();
   /** For a job on the phone (PhoneJobRunner): every node read, by its i="..." number. */
   private final java.util.List<AccessibilityNodeInfo> keep;
 
-  private PhoneScreenReader(Rect banner, java.util.List<AccessibilityNodeInfo> keep) {
+  private PhoneScreenReader(Rect banner, Rect keyboard, java.util.List<AccessibilityNodeInfo> keep) {
     this.banner = banner;
+    this.keyboard = keyboard;
     this.keep = keep;
+  }
+
+  /**
+   * Where the keyboard really is, from the window list (empty when it is down). Its
+   * window spans the whole screen; only this area holds keys.
+   */
+  private static Rect keyboardArea(DictationAccessibilityService service) {
+    Rect area = new Rect();
+    try {
+      for (android.view.accessibility.AccessibilityWindowInfo w : service.getWindows()) {
+        if (w.getType() == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+          w.getBoundsInScreen(area);
+          break;
+        }
+      }
+    } catch (RuntimeException e) {
+      area.setEmpty();
+    }
+    return area;
   }
 
   /**
@@ -66,7 +89,8 @@ final class PhoneScreenReader {
         if (root != null) {
           if (Build.VERSION.SDK_INT < 33) root.refresh();
           front[0] = root.getPackageName() == null ? "" : root.getPackageName().toString();
-          PhoneScreenReader one = new PhoneScreenReader(banner, kept);
+          PhoneScreenReader one = new PhoneScreenReader(banner, keyboardArea(service), kept);
+          root.getBoundsInScreen(one.screen);
           one.out.append("<hierarchy>");
           one.node(root, 0);
           now = one.out.append("</hierarchy>").toString();
@@ -101,7 +125,8 @@ final class PhoneScreenReader {
         String now = "";
         if (root != null) {
           if (Build.VERSION.SDK_INT < 33) root.refresh();
-          PhoneScreenReader one = new PhoneScreenReader(banner, null);
+          PhoneScreenReader one = new PhoneScreenReader(banner, keyboardArea(service), null);
+          root.getBoundsInScreen(one.screen);
           one.out.append("<hierarchy>");
           one.node(root, 0);
           root.recycle();
@@ -126,7 +151,12 @@ final class PhoneScreenReader {
     n.getBoundsInScreen(r);
     // Android calls whatever lies under our own banner invisible, which hid the search
     // boxes of Maps and the Play Store (2026-12-17). A tap there moves the banner first.
-    if (!n.isVisibleToUser() && (r.isEmpty() || !banner.contains(r.centerX(), r.centerY()))) return;
+    // Results that appear while the keyboard slides up are all called invisible, even
+    // above the keys, until the keyboard closes or opens again (Settings search,
+    // 18 Dec 2026): with the keyboard up, a node outside its keys still counts.
+    if (!n.isVisibleToUser() && (r.isEmpty() || !(banner.contains(r.centerX(), r.centerY())
+        || (!keyboard.isEmpty() && screen.contains(r.centerX(), r.centerY())
+            && !keyboard.contains(r.centerX(), r.centerY()))))) return;
     nodes++;
     if (keep != null) {
       out.append("<node i=\"").append(keep.size()).append('"');

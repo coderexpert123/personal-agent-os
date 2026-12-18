@@ -32,6 +32,19 @@ from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _GATE_SCRIPT = _REPO_ROOT / 'pa' / 'scripts' / 'gate-push.mjs'
+# The release flow runs this suite INSIDE a gate whose env carries these; a child gate on the
+# temp repo must not inherit them (an outer PA_GATE_BASE does not resolve there -> full gate).
+_FLOW_GATE_ENV = ('PA_GATE_BASE', 'PA_GATE_FULL', 'PA_GATE_SHA', 'PA_GATE_EXTRA_TESTS', 'PA_PUSH_FLOW_PA_CMD')
+
+
+def _clean_gate_env(env):
+    """Drop the outer gate's settings, and pin the default lane base to origin/main: without a
+    seam the gate asks this checkout's pa for the machine's release ref (public/main on a set-up
+    machine), which the temp repo does not have, so every lane test would fall to a full gate."""
+    for k in _FLOW_GATE_ENV:
+        env.pop(k, None)
+    env['PA_PUSH_FLOW_PA_CMD'] = f'"{sys.executable}" -c "import sys; sys.exit(1)"'
+    return env
 # The fake phase commands run THIS interpreter: a bare `python` is not on every PATH (the Mac has only
 # python3), and the gate's own py-test phase honors PA_PYTHON the same way (branch-merge-flow WP-16).
 _PY = f'"{sys.executable}"'
@@ -116,6 +129,7 @@ class GatePushJournalTestCase(unittest.TestCase):
         env = os.environ.copy()
         env['GATE_MARKER'] = str(self.marker)
         env.pop('PA_GATE_JOURNAL', None)
+        _clean_gate_env(env)
         env.update(extra_env or {})
         return subprocess.run(
             ['node', str(_GATE_SCRIPT),
@@ -203,6 +217,7 @@ class GatePushJournalTestCase(unittest.TestCase):
         env = os.environ.copy()
         env['GATE_MARKER'] = str(self.marker)
         env.pop('PA_GATE_JOURNAL', None)
+        _clean_gate_env(env)
         cmds = {name: {'cwd': '.', 'command': _marker_command(name)}
                 for name in PHASE_NAMES}
         cmds['pa-test'] = {'cwd': '.', 'command': _fail_command(3)}
@@ -307,6 +322,7 @@ class GatePushJournalTestCase(unittest.TestCase):
         env = os.environ.copy()
         env['GATE_MARKER'] = str(self.marker)
         env.pop('PA_GATE_JOURNAL', None)
+        _clean_gate_env(env)
         env.update(extra_env or {})
         return subprocess.run(
             ['node', str(_GATE_SCRIPT),
@@ -490,6 +506,7 @@ class GatePushLaneTestCase(unittest.TestCase):
         env = os.environ.copy()
         env['GATE_MARKER'] = str(self.marker)
         env.pop('PA_GATE_JOURNAL', None)
+        _clean_gate_env(env)
         env.pop('PA_GATE_FULL', None)
         env['PATH'] = str(self.fake_bin) + os.pathsep + env.get('PATH', '')
         env.update(extra_env or {})
@@ -780,6 +797,7 @@ class GatePushLaneTestCase(unittest.TestCase):
         env = os.environ.copy()
         env['GATE_MARKER'] = str(self.marker)
         env.pop('PA_GATE_JOURNAL', None)
+        _clean_gate_env(env)
         env.pop('PA_GATE_FULL', None)
         env['PA_GATE_EXTRA_TESTS'] = json.dumps(['/x/pa/scripts/tests/red_extra.py'])
         env['PA_PYTHON'] = sys.executable

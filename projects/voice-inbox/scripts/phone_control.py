@@ -510,11 +510,13 @@ def png(width: int, height: int, rows: list[bytes]) -> bytes:
             + chunk(b"IDAT", packed) + chunk(b"IEND", b""))
 
 
-def small_png(raw: bytes, longest: int = 1200) -> bytes | None:
+def small_png(raw: bytes, longest: int = 800) -> bytes | None:
     """A screencap's raw RGBA pixels as a PNG at a half or less, longest side at most longest.
 
     Jev takes pictures whose sides are 280 to 1568 pixels (measured 18 Dec 2026):
-    a full 1080x2400 screen is refused, half of it is read well.
+    a full 1080x2400 screen is refused, half of it is read well. Jev counts the
+    picture once per question and refuses a request past about 30,000 tokens: six
+    questions fit with 360x800 (about 22,000) and not with 540x1200, so a third.
     """
     import struct
     if len(raw) < 12:

@@ -340,7 +340,9 @@ final class PhoneSteps {
     Map<String, Object> asked = forStep(seen, actions, target, names, notes.isEmpty(), FOCUS, "the state's step");
     asked.put("error", yes(seen, "Does the screen show an error, caused by the previous action, that stops progress "
         + "toward the goal?"));
-    if (ahead != null && !ahead.isEmpty()) {
+    // Jev counts the picture once per question and refuses past about 30,000 tokens
+    // (max_tokens_exceeded, 18 Dec 2026), so with a picture the later step's questions are left out.
+    if (!picture && ahead != null && !ahead.isEmpty()) {
       String later = MiniJson.quote(hider.hide(ahead)) + ".";
       for (Map.Entry<String, Object> e
           : forStep(seen, actions, target, names, notes.isEmpty(), AHEAD + later, "the later step " + later).entrySet()) {

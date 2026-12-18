@@ -250,6 +250,11 @@ describe('BG-task tracking: orphan sweep', () => {
     const script = await writeScript('batch-orphan.js', 'setTimeout(() => process.stdout.write("done"), 1500);');
     const aliveCalls: number[][] = [];
     const worker = makeWorker({ args: [script] });
+    // The fake pids can be real processes on the test machine (2026-12-18: a
+    // system process held 88883, the real snapshot dropped it as older than
+    // the run, and the call checked 2 pids, not 3). An empty snapshot keeps
+    // the fake list whole and never kills anything.
+    _setOrphanSweepDepsForTest({ getProcessSnapshot: async () => new Map(), killProcessTree: () => {} });
 
     await executeWorker(worker, '', {
       timeout: 10,

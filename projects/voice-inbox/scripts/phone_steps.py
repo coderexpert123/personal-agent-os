@@ -329,7 +329,10 @@ def questions_for(elements: list[dict], notes: dict, hide, ahead: str = "", pict
     asked = for_step(FOCUS, "the state's step")
     asked["error"] = yes("Does the screen show an error, caused by the previous action, that stops progress toward "
                          "the goal?")
-    if ahead:
+    # Jev counts the picture once per question and refuses past about 30,000 tokens
+    # (max_tokens_exceeded, 18 Dec 2026: six questions with a 540x1200 picture), so
+    # with a picture the later step's questions are left out.
+    if ahead and not picture:
         later = json.dumps(hide(ahead)) + "."
         asked.update({"next_" + k: v for k, v in for_step(AHEAD + later, "the later step " + later).items()})
     return asked
@@ -353,7 +356,7 @@ def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, p
               snap=None, plain: frozenset = frozenset()) -> dict:
     """look() and act(kind, item, text) return (screen xml or None, app in front).
 
-    snap(), when given, returns a half-size PNG of the screen as it is now, or None.
+    snap(), when given, returns a small PNG of the screen as it is now (longest side 800), or None.
     plain names values that may leave as they are (a search word): hiding one hid
     every result that carries it, "Battery" for "battery" (18 Dec 2026).
     progress is kept up to date in place, so a step that stops the whole run

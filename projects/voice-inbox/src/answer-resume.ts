@@ -243,6 +243,12 @@ export async function answerAndResume(
   return queueAnswerResume(request, task, answerPointer, exhaustedAnswerNote(request, answer), deps);
 }
 
+/** The lane a pwa worker runs in, from its resource ("pwa-0_0-th908" -> "0_0"), else undefined. */
+export function laneOfPwaResource(resource: string | null | undefined): string | undefined {
+  const m = typeof resource === 'string' ? /^pwa-(-?\d+_\d+)(?:-th\d+)?$/.exec(resource) : null;
+  return m ? m[1] : undefined;
+}
+
 /** Queue the one steer entry that resumes the worker on a recorded answer. Never throws. */
 export async function queueAnswerResume(
   request: InputRequestRow,
@@ -255,9 +261,14 @@ export async function queueAnswerResume(
   let steer_queued = false;
   let steer_skipped_reason: AnswerResumeResult['steer_skipped_reason'];
 
-  const topic = task.routed_to ? splitTopicKey(task.routed_to) : undefined;
+  // A follow-up folded into a running turn (redirect) never gets a routed_to of its own,
+  // only the worker it joined: its card's answer resumes that worker's lane. Without
+  // this an answer was recorded and nothing woke (operator, 18 Dec 2026, 5 minutes stuck).
+  const lane = task.routed_to || laneOfPwaResource(task.worker_resource);
+  const topic = lane ? splitTopicKey(lane) : undefined;
   if (!topic) {
     steer_skipped_reason = 'no-routed-to';
+    console.warn(`[answer-resume] answer recorded with no lane to resume: task ${task.task_id} request ${requestId}`);
   } else {
     try {
       const operatorInputAt = deps.inputStore?.lastInputAt(taskId);

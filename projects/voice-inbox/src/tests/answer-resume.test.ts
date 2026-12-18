@@ -216,6 +216,32 @@ describe('answerAndResume — writes 0600, answers, and queues one steer', () =>
     }
   });
 
+  it('a follow-up folded into a running turn (no routed_to) resumes the lane of the worker it joined', async () => {
+    const fx = makeFixture();
+    try {
+      const task = createTask(fx.db, fx.tenantId, { source: 'voice', requestText: 'turn wifi off yourself' });
+      transitionTask(fx.db, fx.tenantId, task.task_id, 'routed', { eventKind: 'task.routed' });
+      transitionTask(fx.db, fx.tenantId, task.task_id, 'running', { eventKind: 'task.progress' });
+      setWorkerResource(fx, task.task_id, 'pwa-0_0-th908');
+      const created = createInputRequest(fx.db, fx.tenantId, task.task_id, { kind: 'confirm', prompt: 'Use the phone?', params: {} });
+      assert.equal(created.task.routed_to, null);
+      const result = await answerAndResume(
+        fx.db,
+        fx.tenantId,
+        task.task_id,
+        created.request.request_id,
+        { kind: 'value', value: 'true' },
+        { routeQueuePath: fx.routeQueuePath, answersDir: fx.answersDir }
+      );
+      assert.equal(result.steer_queued, true);
+      const lines = readQueueLines(join(fx.dir, 'route-queue-pwa.jsonl')); // lane 0_0 is a pwa lane
+      assert.equal(lines.length, 1);
+      assert.ok(String(lines[0].text).includes(task.task_id));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   it('an appendRouteEntry failure sets append-failed and still leaves the request answered', async () => {
     const fx = makeFixture();
     try {
