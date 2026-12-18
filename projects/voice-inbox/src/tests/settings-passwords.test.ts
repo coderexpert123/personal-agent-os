@@ -389,8 +389,6 @@ describe('Settings → Passwords UI', () => {
     const rail = api.settingsRail('models');
     const names = byClass(rail, 'settings-rail-name').map(textOf);
     assert.ok(names.includes('Passwords'), `rail names: ${names.join(',')}`);
-    const later = textOf(byClass(rail, 'settings-rail-later')[0]);
-    assert.ok(!later.includes('Passwords'), 'Passwords is not parked under Coming later');
   });
 
   it('renders one card per real entry; Show fills the value; it is gone after 30 s', async () => {
@@ -403,11 +401,10 @@ describe('Settings → Passwords UI', () => {
       const cards = byClass(pane, 'pw-card');
       assert.equal(cards.length, 2);
       const first = textOf(cards[0]);
-      assert.match(first, /acme-portal/);
+      assert.match(first, /Acme portal/);
       assert.match(first, /op@example\.test/);
       assert.match(first, /Main login\./);
       assert.doesNotMatch(first, /Second sentence/, 'only the note\'s first sentence');
-      assert.match(first, /Updated /);
       assert.ok(!first.includes(STUB_PASSWORD), 'no value before Show');
 
       mock.timers.enable({ apis: ['setTimeout'] });
@@ -416,6 +413,7 @@ describe('Settings → Passwords UI', () => {
         await flush();
         const shown = textOf(cards[0]);
         assert.ok(shown.includes(STUB_PASSWORD), 'Show fills the password');
+        assert.match(shown, /Saved /);
         assert.ok(shown.includes('Security answer') && shown.includes(STUB_FIELD_VALUE), 'fields render as label/value rows');
         assert.ok(!shown.includes('security_answer'), 'field names read as plain words, not raw keys');
         buttonNamed(cards[0], 'Copy');

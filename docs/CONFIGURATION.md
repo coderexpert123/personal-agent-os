@@ -232,7 +232,7 @@ The optional `model_router:` block (worker, model, effort, failover chain and pe
 
 ### TypeSafe typed routing
 
-Optional typed judgments from the TypeSafe API (`https://api.typesafe.ai/v1/systemone`), the one model API called directly. All of it stays off until `TYPESAFE_API_KEY` is set and a `model_router` block turns the router on. `pa typesafe check [--samples N]` sends one trivial question per sample, printing latency and tokens.
+Optional typed judgments from the TypeSafe API (`https://api.typesafe.ai/v1/systemone`), the one model API called directly. All of it stays off until `TYPESAFE_API_KEY` is set and a `model_router` block turns the router on. `pa typesafe check [--samples N]` sends one trivial question per sample, printing latency and tokens. The model version is pinned (`jev-1.16.0` since 2026-12-18) in `pa/src/lib/typesafe-client.ts` and `projects/voice-inbox/scripts/phone_steps.py`; change both together. Wingman names its own in its package. The `jev-latest` alias can trail the newest release.
 
 
 `pa typesafe eval --judge [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--limit N] [--agy N] [--labels-only] [--dry-run]` scores the code/general request-class question, an eval fixture since phase E with no routing caller. It samples past operator requests, labels each via the `claude` CLI (cached in `~/.pa/typesafe-eval/`), and prints agreement for TypeSafe, the regex and a small agy subsample. Its labels feed `pa typesafe eval --tier`, which scores the router's needs classifier.
@@ -513,8 +513,8 @@ Only for lock-TTL debugging or tests needing short TTLs — see `docs/multi-sess
 | `PA_HEARTBEAT_WRITE_RETRY_MS` | `1000,5000,15000` (1 s/5 s/15 s) | Renewal write-failure retry ladder (`renewHeartbeat()`, AI-179): one immediate attempt plus one retry per comma-separated ms delay (invalid/absent → default); on exhaustion the tick verifies the row (`peekLockRow`) before `onLost`. |
 | `PA_PUBLIC_SYNC_LOCK_WAIT_MS` | `300000` (5 min) | Retired public-sync path (`docs/repo-topology.md`): wait for the git-public lock before exit 5 (busy); test-only in practice — leave unset in production. |
 | `PA_TEST_TMP_DIR` | unset | Where run-tests.mjs points `TMP`/`TEMP` so test temp files (sqlite fsyncs) land off the repo drive; set = that dir (must exist), unset = the fast-drive scratch dir if present, else the OS default. Unset on CI. |
-| `PA_CDISK_FLOOR_BYTES` | `5368709120` (5 GiB) | `c-disk-floor-watchdog` (pa host) alert floor: pages when C: free bytes cross below it. Default is a deployment convention (the push gate's free-space precondition), not a property of the job. |
-| `PA_CDISK_SCAN_ROOT` | `C:/wt` (win32) | `c-disk-floor-watchdog` scratch root whose top consumers the crossing alert names. |
+| `PA_CDISK_FLOOR_BYTES` | `5368709120` (5 GiB) | `c-disk-floor-watchdog` (pa host) alert floor: pages when free bytes (C: on Windows, the disk holding the PA home elsewhere) cross below it. Default is a deployment convention (the push gate's free-space precondition), not a property of the job. |
+| `PA_CDISK_SCAN_ROOT` | `C:/wt` (win32), none elsewhere | `c-disk-floor-watchdog` scratch root whose top consumers the crossing alert names. |
 | `PA_CDISK_SCAN_BUDGET_MS` | `2000` (2 s) | `c-disk-floor-watchdog` best-effort budget for that consumer scan; exhausted, the alert defers to a manual sweep instead of stalling the tick. |
 | `PA_POOL_NONPAGED_ALERT_BYTES` | `3221225472` (3 GiB) | `nonpaged-pool-watch` (pa host) absolute floor: pages when nonpaged kernel pool crosses above it. A deployment convention, not a property of Windows. |
 | `PA_POOL_NONPAGED_EARLY_BYTES` | `1610612736` (1.5 GiB) | `nonpaged-pool-watch` early warning: pages the separate `nonpaged-pool-early` family when the pool crosses above it while still below the floor. Transition-gated in the same state file (`wasEarlyAlerting`); half the default floor, read per pass. |

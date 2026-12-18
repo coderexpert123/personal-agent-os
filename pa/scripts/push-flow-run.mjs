@@ -3,6 +3,9 @@
  * push-flow-run.mjs — the deterministic nightly release flow (pdur wave 2026-11-23; rebuilt for the
  * machine-branch / merge-branch flow, branch-merge-flow WP-16, 2026-12-05).
  *
+ * Since 2026-12-17 (operator decision) a release starts with `share`: finished changes of this machine branch go to the
+ * merge branch by themselves, behind a privacy read of their own (`pa flow share`), and the release then takes them on.
+ *
  * Spec: plans/2026-12-05-branch-merge-flow/build-spec.md section 2.8 (the single source for the steps,
  * caps, fix loop, terminal lines, major/minor keys and the degenerate map). Standalone ESM, no pa/src
  * imports, NOT compiled; the only reads of built code are the flow libraries `nights.js` and
@@ -48,7 +51,7 @@ const FRESH_HEARTBEAT_MS = 600_000;
 const MIN = 60_000;
 /** Step caps in minutes (spec 2.8). `flow.caps` in config overrides single entries. */
 export const BASE_CAPS_MIN = {
-  precheck: 2, env: 1, power: 1, disk: 1, lock: 15, status: 1, worktree: 5, install: 15, gate: 120,
+  share: 75, precheck: 2, env: 1, power: 1, disk: 1, lock: 15, status: 1, worktree: 5, install: 15, gate: 120,
   privacy: 120, ci: 30, promote: 5, pullback: 15, report: 2,
 };
 export const FIX_CAPS_MIN = {
@@ -91,7 +94,7 @@ export function nightlyDeadlineMs(startMs, nightly) {
   return t.getTime();
 }
 
-const RETRIES = { worktree: 2, install: 2, gate: 1, report: 1 };
+const RETRIES = { share: 1, worktree: 2, install: 2, gate: 1, report: 1 };
 /** Resume-kill cap: extra interrupted entries a step may accrue (journal attempts persist across
  *  resumes) beyond its in-process retry budget before the flow gives up. Env PA_PUSH_FLOW_RESUME_KILL_CAP
  *  (positive int; junk => 3). promote/ci/pullback/report are exempt: a landed promotion must never be
@@ -343,6 +346,11 @@ export function buildChildEnv(base = process.env, pinPath = null, extra = {}) {
   // 5. explicit seam overrides + caller extras
   for (const [k, v] of Object.entries(base)) if (k.startsWith('PA_PUSH_FLOW_') && v) envSet(env, k, v);
   for (const [k, v] of Object.entries(extra)) envSet(env, k, v);
+  // 6. never the free-stack lane marker (2026-12-16): under PA_FREE_STACK_LANE=1
+  // a build writes only dist-test and exits 0, so a gate or `pa update` child
+  // would report the code live while live dist is unchanged. Removed LAST, so
+  // no pin or extra can bring it back; case-insensitive (Windows env names are).
+  for (const k of Object.keys(env)) if (k.toUpperCase() === 'PA_FREE_STACK_LANE') delete env[k];
   return env;
 }
 
@@ -607,6 +615,38 @@ function lsRemoteTip(fl, remote, branch) {
   return { ok: true, tip: ls.out.split(/\s+/)[0] || null };
 }
 
+/** Put this machine branch's finished commits on the public merge branch, privacy read first (`pa flow share`).
+ *  Nothing new = no read, no power or disk check. When merge holds commits this branch does not have (an outside pull
+ *  request), they are released first and come back with the pullback; this machine's changes follow the next night, so
+ *  code that has not passed the release never enters the live trunk here. */
+async function stepShare(fl) {
+  const tail = (r, re) => r.output.split(/\r?\n/).filter((l) => re.test(l)).pop() || '';
+  const plan = await fl.pa(['update', '--from', 'merge', '--dry-run'], { capMs: 5 * MIN });
+  if (plan.code !== 0) throw new Error(`pa update --from merge --dry-run failed (exit ${plan.code}): ${oneLine(tail(plan, /\S/)).slice(0, 200)}`);
+  const steps = plan.output.split(/\r?\n/).filter((l) => l.startsWith('SYNC-IN PLAN '));
+  const treeOf = (rev) => { const t = fl.git(['rev-parse', '--verify', '-q', `${rev}^{tree}`]); return t.ok ? t.out : null; };
+  const mine = treeOf(`refs/heads/${fl.refs.machine_branch}`);
+  const merge = treeOf(`refs/remotes/${fl.refs.public_remote}/${fl.refs.merge_branch}`);
+  if (mine && mine === merge) return { verdict: 'nothing-new' };
+  if (steps.some((l) => !/ own$/.test(l))) {
+    emit('push-flow: the merge branch holds commits this machine does not have; they are released first, this machine shares the next night');
+    return { verdict: 'waits', detail: 'merge holds commits this machine does not have' };
+  }
+  await stepPower(fl);
+  await stepDisk(fl);
+  if (steps.length > 0) { // this machine's own earlier publications: recorded, no file changes
+    const rec = await fl.pa(['update', '--from', 'merge'], { capMs: 10 * MIN });
+    if (rec.code !== 0) throw new Error(`pa update --from merge failed (exit ${rec.code}): ${oneLine(tail(rec, /^UPDATE FROM merge /)).slice(0, 200)}`);
+  }
+  const r = await fl.pa(['flow', 'share', '--task', 'nightly-release'], { capMs: fl.cap('share') });
+  const last = tail(r, /^FLOW SHARE /);
+  if (/^FLOW SHARE PUBLISHED /.test(last)) { emit(last); return { verdict: 'published', detail: last.slice('FLOW SHARE PUBLISHED '.length) }; }
+  if (/^FLOW SHARE NOTHING-NEW/.test(last)) return { verdict: 'nothing-new' };
+  const hit = /^FLOW SHARE HIT locations=(\d+)/.exec(last);
+  if (hit) throw new End('STOPPED', 'major', 'privacy-hit', { detail: `found in ${hit[1]} place(s) before anything went public; nothing was published` });
+  throw new Error(`pa flow share gave no verdict (exit ${r.code}): ${oneLine(last).slice(0, 200)}`);
+}
+
 async function stepPrecheck(fl, resuming) {
   if (fl.degenerate) {
     const head = fl.git(['rev-parse', 'HEAD']);
@@ -638,9 +678,10 @@ async function stepPrecheck(fl, resuming) {
   const R = tips[`refs/heads/${relBranch}`];
   if (!M || !R) throw new Error(`public ${!M ? mergeBranch : relBranch} branch not found on ${pub}`);
   const pushDone = Boolean(fl.doc.steps.promote && fl.doc.steps.promote.status === 'done');
-  if (!resuming || !fl.target) fl.doc.pinned = { targetSha: M, originTipAtStart: R };
+  const fresh = !resuming || !fl.target; // a run killed during `share` resumes with nothing pinned yet
+  if (fresh) fl.doc.pinned = { targetSha: M, originTipAtStart: R };
   fl.save();
-  if (!resuming && M === R) throw new End('QUIET', 'quiet', null, { release: R });
+  if (fresh && M === R) throw new End('QUIET', 'quiet', null, { release: R });
   if (!pushDone) {
     const f = fl.git(['fetch', pub, `refs/heads/${mergeBranch}`, `refs/heads/${relBranch}`], undefined, 100_000);
     if (!f.ok) throw new Error(`git fetch ${pub} failed: ${f.err}`);
@@ -837,7 +878,9 @@ async function runGateIn(fl, { wt, sha, base = null, full = true, stepName, logS
   const command = seamCmd(process.env.PA_PUSH_FLOW_GATE_CMD,
     [process.execPath, join(fl.s.repoRoot, 'pa', 'scripts', 'gate-push.mjs')], ['--worktree', wt]);
   const env = { ...fl.env, PA_GATE_SHA: sha, PA_PYTHON: fl.python };
-  if (full && !fl.degenerate) env.PA_GATE_FULL = '1';
+  // A release compares with the public page's current commit, whose own release passed: any code change
+  // runs every test; a change to text, pictures or tests only runs just the tests that cover it.
+  if (full && !fl.degenerate) { env.PA_GATE_FULL = 'code'; env.PA_GATE_BASE = fl.relTip; }
   if (base) env.PA_GATE_BASE = base;
   if (Array.isArray(extraTests) && extraTests.length > 0) env.PA_GATE_EXTRA_TESTS = JSON.stringify(extraTests);
   const r = await fl.run(command, { cwd: wt, env, capMs: fl.cap(stepName), tee: logPath, relay: true });
@@ -1343,6 +1386,8 @@ async function flowDegenerate(fl, resuming) {
 
 /** The non-degenerate release flow. Returns the terminal outcome. */
 async function flowRelease(fl, resuming) {
+  // Never again once the release is pinned: what is being released must not change under it.
+  if (!fl.target) await runStep(fl, 'share', () => stepShare(fl));
   await runStep(fl, 'precheck', () => stepPrecheck(fl, resuming));
   await runStep(fl, 'env', () => stepEnv(fl));
   await runStep(fl, 'power', () => stepPower(fl));

@@ -42,6 +42,8 @@ SHORT = "Filed and confirmed."
 
 LANE = "turn-lifecycle-1"
 OTHER_TASK = "vi-" + "cd" * 6
+SIBLING_TASK = "vi-" + "ef" * 6
+OTHER_CONVERSATION_TASK = "vi-" + "12" * 6
 
 
 def _iso_now() -> str:
@@ -94,8 +96,8 @@ def test_done_close_is_refused_while_a_live_run_names_the_task(tmp_path, monkeyp
         "task_complete.py", "--task", tws.TASK_ID, "--summary", ANSWER, "--short", SHORT,
         pa_home=tmp_path)
 
-    tws.expect_fail(blocked, "a background run for this task is still live")
-    tws.expect_fail(blocked, "post progress instead, or cancel the task to stop the run")
+    tws.expect_fail(blocked, "a background run for this conversation is still live")
+    tws.expect_fail(blocked, "stay in this turn, post progress, wait for it and report its result, or cancel the task that started it to stop the run")
     # The refusal names the lane so a worker can see WHAT is live, and it
     # leaves the task exactly where it was — no partial write.
     tws.expect_fail(blocked, LANE)
@@ -111,7 +113,7 @@ def test_the_same_close_succeeds_once_the_live_row_is_gone(tmp_path, monkeypatch
     blocked = tws.run_script(
         "task_complete.py", "--task", tws.TASK_ID, "--summary", ANSWER, "--short", SHORT,
         pa_home=tmp_path)
-    tws.expect_fail(blocked, "a background run for this task is still live")
+    tws.expect_fail(blocked, "a background run for this conversation is still live")
 
     os.remove(str(lane_path))
 
@@ -138,7 +140,7 @@ def test_asking_the_operator_mid_run_is_allowed(tmp_path, monkeypatch):
     blocked = tws.run_script(
         "task_complete.py", "--task", tws.TASK_ID, "--summary", ANSWER, "--short", SHORT,
         pa_home=tmp_path)
-    tws.expect_fail(blocked, "a background run for this task is still live")
+    tws.expect_fail(blocked, "a background run for this conversation is still live")
 
     # ...while the question action goes through and the run keeps working.
     asked = tws.run_script(
@@ -156,6 +158,80 @@ def test_asking_the_operator_mid_run_is_allowed(tmp_path, monkeypatch):
 def test_a_live_run_for_another_task_does_not_block_the_close(tmp_path, monkeypatch):
     db_path = _run("running", tmp_path=tmp_path, monkeypatch=monkeypatch)
     _lane_row(tmp_path, f"running:{OTHER_TASK}:other-brief", lane="other-lane")
+
+    ok = tws.run_script(
+        "task_complete.py", "--task", tws.TASK_ID, "--summary", ANSWER, "--short", SHORT,
+        pa_home=tmp_path)
+    assert ok.returncode == 0, f"stdout={ok.stdout!r} stderr={ok.stderr!r}"
+    assert _state(db_path)["state"] == "done"
+
+
+def test_a_live_run_naming_a_sibling_task_of_the_conversation_blocks_the_close(tmp_path, monkeypatch):
+    # Work started from another message of this conversation belongs to this
+    # turn: closing here while it runs would park live work behind an answer.
+    db_path = _run("running", tmp_path=tmp_path, monkeypatch=monkeypatch)
+    tws.seed_task(db_path, task_id=SIBLING_TASK, state="running",
+                  conversation_id=tws.TASK_ID)
+    _lane_row(tmp_path, f"running:{SIBLING_TASK}:sibling-brief", lane="sibling-lane")
+
+    blocked = tws.run_script(
+        "task_complete.py", "--task", tws.TASK_ID, "--summary", ANSWER, "--short", SHORT,
+        pa_home=tmp_path)
+    tws.expect_fail(blocked, "a background run for this conversation is still live")
+    tws.expect_fail(blocked, "sibling-lane")
+    assert _state(db_path)["state"] == "running"
+
+
+def test_a_glance_close_is_not_blocked_by_a_sibling_run(tmp_path, monkeypatch):
+    # A glance answer comes from the follow-up engine while the working turn is
+    # still open: no worker is there to wait for the run.
+    db_path = _run("running", tmp_path=tmp_path, monkeypatch=monkeypatch)
+    tws.seed_task(db_path, task_id=SIBLING_TASK, state="running",
+                  conversation_id=tws.TASK_ID)
+    _lane_row(tmp_path, f"running:{SIBLING_TASK}:sibling-brief", lane="sibling-lane")
+
+    ok = tws.run_script(
+        "task_complete.py", "--task", tws.TASK_ID, "--summary", ANSWER, "--short", SHORT,
+        "--glance", pa_home=tmp_path)
+    assert ok.returncode == 0, f"stdout={ok.stdout!r} stderr={ok.stderr!r}"
+    assert _state(db_path)["state"] == "done"
+
+
+def test_a_sibling_run_whose_task_was_cancelled_does_not_block_the_close(tmp_path, monkeypatch):
+    # Cancelling the starter is the stop control the refusal names; its lane may
+    # take minutes to exit and must not hold the conversation meanwhile.
+    db_path = _run("running", tmp_path=tmp_path, monkeypatch=monkeypatch)
+    tws.seed_task(db_path, task_id=SIBLING_TASK, state="cancelled",
+                  conversation_id=tws.TASK_ID)
+    _lane_row(tmp_path, f"running:{SIBLING_TASK}:sibling-brief", lane="sibling-lane")
+
+    ok = tws.run_script(
+        "task_complete.py", "--task", tws.TASK_ID, "--summary", ANSWER, "--short", SHORT,
+        pa_home=tmp_path)
+    assert ok.returncode == 0, f"stdout={ok.stdout!r} stderr={ok.stderr!r}"
+    assert _state(db_path)["state"] == "done"
+
+
+def test_a_live_run_naming_a_task_of_another_conversation_does_not_block_the_close(tmp_path, monkeypatch):
+    db_path = _run("running", tmp_path=tmp_path, monkeypatch=monkeypatch)
+    tws.seed_task(db_path, task_id=OTHER_CONVERSATION_TASK, state="running",
+                  conversation_id=OTHER_CONVERSATION_TASK)
+    _lane_row(tmp_path, f"running:{OTHER_CONVERSATION_TASK}:other-conv-brief",
+              lane="other-conv-lane")
+
+    ok = tws.run_script(
+        "task_complete.py", "--task", tws.TASK_ID, "--summary", ANSWER, "--short", SHORT,
+        pa_home=tmp_path)
+    assert ok.returncode == 0, f"stdout={ok.stdout!r} stderr={ok.stderr!r}"
+    assert _state(db_path)["state"] == "done"
+
+
+def test_a_finished_run_row_for_a_sibling_task_does_not_block_the_close(tmp_path, monkeypatch):
+    db_path = _run("running", tmp_path=tmp_path, monkeypatch=monkeypatch)
+    tws.seed_task(db_path, task_id=SIBLING_TASK, state="running",
+                  conversation_id=tws.TASK_ID)
+    _lane_row(tmp_path, f"started:{SIBLING_TASK}:sibling-brief", lane="sibling-lane")
+    _lane_row(tmp_path, f"done:{SIBLING_TASK}:sibling-brief", lane="sibling-lane")
 
     ok = tws.run_script(
         "task_complete.py", "--task", tws.TASK_ID, "--summary", ANSWER, "--short", SHORT,

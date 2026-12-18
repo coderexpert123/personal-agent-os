@@ -428,9 +428,11 @@ function noteCollapseDeferral(
  *  2026-11-05): ONE parked task.rerouted (payload {parked: true, laps}) plus
  *  ONE error page (dedup key per task id — the reroute-parked family stays
  *  per-id by design), then the arm stops acting while that event stays the
- *  task's newest. `collapse` only rewords the page body: a collapse park's
+ *  task's newest. `kind` only rewords the page: a collapse park's
  *  deferrals are silent gates, never re-sends, so "re-sent N times" would
- *  be false — the collapse body names the real cause instead. The notify is
+ *  be false — the collapse body names the real cause instead; an
+ *  'area-removed' park (dead target, nothing ever re-sent) says the area was
+ *  removed. The notify is
  *  the caller's failure-isolation concern here too: a notify fault logs
  *  park-alert-failed and the park still stands. */
 async function parkAndPageReroute(
@@ -442,7 +444,9 @@ async function parkAndPageReroute(
   task: Pick<StuckTaskRow, 'task_id' | 'tenant_id' | 'request_text'>,
   topic: string,
   laps: number,
-  collapse: boolean,
+  // 'laps' = lap-cap park; 'collapse' = fleet-collapse deferral; 'area-removed' =
+  // the destination area is gone and nothing was ever re-sent (dead-target park).
+  kind: 'laps' | 'collapse' | 'area-removed',
   // Account-isolation W3 (WP-8, Q2/S15): this helper has no deps object, so
   // its caller hands the role reader down — the ONE added parameter — and the
   // park page quotes the request through operatorFacingRequest (a member's
@@ -452,24 +456,34 @@ async function parkAndPageReroute(
   ledgerModule.transitionTask(db, task.tenant_id, task.task_id, 'routed', {
     eventKind: 'task.rerouted',
     routedTo: topic,
-    routingReason: 'Re-sent too many times with no helper picking it up — parked for your attention',
+    routingReason:
+      kind === 'area-removed'
+        ? 'The area this belonged to was removed, so it could not be passed on'
+        : 'Re-sent too many times with no helper picking it up — parked for your attention',
     eventPayload: { parked: true, laps },
   });
   try {
+    const requestExcerpt = excerptOf(operatorFacingRequest(task.tenant_id ? tenantRoleFn(task.tenant_id) : 'operator', task.task_id, task.request_text));
     await notifyFn(
-      collapse
-        ? `Voice-inbox task parked: ${task.task_id}`
-        : `Voice-inbox task parked after ${laps} re-routes: ${task.task_id}`,
-      collapse
+      kind === 'area-removed'
+        ? 'A message could not be passed on: its area was removed'
+        : kind === 'collapse'
+          ? `Voice-inbox task parked: ${task.task_id}`
+          : `Voice-inbox task parked after ${laps} re-routes: ${task.task_id}`,
+      kind === 'area-removed'
+        ? `The area this conversation belonged to was removed, so nothing was done with it.\n` +
+          `Request: ${requestExcerpt}\n` +
+          `Reply in the conversation to send it again.`
+        : kind === 'collapse'
         ? `No helper has been available to take this for a while, so it could not be passed on — ` +
           `it is parked for your attention.\n` +
           `Target topic: ${topic}\n` +
-          `Request: ${excerptOf(operatorFacingRequest(task.tenant_id ? tenantRoleFn(task.tenant_id) : 'operator', task.task_id, task.request_text))}\n` +
+          `Request: ${requestExcerpt}\n` +
           `A manual reroute (operator or the next external touch) un-parks it.`
         : `This has been waiting and re-sent ${laps} times in a row without a helper picking it up — ` +
           `it is parked for your attention.\n` +
           `Target topic: ${topic}\n` +
-          `Request: ${excerptOf(operatorFacingRequest(task.tenant_id ? tenantRoleFn(task.tenant_id) : 'operator', task.task_id, task.request_text))}\n` +
+          `Request: ${requestExcerpt}\n` +
           `A manual reroute (operator or the next external touch) un-parks it.`,
       { dedupKey: `voice-inbox-reroute-parked:${task.task_id}`, severity: 'error' }
     );
@@ -478,7 +492,7 @@ async function parkAndPageReroute(
       error: err instanceof Error ? err.message : String(err),
     });
   }
-  logAction(task.task_id, 'reroute-parked', { topic, laps, ...(collapse ? { collapse: true } : {}) });
+  logAction(task.task_id, 'reroute-parked', { topic, laps, ...(kind === 'collapse' ? { collapse: true } : {}) });
 }
 
 // --- WP-C: dead-target classification + successor lookup ---------------------
@@ -490,12 +504,17 @@ async function parkAndPageReroute(
  * key OUTSIDE chat `0` whose resolved channel is 'telegram' (an explicit
  * stamp, or an absent one — absent channel on a non-zero scope classifies
  * telegram), or whose entry carries `hidden: true`. Chat-`0` rows are never
- * dead; a malformed key is never dead. Pure — no reads, never throws.
+ * dead, EXCEPT (2026-12-17) a chat-`0` key with NO row in a registry that has
+ * chat-`0` rows: a RETIRED area, dead (only arm (b) forwards it). A chat-`0`
+ * key WITH a row, hidden or not, is never dead; an empty registry is not dead
+ * for chat `0`; a malformed key is never dead. Pure — no reads, never throws.
  */
 export function isDeadTopicKey(topic: string, entries: TopicRegistryEntry[]): boolean {
   const m = /^(-?\d+)_(\d+)$/.exec(topic);
   if (!m) return false;
-  if (m[1] === '0') return false;
+  if (m[1] === '0') {
+    return !entries.some((e) => e.key === topic) && entries.some((e) => e.chatId === '0');
+  }
   const { channel, entry } = resolveConversationChannel(topic, entries);
   return channel === 'telegram' || entry?.hidden === true;
 }
@@ -514,14 +533,27 @@ export interface DeadTopicSuccessor {
   how: DeadTopicSuccessorHow;
 }
 
+/** The newest splitAt this row's `lineage` / `lineageChain` records for `key`,
+ *  or undefined when it names `key` nowhere (twin: route_task._lineage_split_for). */
+function lineageSplitFor(e: TopicRegistryEntry, key: string): string | undefined {
+  let best: string | undefined;
+  if (e.lineage?.parent === key) best = typeof e.lineage.splitAt === 'string' ? e.lineage.splitAt : '';
+  for (const item of e.lineageChain ?? []) {
+    if (item.parent !== key) continue;
+    if (best === undefined || item.splitAt > best) best = item.splitAt;
+  }
+  return best;
+}
+
 /** Shared core of the successor lookup (libn SPEC §2.1) — the arm order all
  *  THREE twins pin (`remap_dead_destination` in route_task.py,
  *  `successor_for_dead_topic` in topic_consolidation.py; the integration
  *  verifier diffs them): (0) the dead row's own `merged_into`, when it
  *  matches `^0_\d+$`, names an EXISTING chat-`0` row that is NOT hidden, and
  *  is not the dead key itself; else among chat-`0` entries that are NOT
- *  hidden, (a) `area_id == <oldKey>`; else (b) `lineage.parent == <oldKey>`
- *  (newest `splitAt` wins); else (c) case-insensitive `name` equal to the
+ *  hidden, (a) `area_id == <oldKey>`; else (b) `lineage.parent == <oldKey>` or any
+ *  `lineageChain` parent (newest `splitAt` wins; two DIFFERENT rows tied on
+ *  it = no match from this arm); else (c) case-insensitive `name` equal to the
  *  dead row's name (first match). Tolerant by construction: a missing,
  *  malformed, self-referencing, or dead-targeting `merged_into` falls
  *  through to (a)/(b)/(c), never raises. No match — including a non-dead or
@@ -539,23 +571,34 @@ function lookupDeadSuccessorDetailed(topic: string, entries: TopicRegistryEntry[
     }
   }
   const deadName = deadEntry?.name;
+  // A chat-0 key with NO row is a RETIRED area (2026-12-17): only arm (b)
+  // applies to it — it has no area_id and no name of its own to match.
+  const retired = deadEntry === undefined && topic.startsWith('0_');
   let lineageKey: string | undefined;
-  // The newest-seen splitAt; only meaningful while lineageKey is set (the
-  // first lineage match always overwrites the '' initial).
+  // The newest-seen splitAt; only meaningful while lineageKey is set.
   let lineageSplit = '';
+  // Two DIFFERENT rows tied on the newest splitAt: an ambiguous address is no
+  // address, so arm (b) yields nothing (twin: route_task._lineage_successor).
+  let lineageTied = false;
   let nameKey: string | undefined;
   for (const e of entries) {
     if (e.chatId !== '0' || e.hidden === true) continue;
-    if (e.areaId === topic) return { key: e.key, how: 'link' };
-    if (e.lineage?.parent === topic) {
-      const split = typeof e.lineage.splitAt === 'string' ? e.lineage.splitAt : '';
+    if (!retired && e.areaId === topic) return { key: e.key, how: 'link' };
+    const split = lineageSplitFor(e, topic);
+    if (split !== undefined) {
       if (lineageKey === undefined || split > lineageSplit) {
         lineageKey = e.key;
         lineageSplit = split;
+        lineageTied = false;
+      } else if (split === lineageSplit && e.key !== lineageKey) {
+        lineageTied = true;
       }
+      // A row that names the dead key in its lineage never feeds the name arm
+      // (twin: route_task / topic_consolidation `continue` after a lineage hit).
       continue;
     }
     if (
+      !retired &&
       nameKey === undefined &&
       deadName !== undefined &&
       deadName !== '' &&
@@ -564,7 +607,7 @@ function lookupDeadSuccessorDetailed(topic: string, entries: TopicRegistryEntry[
       nameKey = e.key;
     }
   }
-  if (lineageKey !== undefined) return { key: lineageKey, how: 'link' };
+  if (lineageKey !== undefined && !lineageTied) return { key: lineageKey, how: 'link' };
   if (nameKey !== undefined) return { key: nameKey, how: 'name' };
   return undefined;
 }
@@ -1956,7 +1999,7 @@ async function handleStaleRouted(
         // path (payload {parked: true, laps}, per-task dedup family
         // voice-inbox-reroute-parked) instead of burning every lap into the
         // dead transport. laps = the standard consecutive-reroute count;
-        // `collapse: false` — this is a dead-target park, not a
+        // kind 'area-removed' — this is a dead-target park, not a
         // fleet-collapse deferral. A package/ledger fault skips the tick
         // (retry next pass) — it never degrades into a replay into the dead
         // key. Returns false like the calendar-cap park: the arm's pass is
@@ -1984,7 +2027,7 @@ async function handleStaleRouted(
           // parked target must never be a foreign (operator) row, dead or
           // not, so the write passes the ownership floor first.
           topic = ownershipRetargetTopic(task, topic, cfg, deps.tenantRoleFn, deps.topicEntriesFn);
-          await parkAndPageReroute(parkDb, parkModules.ledger, deps.notifyFn, task, topic, laps, false, deps.tenantRoleFn);
+          await parkAndPageReroute(parkDb, parkModules.ledger, deps.notifyFn, task, topic, laps, 'area-removed', deps.tenantRoleFn);
         } catch (err) {
           logAction(task.task_id, 'dead-topic-park-failed', {
             error: err instanceof Error ? err.message : String(err),
@@ -2196,7 +2239,7 @@ async function handleStaleRouted(
       }
       deferrals = noteCollapseDeferral(db, collapseModules.ledger, task);
       if (collapseLapCap > 0 && deferrals >= collapseLapCap) {
-        await parkAndPageReroute(db, collapseModules.ledger, deps.notifyFn, task, topic, deferrals, true, deps.tenantRoleFn);
+        await parkAndPageReroute(db, collapseModules.ledger, deps.notifyFn, task, topic, deferrals, 'collapse', deps.tenantRoleFn);
         return false;
       }
     } catch (err) {
@@ -2272,7 +2315,7 @@ async function handleStaleRouted(
     }
     const laps = countConsecutiveRerouteLaps(db, task.tenant_id, task.task_id);
     if (rerouteMaxLaps > 0 && laps >= rerouteMaxLaps) {
-      await parkAndPageReroute(db, ledger, deps.notifyFn, task, topic, laps, false, deps.tenantRoleFn);
+      await parkAndPageReroute(db, ledger, deps.notifyFn, task, topic, laps, 'laps', deps.tenantRoleFn);
       return false;
     }
     if (rerouteAlertAfter > 0 && rerouteCount >= rerouteAlertAfter) {
@@ -2842,7 +2885,7 @@ async function handleDeadDispatch(
           // parked target must never be a foreign (operator) row, dead or
           // not, so the write passes the ownership floor first.
           topic = ownershipRetargetTopic(task, topic, cfg, deps.tenantRoleFn, deps.topicEntriesFn);
-          await parkAndPageReroute(parkDb, parkModules.ledger, deps.notifyFn, task, topic, laps, false, deps.tenantRoleFn);
+          await parkAndPageReroute(parkDb, parkModules.ledger, deps.notifyFn, task, topic, laps, 'area-removed', deps.tenantRoleFn);
         } catch (err) {
           logAction(task.task_id, 'dead-topic-park-failed', {
             error: err instanceof Error ? err.message : String(err),

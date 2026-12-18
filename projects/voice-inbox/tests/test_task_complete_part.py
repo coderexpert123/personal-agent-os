@@ -312,3 +312,154 @@ def test_tp9_member_fence(tmp_path: Path) -> None:
     r = part(tmp_path, "a", "--for", FOREIGN, "--long", "Alpha text.",
              extra_env={"PA_WORKER_TENANT_ROLE": "member", "PA_VOICE_INBOX_TENANT": "t-42"})
     assert r.returncode == 2 and r.stderr == msg, r.stderr
+
+
+def seed_turn_marker(db: Path, group: str, tasks: list[str]) -> None:
+    conn = sqlite3.connect(db)
+    with conn:
+        for i, tid in enumerate(tasks):
+            conn.execute(
+                "INSERT INTO events (tenant_id, task_id, ref_id, kind, summary, payload_json, ts)"
+                " VALUES (?, ?, ?, 'task.progress', NULL, ?, ?)",
+                (TENANT_ID, tid, f"mark{i:04d}",
+                 json.dumps({"turn_group": group, "turn_tasks": tasks}), iso_at(6)))
+    conn.close()
+
+
+def task_row(db: Path, task: str) -> tuple:
+    conn = sqlite3.connect(db)
+    try:
+        return conn.execute("SELECT state, result_summary, result_short FROM tasks WHERE task_id = ?",
+                            (task,)).fetchone()
+    finally:
+        conn.close()
+
+
+def completed_payload(db: Path, task: str) -> dict:
+    conn = sqlite3.connect(db)
+    try:
+        row = conn.execute("SELECT payload_json FROM events WHERE task_id = ? AND kind = 'task.completed'"
+                           " ORDER BY event_id DESC LIMIT 1", (task,)).fetchone()
+    finally:
+        conn.close()
+    return json.loads(row[0]) if row else {}
+
+
+ANSWER = "## Payments\n\n**Payments are added after invoices.** They reuse the invoice table.\n\n- one\n- two"
+
+
+def test_tp10_for_part_closes_the_member_of_the_same_turn(tmp_path: Path) -> None:
+    """Stable answer cards (2026-12-18): the part IS the member's answer."""
+    db = seed(tmp_path)
+    seed_turn_marker(db, "g-1", [ROOT, MEMBER])
+    res = part(tmp_path, "payments", "--for", MEMBER, "--long", ANSWER)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert out(res)["for_task_closed"] == MEMBER
+    state, summary, short = task_row(db, MEMBER)
+    assert state == "done"
+    assert summary == ANSWER
+    assert short == "Payments Payments are added after invoices."
+    payload = completed_payload(db, MEMBER)
+    assert payload["answered_in"] == ROOT
+    assert payload["answered_by_part"] == "payments"
+    assert payload["turn_group"] == "g-1"
+    assert task_row(db, ROOT)[0] == "running", "the turn itself stays open"
+
+
+def test_tp11_republish_revises_the_closed_member_in_place(tmp_path: Path) -> None:
+    db = seed(tmp_path)
+    seed_turn_marker(db, "g-1", [ROOT, MEMBER])
+    assert part(tmp_path, "payments", "--for", MEMBER, "--long", ANSWER).returncode == 0
+    fuller = ANSWER + "\n\nAlso refunds."
+    res = part(tmp_path, "payments", "--for", MEMBER, "--long", fuller)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert out(res)["for_task_revised"] == MEMBER
+    assert task_row(db, MEMBER)[1] == fuller
+    conn = sqlite3.connect(db)
+    try:
+        n = conn.execute("SELECT COUNT(*) FROM events WHERE task_id = ? AND kind = 'task.completed'",
+                         (MEMBER,)).fetchone()[0]
+    finally:
+        conn.close()
+    assert n == 1, "revised in place, never a second completion"
+
+
+def test_tp11b_republish_reaches_the_closed_member_after_the_turn_restarts(tmp_path: Path) -> None:
+    """2026-12-18 (vi-f4dfa12b8f79): a turn dispatched again gets a fresh marker
+    that lists only the messages still open; the fuller part must still reach
+    the message it answered."""
+    db = seed(tmp_path)
+    seed_turn_marker(db, "g-1", [ROOT, MEMBER])
+    assert part(tmp_path, "payments", "--for", MEMBER, "--long", ANSWER).returncode == 0
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute(
+            "INSERT INTO events (tenant_id, task_id, ref_id, kind, summary, payload_json, ts)"
+            " VALUES (?, ?, 'mark-g2', 'task.progress', NULL, ?, ?)",
+            (TENANT_ID, ROOT, json.dumps({"turn_group": "g-2", "turn_tasks": [ROOT]}), iso_at(9)))
+    conn.close()
+    fuller = ANSWER + "\n\nAlso refunds."
+    res = part(tmp_path, "payments", "--for", MEMBER, "--long", fuller)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert out(res)["for_task_revised"] == MEMBER
+    state, summary, _short = task_row(db, MEMBER)
+    assert (state, summary) == ("done", fuller)
+    again = part(tmp_path, "payments", "--for", MEMBER, "--long", fuller)
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert out(again)["unchanged"] is True
+    assert "for_task_revised" not in out(again), "the same text revises nothing"
+
+
+def test_tp11d_the_turns_close_repairs_a_revision_that_never_reached_its_message(tmp_path: Path) -> None:
+    """A part revised while the old marker check still blocked it (or by any
+    path that skipped the member) reaches its message when the turn closes."""
+    db = seed(tmp_path)
+    seed_turn_marker(db, "g-1", [ROOT, MEMBER])
+    assert part(tmp_path, "payments", "--for", MEMBER, "--long", ANSWER).returncode == 0
+    fuller = ANSWER + "\n\nAlso refunds."
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute(
+            "INSERT INTO events (tenant_id, task_id, ref_id, kind, summary, payload_json, ts)"
+            " VALUES (?, ?, 'rev2', 'task.result_ready', NULL, ?, ?)",
+            (TENANT_ID, ROOT, json.dumps({"part": {"key": "payments", "rev": 2, "text": fuller,
+                                                   "for_task": MEMBER}}), iso_at(12)))
+    conn.close()
+    assert task_row(db, MEMBER)[1] == ANSWER
+    res = run(tmp_path, "--task", ROOT, "--short", "Invoices and payments are both built.",
+              "--summary", "## Invoices\n\n**Both are built.** Invoices came first, then payments.\n\n- invoices\n- payments",
+              extra_env={"PA_WORKER_DISPATCH_ID": "dsp-1"})
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert task_row(db, ROOT)[0] == "done"
+    state, summary, _short = task_row(db, MEMBER)
+    assert (state, summary) == ("done", fuller)
+    assert completed_payload(db, MEMBER)["answered_by_part"] == "payments", "still its one completion"
+
+
+def test_tp11c_another_tasks_part_never_revises_the_member(tmp_path: Path) -> None:
+    """A done message is revised only by the task and key that answered it."""
+    db = seed(tmp_path)
+    seed_turn_marker(db, "g-1", [ROOT, MEMBER])
+    assert part(tmp_path, "payments", "--for", MEMBER, "--long", ANSWER).returncode == 0
+    res = part(tmp_path, "refunds", "--for", MEMBER, "--long", ANSWER + "\n\nA different part.")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "for_task_revised" not in out(res)
+    assert task_row(db, MEMBER)[1] == ANSWER
+
+
+def test_tp12_member_outside_the_turn_group_stays_open(tmp_path: Path) -> None:
+    db = seed(tmp_path)
+    seed_turn_marker(db, "g-1", [ROOT])
+    res = part(tmp_path, "payments", "--for", MEMBER, "--long", ANSWER)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "for_task_closed" not in out(res)
+    assert task_row(db, MEMBER)[0] == "running"
+
+
+def test_tp13_member_waiting_for_the_operator_is_not_closed(tmp_path: Path) -> None:
+    db = seed(tmp_path)
+    seed_turn_marker(db, "g-1", [ROOT, MEMBER])
+    set_state(db, MEMBER, "awaiting_input")
+    res = part(tmp_path, "payments", "--for", MEMBER, "--long", ANSWER)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert task_row(db, MEMBER)[0] == "awaiting_input"

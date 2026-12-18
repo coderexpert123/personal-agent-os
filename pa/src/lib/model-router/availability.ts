@@ -18,7 +18,7 @@
 import type { WorkerConfig } from '../../types.js';
 import type { ModelPrefs } from '../../model-prefs.js';
 import type { MergedProfiles, ProfileStoreFile } from './profiles.js';
-import type { QuotaStateFile } from './quota-headroom.js';
+import type { Allowance, QuotaStateFile } from './quota-headroom.js';
 import { readModelCatalogFile } from '../model-catalog.js';
 // Static on purpose (WP-C1): worker-availability → model-router/quota-headroom
 // has no back-edge into this file, so the import is acyclic-safe. If tsc ever
@@ -57,6 +57,8 @@ export interface AvailabilityIo {
 export interface FleetSnapshot {
   atMs: number;
   headroom: Map<string, number | 'unknown'>;
+  /** Share left, pace and days to refill, for the workers that are measured. */
+  allowance?: Map<string, Allowance>;
   profiles: MergedProfiles;
 }
 
@@ -277,7 +279,7 @@ async function doFleetRefresh(workerNames: string[]): Promise<FleetSnapshot> {
   const atMs = nowMs();
   const profilesMod = await import('./profiles.js');
   try {
-    const { computeHeadroom } = await import('./quota-headroom.js');
+    const { computeAllowance, computeHeadroom } = await import('./quota-headroom.js');
     const noQuota: Record<string, QuotaStateFile> = {};
     const [quota, store, profileCfg] = await Promise.all([
       reader.quota ? reader.quota() : Promise.resolve(noQuota),
@@ -296,11 +298,14 @@ async function doFleetRefresh(workerNames: string[]): Promise<FleetSnapshot> {
     }
     const catalogFile = readModelCatalogFile();
     const headroom = new Map<string, number | 'unknown'>();
+    const allowance = new Map<string, Allowance>();
     for (const w of workerNames) {
       const file = quota[w];
+      const a = file ? computeAllowance(file, atMs) : undefined;
+      if (a) allowance.set(w, a);
       headroom.set(w, file ? computeHeadroom(file, atMs, { freeModelsOn: freeModelsOnFor(w, catalogFile, prefs) }) : 'unknown');
     }
-    return { atMs, headroom, profiles: profilesMod.mergeProfiles(store, atMs, { max_age_days: profileCfg?.max_age_days ?? 45, catalog: catalogFile }) };
+    return { atMs, headroom, allowance, profiles: profilesMod.mergeProfiles(store, atMs, { max_age_days: profileCfg?.max_age_days ?? 45, catalog: catalogFile }) };
   } catch {
     // Any read or compute fault degrades the WHOLE snapshot: every headroom
     // 'unknown' (unknown never demotes, never blocks) and the shipped profile

@@ -47,7 +47,7 @@ const FUNCS = [
 // Notes search (2026-12-02): sliced when present so the older suites keep running against a tree without them.
 const SEARCH_FUNCS = [
   'notesSearchTerms', 'notesSearchMatches', 'notesSearchState', 'notesSearchBar', 'notesSearchOpenSet', 'notesSearchSet', 'notesSearchRun',
-  'notesSearchResults', 'notesOpenFromSearch', 'stepRecorderCancel', 'notesSearchVoiceText', 'notesJumpConsume',
+  'stepRecorderCancel', 'notesSearchVoiceText',
   'renderArchiveBody', 'loadArchivePage',
 ];
 const hasFunction = (name: string): boolean => APP_SRC.includes(`\nfunction ${name}(`) || APP_SRC.includes(`\nasync function ${name}(`);
@@ -177,7 +177,7 @@ function makeHarness(apiImpl: (path: string, opts: any, calls: ApiCall[]) => any
     const window = { innerWidth: 412, innerHeight: 900, addEventListener() {}, removeEventListener() {} };
     const rootEl = { style: { paddingTop: '', paddingBottom: '', props: {}, setProperty(k, v) { this.props[k] = v; }, removeProperty(k) { delete this.props[k]; } } };
     const viewRoot = () => rootEl;
-    const state = { capture: null, view: 'archive', archive: null, notesJump: null };
+    const state = { capture: null, view: 'archive', archive: null };
     const navigate = (v, id) => { navCalls.push([v, id]); };
     const ARCHIVE_PAGE_SIZE = 20;
     const clearTimeout = () => {};
@@ -1057,7 +1057,7 @@ describe('note text is formatted by its content', () => {
 
 // ---------------------------------------------------------------------------
 // Notes search (2026-12-02): the Notes-tab search field (this conversation only,
-// filtered on the client) and the archive "In notes" section (its own renderer).
+// filtered on the client) and the archive search (conversations only).
 // ---------------------------------------------------------------------------
 
 describe('notes search (Notes tab and archive)', () => {
@@ -1327,31 +1327,6 @@ describe('notes search (Notes tab and archive)', () => {
     assert.equal(h.timers.length, 0);
   });
 
-  it('US5 tapping an archive "In notes" hit navigates to that conversation and the panel opens on that note after it renders; a hit in the open conversation opens the viewer', () => {
-    const h = makeHarness(idle);
-    h.open(CONV_ON, { notes: [N1] });
-    const nodes = h.fn.notesSearchResults([
-      { conversation_id: CONV_ON.conversation_id, conversation_title: 'Trip', note: N1 },
-      { conversation_id: 'vi-bbbbbbbbbbbb', conversation_title: 'Taxes', note: N3 },
-    ], { clamp: true });
-    const cards = findAll({ children: nodes }, (x) => x.attrs.role === 'button' && String(x.attrs.class || '').includes('notes-item-main'));
-    assert.equal(cards.length, 2);
-    cards[0]!.attrs.onclick({ target: { closest: () => null } });
-    assert.equal(h.state().viewer && h.state().viewer.note.id, N1.id, 'a current-conversation hit opens the viewer');
-    assert.deepEqual(h.navCalls, []);
-    cards[1]!.attrs.onclick({ target: { closest: () => null } });
-    assert.deepEqual(h.navCalls, [['conversation', 'vi-bbbbbbbbbbbb']]);
-    assert.equal(h.appState.notesJump.convId, 'vi-bbbbbbbbbbbb');
-    // The target conversation renders: the jump is consumed once and opens the panel on the note.
-    const conv2 = { conversation_id: 'vi-bbbbbbbbbbbb', notes: { count: 1, state: 'ready', updated_at: null } };
-    assert.equal(h.fn.notesJumpConsume(CONV_ON), false, 'another conversation never consumes it');
-    assert.ok(h.appState.notesJump);
-    assert.equal(h.fn.notesJumpConsume(conv2), true);
-    assert.equal(h.appState.notesJump, null);
-    assert.equal(h.state().convId, 'vi-bbbbbbbbbbbb');
-    assert.equal(h.state().viewer.note.id, N3.id, 'the panel opens on the tapped note');
-  });
-
   it('US7 the open search bar is ONE node: typing and repaints never rebuild it or move the field (focus/IME survive), never a request', () => {
     const h = makeHarness(idle);
     const st = h.open(CONV_ON, { notes: [N1, N2] });
@@ -1366,58 +1341,12 @@ describe('notes search (Notes tab and archive)', () => {
     assert.equal(h.calls.length, 0, 'typing sent no request');
   });
 
-  it('US8 a NEW archive search never shows the previous query\'s "In notes" hits while it loads', async () => {
-    const hit = { conversation_id: 'vi-bbbbbbbbbbbb', conversation_title: 'Taxes', note: N3 };
-    let release: (v: any) => void = () => {};
-    let n = 0;
-    const h = makeHarness(async (path) => {
-      if (path.startsWith('/notes?')) { n += 1; return n === 1 ? { ok: true, q: 'budget', results: [hit] } : new Promise((r) => { release = r; }); }
-      return { ok: true, conversations: [{ conversation_id: 'vi-dddddddddddd', updated_at: '2026-11-30T10:00:00Z' }], total: 1 };
-    });
+  it('US6 an older-conversations search lists conversations only: one request, no separate notes results', async () => {
+    const h = makeHarness(async () => ({ ok: true, conversations: [{ conversation_id: 'vi-dddddddddddd', updated_at: '2026-11-30T10:00:00Z' }], total: 1 }));
     h.appState.archive = { rows: [], total: 0, loading: true, error: null, q: 'budget' };
     await h.fn.loadArchivePage();
-    assert.match(allTexts(h.archiveEl.children), /In notes/);
-    // submitArchiveSearch's reset, then the new load: its first paint is "Loading…" with no stale notes section.
-    Object.assign(h.appState.archive, { q: 'flights', rows: [], total: 0, loading: true, error: null });
-    const p = h.fn.loadArchivePage();
-    const loading = allTexts(h.archiveEl.children);
-    assert.match(loading, /Loading/);
-    assert.doesNotMatch(loading, /In notes|march BUDGET/, 'stale hits from "budget" painted under "flights"');
-    release({ ok: true, q: 'flights', results: [] });
-    await p;
+    assert.deepEqual(h.calls.map((c) => c.path.split('?')[0]), ['/conversations']);
+    assert.match(allTexts(h.archiveEl.children), /ROW:vi-dddddddddddd/);
     assert.doesNotMatch(allTexts(h.archiveEl.children), /In notes/);
-  });
-
-  it('US6 the archive search renders an "In notes" section above the rows through the SAME renderer; hidden on error or no hit', async () => {
-    const hit = { conversation_id: 'vi-bbbbbbbbbbbb', conversation_title: 'Taxes', note: N3 };
-    const make = (notesReply: () => Promise<any>) => makeHarness(async (path) => {
-      if (path.startsWith('/notes?')) return notesReply();
-      return { ok: true, conversations: [{ conversation_id: 'vi-dddddddddddd', updated_at: '2026-11-30T10:00:00Z' }], total: 1 };
-    });
-    const h = make(async () => ({ ok: true, q: 'budget', results: [hit] }));
-    h.appState.archive = { rows: [], total: 0, loading: true, error: null, q: 'budget' };
-    await h.fn.loadArchivePage();
-    assert.ok(h.calls.some((c) => c.path === '/notes?q=budget&limit=20'), h.calls.map((c) => c.path).join(','));
-    const text = allTexts(h.archiveEl.children);
-    assert.match(text, /In notes/);
-    assert.match(text, /Taxes/);
-    assert.match(text, /march BUDGET sign-off/);
-    assert.ok(text.indexOf('In notes') < text.indexOf('ROW:vi-dddddddddddd'), 'section sits above the conversation rows');
-    const viaShared = findAll({ children: h.fn.notesSearchResults([hit], { clamp: true }) }, (x) => String(x.attrs.class || '').includes('notes-item-main'));
-    assert.equal(viaShared.length, 1, 'the shared renderer produces the card');
-    const bad = make(async () => { throw new FakeApiError(500, 'boom'); });
-    bad.appState.archive = { rows: [], total: 0, loading: true, error: null, q: 'budget' };
-    await bad.fn.loadArchivePage();
-    const t2 = allTexts(bad.archiveEl.children);
-    assert.doesNotMatch(t2, /In notes/);
-    assert.match(t2, /ROW:vi-dddddddddddd/, 'a notes error never breaks the conversation results');
-    const none = make(async () => ({ ok: true, q: 'budget', results: [] }));
-    none.appState.archive = { rows: [], total: 0, loading: true, error: null, q: 'budget' };
-    await none.fn.loadArchivePage();
-    assert.doesNotMatch(allTexts(none.archiveEl.children), /In notes/);
-    const plain = make(async () => ({ ok: true, results: [hit] }));
-    plain.appState.archive = { rows: [], total: 0, loading: true, error: null, q: null };
-    await plain.fn.loadArchivePage();
-    assert.ok(!plain.calls.some((c) => c.path.startsWith('/notes?')), 'no query: no notes call');
   });
 });

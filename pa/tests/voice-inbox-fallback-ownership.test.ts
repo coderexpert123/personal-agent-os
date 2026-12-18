@@ -272,7 +272,9 @@ CREATE TABLE IF NOT EXISTS todos (
   text        TEXT NOT NULL,
   done        INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL,
-  updated_at  TEXT NOT NULL
+  updated_at  TEXT NOT NULL,
+  note        TEXT,
+  conversation_id TEXT
 );
 CREATE INDEX IF NOT EXISTS todos_tenant ON todos(tenant_id, created_at);`;
 

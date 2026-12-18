@@ -639,21 +639,21 @@ for _stream in (sys.stdout, sys.stderr):
 # END SHARED LEDGER HELPER
 
 
-def arm_recap_refresh_if_dropped(conn, conversation_id: str, tenant_id: str, ts: str,
-                                 offered: str | None) -> None:
-    """A completion recap the sticky gates refused as a GENUINE change (low
-    overlap with the stored line) leaves a stale summary line: arm
-    conversation_meta.recap_refresh_at so the server's summary-refresh job
-    rewrites it from the finished turns (2026-12-15). Lives OUTSIDE the
-    byte-pinned shared block above (task_complete.py only). A paraphrase, an
-    accepted recap and a pre-v32 ledger (no column) set nothing; recap,
-    recap_updated_at and updated_at are never touched here."""
+_NEGATED_RE = re.compile(r"\b(?:not|no|never|cannot|yet|\w+n['\u2019]t)\b", re.IGNORECASE)
+
+
+def settle_dropped_recap(conn, conversation_id: str, tenant_id: str, ts: str,
+                         offered: str | None, is_newest: bool) -> None:
+    """Settles a completion recap the sticky gates refused. A genuine change
+    (low overlap, or a flipped negation: "not landed" vs "landed") from the
+    newest turn, outside a subject flip, is stored: the worker's own line is
+    the best one available. An older turn or a flip leaves the recap and arms
+    recap_refresh_at for the server's rewrite. Paraphrases change nothing.
+    Lives OUTSIDE the byte-pinned shared block above (task_complete.py only)."""
     value = (offered or "").strip()[:RECAP_MAX]
     if not value:
         return
     cols = {row[1] for row in conn.execute("PRAGMA table_info(conversation_meta)").fetchall()}
-    if "recap_refresh_at" not in cols:
-        return
     row = conn.execute(
         "SELECT recap FROM conversation_meta WHERE conversation_id = ? AND tenant_id = ?",
         (conversation_id, tenant_id),
@@ -661,12 +661,38 @@ def arm_recap_refresh_if_dropped(conn, conversation_id: str, tenant_id: str, ts:
     stored = row[0] if row else None
     if not stored or stored == value:
         return
-    if summary_containment(summary_tokens(value), summary_tokens(stored)) >= RECAP_STICKY_MIN_OVERLAP:
+    overlap = summary_containment(summary_tokens(value), summary_tokens(stored))
+    if not (overlap < RECAP_STICKY_MIN_OVERLAP
+            or bool(_NEGATED_RE.search(value)) != bool(_NEGATED_RE.search(stored))):
         return
-    conn.execute(
-        "UPDATE conversation_meta SET recap_refresh_at = ? WHERE conversation_id = ? AND tenant_id = ?",
-        (ts, conversation_id, tenant_id),
-    )
+    task_count = 0
+    try:
+        trow = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE conversation_id = ?",
+            (conversation_id,)).fetchone()
+        if trow is not None:
+            task_count = trow[0] or 0
+    except (sqlite3.OperationalError, sqlite3.DatabaseError):
+        task_count = 0
+    flip = task_count >= FLIP_GUARD_MIN_CONVERSATION_TASKS and overlap < RECAP_FLIP_MAX_OVERLAP
+    if is_newest and not flip:
+        sets = ["recap = ?"]
+        params: list[object] = [value]
+        if "recap_updated_at" in cols:
+            sets.append("recap_updated_at = ?")
+            params.append(ts)
+        if "recap_refresh_at" in cols:
+            sets.append("recap_refresh_at = NULL")
+        conn.execute(
+            f"UPDATE conversation_meta SET {', '.join(sets)} WHERE conversation_id = ? AND tenant_id = ?",
+            (*params, conversation_id, tenant_id),
+        )
+        return
+    if "recap_refresh_at" in cols:
+        conn.execute(
+            "UPDATE conversation_meta SET recap_refresh_at = ? WHERE conversation_id = ? AND tenant_id = ?",
+            (ts, conversation_id, tenant_id),
+        )
 
 
 def join_keep_note_values(argv: list[str]) -> list[str]:
@@ -1073,7 +1099,36 @@ def placeholder_refusal(text: str | None, flag: str) -> str | None:
 ENVELOPE_LINE_RE = re.compile(r"^@?[=\-–—:~_]{3,}@?$")
 
 
+# Escaped line breaks (2026-12-16, task vi-91ce379fed28): a worker passed its
+# answer as a double-quoted shell argument with \n written out, so the row held
+# 14 backslash-n pairs and not one line break, and the card showed them as text.
+# Acts only on a text with NO real line break AND a pair that can only mean
+# layout (a doubled one, or one opening a heading, list item or table row), so
+# prose or a Windows path that merely contains \n is left alone.
+ESCAPED_LAYOUT_RE = re.compile(r"\\n(?:\\n|#{1,6} |[-*] |\d+[.)] |\|)")
+ESCAPED_REMOVED_MARKER = "escaped line breaks"
+
+
+def unescape_line_breaks(text: str) -> str:
+    if "\n" in text.strip() or not ESCAPED_LAYOUT_RE.search(text):
+        return text
+    return text.replace("\\r\\n", "\n").replace("\\n", "\n")
+
+
 def strip_answer_envelope(text: str) -> tuple[str, list[str]]:
+    """Restore escaped line breaks (see unescape_line_breaks), then strip the
+    envelope lines. A restored text is reported in the removed list, so the
+    repair flag treats it as a row that needs rewriting."""
+    if not isinstance(text, str):
+        return text, []
+    restored = unescape_line_breaks(text)
+    cleaned, removed = _strip_envelope_lines(restored)
+    if restored != text:
+        removed = [ESCAPED_REMOVED_MARKER] + removed
+    return cleaned, removed
+
+
+def _strip_envelope_lines(text: str) -> tuple[str, list[str]]:
     """Remove worker-invented envelope marker lines (e.g. '@---' / '---@')
     from the very top and very bottom of an answer text. Only lines that
     CONTAIN '@' match — a bare '---' horizontal rule is legitimate markdown
@@ -1542,6 +1597,97 @@ def unresolved_cr_followup(conn, task_ids: list[str], home: str | None = None) -
                 continue
         return (row["task_id"], cr_id)
     return None
+
+
+def _iso_dt(value) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def withdrawn_unseen_question(conn, task_ids: list[str]) -> tuple[str, str] | None:
+    """First closing task whose arrival withdrew a question the operator never
+    saw, and which has not been raised again since (vi-38a4184d8e3a,
+    2026-12-18: a phone card raised 12 s after the operator sent a follow-up was
+    withdrawn when that follow-up started, and the follow-up's answer still
+    said "tap yes on the card").
+
+    Returns (task_id, prompt) or None. A match needs ALL of: a task of the same
+    conversation was cancelled with {"superseded_by": <closing task>}; that
+    task's newest withdrawn (cancelled/expired) input request was created AFTER
+    the closing task was sent (so the message was no reply to it); and no
+    input request was created in the conversation after that cancellation.
+    Any read or parse error skips the candidate (fail-open)."""
+    for tid in dict.fromkeys(task_ids):
+        try:
+            task = conn.execute(
+                "SELECT created_at, conversation_id, tenant_id FROM tasks WHERE task_id = ?",
+                (tid,)).fetchone()
+            if task is None:
+                continue
+            sent = _iso_dt(task["created_at"])
+            if sent is None:
+                continue
+            cancels = conn.execute(
+                "SELECT e.task_id, e.ts, e.payload_json FROM events e"
+                " JOIN tasks t ON t.task_id = e.task_id"
+                " WHERE t.conversation_id = ? AND t.tenant_id = ? AND t.state = 'cancelled'"
+                " AND e.kind = 'task.cancelled' AND e.payload_json LIKE '%superseded_by%'"
+                " ORDER BY e.event_id DESC",
+                (task["conversation_id"], task["tenant_id"])).fetchall()
+            for cancel in cancels:
+                try:
+                    payload = json.loads(cancel["payload_json"] or "{}")
+                except ValueError:
+                    continue
+                if not isinstance(payload, dict) or payload.get("superseded_by") != tid:
+                    continue
+                ask = conn.execute(
+                    "SELECT prompt, created_at FROM input_requests WHERE task_id = ?"
+                    " AND status IN ('cancelled', 'expired')"
+                    " ORDER BY created_at DESC, request_id DESC LIMIT 1",
+                    (cancel["task_id"],)).fetchone()
+                if ask is None:
+                    continue
+                asked, withdrawn = _iso_dt(ask["created_at"]), _iso_dt(cancel["ts"])
+                if asked is None or withdrawn is None or asked <= sent:
+                    continue
+                raised_again = False
+                for later in conn.execute(
+                        "SELECT r.created_at FROM input_requests r"
+                        " JOIN tasks t ON t.task_id = r.task_id"
+                        " WHERE t.conversation_id = ? AND t.tenant_id = ?",
+                        (task["conversation_id"], task["tenant_id"])).fetchall():
+                    later_dt = _iso_dt(later["created_at"])
+                    if later_dt is not None and later_dt > withdrawn:
+                        raised_again = True
+                        break
+                if not raised_again:
+                    return (tid, ask["prompt"])
+        except sqlite3.Error:
+            continue
+    return None
+
+
+def withdrawn_question_refusal(task_id: str, prompt: str) -> str:
+    """The refusal message: quotes the withdrawn question and names both exits."""
+    here = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/")
+    return (
+        "withdrawn-question guard: when message "
+        f"{task_id} arrived, the question the turn before had put up was withdrawn "
+        "with that turn, and the operator had not seen it when writing this message: "
+        f"\"{prompt}\". That card is gone and cannot be answered, so do not point the "
+        "operator at it. If the answer is still needed, it belongs to THIS turn: share "
+        f"your reply first (python {here}/task_complete.py --task {task_id} --part answer "
+        "--title \"<short title>\" --long-file <file>), then raise the question again "
+        f"from this task (python {here}/task_input.py create --task {task_id} ..., or "
+        f"python {here}/phone_control.py ask --task {task_id} --purpose \"...\" for a "
+        "phone card) and end your turn; the new card then shows under this turn. If the "
+        "question is no longer needed, run task_complete.py again with "
+        "--withdrawn-question-dropped and say nothing that sends the operator to a card."
+    )
 
 
 def cr_followup_refusal(task_id: str, cr_id: str) -> str:
@@ -3385,27 +3531,26 @@ def read_lane_records(path: str, now: float) -> list[dict]:
     return records
 
 
-def live_async_run_for(task_id: str, home: str | None = None,
-                       now: float | None = None) -> dict | None:
-    """The lane run that names `task_id` and is still live, or None.
+def _live_async_run_for_ids(task_ids: list[str], home: str | None = None,
+                            now: float | None = None) -> dict | None:
+    """The first live lane run naming any id in `task_ids`, or None.
 
-    One row per lane file: the newest line carrying a state token decides the
-    lane's state (readLiveAsyncWork's rule), and only started/running/blocked
-    are live — done/failed/escalated mean the run has stopped. A lane whose
-    recorded pid is dead, or whose file has not been touched for 6h, is not
-    live and never blocks a close. Liveness-wise this is the TS Rule 1 test;
-    the repo-slug filter readObserved applies is deliberately skipped here —
-    a `vi-…` id is unique, and a registry row naming THIS task is the
-    evidence the seam needs regardless of which checkout wrote it.
+    One scan of the lane files serves every id: the close guard passes the task
+    it closes FIRST, then the other tasks of the same conversation, and the
+    earliest id in that order wins. Same liveness rules as
+    live_async_run_for; the returned row carries the matched id as "task_id".
     """
-    if not task_id:
+    wanted = [t for t in task_ids if t]
+    if not wanted:
         return None
+    rank = {t: i for i, t in enumerate(wanted)}
     now = time.time() if now is None else now
     obs_dir = os.path.join(home or pa_home(), "observations")
     try:
         names = sorted(os.listdir(obs_dir))
     except OSError:
         return None
+    best = None
     for name in names:
         if not (name.startswith("dispatch-lane-") and name.endswith(".jsonl")):
             continue
@@ -3428,15 +3573,39 @@ def live_async_run_for(task_id: str, home: str | None = None,
         if current is None or parsed is None:
             continue
         state, note_task_id, brief = parsed
-        if note_task_id != task_id or state not in ASYNC_LIVE_STATES:
+        if note_task_id not in rank or state not in ASYNC_LIVE_STATES:
             continue
         pid = current["pid"]
         if isinstance(pid, int) and not pid_alive(pid):
             continue
-        return {"lane": name[len("dispatch-lane-"):-len(".jsonl")],
-                "state": state, "brief": brief,
-                "last": current["raw_ts"], "pid": pid}
-    return None
+        found = {"lane": name[len("dispatch-lane-"):-len(".jsonl")],
+                 "state": state, "brief": brief,
+                 "last": current["raw_ts"], "pid": pid,
+                 "task_id": note_task_id}
+        if best is None or rank[note_task_id] < rank[best["task_id"]]:
+            best = found
+            if rank[note_task_id] == 0:
+                break
+    return best
+
+
+def live_async_run_for(task_id: str, home: str | None = None,
+                       now: float | None = None) -> dict | None:
+    """The lane run that names `task_id` and is still live, or None.
+
+    One row per lane file: the newest line carrying a state token decides the
+    lane's state (readLiveAsyncWork's rule), and only started/running/blocked
+    are live — done/failed/escalated mean the run has stopped. A lane whose
+    recorded pid is dead, or whose file has not been touched for 6h, is not
+    live and never blocks a close. Liveness-wise this is the TS Rule 1 test;
+    the repo-slug filter readObserved applies is deliberately skipped here —
+    a `vi-…` id is unique, and a registry row naming THIS task is the
+    evidence the seam needs regardless of which checkout wrote it.
+    """
+    found = _live_async_run_for_ids([task_id], home, now)
+    if found is not None:
+        found.pop("task_id", None)
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -3478,6 +3647,97 @@ def existing_parts(conn, task_id: str) -> list[dict]:
             "for_task": part.get("for_task") or None,
         })
     return out
+
+
+def part_short(text: str) -> str:
+    """A plain one-line short for a message answered by a part: the part's
+    first sentence with markdown marks removed (2026-12-18)."""
+    plain = re.sub(r"^\s*(?:#+|[-+*]|\d+[.)])\s+", "", text, flags=re.M)
+    plain = re.sub(r"[`*_>]+", "", plain)
+    plain = " ".join(plain.split())
+    match = re.search(r"^(.{20,}?[.!?])(?:\s|$)", plain)
+    short = match.group(1) if match else plain
+    if len(short) > 240:
+        short = short[:240].rsplit(" ", 1)[0].rstrip(",;:") + "\u2026"
+    return short
+
+
+def close_member_from_part(conn, caller: dict, member_id: str, key: str,
+                           text: str) -> str | None:
+    """Stable answer cards (operator, 2026-12-18): a part published with
+    `--for` IS the answer to that message, so the message closes at once with
+    the part's text instead of staying open until the whole turn closes. An
+    open member left behind when the turn stops to ask the operator something
+    was read as dropped by resume-on-close and answered a second time, as its
+    own card (incident 2026-12-18 05:01 IST). Only a live (routed|running)
+    member of the caller's own newest turn group closes; a republish of the
+    same key revises the closed member's answer in place. The revision is
+    proven by the member's own completion (this caller, this key), never by
+    the turn marker: a turn dispatched again (a restart, a step up) gets a
+    fresh marker that lists only the messages still open, and the fuller
+    answer then never reached the closed message (vi-f4dfa12b8f79). Runs
+    inside the caller's transaction. Returns 'closed', 'revised' or None
+    (nothing done, which includes a revision that changes no text)."""
+    row = conn.execute("SELECT tenant_id, state, result_summary FROM tasks WHERE task_id = ?",
+                       (member_id,)).fetchone()
+    if row is None or row[0] != caller["tenant_id"]:
+        return None
+    short = part_short(text)
+    if row[1] == "done":
+        ev = conn.execute(
+            "SELECT payload_json FROM events WHERE task_id = ? AND kind = 'task.completed'"
+            " ORDER BY event_id DESC LIMIT 1", (member_id,)).fetchone()
+        try:
+            payload = json.loads(ev[0]) if ev else {}
+        except (TypeError, ValueError):
+            payload = {}
+        if (isinstance(payload, dict) and payload.get("answered_by_part") == key
+                and payload.get("answered_in") == caller["task_id"] and row[2] != text):
+            conn.execute(
+                "UPDATE tasks SET result_summary = ?, result_short = ?, updated_at = ?"
+                " WHERE task_id = ? AND state = 'done'",
+                (text, short, now_iso(), member_id))
+            return "revised"
+        return None
+    caller_marker = newest_turn_marker(conn, caller["task_id"])
+    group = caller_marker.get("turn_group") if caller_marker else None
+    turn_tasks = caller_marker.get("turn_tasks") if caller_marker else None
+    if not isinstance(group, str) or not isinstance(turn_tasks, list) or member_id not in turn_tasks:
+        return None
+    member_marker = newest_turn_marker(conn, member_id)
+    if member_marker is None or member_marker.get("turn_group") != group:
+        return None
+    if row[1] in ("routed", "running"):
+        try:
+            transition_task(conn, member_id, "done", "task.completed",
+                            {"answered_in": caller["task_id"], "turn_group": group,
+                             "answered_by_part": key},
+                            sets=[("result_summary = ?", text), ("result_short = ?", short)])
+        except SystemExit:
+            print(f"task_complete.py: turn member {member_id} changed state; left open",
+                  file=sys.stderr)
+            return None
+        return "closed"
+    return None
+
+
+def revise_part_closed_members(conn, caller: dict) -> list[str]:
+    """Every message this task answered with a `--for` part carries that
+    part's newest text. The turn's close runs it, so a revision that could not
+    reach its message when it was published (the marker check before
+    2026-12-18) is repaired by the time the turn ends. Returns the revised ids."""
+    newest: dict[str, dict] = {}
+    for p in existing_parts(conn, caller["task_id"]):
+        cur = newest.get(p["key"])
+        if cur is None or (p["rev"], p["event_id"]) > (cur["rev"], cur["event_id"]):
+            newest[p["key"]] = p
+    revised: list[str] = []
+    for p in newest.values():
+        if not isinstance(p["for_task"], str) or not isinstance(p["text"], str):
+            continue
+        if close_member_from_part(conn, caller, p["for_task"], p["key"], p["text"]) == "revised":
+            revised.append(p["for_task"])
+    return revised
 
 
 def run_part(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -3557,8 +3817,13 @@ def run_part(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
             latest = max(mine, key=lambda p: (p["rev"], p["event_id"])) if mine else None
             if (latest is not None and latest["text"] == text and latest["title"] == title
                     and latest["for_task"] == args.part_for):
-                emit({"task_id": args.task, "part": args.part, "rev": latest["rev"],
-                      "ref_id": None, "unchanged": True})
+                member_outcome = (close_member_from_part(conn, task, args.part_for, args.part, text)
+                                  if args.part_for is not None else None)
+                out = {"task_id": args.task, "part": args.part, "rev": latest["rev"],
+                       "ref_id": None, "unchanged": True}
+                if member_outcome == "closed":
+                    out["for_task_closed"] = args.part_for
+                emit(out)
                 return
             if latest is None and len({p["key"] for p in parts}) >= PART_KEYS_MAX:
                 fail(f"task {args.task} already has {PART_KEYS_MAX} parts; republish an existing "
@@ -3578,9 +3843,14 @@ def run_part(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                 " VALUES (?, ?, ?, 'task.result_ready', NULL, ?, ?)",
                 (task["tenant_id"], args.task, ref_id,
                  json.dumps({"part": part}, ensure_ascii=False), now_iso()))
+            member_outcome = (close_member_from_part(conn, task, args.part_for, args.part, text)
+                              if args.part_for is not None else None)
     finally:
         conn.close()
-    emit({"task_id": args.task, "part": args.part, "rev": rev, "ref_id": ref_id, "unchanged": False})
+    out = {"task_id": args.task, "part": args.part, "rev": rev, "ref_id": ref_id, "unchanged": False}
+    if member_outcome is not None:
+        out["for_task_" + member_outcome] = args.part_for
+    emit(out)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -3746,6 +4016,11 @@ def main(argv: list[str] | None = None) -> None:
                              "worker ran at; requires --worker-cli")
     parser.add_argument("--keep-note", action="append", default=None, metavar="TEXT",
                         help="optional: a short note the conversation's notes should keep (for example the path or link of a brief you wrote); line breaks are kept; repeatable up to 3, each up to 500 characters; ignored with --create, --glance and --replace-routing-receipt")
+    parser.add_argument("--withdrawn-question-dropped", action="store_true", default=False,
+                        help="this message withdrew a question the operator had not seen "
+                             "(the close was refused with its text), and that question is "
+                             "no longer needed; without it, raise the question again from "
+                             "this task instead of closing")
     parser.add_argument("--glance", action="store_true", default=False,
                         help="Glance pre-check completion (2026-10-31): stamps "
                              "glance:true on the outcome event's payload — a "
@@ -4256,22 +4531,40 @@ def main(argv: list[str] | None = None) -> None:
                         message += (" — this task was closed by an automatic salvage closure with no dispatch identity; pass --replace-routing-receipt to replace it with your answer")
                     fail(message)
 
-            # Live background-run seam (2026-10-29, turn lifecycle): the turn
-            # is not finished while a detached run that names THIS task still
-            # works — a done close here would park live work behind a
-            # non-answer. Legal alternatives are named, not implied: post a
-            # progress update, ask with the question action (awaiting_input),
-            # or cancel the task (the stop control). A receipt REPLACEMENT is
-            # not a turn close and is left alone.
+            # Live background-run seam (2026-10-29, turn lifecycle; extended
+            # 2026-12-16 to the whole conversation): the turn is not finished
+            # while a detached run that names ANY message of THIS conversation
+            # still works — a done close here would park live work behind a
+            # non-answer. The task being closed is checked first, then the
+            # other tasks of the same conversation and tenant, all in ONE scan
+            # of the lane files. Legal alternatives are named, not implied:
+            # post a progress update, ask with the question action
+            # (awaiting_input), or cancel the task that started the run (the
+            # stop control). A receipt REPLACEMENT is not a turn close and is
+            # left alone.
             if not replace_mode:
-                live_run = live_async_run_for(args.task)
+                conversation_id = task.get("conversation_id") or args.task
+                conversation_task_ids = [args.task]
+                # Own task only for a glance close: it comes from the follow-up
+                # engine while the working turn is still open, so nobody is
+                # there to wait. A cancelled starter was already stopped; its
+                # lane may take minutes to exit.
+                if not args.glance:
+                    for sibling in conn.execute(
+                            "SELECT task_id FROM tasks WHERE conversation_id = ?"
+                            " AND tenant_id = ? AND task_id <> ?"
+                            " AND state <> 'cancelled' ORDER BY task_id",
+                            (conversation_id, task["tenant_id"], args.task)):
+                        conversation_task_ids.append(sibling["task_id"])
+                live_run = _live_async_run_for_ids(conversation_task_ids)
                 if live_run is not None:
                     detail = (f" (lane {live_run['lane']}: {live_run['state']}"
                               + (f" on {live_run['brief']}" if live_run["brief"] else "")
                               + ", last update " + str(live_run["last"]) + ")")
-                    fail("a background run for this task is still live — post "
-                         "progress instead, or cancel the task to stop the run"
-                         + detail)
+                    fail("a background run for this conversation is still live: "
+                         "stay in this turn, post progress, wait for it and report "
+                         "its result, or cancel the task that started it to stop "
+                         "the run" + detail)
                 # Deferral-promise guard (2026-11-02): a done close whose text
                 # promises future work must have an OWNED follow-up — never a
                 # silent end. Runs inside the transaction, so the refusal
@@ -4476,6 +4769,7 @@ def main(argv: list[str] | None = None) -> None:
                 # payload then names them. Skipped for --covered-by: that close
                 # claims a duplicate, not an answer to the turn.
                 if args.covered_by is None:
+                    revise_part_closed_members(conn, task)
                     parked_closed, remaining_covers = close_parked_followups(
                         conn, args.task, args.covers or [])
                     closed_members, uncovered_members = close_turn_members(
@@ -4511,6 +4805,14 @@ def main(argv: list[str] | None = None) -> None:
                     print(cr_followup_refusal(unresolved_cr[0], unresolved_cr[1]),
                           file=sys.stderr)
                     fail(cr_followup_refusal(unresolved_cr[0], unresolved_cr[1]))
+                # Withdrawn-question guard (vi-38a4184d8e3a, 2026-12-18): the
+                # message withdrew a question the operator never saw; the turn
+                # raises it again as its own or declares it dropped. Same
+                # skips and the same rollback as the guard above.
+                if not args.withdrawn_question_dropped and not args.failed:
+                    withdrawn = withdrawn_unseen_question(conn, closing_ids)
+                    if withdrawn is not None:
+                        fail(withdrawn_question_refusal(withdrawn[0], withdrawn[1]))
             # The duplicate-close gate: engage when the worker names a cover
             # OR when the summary's phrasing claims one. A refusal exits 1 and
             # rolls the completion above back — the task stays in its state.
@@ -4573,8 +4875,8 @@ def main(argv: list[str] | None = None) -> None:
                                       next_action=("__keep__" if args.glance else ((args.next if args.next else None) if is_newest else "__keep__")),
                                       force=args.revise_summary)
                 if args.recap and not args.glance:
-                    arm_recap_refresh_if_dropped(conn, task["conversation_id"], task["tenant_id"],
-                                                 ts, args.recap)
+                    settle_dropped_recap(conn, task["conversation_id"], task["tenant_id"],
+                                         ts, args.recap, is_newest)
                 # replace_mode skips the pending-ask sweep and conversation_meta
                 # update above — a receipt replacement is scoped to the answer
                 # fields the spec names (result_summary/result_short/

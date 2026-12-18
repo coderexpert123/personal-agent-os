@@ -257,7 +257,8 @@ CREATE TABLE IF NOT EXISTS conversation_meta (
   manual_select   TEXT,                       -- v24 — the operator's model pick for the conversation, raw JSON-TEXT as validated by the PUT endpoint (operator model select, 2026-11-13); NULL = Auto
   pinned_at       TEXT,                       -- v29 — the operator's pin time (pinned conversations, 2026-11-30); NULL = not pinned
   forked_from     TEXT,                       -- v30 — the conversation this one was forked from; NULL = not a fork
-  recap_refresh_at TEXT                       -- v30 — when the recap became due for a refresh; NULL = none
+  recap_refresh_at TEXT,                      -- v30 — when the recap became due for a refresh; NULL = none
+  deleted_at      TEXT                        -- v34 — when the operator deleted the conversation; NULL = not deleted
 );
 CREATE INDEX IF NOT EXISTS conversation_meta_tenant ON conversation_meta(tenant_id);
 CREATE TABLE IF NOT EXISTS conversation_shares (
@@ -331,7 +332,9 @@ CREATE TABLE IF NOT EXISTS todos (
   text        TEXT NOT NULL,                -- v27: trimmed, 1..500 chars
   done        INTEGER NOT NULL DEFAULT 0,   -- v27: 0 = active, 1 = done
   created_at  TEXT NOT NULL,                -- v27: ISO-8601 Z, server-stamped
-  updated_at  TEXT NOT NULL                 -- v27: ISO-8601 Z, server-stamped
+  updated_at  TEXT NOT NULL,                -- v27: ISO-8601 Z, server-stamped
+  note        TEXT,                         -- v33: longer detail, <=2000 chars; NULL = none
+  conversation_id TEXT                      -- v33: the conversation a tap opens; NULL = none (never set together with note)
 );
 CREATE INDEX IF NOT EXISTS todos_tenant ON todos(tenant_id, created_at);
 CREATE TABLE IF NOT EXISTS conversation_notes (
@@ -371,7 +374,8 @@ CREATE TABLE IF NOT EXISTS conversation_asks (
   usage_json        TEXT,                       -- v28: token counts incl. cache reads/writes, latency
   client_request_id TEXT,                       -- v28: the client's idempotency key for one send
   created_at        TEXT NOT NULL,
-  answered_at       TEXT
+  answered_at       TEXT,
+  passed_task_id    TEXT                        -- v35 (asks in the next prompt, 2026-12-17): the turn whose prompt carried this question and answer; NULL = not passed on yet
 );
 CREATE UNIQUE INDEX IF NOT EXISTS conversation_asks_conv ON conversation_asks(tenant_id, conversation_id, seq);
 CREATE UNIQUE INDEX IF NOT EXISTS conversation_asks_client ON conversation_asks(tenant_id, client_request_id) WHERE client_request_id IS NOT NULL;
@@ -8959,5 +8963,229 @@ describe('voice-inbox-fallback — dead-successor arm order (lane librarian libn
       libnEntry({ chatId: '0', threadId: 3, name: 'travel' }),                      // case-insensitive match
     ];
     assert.equal(fallbackJob.successorForDeadTopic('-100_29', nameEntries), '0_3');
+  });
+});
+
+// Retired-area forwarding (2026-12-17; plans/2026-12-17-retired-area-forwarding-briefs,
+// brief 02): the nightly pass merged chat-0 area 0_2 away and left only a
+// `lineage_chain` breadcrumb that no reader looked at. These pins drive the
+// REAL fallback job over a real temp ledger and the real registry parser.
+describe('voice-inbox-fallback — retired-area forwarding + park text (2026-12-17)', () => {
+  const OLD_CHAT = '-1000000000000';
+  const RETIRED = '0_2';
+  const SPLIT_A = '2026-12-16T01:00:00.000Z';
+  const SPLIT_B = '2026-12-16T02:00:00.000Z';
+
+  function writeRegistry(chat0: Record<string, unknown>, extra: Record<string, unknown> = {}): void {
+    writeFileSync(join(tempDir, 'telegram-topic-names.json'), JSON.stringify({ '0': chat0, ...extra }), 'utf8');
+  }
+
+  const INBOX = { name: 'Inbox', channel: 'pwa', kind: 'ops', tokens: [], hidden: false };
+  function area(name: string, rest: Record<string, unknown> = {}): Record<string, unknown> {
+    return { name, channel: 'pwa', kind: 'standing', tokens: [], ...rest };
+  }
+
+  function pwaLines(): any[] {
+    const path = join(tempDir, 'voice-inbox', 'route-queue-pwa.jsonl');
+    if (!existsSync(path)) return [];
+    return readFileSync(path, 'utf8').split('\n').filter((l) => l.trim().length > 0).map((l) => JSON.parse(l));
+  }
+
+  function staleFixture(taskId: string, tenantId: string, routedTo: string, now: number): FixtureTask {
+    return {
+      task_id: taskId,
+      tenant_id: tenantId,
+      source: 'text',
+      transcript: null,
+      request_text: 'remind me to buy milk',
+      state: 'routed',
+      routed_to: routedTo,
+      created_at: iso(DEFAULT_ROUTED_STALE_MS + 60 * 60_000, now),
+      updated_at: iso(DEFAULT_ROUTED_STALE_MS + 5 * 60_000, now),
+    };
+  }
+
+  async function runOnce(now: number) {
+    const rec = recordingNotifyFn();
+    const result = await runVoiceInboxFallback(
+      { now, everyMs: 300_000 },
+      { loadVoiceInboxModules: async () => fakeVoiceInboxModules(), notifyFn: rec.notifyFn }
+    );
+    return { result, calls: rec.calls };
+  }
+
+  function parked(taskId: string): boolean {
+    return readEvents(taskId).some((e) => JSON.parse(e.payload_json).parked === true);
+  }
+
+  it('E1: a retired chat-0 key (no row) is re-placed into the row whose lineage_chain names it, beside a different lineage', async () => {
+    const now = Date.now();
+    const taskId = 'vi-raf000000001';
+    writeConfigYaml();
+    writeRegistry({
+      '0': INBOX,
+      '5': area('Shopping', {
+        lineage: { parent: '0_9', splitAt: SPLIT_A },
+        lineage_chain: [{ parent: RETIRED, splitAt: SPLIT_B }],
+      }),
+    });
+    await buildFixtureLedger([staleFixture(taskId, 't-raf-1', RETIRED, now)]);
+    const { result, calls } = await runOnce(now);
+
+    assert.equal(result.touched, 1);
+    assert.equal(readTaskRow(taskId).routed_to, '0_5');
+    const payload = JSON.parse(readEvents(taskId)[0].payload_json);
+    assert.equal(payload.from, RETIRED);
+    assert.equal(payload.to, '0_5');
+    const lines = pwaLines().filter((l) => l.task_id === taskId);
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].chat_id, 0);
+    assert.equal(lines[0].thread_id, 5);
+    assert.equal(calls.filter((c) => c.dedupKey === `voice-inbox-reroute-parked:${taskId}`).length, 0);
+    assert.equal(parked(taskId), false);
+  });
+
+  it('E2: an old-chat dead key listed only in lineage_chain is re-placed into that row', async () => {
+    const now = Date.now();
+    const taskId = 'vi-raf000000002';
+    const oldKey = `${OLD_CHAT}_0`;
+    writeConfigYaml();
+    writeRegistry({
+      '0': INBOX,
+      '5': area('Shopping', {
+        lineage: { parent: '0_9', splitAt: SPLIT_A },
+        lineage_chain: [{ parent: oldKey, splitAt: SPLIT_B }],
+      }),
+    });
+    await buildFixtureLedger([staleFixture(taskId, 't-raf-2', oldKey, now)]);
+    const { result, calls } = await runOnce(now);
+
+    assert.equal(result.touched, 1);
+    assert.equal(readTaskRow(taskId).routed_to, '0_5');
+    assert.equal(pwaLines().filter((l) => l.task_id === taskId).length, 1);
+    assert.equal(calls.filter((c) => c.dedupKey === `voice-inbox-reroute-parked:${taskId}`).length, 0);
+  });
+
+  it('E3: two different rows tied on the newest splitAt are ambiguous — no forwarding, and no park for a key with no row', async () => {
+    const now = Date.now();
+    const taskId = 'vi-raf000000003';
+    writeConfigYaml();
+    writeRegistry({
+      '0': INBOX,
+      '5': area('Shopping', { lineage_chain: [{ parent: RETIRED, splitAt: SPLIT_B }] }),
+      '6': area('Money', { lineage_chain: [{ parent: RETIRED, splitAt: SPLIT_B }] }),
+    });
+    await buildFixtureLedger([staleFixture(taskId, 't-raf-3', RETIRED, now)]);
+    const { calls } = await runOnce(now);
+
+    assert.equal(readTaskRow(taskId).routed_to, RETIRED, 'no row took the key: it stays where it was');
+    assert.equal(parked(taskId), false);
+    assert.equal(calls.filter((c) => c.dedupKey === `voice-inbox-reroute-parked:${taskId}`).length, 0);
+  });
+
+  it('E4: a retired chat-0 key with no forwarding note anywhere behaves as before — not parked', async () => {
+    const now = Date.now();
+    const taskId = 'vi-raf000000004';
+    writeConfigYaml();
+    writeRegistry({ '0': INBOX, '5': area('Shopping'), '6': area('Money') });
+    await buildFixtureLedger([staleFixture(taskId, 't-raf-4', RETIRED, now)]);
+    const { result, calls } = await runOnce(now);
+
+    assert.equal(result.touched, 1, 'the ordinary replay runs');
+    assert.equal(readTaskRow(taskId).routed_to, RETIRED);
+    assert.equal(parked(taskId), false);
+    assert.equal(calls.filter((c) => c.dedupKey === `voice-inbox-reroute-parked:${taskId}`).length, 0);
+  });
+
+  it('E5: a dead row with no successor parks once, and page + routing reason say the area was removed (never "0 times")', async () => {
+    const now = Date.now();
+    const taskId = 'vi-raf000000005';
+    const deadKey = `${OLD_CHAT}_20670`;
+    writeConfigYaml();
+    writeRegistry(
+      { '0': INBOX },
+      { [OLD_CHAT]: { '20670': { name: 'Old Catch-All', channel: 'telegram', kind: 'standing', tokens: [] } } }
+    );
+    await buildFixtureLedger([staleFixture(taskId, 't-raf-5', deadKey, now)]);
+    const { result, calls } = await runOnce(now);
+
+    assert.equal(result.touched, 0);
+    const parkCalls = calls.filter((c) => c.dedupKey === `voice-inbox-reroute-parked:${taskId}`);
+    assert.equal(parkCalls.length, 1, 'exactly one page');
+    assert.equal(parkCalls[0].subject, 'A message could not be passed on: its area was removed');
+    assert.equal(
+      parkCalls[0].body,
+      'The area this conversation belonged to was removed, so nothing was done with it.\n' +
+        'Request: remind me to buy milk\n' +
+        'Reply in the conversation to send it again.'
+    );
+    assert.equal(parkCalls[0].severity, 'error');
+    assert.ok(!/0 times/.test(parkCalls[0].body) && !/0 times/.test(parkCalls[0].subject));
+    const row = readTaskRow(taskId);
+    assert.equal(row.routing_reason, 'The area this belonged to was removed, so it could not be passed on');
+    assert.equal(parked(taskId), true);
+    const payload = JSON.parse(readEvents(taskId)[0].payload_json);
+    assert.equal(payload.parked, true);
+  });
+
+  describe('pure classification and lookup', () => {
+    const E = (partial: Partial<TopicRegistryEntry> & { chatId: string; threadId: number; name: string }): TopicRegistryEntry =>
+      ({ key: `${partial.chatId}_${partial.threadId}`, legacyString: false, ...partial }) as TopicRegistryEntry;
+
+    it('a chat-0 key with no row is dead only in a registry that has chat-0 rows; a chat-0 key WITH a row (hidden or not) never is', () => {
+      const withRows = [E({ chatId: '0', threadId: 5, name: 'Shopping' }), E({ chatId: '0', threadId: 7, name: 'Money', hidden: true })];
+      assert.equal(fallbackJob.isDeadTopicKey('0_2', withRows), true);
+      assert.equal(fallbackJob.isDeadTopicKey('0_5', withRows), false);
+      assert.equal(fallbackJob.isDeadTopicKey('0_7', withRows), false);
+      assert.equal(fallbackJob.isDeadTopicKey('0_2', []), false, 'empty registry stays not dead');
+      assert.equal(fallbackJob.isDeadTopicKey('0_2', [E({ chatId: OLD_CHAT, threadId: 4, name: 'Old Catch-All' })]), false, 'no chat-0 rows at all: not dead');
+    });
+
+    it('arm (b) matches lineage.parent or any lineageChain parent; newest splitAt wins; link stays the how', () => {
+      const entries = [
+        E({ chatId: '0', threadId: 5, name: 'Shopping', lineageChain: [{ parent: RETIRED, splitAt: SPLIT_A }] }),
+        E({ chatId: '0', threadId: 6, name: 'Money', lineage: { parent: RETIRED, splitAt: SPLIT_B } }),
+      ];
+      assert.deepEqual(fallbackJob.successorForDeadTopicDetailed(RETIRED, entries), { key: '0_6', how: 'link' });
+      const reversed = [
+        E({ chatId: '0', threadId: 5, name: 'Shopping', lineageChain: [{ parent: RETIRED, splitAt: SPLIT_B }] }),
+        E({ chatId: '0', threadId: 6, name: 'Money', lineage: { parent: RETIRED, splitAt: SPLIT_A } }),
+      ];
+      assert.equal(fallbackJob.successorForDeadTopic(RETIRED, reversed), '0_5');
+    });
+
+    it('a tie between two different rows yields no arm-(b) match; the name arm still runs for a dead row', () => {
+      const tied = [
+        E({ chatId: '0', threadId: 5, name: 'Shopping', lineageChain: [{ parent: RETIRED, splitAt: SPLIT_A }] }),
+        E({ chatId: '0', threadId: 6, name: 'Money', lineageChain: [{ parent: RETIRED, splitAt: SPLIT_A }] }),
+      ];
+      assert.equal(fallbackJob.successorForDeadTopic(RETIRED, tied), undefined);
+      const deadKey = `${OLD_CHAT}_9`;
+      const withDeadRow = [
+        E({ chatId: OLD_CHAT, threadId: 9, name: 'Money', hidden: true }),
+        E({ chatId: '0', threadId: 5, name: 'Shopping', lineageChain: [{ parent: deadKey, splitAt: SPLIT_A }] }),
+        E({ chatId: '0', threadId: 6, name: 'Other', lineageChain: [{ parent: deadKey, splitAt: SPLIT_A }] }),
+        E({ chatId: '0', threadId: 7, name: 'money' }),
+      ];
+      assert.deepEqual(fallbackJob.successorForDeadTopicDetailed(deadKey, withDeadRow), { key: '0_7', how: 'name' });
+    });
+
+    it('a row tied on the newest splitAt never feeds the name arm, even when its name equals the dead row name (twin parity with route_task / topic_consolidation)', () => {
+      const deadKey = `${OLD_CHAT}_9`;
+      const entries = [
+        E({ chatId: OLD_CHAT, threadId: 9, name: 'Shopping', hidden: true }),
+        E({ chatId: '0', threadId: 5, name: 'Shopping', lineageChain: [{ parent: deadKey, splitAt: SPLIT_A }] }),
+        E({ chatId: '0', threadId: 6, name: 'Other', lineageChain: [{ parent: deadKey, splitAt: SPLIT_A }] }),
+      ];
+      assert.equal(fallbackJob.successorForDeadTopic(deadKey, entries), undefined);
+    });
+
+    it('a retired chat-0 key is resolved by arm (b) alone — area_id and name arms do not apply', () => {
+      const entries = [
+        E({ chatId: '0', threadId: 5, name: 'Shopping', areaId: RETIRED }),
+        E({ chatId: '0', threadId: 7, name: 'Money' }),
+      ];
+      assert.equal(fallbackJob.successorForDeadTopic(RETIRED, entries), undefined);
+    });
   });
 });

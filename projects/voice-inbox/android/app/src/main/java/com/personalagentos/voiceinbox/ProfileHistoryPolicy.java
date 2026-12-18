@@ -76,6 +76,11 @@ public final class ProfileHistoryPolicy {
     return a != null && a.equals(b);
   }
 
+  /** Whether a page URL is on a profile's direct or relay origin. */
+  public static boolean pageBelongsTo(String pageUrl, String directOrigin, String relayOrigin) {
+    return floorEntryMatches(directOrigin, pageUrl) || floorEntryMatches(relayOrigin, pageUrl);
+  }
+
   /** scheme://host[:port] lowercased, default port dropped; null when none. */
   private static String originKey(String url) {
     if (url == null) return null;

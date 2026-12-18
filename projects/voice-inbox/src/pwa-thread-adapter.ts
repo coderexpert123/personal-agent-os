@@ -19,6 +19,7 @@ import { paHome, voiceInboxDir } from './config.js';
 import { TERMINAL_TASK_STATES, openLedger, tenantRoleCached } from './ledger.js';
 import { laneResource } from './channel-engine-lanes.js';
 import { answerTurnPaths, readAnswerTurn } from './answer-resume.js';
+import { takeStepUpRequest } from './step-up.js';
 import { isSameJobGoal } from './samejob-guard.js';
 import { repoRootFromModule } from './repo-root.js';
 import { resolvePythonCommand } from './python-command.js';
@@ -133,6 +134,9 @@ function isRedirectTurn(rec: ThreadRecord): boolean {
 /** Follow-ups v2: the turn text for follow-up items on a record with no
  *  session to resume — the goal, its answer so far (or that it has not run
  *  yet), then the messages. */
+/** A step-up turn's hand-up note leads the routing ask, clipped to this many chars. */
+const STEP_UP_LEAD_MAX = 1500;
+
 export function composeSessionlessTurn(goal: string, lastResult: string | undefined, drained: string): string {
   const prior = (lastResult ?? '').trim().slice(0, 400);
   return `## Goal
@@ -669,6 +673,16 @@ ${laneDeps.pa.oneTurnContract(turnIds)}`
       } else if (answerTurn?.kind === 'auth') {
         log('info', `answer turn keeps the stored decision for ${key} (a sign-in or secret answer)`, { key });
       }
+      // In-turn step up (operator, 2026-12-18): the run before handed this turn
+      // up; the note rides THIS turn's drained text, so it cannot outlive it.
+      if (input.mode === 'resumed' && d.engine.carriesStepUpNote?.(input.drainedText) === true) {
+        job = { ...job, stepUp: { leadText: input.drainedText.slice(0, STEP_UP_LEAD_MAX) } };
+        if (resume === undefined && !itemsThisTurn) {
+          job = { ...job, text: composeSessionlessTurn(input.rec.goal, input.rec.lastResult, input.drainedText) };
+        }
+        log('info', `step-up turn asks the routing brain afresh for ${key}`, { key });
+      }
+      if (turnIds.length > 0) job = { ...job, turn_task_ids: turnIds };
       const prepared = await prepareLaneDispatch(job, laneDeps, log, resume, retry);
       const preparedGetEnv = prepared.options.getEnv as ((w: { name: string }) => Record<string, string | undefined> | undefined) | undefined;
       const observedGetEnv = d.engine.observeHopEnv(key, input.rec.id, preparedGetEnv);
@@ -763,6 +777,24 @@ ${laneDeps.pa.oneTurnContract(turnIds)}`
         const tracked = await liveTrackedImpl();
         const resumable = open.filter((id) => !tracked.has(id));
         if (resumable.length > 0) {
+          // In-turn step up (operator, 2026-12-18): the run asked for a stronger
+          // model or more thinking, so its hand-up is the next turn, not the nudge.
+          const stepUp = typeof d.engine.armStepUp === 'function'
+            ? takeStepUpRequest(resumable, laneDeps.voiceInboxDir ?? voiceInboxDir())
+            : undefined;
+          if (stepUp !== undefined) {
+            const up = await d.engine.armStepUp({
+              key,
+              id: rec.id,
+              openTaskIds: resumable,
+              reason: stepUp.reason,
+              ...(stepUp.notes !== undefined ? { notes: stepUp.notes } : {}),
+              ...(stepUp.from !== undefined ? { from: stepUp.from } : {}),
+              postProgress: progressTask,
+            });
+            log('info', `step up for ${resource}: ${up} (${resumable.length} task(s))`, { resource, key, outcome: up, task_ids: resumable.slice() });
+            if (up === 'queued') return;
+          }
           const out = await d.engine.armCloseResume({ key, id: rec.id, openTaskIds: resumable, postProgress: progressTask, servedWorker: info.worker });
           if (out === 'exhausted') {
             for (const vt of resumable) await askTask(vt);

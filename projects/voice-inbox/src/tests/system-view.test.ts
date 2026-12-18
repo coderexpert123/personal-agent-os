@@ -123,7 +123,7 @@ describe('the one System control (topNavActions)', () => {
     const navs: string[] = [];
     const { topNavActions } = new Function(
       'h', 'state', 'loadKb', 'navigate', 'refreshSystemStatus', 'openCommandsSheet', 'confirmSignOut',
-      'gaugeIcon', 'bookIcon', 'commandIcon', 'exitIcon', 'profileChip',
+      'settingsIcon', 'bookIcon', 'commandIcon', 'exitIcon', 'profileChip',
       sliceFunction('topNavActions') + '\n; return { topNavActions };',
     )(
       makeEl, state,
@@ -141,42 +141,39 @@ describe('the one System control (topNavActions)', () => {
     return { topNavActions, navs };
   }
 
-  it('the old gauge + gear pair is ONE System button carrying the badge; Commands and Sign out survive', () => {
+  it('the old gauge + gear pair is ONE Settings button carrying the dot; Commands is not in the bar, Sign out survives', () => {
     const { topNavActions } = run({ view: 'list', systemAttention: [] });
-    const bar = topNavActions(0);
+    const bar = topNavActions();
     const buttons = findByClass(bar, 'topbar-btn');
     const labels = buttons.map((b) => String(b.attrs['aria-label']));
-    assert.equal(labels.filter((l) => l.indexOf('System') === 0).length, 1,
-      'exactly one System control: ' + JSON.stringify(labels));
-    assert.equal(labels.filter((l) => l === 'Settings').length, 0,
-      'the gear is absorbed — settings is a section of the opened view');
+    assert.equal(labels.filter((l) => l.indexOf('Settings') === 0).length, 1,
+      'exactly one Settings control: ' + JSON.stringify(labels));
     assert.equal(labels.filter((l) => l === 'Dashboard').length, 0,
       'the dashboard glyph is absorbed too');
-    assert.ok(labels.includes('Commands'), 'Commands stays its own button');
+    assert.ok(!labels.includes('Commands'), 'Commands moved into the Settings list');
     assert.ok(labels.includes('Sign out'), 'Sign out stays its own button');
     assert.ok(labels.includes('Knowledge base'), 'KB stays its own button');
   });
 
-  it('the badge renders the attention count and hides at zero; the label names the count', () => {
+  it('the dot shows only when something needs fixing and carries no number', () => {
     const withTwo = run({ view: 'list', systemAttention: [{ id: 'a' }, { id: 'b' }] });
-    const bar2 = withTwo.topNavActions(0);
+    const bar2 = withTwo.topNavActions();
     const badge2 = findByClass(bar2, 'sys-badge');
     assert.equal(badge2.length, 1, 'exactly one badge');
-    assert.equal(textOf(badge2[0]), '2');
+    assert.equal(textOf(badge2[0]), '');
     assert.equal(badge2[0].attrs['hidden'], undefined, 'visible when there is something to see');
-    const sysBtn2 = findByClass(bar2, 'topbar-btn').find((b) => String(b.attrs['aria-label']).indexOf('System') === 0);
-    assert.match(String(sysBtn2?.attrs['aria-label']), /2 need attention/);
+    const sysBtn2 = findByClass(bar2, 'topbar-btn').find((b) => String(b.attrs['aria-label']).indexOf('Settings') === 0);
+    assert.match(String(sysBtn2?.attrs['aria-label']), /something needs fixing/);
 
     const withNone = run({ view: 'list', systemAttention: [] });
-    const bar0 = withNone.topNavActions(0);
+    const bar0 = withNone.topNavActions();
     const badge0 = findByClass(bar0, 'sys-badge');
-    assert.equal(textOf(badge0[0]), '0');
-    assert.equal(badge0[0].attrs['hidden'], '', 'hidden when nothing needs attention');
+        assert.equal(badge0[0].attrs['hidden'], '', 'hidden when nothing needs attention');
   });
 });
 
 describe('updateSystemBadge (in-place patch between renders)', () => {
-  it('writes the count and hides at zero', () => {
+  it('shows and hides the dot without writing a number', () => {
     const badge = makeEl('span', { class: 'sys-badge', id: 'system-badge' });
     badge.textContent = 'stale';
     badge.hidden = false;
@@ -187,7 +184,7 @@ describe('updateSystemBadge (in-place patch between renders)', () => {
     )({ getElementById: (id: string) => (id === 'system-badge' ? badge : null) }, state) as
       { updateSystemBadge: () => void };
     updateSystemBadge();
-    assert.equal(badge.textContent, '2');
+    assert.equal(badge.textContent, 'stale');
     assert.equal(badge.hidden, false);
     state.systemAttention = [];
     updateSystemBadge();
@@ -304,7 +301,9 @@ describe('the unified surface body (renderSystemBody)', () => {
       'function settingsChevron() { return h(\'span\', { class: \'settings-chevron\' }, \'›\'); }',
       'let focusSeen = 0; function applySystemFocus() { focusSeen += 1; }',
       'let sheetOpens = []; function openFailureSheet(item) { sheetOpens.push(item && item.id); }',
-      sliceFunction('systemAttentionRow'),
+      sliceFunction('attentionTitle'),
+    sliceFunction('askToFixButton'),
+    sliceFunction('systemAttentionRow'),
       sliceFunction('systemAttentionSection'),
       sliceFunction('systemActivityRow'),
       sliceFunction('systemActivitySection'),
@@ -328,7 +327,7 @@ describe('the unified surface body (renderSystemBody)', () => {
     return out;
   }
 
-  it('renders Needs attention → System status → Activity → Settings, in that order', () => {
+  it('renders problems → settings list → Technical details, in that order', () => {
     const state = { systemFocusId: null, offline: false };
     const { body } = runBody(state);
     const sections = body.children.filter(isEl).filter((e) => String(e.attrs['class']).split(' ').includes('list-block'));
@@ -336,13 +335,13 @@ describe('the unified surface body (renderSystemBody)', () => {
       const title = findByClass(s, 'list-block-title')[0];
       return title ? textOf(title).trim() : '';
     });
-    assert.deepEqual(titles, ['Needs attention', 'System status', 'What it ran and decided', 'Settings']);
+    assert.deepEqual(titles, ['Needs fixing', '', 'Technical details']);
   });
 
-  it('an empty attention list says "Nothing needs you." — failures-only means empty really is clean', () => {
+  it('an empty attention list renders no problems section at all', () => {
     const { body } = runBody({ systemFocusId: null }, [], []);
-    assert.ok(textOf(body).includes('Nothing needs you.'),
-      'the empty state must be the clean-state claim, not a blank block');
+    assert.ok(!textOf(body).includes('Needs fixing'));
+    assert.equal(findByClass(body, 'system-fix').length, 0);
     assert.ok(!textOf(body).includes('undefined'), 'no field leaks raw');
   });
 
@@ -373,33 +372,31 @@ describe('the unified surface body (renderSystemBody)', () => {
     assert.deepEqual(sheetOpens, [], 'no sheet for a verdict — the Health section is the detail');
   });
 
-  it('Settings rows navigate into the existing settings view — built sections only, the rest parked under one row', () => {
+  it('Settings rows navigate into the existing settings view — built sections and Commands only', () => {
     const { body, navs } = runBody({ systemFocusId: null });
     const rows = findByClass(body, 'system-settings-row');
-    assert.equal(rows.length, 4, 'only the built sections render as taps: ' + rows.length);
+    assert.equal(rows.length, 5, 'built sections plus Commands: ' + rows.length);
     const models = rows.find((r) => textOf(r).indexOf('Models') !== -1);
     (models?.attrs['onclick'] as () => void | undefined)?.();
     assert.ok(navs.some(([v, id]) => v === 'settings' && id === 'models'));
-    const later = findByClass(body, 'system-settings-later');
-    assert.equal(later.length, 1, 'the five unbuilt sections park under ONE quiet row');
-    for (const name of ['Voice', 'Notifications', 'Connections', 'Data', 'Assistant']) {
-      assert.ok(textOf(later[0]).includes(name), 'the parked row names ' + name);
-    }
+    assert.ok(rows.some((r) => textOf(r).includes('Commands')), 'Commands lives here');
+    assert.ok(!textOf(body).includes('Coming later'));
   });
 
-  it('stats collapse: the telemetry blocks hide behind a System status disclosure (default collapsed)', () => {
+  it('the telemetry and audit blocks hide behind a Technical details disclosure (default collapsed)', () => {
     const state = { systemFocusId: null, systemStatsOpen: false };
     const { body, renderAgain } = runBody(state);
-    assert.ok(textOf(body).includes('System status'), 'the disclosure head renders');
+    assert.ok(textOf(body).includes('Technical details'), 'the disclosure head renders');
+    assert.ok(!textOf(body).includes('What it ran and decided'));
     assert.ok(!textOf(body).includes('Live workers'), 'collapsed means no stat rows');
-    assert.ok(textOf(body).includes('Needs attention'), 'attention is never wrapped');
+    assert.ok(textOf(body).includes('Needs fixing'), 'problems are never folded');
     state.systemStatsOpen = true;
     renderAgain();
     assert.ok(textOf(body).includes('Live workers'), 'expanded shows the stat rows');
   });
 
   it('Activity collapses to one summary row by default; expanded is the full list plus Show less', () => {
-    const state = { systemFocusId: null, systemActivityOpen: false };
+    const state = { systemFocusId: null, systemActivityOpen: false, systemStatsOpen: true };
     const summary = [
       { id: 'a1', kind: 'lane', title: 'run 1', detail: '', at: '2026-10-29T11:05:00.000Z', state: 'failed' },
       ...Array.from({ length: 5 }, (_x, i) => ({ id: 'r' + i, kind: 'lane', title: 'run', detail: '', at: '2026-10-29T10:0' + i + ':00.000Z', state: 'ran' })),
@@ -561,25 +558,38 @@ describe('cleanFailureError: the operator reads the reason, not the wrapper', ()
   });
 });
 
-describe('settingsRightSlot scoping: the bulk enable is a Models/index action', () => {
-  function run(state: Record<string, unknown>) {
-    return new Function(
-      'h', 'state', 'topNavActions', 'settingsAnyOff', 'settingsResetAll', 'reloadIcon', 'profileChip',
-      sliceFunction('settingsRightSlot') + '\n; return { settingsRightSlot };',
+describe('settings pages share one top bar', () => {
+  it('only the profile chip and Refresh, before and after the models load', () => {
+    for (const settingsModels of [null, [{ enabled: false }]]) {
+      const bar = new Function('h', 'state', 'reloadIcon', 'profileChip', 'loadSettings',
+        sliceFunction('settingsRightSlot') + '\n; return settingsRightSlot();',
+      )(makeEl, { settingsModels, settingsSubview: 'models' }, () => makeEl('i', null), () => null, () => {}) as FakeEl;
+      const buttons = walk(bar).filter((e) => e.tag === 'button');
+      assert.deepEqual(buttons.map((b) => b.attrs['aria-label']), ['Refresh']);
+    }
+  });
+
+  it('Back on a phone page leaves it, whichever page it is', () => {
+    let back: (() => void) | null = null;
+    let backs = 0;
+    const state: Record<string, unknown> = { settingsModels: [] };
+    new Function(
+      'h', 'state', 'isSplitViewport', 'viewRoot', 'backBar', 'settingsRightSlot',
+      'settingsSectionName', 'settingsShell', 'renderSettingsBody', 'loadSettings',
+      'stopPolling', 'stopLiveWatch', 'disconnectStream', 'stopAllAudio',
+      'showNotice', 'focusViewHeading', 'window', 'history', 'settingsResetFacets',
+      sliceFunction('showSettings') + '\n; showSettings("passwords");',
     )(
-      makeEl, state,
-      () => makeEl('div', { class: 'nav-stub' }),
-      () => true, // something is always off — the guard is what varies
-      () => { throw new Error('settingsResetAll must not run in this test'); },
-      () => makeEl('i', null),
-      () => null, // profileChip: covered by profile-chip-ui.test.ts
-    ) as { settingsRightSlot: () => FakeEl };
-  }
-  it('Health keeps only the refresh; Models keeps the bulk enable', () => {
-    const health = run({ settingsModels: [{ enabled: false }], settingsSubview: 'health' }).settingsRightSlot();
-    assert.ok(!textOf(health).includes('Turn everything on'), 'no bulk enable inside Health');
-    const models = run({ settingsModels: [{ enabled: false }], settingsSubview: 'models' }).settingsRightSlot();
-    assert.ok(textOf(models).includes('Turn everything on'), 'the bulk enable lives on Models');
+      makeEl, state, () => false, () => makeEl('div', null),
+      (_t: string, _l: string, onBack: () => void) => { back = onBack; return makeEl('div', null); },
+      () => null, () => 'Passwords',
+      () => { return makeEl('div', null); },
+      () => {}, () => {}, () => {}, () => {}, () => {}, () => {}, () => {}, () => {},
+      { scrollTo() {} }, { back() { backs += 1; } }, () => {},
+    );
+    (back as unknown as () => void)();
+    assert.equal(backs, 1);
+    assert.equal(state.settingsSubview, 'passwords', 'it never swaps in the Models page');
   });
 });
 
@@ -639,32 +649,26 @@ function runSettingsList(fnName: string, section: string) {
   ) as { out: FakeEl };
 }
 
-describe('settings lists park the unbuilt sections (brief 03)', () => {
-  it('systemSettingsSection: exactly the 4 built taps + one Coming-later row naming the five', () => {
+describe('settings lists show only what works', () => {
+  it('systemSettingsSection: the 4 built taps plus Commands, nothing parked', () => {
     const { out } = runSettingsList('systemSettingsSection', '');
-    const rows = findByClass(out, 'system-settings-row');
-    assert.equal(rows.length, 4, 'only built sections render as buttons: ' + rows.map((r) => textOf(r)).join(', '));
-    const names = rows.map((r) => textOf(r));
-    assert.ok(names.some((n) => n.includes('Models')) && names.some((n) => n.includes('Passwords')) && names.some((n) => n.includes('Health')) && names.some((n) => n.includes('About')), names.join(', '));
-    const later = findByClass(out, 'system-settings-later');
-    assert.equal(later.length, 1);
-    for (const name of ['Voice', 'Notifications', 'Connections', 'Data', 'Assistant']) {
-      assert.ok(textOf(later[0]).includes(name), 'the parked row names ' + name);
+    const names = findByClass(out, 'system-settings-row').map((r) => textOf(r));
+    assert.equal(names.length, 5, names.join(', '));
+    for (const n of ['Models', 'Passwords', 'Health', 'This app', 'Commands']) {
+      assert.ok(names.some((x) => x.includes(n)), 'missing ' + n);
     }
-    assert.equal((later[0].attrs['onclick'] as unknown), undefined, 'the parked row is not a tap');
-    assert.notEqual(later[0].tag, 'button', 'a parked row is a plain row, never a button');
+    assert.ok(!textOf(out).includes('Coming later'));
   });
 
-  it('settingsRail("index"): 4 built items + 1 later row; no not-built taps remain', () => {
+  it('settingsRail("index"): 4 built items and no parked row', () => {
     const { out } = runSettingsList('settingsRail', 'index');
     const items = findByClass(out, 'settings-rail-item');
     assert.equal(items.length, 4, 'only the built sections are rail items: ' + items.map((r) => textOf(r)).join(', '));
-    assert.equal(findByClass(out, 'settings-rail-later').length, 1, 'one Coming-later row');
-    const soonButtons = findByClass(out, 'settings-rail-soon').filter((e) => e.tag === 'button');
-    assert.equal(soonButtons.length, 0, 'no not-built button items remain');
+    assert.equal(findByClass(out, 'settings-rail-later').length, 0);
     const models = items.find((r) => textOf(r).includes('Models'));
     assert.ok(models, 'Models keeps its item');
     assert.ok(findByClass(models as FakeEl, 'settings-rail-count').length === 1, 'Models keeps its count label');
   });
 });
+
 

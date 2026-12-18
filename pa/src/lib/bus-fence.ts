@@ -32,7 +32,7 @@ import {
   validateAddress,
   type BusSenderProfile,
 } from './bus-queue.js';
-import { redactSecrets } from './redact.js';
+import { containsCredential } from './redact.js';
 
 /** Cross-machine body cap (the local cap stays 16384). */
 export const BUS_XM_MAX_BODY_CHARS = 8192;
@@ -165,9 +165,12 @@ export async function checkBusFence(envelope: unknown, ctx: BusFenceContext): Pr
   }
   if (!exists) return unknown();
 
-  // 9. secret-pattern: the existing redaction patterns over the body.
-  if (redactSecrets(e.body) !== e.body) {
+  // 9. secret-pattern: the credential patterns over the body and reply_to.
+  if (containsCredential(e.body)) {
     return refuse('secret-pattern', 'fence: body matches a secret pattern');
+  }
+  if (typeof e.reply_to === 'string' && containsCredential(e.reply_to)) {
+    return refuse('secret-pattern', 'fence: reply_to matches a secret pattern');
   }
 
   return { allowed: true, local, kind };

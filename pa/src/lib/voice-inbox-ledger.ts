@@ -619,6 +619,13 @@ export function voiceInboxPlacementCandidates(
     const scoped = typeof tenantId === 'string' && tenantId !== '';
     const tenantClause = scoped ? ' AND tenant_id = ?' : '';
     const tenantArgs: string[] = scoped ? [tenantId as string] : [];
+    // A conversation the operator deleted (voice-inbox schema v34) is never a
+    // place to continue in; only messages sent after the delete count.
+    const hasDeleted = (db.pragma('table_info(conversation_meta)') as Array<{ name: string }>).some((c) => c.name === 'deleted_at');
+    const liveClause = hasDeleted
+      ? ` AND NOT EXISTS (SELECT 1 FROM conversation_meta dm WHERE dm.conversation_id = tasks.conversation_id
+            AND dm.deleted_at IS NOT NULL AND tasks.created_at <= dm.deleted_at)`
+      : '';
     const newestPerConversation = `
       SELECT conversation_id, state, routed_to, request_text, updated_at FROM (
         SELECT task_id, conversation_id, state, routed_to, request_text, updated_at,
@@ -626,7 +633,7 @@ export function voiceInboxPlacementCandidates(
                  PARTITION BY conversation_id ORDER BY updated_at DESC, task_id DESC
                ) AS rn
         FROM tasks
-        WHERE conversation_id != ''${tenantClause}`
+        WHERE conversation_id != ''${tenantClause}${liveClause}`
     const newestCols =
       ' ) WHERE rn = 1 ORDER BY updated_at DESC';
 
@@ -642,7 +649,7 @@ export function voiceInboxPlacementCandidates(
 
     const total = (
       db
-        .prepare(`SELECT COUNT(DISTINCT conversation_id) AS n FROM tasks WHERE conversation_id != ''${tenantClause}`)
+        .prepare(`SELECT COUNT(DISTINCT conversation_id) AS n FROM tasks WHERE conversation_id != ''${tenantClause}${liveClause}`)
         .get(...tenantArgs) as { n: number }
     ).n;
 
@@ -1323,6 +1330,35 @@ export function voiceInboxConversationTranscript(id: string): {
       throw err;
     }
     logger.warn('voice-inbox-ledger', 'failed to read conversation transcript; failing open', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* already closed or never successfully opened */
+    }
+  }
+}
+
+/** What the operator would call this conversation: its stored title, else the
+ *  first words of their own opening request. Null when neither exists. */
+export function voiceInboxConversationLabel(conversationId: string): string | null {
+  let db: Database.Database | undefined;
+  try {
+    db = openSqliteDb(voiceInboxLedgerPath(), { readonly: true, fileMustExist: true });
+    db.pragma('busy_timeout = 3000');
+    const meta = db.prepare('SELECT title FROM conversation_meta WHERE conversation_id = ?')
+      .get(conversationId) as { title: string | null } | undefined;
+    if (meta?.title?.trim()) return meta.title.trim();
+    const root = db.prepare("SELECT source, transcript, request_text FROM tasks WHERE task_id = ? AND source IN ('text', 'voice')")
+      .get(conversationId) as { transcript: string | null; request_text: string | null } | undefined;
+    const said = (root?.transcript || root?.request_text || '').trim();
+    // A turn another assistant started is not the operator's wording.
+    return said && !/^Message \S+ from your /.test(said) ? said : null;
+  } catch (err) {
+    logger.warn('voice-inbox-ledger', 'failed to read the conversation label', {
       error: err instanceof Error ? err.message : String(err),
     });
     return null;

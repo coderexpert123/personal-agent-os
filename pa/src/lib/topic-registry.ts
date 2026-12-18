@@ -4,8 +4,8 @@
  * TopicNameMap from parseTopicRegistryJson; pa's typed voice-inbox router
  * reads names and descriptions from readTopicRegistry. Accepts both registry
  * shapes: a bare string name (legacy) and {name, description?,
- * guide_message_id?, channel?, kind?, seed_id?, lineage?, tokens?, hidden?, area_id?,
- * merged_into?}.
+ * guide_message_id?, channel?, kind?, seed_id?, lineage?, lineage_chain?, tokens?, hidden?,
+ * area_id?, merged_into?}.
  * Adding a registry field means adding it here. Never throws: a missing or
  * corrupt file reads as [].
  *
@@ -37,6 +37,9 @@ export interface TopicRegistryEntry {
   /** JSON `seed_id`. */
   seedId?: string;
   lineage?: { parent: string; splitAt: string };
+  /** JSON `lineage_chain` (merge_lineage_breadcrumb): every earlier parent this
+   *  row absorbed; only well-formed items are kept, absent when none remain. */
+  lineageChain?: { parent: string; splitAt: string }[];
   tokens?: string[];
   hidden?: boolean;
   /** Phase D (PLAN §2.9): the area this row realizes (JSON `area_id`).
@@ -213,7 +216,7 @@ export function parseTopicRegistryJson(json: unknown): TopicRegistryEntry[] {
         const entry = value as {
           name?: unknown; description?: unknown; guide_message_id?: unknown;
           channel?: unknown; kind?: unknown; seed_id?: unknown;
-          lineage?: unknown; tokens?: unknown; hidden?: unknown; area_id?: unknown;
+          lineage?: unknown; lineage_chain?: unknown; tokens?: unknown; hidden?: unknown; area_id?: unknown;
           merged_into?: unknown; tenant?: unknown; template_id?: unknown;
         };
         if (typeof entry.name === 'string' && entry.name) {
@@ -224,6 +227,15 @@ export function parseTopicRegistryJson(json: unknown): TopicRegistryEntry[] {
               && typeof (lineage as { splitAt?: unknown }).splitAt === 'string'
               ? { parent: (lineage as { parent: string }).parent, splitAt: (lineage as { splitAt: string }).splitAt }
               : undefined;
+          // lineage_chain (merge_lineage_breadcrumb): keep only items with a
+          // string parent AND string splitAt; omit the key when none remain.
+          const chainItems = Array.isArray(entry.lineage_chain)
+            ? (entry.lineage_chain as unknown[]).flatMap((item) => {
+                if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+                const { parent, splitAt } = item as { parent?: unknown; splitAt?: unknown };
+                return typeof parent === 'string' && typeof splitAt === 'string' ? [{ parent, splitAt }] : [];
+              })
+            : [];
           // Optional fields are spread-omitted when absent or invalid-typed —
           // a bad value drops, never throws, and never materializes an
           // `undefined` own-key (keeps deepStrictEqual goldens exact).
@@ -238,6 +250,7 @@ export function parseTopicRegistryJson(json: unknown): TopicRegistryEntry[] {
             ...(entry.kind === 'standing' || entry.kind === 'bucket' || entry.kind === 'ops' ? { kind: entry.kind } : {}),
             ...(typeof entry.seed_id === 'string' ? { seedId: entry.seed_id } : {}),
             ...(parsedLineage !== undefined ? { lineage: parsedLineage } : {}),
+            ...(chainItems.length > 0 ? { lineageChain: chainItems } : {}),
             ...(Array.isArray(entry.tokens) && entry.tokens.every((t) => typeof t === 'string')
               ? { tokens: entry.tokens as string[] }
               : {}),

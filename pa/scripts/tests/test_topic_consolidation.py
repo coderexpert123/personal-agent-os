@@ -1239,6 +1239,58 @@ class MergeTests(TopicConsolidationTestBase):
         self.assertNotIn('lineage_chain', after['-100222']['2'])
 
 
+class RetiredAreaForwardingTests(TopicConsolidationTestBase):
+    """2026-12-17 (retired-area forwarding): a merged area always keeps a
+    forwarding address. The incident: one nightly run merged the old
+    catch-all 0_2 into three survivors and deleted its row, so a reminder
+    placed in 0_2 was refused, re-placed into the hidden old row and parked."""
+
+    OLD_CHAT = '-1000000000000'
+
+    def load_registry(self):
+        with open(self.paths['topic_names'], encoding='utf-8') as f:
+            return json.load(f)
+
+    def test_t1_one_source_merges_once_then_refuses(self):
+        self.write_registry({
+            '0': {
+                '0': {'name': 'Inbox', 'kind': 'ops', 'channel': 'pwa'},
+                '2': {'name': 'Old Catch-All', 'channel': 'pwa',
+                      'area_id': f'{self.OLD_CHAT}_0'},
+                '32': {'name': 'Shopping', 'channel': 'pwa',
+                       'lineage': {'parent': '0_20',
+                                   'splitAt': '2026-12-01T00:00:00+00:00'}},
+                '68': {'name': 'Money', 'channel': 'pwa',
+                       'lineage': {'parent': '0_21',
+                                   'splitAt': '2026-12-02T00:00:00+00:00'}},
+                '69': {'name': 'Shopping', 'channel': 'pwa',
+                       'lineage': {'parent': '0_22',
+                                   'splitAt': '2026-12-03T00:00:00+00:00'}},
+            },
+            self.OLD_CHAT: {'0': {'name': 'Old Catch-All'}},
+        })
+        for key in ('0_2', '0_32', '0_68', '0_69'):
+            self.write_brain(key, f'# {key}\n\n- note {key}\n')
+        registry = self.load_registry()
+        results = []
+        for target in ('0_32', '0_68', '0_69'):
+            results.append(tc.merge_topic(
+                {'source': '0_2', 'target': target,
+                 'source_name': 'Old Catch-All', 'source_turns': 1,
+                 'target_name': registry['0'][target.rpartition('_')[2]]['name']},
+                registry, self.paths['topic_names'], self.paths,
+                '2026-12-17', now_utc()))
+        self.assertTrue(results[0]['ok'], results[0].get('error'))
+        for refused in results[1:]:
+            self.assertFalse(refused['ok'])
+            self.assertEqual(refused['error'],
+                             'source is not registered (already merged)')
+        absorbed = [key for key in ('0_32', '0_68', '0_69')
+                    if '## Absorbed from' in self.read_brain(key)]
+        self.assertEqual(absorbed, ['0_32'])
+        self.assertNotIn('2', self.load_registry()['0'])
+
+
 class FoldDeadChannelFenceTests(TopicConsolidationTestBase):
     """FENCE 1 (verifier finding C1, 2026-11-17): the fold pass must never
     un-hide nor fold into a §1-dead-channel row (the 2026-11-16 re-home wave

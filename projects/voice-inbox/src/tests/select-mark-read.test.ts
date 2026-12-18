@@ -58,9 +58,9 @@ function sliceFn(source: string, name: string): string {
 describe('select-and-mark-as-read — source pins', () => {
   it('a: renderListBody hoists the selection bar above the bands and hides the in-band bars', () => {
     const list = sliceFn(src, 'renderListBody');
-    assert.ok(list.includes('blocks.push(bulkBar(state.conversations));'),
+    assert.ok(list.includes('blocks.push(bulkBar(shown));'),
       'selection mode heads the WHOLE body with one bar, not a band-local header');
-    const hoistIdx = list.indexOf('blocks.push(bulkBar(state.conversations));');
+    const hoistIdx = list.indexOf('blocks.push(bulkBar(shown));');
     const liveIdx = list.indexOf('if (live.length) {');
     assert.ok(hoistIdx !== -1 && liveIdx > hoistIdx,
       'the hoisted bar is pushed before the live band');
@@ -123,7 +123,7 @@ describe('select-and-mark-as-read — source pins', () => {
     assert.ok(sheet.includes("state.view === 'list' || (state.view === 'conversation' && isSplitViewport())"),
       'Select renders where the list body renders — including the split desktop beside an open conversation');
     const list = sliceFn(src, 'renderListBody');
-    const emptyBranch = list.slice(list.indexOf("if (state.conversations.length === 0) {"));
+    const emptyBranch = list.slice(list.indexOf("if (shown.length === 0) {"));
     assert.ok(emptyBranch.includes('state.selected = null;'),
       'an emptied list ends selection — the bar cannot render there');
   });

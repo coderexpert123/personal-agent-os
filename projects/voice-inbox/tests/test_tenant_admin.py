@@ -25,7 +25,12 @@ import pytest
 
 VI_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(os.environ.get("TENANT_ADMIN_SCRIPT") or VI_ROOT / "scripts" / "tenant_admin.py")
-DIST_LEDGER = VI_ROOT / "dist" / "ledger.js"
+_TEST_COPY_LEDGER = VI_ROOT / "dist-test" / "ledger.js"
+DIST_LEDGER = (
+    _TEST_COPY_LEDGER
+    if os.environ.get("PA_FREE_STACK_LANE") == "1" and _TEST_COPY_LEDGER.exists()
+    else VI_ROOT / "dist" / "ledger.js"
+)
 NODE = os.environ.get("NODE_BIN") or shutil.which("node")
 
 # Clock-robust fixture anchors (w1 verify fix): derived from the real clock at

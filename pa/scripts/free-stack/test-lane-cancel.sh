@@ -12,6 +12,7 @@
 #   K8  that wait, no signal             -> the other lane's verdict is still reused
 # LANE_UNDER_TEST=<path to a lane.sh> runs the same asserts against another runner (negative control:
 # an unpatched lane.sh must FAIL). Runtime ~1 min.
+# LANE_CANCEL_WAIT_S=<secs> (default 10) is how long a cancelled lane may take to exit.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LANE_UNDER_TEST="${LANE_UNDER_TEST:-$HERE/lane.sh}"
@@ -96,10 +97,10 @@ wait_for() { # $1 = grep pattern in lane.status, $2 = optional file that must ex
   done
 }
 signal_and_wait() { # $1 = signal, $2 = group|pid, $3 = wanted exit code
-  local target="$LPID" start; [ "$2" = group ] && target="-$LPID"
+  local target="$LPID" start limit="${LANE_CANCEL_WAIT_S:-10}"; [ "$2" = group ] && target="-$LPID"
   start=$(date +%s); kill "-$1" -- "$target"
-  while kill -0 "$LPID" 2>/dev/null && [ $(( $(date +%s) - start )) -lt 10 ]; do sleep 0.2; done
-  if kill -0 "$LPID" 2>/dev/null; then check "lane exited within 10 s" false; kill -KILL -- "-$LPID" 2>/dev/null; else check "lane exited within 10 s" true; fi
+  while kill -0 "$LPID" 2>/dev/null && [ $(( $(date +%s) - start )) -lt "$limit" ]; do sleep 0.2; done
+  if kill -0 "$LPID" 2>/dev/null; then check "lane exited within $limit s" false; kill -KILL -- "-$LPID" 2>/dev/null; else check "lane exited within $limit s" true; fi
   wait "$LPID" 2>/dev/null; local rc=$?
   check "exit code $3 (got $rc)" [ "$rc" = "$3" ]
   [ "${FAKE_MODE:-hang}" = pass ] || { check "child CLI was started" [ -s "$D/cli.pids" ]; check "child CLI and its subprocess killed" cli_gone; }

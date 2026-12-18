@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { freemem } from 'node:os';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { resolveBuildTarget } from './build-target.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // This script lives at <repo>/projects/voice-inbox/scripts/, THREE levels
@@ -161,14 +162,24 @@ export function chooseTestTimeoutMs(env = process.env) {
 
 async function main() {
   const args = process.argv.slice(2);
+  let target;
+  try {
+    target = resolveBuildTarget(args, process.env);
+  } catch (e) {
+    console.error(e?.message ?? e);
+    process.exitCode = 1;
+    return;
+  }
   const quarantinedOnly = args.includes('--quarantined');
-  const filterNames = args.filter((a) => a !== '--quarantined');
+  const filterNames = args.filter(
+    (a) => a !== '--quarantined' && a !== '--live' && a !== '--test-copy'
+  );
 
   // The wrapper lives at <pkg>/scripts/ — the package root is one level up
   // (repoRoot/'dist' pointed at projects/dist in the bot's original copy:
   // ENOENT, fixed there 2026-08-18).
   const pkgRoot = join(__dirname, '..');
-  const distDir = join(pkgRoot, 'dist');
+  const distDir = join(pkgRoot, target.dirName);
   const manifestPath = join(pkgRoot, 'tests/quarantine-manifest.json');
 
   const allTests = listTestFiles(distDir);
@@ -236,7 +247,7 @@ async function main() {
   const blGuard = loadBuildLock(repoRoot);
   if (blGuard && typeof blGuard.assertDistFresh === 'function') {
     try {
-      await blGuard.assertDistFresh({ pkg: 'voice-inbox', repoRoot });
+      await blGuard.assertDistFresh({ pkg: 'voice-inbox', repoRoot, distDirName: target.dirName });
     } catch (e) {
       console.error(`Refusing to run tests against this dist (AI-180): ${e?.message ?? e}`);
       process.exitCode = 1;

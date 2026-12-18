@@ -186,7 +186,7 @@ function freshState() {
     settingsSectionPage: new Map<string, number>(),
     settingsSubview: 'models',
     settingsQuery: '',
-    settingsOnlyOff: false,
+    settingsOffOpen: false,
     view: 'settings',
     offline: false,
   };
@@ -224,7 +224,7 @@ function fns(env: Env): Api {
     'state', 'h', 'svgEl', 'api', 'showNotice', 'viewRoot', 'backBar',
     'topNavActions', 'isSplitViewport', 'stopPolling', 'stopLiveWatch',
     'disconnectStream', 'stopAllAudio', 'focusViewHeading', 'emptyBlock',
-    `${relativeTimeSrc}\n${splitSlice}\n${src.slice(wmStart, wmEnd)}\n${sliceFn(src, 'modelDisplay')}\n${sliceFn(src, 'prettifyModelName')}\n${slice}\n; return { settingsGroupState, settingsToggleModelGroup, settingsCliCard, settingsModelEnabled, adaptSettingsSnapshot, settingsDominantPrice, settingsModelFact };`,
+    `${relativeTimeSrc}\n${sliceFn(src, 'plainWorkerLabel')}\n${splitSlice}\n${src.slice(wmStart, wmEnd)}\n${sliceFn(src, 'modelDisplay')}\n${sliceFn(src, 'prettifyModelName')}\n${slice}\n; return { settingsGroupState, settingsToggleModelGroup, settingsCliCard, settingsModelEnabled, adaptSettingsSnapshot, settingsDominantPrice, settingsModelFact };`,
   );
   const fakePane = makeEl('div', { class: 'settings-pane' });
   global.document = {

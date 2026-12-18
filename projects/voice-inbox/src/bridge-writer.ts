@@ -522,9 +522,9 @@ export const MEMBER_PAGING_CLAUSE =
   'never page — anything you need from the person goes through the task input question action';
 
 export const OPERATOR_NEXT_PARENTHETICAL =
-  "operator's next step only; omitted when nothing runnable by operator";
+  "operator's next step only, in 50 characters or fewer; omitted when nothing runnable by operator";
 export const MEMBER_NEXT_PARENTHETICAL =
-  "requester's next step only; omitted when nothing runnable by requester";
+  "requester's next step only, in 50 characters or fewer; omitted when nothing runnable by requester";
 
 /** PINNED COPIES (member-injection fix, 2026-11-23): the two operator-only
  *  command teachings, slot-ized so a member is never taught a command its
@@ -840,6 +840,11 @@ export const LEAN_PROTOCOL_SUFFIX =
 /** "Act on this instead" (2026-12-16): the operator refused a quick answer, so
  *  the same words go out again as work. Byte-twin of route_task.py
  *  ACT_NOT_ANSWER_FRAMING (sync-twins.test.ts pins the two equal). */
+/** "Not happy with the answer" (2026-12-18): the quick answer itself fell
+ *  short. Byte-twin of route_task.py ANSWER_NOT_GOOD_FRAMING (sync-twins). */
+export const ANSWER_NOT_GOOD_FRAMING =
+  'The operator already got a quick answer to this message and was not happy with it: it was wrong, thin or missed the point. Check properly and give a full, correct answer, doing any work it needs; do not repeat the quick answer. ';
+
 export const ACT_NOT_ANSWER_FRAMING =
   'The operator already got a quick answer to this message and it was not what they wanted: they want it acted on. Work out what it asks to be done or fixed and do it; do not reply with only another explanation. ';
 

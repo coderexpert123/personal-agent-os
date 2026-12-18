@@ -24,6 +24,9 @@ from typing import NoReturn
 # Byte-twins of src/todos.ts (pinned by tests/test_todos_script.py).
 TODO_TEXT_MAX = 500
 TODO_MAX = 200
+# Two lines of a phone row. An assistant's to-do must fit; detail goes in --note.
+TODO_SHORT_MAX = 50
+TODO_NOTE_MAX = 2000
 
 TENANT_ID_RE = re.compile(r"^t-[A-Za-z0-9_.-]+$")
 
@@ -151,14 +154,35 @@ def _resolve_target_id(conn: sqlite3.Connection, tenant_id: str, todo_id: str | 
     return str(row["id"])
 
 
-def cmd_add(conn: sqlite3.Connection, tenant_id: str, text: str) -> None:
+def cmd_add(
+    conn: sqlite3.Connection, tenant_id: str, text: str, note: str | None = None, conversation: str | None = None
+) -> None:
     valid = _validate_text(text)
+    if len(valid) > TODO_SHORT_MAX:
+        fail(
+            f"text is {len(valid)} characters; keep it to {TODO_SHORT_MAX} so it fits two lines on a phone. "
+            "Put the detail in --note, link the conversation with --conversation, or split it into separate to-dos"
+        )
+    note = (note or "").strip() or None
+    if note and len(note) > TODO_NOTE_MAX:
+        fail(f"note must be at most {TODO_NOTE_MAX} characters")
+    if note and conversation:
+        fail("a to-do holds a note or a conversation, not both")
+    if conversation and conn.execute(
+        "SELECT 1 FROM tasks WHERE tenant_id = ? AND conversation_id = ? LIMIT 1", (tenant_id, conversation)
+    ).fetchone() is None:
+        fail(f"conversation not found: {conversation}")
     todo_id = mint_todo_id()
     now = now_iso()
     with conn:
+        if conversation:  # one open linked to-do per conversation
+            conn.execute(
+                "DELETE FROM todos WHERE tenant_id = ? AND conversation_id = ? AND done = 0", (tenant_id, conversation)
+            )
         conn.execute(
-            "INSERT INTO todos (id, tenant_id, text, done, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)",
-            (todo_id, tenant_id, valid, now, now),
+            "INSERT INTO todos (id, tenant_id, text, done, created_at, updated_at, note, conversation_id) "
+            "VALUES (?, ?, ?, 0, ?, ?, ?, ?)",
+            (todo_id, tenant_id, valid, now, now, note, conversation),
         )
         conn.execute(
             "DELETE FROM todos WHERE tenant_id = ? AND id NOT IN ("
@@ -178,6 +202,28 @@ def cmd_list(conn: sqlite3.Connection, tenant_id: str) -> None:
         print(f"{row['id']}  [{status}]  {row['text']}")
 
 
+def _settle_next_action(conn: sqlite3.Connection, tenant_id: str, tid: str, now: str) -> None:
+    """Ticking a linked to-do closes the stored next step it was made from,
+    unless a later answer left a new one (twin: ledger.ts settleNextActionForTodo)."""
+    row = conn.execute(
+        "SELECT conversation_id, created_at FROM todos WHERE tenant_id = ? AND id = ?", (tenant_id, tid)
+    ).fetchone()
+    if row is None or not row["conversation_id"]:
+        return
+    made = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+    for task in conn.execute(
+        "SELECT updated_at FROM tasks WHERE tenant_id = ? AND conversation_id = ? AND state = 'done'",
+        (tenant_id, row["conversation_id"]),
+    ):
+        if datetime.fromisoformat(task["updated_at"].replace("Z", "+00:00")) > made:
+            return
+    conn.execute(
+        "UPDATE conversation_meta SET next_action = NULL, viewed_at = ? "
+        "WHERE tenant_id = ? AND conversation_id = ? AND next_action IS NOT NULL",
+        (now, tenant_id, row["conversation_id"]),
+    )
+
+
 def cmd_set_done(conn: sqlite3.Connection, tenant_id: str, done: bool, todo_id: str | None, text: str | None) -> None:
     tid = _resolve_target_id(conn, tenant_id, todo_id, text)
     now = now_iso()
@@ -186,6 +232,8 @@ def cmd_set_done(conn: sqlite3.Connection, tenant_id: str, done: bool, todo_id: 
             "UPDATE todos SET done = ?, updated_at = ? WHERE tenant_id = ? AND id = ?",
             (1 if done else 0, now, tenant_id, tid),
         )
+        if done:
+            _settle_next_action(conn, tenant_id, tid, now)
     if cur.rowcount == 0:
         fail(f"todo not found: {tid}")
     verb = "done" if done else "reopened"
@@ -218,7 +266,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_add = sub.add_parser("add", help="Add a to-do item")
-    p_add.add_argument("--text", required=True, help="To-do text (trimmed, 1..500 chars)")
+    p_add.add_argument("--text", required=True, help=f"The to-do itself, at most {TODO_SHORT_MAX} characters (two lines on a phone)")
+    p_add.add_argument("--note", help="Longer detail, shown when the to-do is opened")
+    p_add.add_argument("--conversation", help="Conversation id to open on tap (instead of --note)")
 
     sub.add_parser("list", help="List operator to-dos (oldest first)")
 
@@ -243,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         tenant_id = resolve_operator_tenant(conn)
         if args.cmd == "add":
-            cmd_add(conn, tenant_id, args.text)
+            cmd_add(conn, tenant_id, args.text, args.note, args.conversation)
         elif args.cmd == "list":
             cmd_list(conn, tenant_id)
         elif args.cmd == "done":

@@ -16,7 +16,7 @@ import { publishPending, publisherGitDir, recoverLedger } from './publish.js';
 import { expectedRulesets, ghReady, runGh } from './rulesets.js';
 import { isoOf } from './records.js';
 import { flowNow, type FlowContext } from './run-git.js';
-import { pageBody } from './detectors.js';
+import { readPageFileGbSync } from '../page-file.js';
 
 export type Emit = (line: string) => void;
 const MIN = 60_000;
@@ -29,6 +29,13 @@ export function diskFreeGb(paHome: string): number {
   try { const s = statfsSync(paHome); return (Number(s.bavail) * Number(s.bsize)) / 2 ** 30; } catch { return Number.POSITIVE_INFINITY; }
 }
 
+/** Not pageBody: a person reads this page to learn why the drive is low, so it says it in plain words and names the Windows memory file, the usual cause. */
+export function diskPageBody(floorGb: number, freeGb: number, pageFileGb: number | null): string {
+  const r = (n: number): number => Math.floor(n * 10) / 10;
+  const pf = pageFileGb === null ? '' : ` The Windows memory file is ${r(pageFileGb)} GB and grows when many programs run.`;
+  return `Only ${r(freeGb)} GB is free on this machine's drive (minimum ${floorGb} GB).${pf} Release checks here are paused. No work is lost, and they restart by themselves when space returns.`;
+}
+
 /** Check 1 of both cycles. Pages and returns true when below the floor. */
 export function diskBelowFloor(ctx: FlowContext): { below: boolean; free: number } {
   const free = diskFreeGb(ctx.paHome);
@@ -36,7 +43,7 @@ export function diskBelowFloor(ctx: FlowContext): { below: boolean; free: number
   if (free >= floor) return { below: false, free };
   page({
     subject: FLOW_SUBJECTS.disk(floor, ctx.refs.machine), dedupKey: `flow:disk:${ctx.refs.machine}`,
-    body: pageBody(ctx, 'disk', localDate(flowNow()), `disk-below-${floor}-gib`, `free GiB: ${Math.floor(free * 10) / 10}`),
+    body: diskPageBody(floor, free, readPageFileGbSync()),
   });
   return { below: true, free };
 }

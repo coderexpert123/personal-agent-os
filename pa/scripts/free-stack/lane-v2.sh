@@ -26,6 +26,11 @@ export PA_FREE_STACK_LANE=1
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 REPO_ROOT="$(cygpath -m "$REPO_ROOT" 2>/dev/null || printf '%s' "$REPO_ROOT")"
 LOGDIR="${LANE_LOG_DIR:-$REPO_ROOT/scratch/lane-logs}"; mkdir -p "$LOGDIR"; STATUS="$LOGDIR/lane.status"
+# Private opencode store per run (2026-12-16): a runner killed from outside leaves its
+# store files behind (no trap fires on a force-kill), so anything older than a day is
+# pruned here; this run's own files are removed by invoke and by the EXIT trap.
+find "$LOGDIR" -maxdepth 1 \( -name 'oc-*.db' -o -name 'oc-*.db-wal' -o -name 'oc-*.db-shm' \) -mmin +1440 -delete 2>/dev/null || true
+oc_store_clean() { rm -f "$LOGDIR"/oc-*-$$.db "$LOGDIR"/oc-*-$$.db-wal "$LOGDIR"/oc-*-$$.db-shm 2>/dev/null || true; }
 # Async work registry writer (async-work-visibility SPEC 2026-10-28 §6.1). One append-only
 # observation line per STATE TRANSITION (never per candidate): the conversation's background-
 # work chip and the escalation router read it via readLiveAsyncWork (pa/src/lib/observations.ts).
@@ -75,7 +80,7 @@ if ! mkdir "$QLOCK" 2>/dev/null; then
   mkdir "$QLOCK" 2>/dev/null || { echo "$(date +%H:%M:%S) REFUSED queue=$1 (lock race)" >> "$STATUS"; exit 4; }
 fi
 echo "$$" > "$QLOCK/pid"
-trap '[ "$(cat "$QLOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$QLOCK"' EXIT
+trap '[ "$(cat "$QLOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$QLOCK"; oc_store_clean' EXIT
 . "$REPO_ROOT/pa/scripts/free-stack/lane-register.sh"   # defines lane_post_step (used by emit_step) + lane_register_*
 async_emit started "" "" "${LANE_TASK_ID:-}"
 # Uniform lane lines (WP-H, 2026-11-05): see lane.sh's block above its emit_step — a lane
@@ -192,8 +197,45 @@ lane_timeout() { # $1 = seconds, rest = command; exit 124 on timeout (GNU timeou
   return $rc
 }
 
+# A stopped helper must really stop (2026-12-16): `pa hop --owner-pid` ends the
+# child tree when this runner is killed from outside, and `opencode run
+# --standalone` keeps the work in a private server that dies with the client.
+# Both capabilities are probed ONCE per run and the answer is remembered.
+HOP_STOP_SUPPORT=""; OC_STANDALONE=""
+hop_probe() { # a FILE check: --owner-pid ships in this checkout's build (no pa call, no timer, no ps)
+  HOP_STOP_SUPPORT=0
+  grep -q -- '--owner-pid' "$REPO_ROOT/pa/dist/src/commands/hop.js" 2>/dev/null && HOP_STOP_SUPPORT=1
+  return 0
+}
+hop_stop_args() { # $1 = candidate timeout secs; prints "--timeout N --owner-pid P" when pa hop supports it
+  [ "$HOP_STOP_SUPPORT" = 1 ] || return 0
+  printf -- '--timeout %s --owner-pid %s' "$1" "$ASYNC_PID"
+}
+oc_standalone() { # $1 = opencode cli; prints --standalone when `run --help` advertises it
+  if [ -z "$OC_STANDALONE" ]; then
+    if "$1" run --help 2>&1 | grep -q -- '--standalone'; then OC_STANDALONE=1; else OC_STANDALONE=0; fi
+  fi
+  [ "$OC_STANDALONE" = 1 ] && printf '%s' '--standalone'
+  return 0
+}
+
 invoke() { # cli model msg log timeout
   local oc="" kc=""; case "$1" in opencode) oc="$(npm_cli_path opencode)";; kilo) kc="$(npm_cli_path kilo)";; esac
+  # --standalone is decided ONCE, here in the shell: a value set inside $( ) is lost, so
+  # the calls below would otherwise probe `run --help` again on every single run.
+  local ocdb="" ocdb_prev="" ocdb_had=0
+  if [ "$1" = opencode ]; then
+    oc_standalone "$oc" >/dev/null
+    if [ "$OC_STANDALONE" = 1 ]; then
+      # One private opencode store per run (2026-12-16): the shared store resumes every
+      # unfinished session when its background server starts, so each run gets its own.
+      local ob; ob="$(basename "$4")"; ob="${ob%.*}"
+      ocdb="$LOGDIR/oc-$ob-$$.db"
+      command -v cygpath >/dev/null 2>&1 && ocdb="$(cygpath -m "$ocdb" 2>/dev/null || printf '%s' "$ocdb")"
+      if [ -n "${OPENCODE_DB+x}" ]; then ocdb_had=1; ocdb_prev="$OPENCODE_DB"; fi
+      export OPENCODE_DB="$ocdb"
+    fi
+  fi
   # WP-D (cli-fleet): `pa hop` wraps every CLI call (hop ledger row + git-stash shim + dispatch window);
   # argv after `--` is byte-identical to the direct form. `pa` absent => direct invoke, one STATUS note.
   if command -v pa >/dev/null 2>&1; then
@@ -201,20 +243,26 @@ invoke() { # cli model msg log timeout
     case "$1" in
       # `bash` prefix: the npm-global {opencode,kilo} shims are extensionless sh shims, which pa hop's Node spawn
       # cannot exec directly on Windows (ENOENT, found by test-model-verdicts E2E); argv after the shim is unchanged.
-      opencode) lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- bash "$oc" run --auto -m "$2" "$3" > "$4" 2>&1;;
-      kilo)     lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- bash "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
-      dclaude)  lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- cmd //c dclaude --swe2 -p "$3" --dangerously-skip-permissions > "$4" 2>&1;;
-      kgzclaude|kgqclaude) lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
+      opencode) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- bash "$oc" run $(oc_standalone "$oc") --auto -m "$2" "$3" > "$4" 2>&1;;
+      kilo)     lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- bash "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      dclaude)  lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- cmd //c dclaude --swe2 -p "$3" --dangerously-skip-permissions > "$4" 2>&1;;
+      kgzclaude|kgqclaude) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
     esac
   else
     if [ "${hopnote_logged:-0}" = 0 ]; then echo "$(date +%H:%M:%S) NOTE pa not on PATH — stash guard + dispatch window inactive for this run" >> "$STATUS"; hopnote_logged=1; fi
     case "$1" in
-      opencode) lane_timeout "$5" "$oc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      opencode) lane_timeout "$5" "$oc" run $(oc_standalone "$oc") --auto -m "$2" "$3" > "$4" 2>&1;;
       kilo)     lane_timeout "$5" "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
       dclaude)  lane_timeout "$5" cmd //c dclaude --swe2 -p "$3" --dangerously-skip-permissions > "$4" 2>&1;;
       kgzclaude|kgqclaude) lane_timeout "$5" cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
     esac
-  fi; }
+  fi
+  local rc=$?
+  if [ -n "$ocdb" ]; then
+    if [ "$ocdb_had" = 1 ]; then export OPENCODE_DB="$ocdb_prev"; else unset OPENCODE_DB; fi
+    rm -f "$ocdb" "$ocdb-wal" "$ocdb-shm" 2>/dev/null
+  fi
+  return $rc; }
 # WP-D advisory claims (audit defect-1a): one `pa claim` per brief-declared FILES: path, held beside the
 # filelock (which stays the lane-vs-lane authority). Fail-open: pa missing / claim refused => ONE STATUS line.
 BRIEF_CLAIMS=""
@@ -274,6 +322,7 @@ fi
 escalated_any=0   # run-scoped (§6.3): the lane-terminal token is "escalated" when any brief escalated
 skipped_any=0     # run-scoped (audit-fix wave AF-13): a brief skipped for a file lock never finished
 ACCEPTED_BRIEFS=""   # every brief this run accepted (post resume-skip); feeds the terminal REPORT check
+hop_probe   # ONCE per run, in this shell: a value set inside $( ) is lost
 while IFS= read -r line || [ -n "$line" ]; do
   brief=$(queue_brief_name "$line"); [ -z "$brief" ] && continue; case "$line" in \#*) continue;; esac
   if lane_resume_skip "$brief"; then echo "$(date +%H:%M:%S) RESUME-SKIP $brief -- completed before the restart" >> "$STATUS"; continue; fi
@@ -354,7 +403,7 @@ while IFS= read -r line || [ -n "$line" ]; do
       last_work_cli="$cli"; last_work_model="$model"   # the candidate now holds work (WP-H run-level context)
       touch_file_locks
       case "$brief" in *verify*|*-r[0-9]*) emit_step "Verifying: $name check is underway on the background lane." "$cli" "$model";; *) emit_step "Building: $name is underway on the background build lane." "$cli" "$model";; esac
-      invoke "$cli" "$model" "$(prompt "$brief")" "$log" 5400; rc=$?
+      invoke "$cli" "$model" "$(prompt "$brief")" "$log" "${LANE_CANDIDATE_TIMEOUT:-5400}"; rc=$?
       [ -n "$MSLOT" ] && rm -rf "$MSLOT" 2>/dev/null
       if ratelimited "$log"; then pa model-cap --penalize "$mtag" >/dev/null 2>&1; notereset "$log"; echo "$(date +%H:%M:%S) RATELIMIT $brief ($cli $model) rc=$rc — next candidate" >> "$STATUS"; record_skip "$cli" "$model"; continue; fi
       if ! tail -n 150 "$log" | grep -qE "^(\*\*)?(VERDICT|Verdict)[:*]|^## VERDICT|^## FINAL|BUILD DONE|BUILD BLOCKED|READY TO BUILD|NOT READY|VERDICT: (PASS|FAIL)"; then echo "$(date +%H:%M:%S) INCOMPLETE $brief ($cli $model) rc=$rc — no final verdict in log; next candidate" >> "$STATUS"; record_skip "$cli" "$model"; if nooutput_strike "$tag" "$log"; then echo "$(date +%H:%M:%S) DEMOTE $brief ($cli $model) — 3 consecutive runs with no final verdict; dead 4h" >> "$STATUS"; fi; continue; fi

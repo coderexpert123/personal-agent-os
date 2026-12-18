@@ -79,6 +79,10 @@ describe('turn-completion-rules', () => {
       assert.ok(!b.includes("'"), 'no apostrophe');
     }
     assert.ok(TC_TRACKED_RUN.startsWith('- A run tracked in the async-work registry'));
+    // Work stays in the turn (operator, 2026-12-16): the tracked-run bullet
+    // teaches waiting in this turn, never ending the run to wait.
+    assert.ok(TC_TRACKED_RUN.includes('the turn stays open until the run finishes'));
+    assert.ok(!TC_TRACKED_RUN.includes('end your run without closing'));
     assert.equal(TURN_COMPLETION_RULES_TEXT, TURN_COMPLETION_RULES.join('\n'));
     assert.doesNotMatch(TURN_COMPLETION_RULES[3]!, /--chat-id/);
   });

@@ -187,6 +187,7 @@ describe('ensureBrowserChrome', () => {
     assert.deepEqual(spawn.args, [
       '--remote-debugging-port=9333',
       `--user-data-dir=${profileDir}`,
+      '--profile-directory=Default',
       '--no-first-run',
       '--no-default-browser-check',
       '--restore-last-session=false',
@@ -221,6 +222,27 @@ describe('ensureBrowserChrome', () => {
       '--window-position=40,40',
       'a headed launch must pass an explicit on-screen position so it never inherits the profile saved off-screen placement (RO-7)',
     );
+  });
+
+  it('a slow-starting Chrome (port answers ~20 s after spawn) makes it on the default budget, nothing killed', async () => {
+    const realNow = Date.now;
+    let now = 1_000_000;
+    Date.now = () => now;
+    try {
+      const spawnAt = now;
+      const { deps, calls } = makeDeps({
+        // No clock seam in the deps: the poll loop reads Date.now(), so the
+        // fake sleep drives the clock for it (no real waiting).
+        fetchVersion: async () => (now >= spawnAt + 20_000 ? { webSocketDebuggerUrl: WS_URL } : null),
+        sleep: async (ms) => { now += ms; },
+      });
+      const handle = await ensureBrowserChrome({ port: 9222, profileDir: join(tempDir, 'browser-profile') }, deps);
+      assert.equal(handle.startedByUs, true);
+      assert.equal(calls.spawn.length, 1);
+      assert.deepEqual(calls.kill, [], 'a Chrome that answered must never be killed');
+    } finally {
+      Date.now = realNow;
+    }
   });
 
   it('a spawn that never answers is killed and its pidfile removed before the timeout throw', async () => {
@@ -278,6 +300,32 @@ describe('ensureBrowserChrome', () => {
       /Timed out after 300ms/,
     );
     assert.deepEqual(calls.kill, [4242]);
+  });
+
+  it('a profile holder that appears only after the spawn does not turn the timeout into the contention error', async () => {
+    const profileDir = join(tempDir, 'browser-profile');
+    let spawned = false;
+    const { deps, calls } = makeDeps({
+      fetchVersion: async () => null,
+      spawnProcess: (chromePath, args, opts) => {
+        calls.spawn.push({ path: chromePath, args, opts });
+        spawned = true;
+        return { pid: 4242, unref() {}, on() {} };
+      },
+      // The holder "appears" only once our Chrome was spawned: it is the new
+      // Chrome's own child carrying the profile marker, not a pre-existing
+      // orphan, so it must not be blamed as "already held" on the timeout.
+      listChromeCmdlines: async () => (spawned ? [
+        { pid: 19424, cmdline: `"C:\\chrome.exe" --remote-debugging-pipe --user-data-dir="${profileDir}"` },
+      ] : []),
+    });
+    const err = await ensureBrowserChrome({ port: 9222, profileDir, timeoutMs: 300 }, deps).then(
+      () => undefined,
+      (e: Error) => e,
+    );
+    assert.ok(err, 'must time out');
+    assert.match(err.message, /Timed out after 300ms/);
+    assert.doesNotMatch(err.message, /already held/);
   });
 
   it('a child error event fails fast with a clear error and cleans up', async () => {
@@ -340,6 +388,7 @@ describe('ensureBrowserChrome', () => {
     assert.equal(handle.startedByUs, true);
     assert.equal(calls.spawn.length, 1);
     assert.ok(calls.spawn[0].args.includes('--headless=new'));
+    assert.ok(calls.spawn[0].args.includes('--profile-directory=Default'));
     assert.ok(!calls.spawn[0].args.includes('--window-size=1280,800'));
     assert.ok(
       !calls.spawn[0].args.some((a) => a.startsWith('--window-position=')),

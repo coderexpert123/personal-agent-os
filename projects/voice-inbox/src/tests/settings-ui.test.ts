@@ -226,7 +226,7 @@ function freshState() {
     settingsSectionPage: new Map(),
     settingsSubview: 'index',
     settingsQuery: '',
-    settingsOnlyOff: false,
+    settingsOffOpen: false,
     settingsFacets: emptyFacets(),   // committed facet filter (M2)
     settingsFacetDraft: null as ReturnType<typeof emptyFacets> | null, // the open Filters sheet's transient pick
     settingsFacetQuery: '',          // the Filters sheet's chip-list search
@@ -255,13 +255,8 @@ interface SettingsApi {
   settingsSectionName: (id: string) => string;
   settingsCliEnabled: (c: Record<string, unknown>) => boolean;
   settingsModelEnabled: (c: Record<string, unknown>, m: Record<string, unknown>) => boolean;
-  settingsAnyOff: () => boolean;
-  settingsFilterClis: (clis: Record<string, unknown>[]) => Record<string, unknown>[];
   settingsCliMatches: (c: Record<string, unknown>, q: string) => boolean;
-  settingsSummary: () => FakeEl | null;
-  settingsSummaryParts: (clis: Record<string, unknown>[]) => { cliOn: number; cliCount: number; modelOn: number; modelCount: number; offCount: number; modelOff: number };
   settingsCliCard: (c: Record<string, unknown>) => FakeEl;
-  settingsStatusChip: (c: Record<string, unknown>) => FakeEl;
   settingsToggleCli: (c: Record<string, unknown>) => Promise<void>;
   settingsToggleModel: (c: Record<string, unknown>, m: Record<string, unknown>) => Promise<void>;
   settingsPatch: (toggles: unknown, rollback: (() => void) | null) => Promise<void>;
@@ -326,7 +321,7 @@ function settingsFns(env: Env): SettingsApi {
     'topNavActions', 'isSplitViewport', 'stopPolling', 'stopLiveWatch',
     'disconnectStream', 'stopAllAudio', 'focusViewHeading', 'emptyBlock',
     'sheetEl', 'scrimEl', 'sheetTrigger', 'closeSheet', 'armSheetKeyboard',
-    `${relativeTimeSrc}\n${splitSlice}\n${workerModelSlice}\n${modelDisplaySlice}\n${prettifySlice}\n${slice}\n; return { SETTINGS_SECTIONS, settingsSectionName, settingsCliEnabled, settingsModelEnabled, settingsAnyOff, settingsFilterClis, settingsCliMatches, settingsSummary, settingsCliCard, settingsStatusChip, settingsToggleCli, settingsToggleModel, settingsPatch, settingsResetAll, settingsDominantPrice, settingsPriceLabel, settingsModelFact, adaptSettingsSnapshot, loadSettings,`
+    `${relativeTimeSrc}\n${sliceFn(src, 'plainWorkerLabel')}\n${splitSlice}\n${workerModelSlice}\n${modelDisplaySlice}\n${prettifySlice}\n${slice}\n; return { SETTINGS_SECTIONS, settingsSectionName, settingsCliEnabled, settingsModelEnabled, settingsCliMatches, settingsCliCard, settingsToggleCli, settingsToggleModel, settingsPatch, settingsResetAll, settingsDominantPrice, settingsPriceLabel, settingsModelFact, adaptSettingsSnapshot, loadSettings,`
     + ` settingsToggleModelGroup, settingsModelGroups: ${guard('settingsModelGroups')}, settingsEffortMembers: ${guard('settingsEffortMembers')},`
     + ` settingsProviderFacet: ${guard('settingsProviderFacet')}, settingsFacetValues: ${guard('settingsFacetValues')},`
     + ` settingsModelFacetsOk: ${guard('settingsModelFacetsOk')}, settingsFacetFilterClis: ${guard('settingsFacetFilterClis')},`
@@ -397,7 +392,7 @@ describe('Settings view (WP3)', () => {
    it('pins the SETTINGS_SECTIONS: Models built-first, the other seven coming later', () => {
     const api = settingsFns(makeEnv());
     assert.deepEqual(api.SETTINGS_SECTIONS.map((s) => s.id),
-      ['models', 'passwords', 'voice', 'notifications', 'connections', 'data', 'assistant', 'about', 'health']);
+      ['models', 'passwords', 'voice', 'notifications', 'connections', 'data', 'assistant', 'health', 'about']);
     assert.equal(api.SETTINGS_SECTIONS[0].name, 'Models');
     assert.equal(api.SETTINGS_SECTIONS[0].id, 'models');
   });
@@ -406,48 +401,8 @@ describe('Settings view (WP3)', () => {
     const api = settingsFns(makeEnv());
     assert.equal(api.settingsSectionName('models'), 'Models');
     assert.equal(api.settingsSectionName('voice'), 'Voice');
-    assert.equal(api.settingsSectionName('about'), 'About');
+    assert.equal(api.settingsSectionName('about'), 'This app');
     assert.equal(api.settingsSectionName('bogus'), 'Settings');
-  });
-
-  it('settingsSummaryParts counts enabled CLIs and models', () => {
-    const { settingsSummaryParts } = settingsFns(makeEnv());
-    // Slice is not directly returned — test via the summary line text.
-  });
-
-  it('settingsSummary renders "All N on · M models" when everything is on', () => {
-    const env = makeEnv();
-    const { settingsSummary } = settingsFns(env);
-    env.state.settingsModels = CLI_DATA as Record<string, unknown>[];
-    const node = settingsSummary();
-    assert.ok(node, 'a loaded roster renders a summary');
-    const text = textOf(node);
-    assert.match(text, /^All 3 on · 7 models$/, 'one short sentence — no "of", no technical noun');
-  });
-
-  it('settingsSummary shows "off" counts when something is disabled', () => {
-    const env = makeEnv();
-    const { settingsSummary } = settingsFns(env);
-    env.state.settingsModels = JSON.parse(JSON.stringify(CLI_DATA)) as Record<string, unknown>[];
-    env.state.settingsModels![0].enabled = false; // agy off (3 models)
-    (env.state.settingsModels![2].models as Record<string, unknown>[])[0].enabled = false; // devin/swe-2-max off (1 model)
-    const node = settingsSummary();
-    assert.ok(node, 'a loaded roster renders a summary');
-    const text = textOf(node);
-    // agy off → 2 of 3 assistants on; agy's 3 + devin's 1 = 4 models off.
-    assert.match(text, /2 of 3 on/);
-    assert.match(text, /1 assistant and 4 models off/);
-    assert.doesNotMatch(text, /3 of 7 models/, 'the model on-fraction is retired copy');
-    assert.doesNotMatch(text, /CLI/, 'plain-language register — never the technical noun');
-  });
-
-  it('settingsSummary handles null/empty models gracefully', () => {
-    const env = makeEnv();
-    const { settingsSummary } = settingsFns(env);
-    env.state.settingsModels = null;
-    assert.equal(settingsSummary(), null, 'no data yet → the summary is omitted entirely');
-    env.state.settingsModels = [];
-    assert.equal(settingsSummary(), null, 'an empty roster says nothing either');
   });
 
   it('settingsCliEnabled reads the enabled flag, defaulting to true', () => {
@@ -464,37 +419,25 @@ describe('Settings view (WP3)', () => {
     assert.equal(settingsModelEnabled(cli, model), false, 'CLI off silences all its models');
   });
 
-  it('settingsAnyOff detects disabled CLIs and models', () => {
+  it('assistants that are off fold under one line; a search shows them flat', () => {
     const env = makeEnv();
-    const { settingsAnyOff } = settingsFns(env);
+    const { settingsModelsPane } = settingsFns(env);
     env.state.settingsModels = JSON.parse(JSON.stringify(CLI_DATA)) as Record<string, unknown>[];
-    assert.equal(settingsAnyOff(), false, 'all on → no off items');
-    (env.state.settingsModels![2].models as Record<string, unknown>[])[0].enabled = false;
-    assert.equal(settingsAnyOff(), true, 'a model off → anyOff');
-    env.state.settingsModels!.forEach((c: any) => c.enabled = true);
     env.state.settingsModels![0].enabled = false;
-    assert.equal(settingsAnyOff(), true, 'a CLI off → anyOff');
-  });
-
-  it('settingsFilterClis hides CLI-off rows when onlyOff is active', () => {
-    const env = makeEnv();
-    const { settingsFilterClis, settingsAnyOff } = settingsFns(env);
-    env.state.settingsModels = JSON.parse(JSON.stringify(CLI_DATA)) as Record<string, unknown>[];
-    (env.state.settingsModels![2].models as Record<string, unknown>[])[1].enabled = false; // devin/swe-2 off
-    env.state.settingsOnlyOff = true;
-    // agy is on, codex is on, devin has one model off
-    const filtered = settingsFilterClis(env.state.settingsModels!);
-    assert.equal(filtered.length, 1, 'only devin (which has a model off)');
-    assert.equal(filtered[0].id, 'devin');
-    assert.equal(settingsAnyOff(), true, 'devin still has a model off');
-  });
-
-  it('settingsFilterClis returns all clis when onlyOff is false', () => {
-    const env = makeEnv();
-    const { settingsFilterClis } = settingsFns(env);
-    env.state.settingsModels = JSON.parse(JSON.stringify(CLI_DATA)) as Record<string, unknown>[];
-    env.state.settingsOnlyOff = false;
-    assert.equal(settingsFilterClis(env.state.settingsModels!).length, 3);
+    const names = (pane: FakeEl) => findAll(pane, 'settings-cli-name').map((n) => textOf(n));
+    const folded = settingsModelsPane();
+    assert.equal(names(folded).length, 2, 'only what is on');
+    assert.match(textOf(findAll(folded, 'settings-off-toggle')[0]), /Switched off1/);
+    assert.ok(!textOf(folded).includes('Turn on every'), 'the bulk switch is not one stray tap away');
+    env.state.settingsOffOpen = true;
+    const open = settingsModelsPane();
+    assert.equal(names(open).length, 3);
+    assert.ok(textOf(open).includes('Turn on every assistant and model'));
+    env.state.settingsOffOpen = false;
+    env.state.settingsQuery = 'antigravity';
+    const searched = settingsModelsPane();
+    assert.deepEqual(names(searched), ['Antigravity'], 'a search reaches what is off');
+    assert.equal(findAll(searched, 'settings-off-toggle').length, 0);
   });
 
   it('settingsCliMatches matches name, sub, and model names', () => {
@@ -505,7 +448,7 @@ describe('Settings view (WP3)', () => {
     assert.equal(settingsCliMatches(cli, 'xyz'), false, 'no match');
   });
 
-  it('settingsCliCard renders name, status dot + word, model count, toggle, and chevron', () => {
+  it('settingsCliCard renders name, status word, model count, toggle, and chevron', () => {
     const env = makeEnv();
     const { settingsCliCard } = settingsFns(env);
     const cli = JSON.parse(JSON.stringify(CLI_DATA[0]));
@@ -514,17 +457,11 @@ describe('Settings view (WP3)', () => {
 
     const names = findAll(card, 'settings-cli-name');
     assert.equal(names.length, 1);
-    assert.match(textOf(names[0]), /agy/);
+    assert.equal(textOf(names[0]), 'Antigravity', 'the name people know, not the id');
 
-    // Phone shape: a colour dot beside the name + the status word in the meta
-    // line — never the uppercase chip.
-    const dots = findAll(card, 'settings-cli-dot');
-    assert.equal(dots.length, 1, 'one status dot on the collapsed line');
-    assert.ok(findAll(card, 'settings-dot-cooling').length === 1, 'dot tone follows c.status');
     const words = findAll(card, 'settings-cli-status-word');
     assert.equal(words.length >= 1, true, 'a status word renders');
     assert.equal(textOf(words[0]), 'Back in 5m', 'cooling reads as a real time');
-    assert.equal(findAll(card, 'settings-chip').length, 0, 'no uppercase chip on phone');
 
     const line2 = findAll(card, 'settings-cli-line2');
     assert.equal(line2.length, 1, 'one quiet meta line');
@@ -552,7 +489,7 @@ describe('Settings view (WP3)', () => {
 
     const line2 = findAll(card, 'settings-cli-line2');
     assert.equal(line2.length, 1, 'the meta line still renders');
-    assert.match(textOf(line2[0]), /Uses its own default/, 'plain zero-model copy');
+    assert.match(textOf(line2[0]), /Uses its own model/, 'plain zero-model copy');
 
     const switches = findAll(card, 'settings-switch');
     assert.equal(switches.length, 1, 'the master toggle stays');
@@ -588,6 +525,13 @@ describe('Settings view (WP3)', () => {
     const card2 = settingsCliCard(offCli);
     const line2 = findAll(card2, 'settings-cli-line2');
     assert.doesNotMatch(textOf(line2[0]), /off/, 'a retired row is never an "off" count');
+  });
+
+  it('the Android version This app offers is the one the releases page calls current', () => {
+    const offered = /const ANDROID_APP_VERSION = '([^']+)'/.exec(appSrc())?.[1];
+    const page = readFileSync(join(PKG_ROOT, 'public', 'releases.html'), 'utf8');
+    assert.equal(/<h2>([\d.]+) <span class="tag current">/.exec(page)?.[1], offered);
+    assert.ok(page.includes('download/VoiceInbox-' + offered + '.apk'));
   });
 
   it('copy guard: the settings slice never says CLI, config.yaml, or declared', () => {
@@ -754,14 +698,12 @@ describe('Settings view (WP3)', () => {
     const { settingsResetAll } = settingsFns(env);
     env.state.settingsModels = JSON.parse(JSON.stringify(CLI_DATA)) as Record<string, unknown>[];
     env.state.settingsModels![0].enabled = false;
-    env.state.settingsOnlyOff = true;
     env.state.settingsQuery = 'gemini';
 
     settingsResetAll();
     assert.ok(env.state.settingsModels!.every((c: any) => c.enabled), 'all CLIs on');
     assert.ok(env.state.settingsModels!.every((c: any) =>
       (c.models as any[]).every((m: any) => m.enabled)), 'all models on');
-    assert.equal(env.state.settingsOnlyOff, false, 'filter cleared');
     assert.equal(env.state.settingsQuery, '', 'search cleared');
     assert.equal(env.state.settingsOpen.size, 0, 'all cards collapsed');
     assert.equal(env.apiCalls.length, 1, 'one PATCH sent');
@@ -905,7 +847,7 @@ describe('Settings view (WP3)', () => {
     // pane got re-rendered content (not stuck on "Loading…").
     const pane = global.document.querySelector('.settings-pane');
     assert.ok(pane, 'settings pane exists');
-    assert.match(textOf(pane), /All 2 on · 2 models/, 'the one-sentence summary renders');
+    assert.match(textOf(pane), /AntigravityBack in 2h · 2 models/, 'the fetched assistants render');
   });
 });
 
@@ -1191,7 +1133,7 @@ describe('M2 facet filter', () => {
     assert.equal(out.length, 2, 'Clear all restores the unfiltered list');
   });
 
-  it('a card hides entirely when none of its models matches; the summary stays global', () => {
+  it('a card hides entirely when none of its models matches', () => {
     const env = makeEnv();
     const { settingsModelsPane } = settingsFns(env);
     env.state.settingsModels = facetClis();
@@ -1199,10 +1141,8 @@ describe('M2 facet filter', () => {
 
     const pane = settingsModelsPane();
     const cards = findAll(pane, 'settings-cli');
-    assert.deepEqual(cards.map((c) => textOf(findAll(c, 'settings-cli-name')[0])), ['kilo'],
+    assert.deepEqual(cards.map((c) => textOf(findAll(c, 'settings-cli-name')[0])), ['Kilo'],
       'devin (no resolvable provider) hides entirely');
-    assert.match(textOf(findAll(pane, 'settings-summary')[0]), /All 2 on · 3 models/,
-      'the summary line keeps showing GLOBAL counts');
   });
 
   it('the Filters button badge counts active selections; Apply commits, X dismisses', async () => {
@@ -1316,6 +1256,40 @@ function realFindAll(root: RealEl, cls: string): RealEl[] {
 function quotaOnly(windows: Array<Record<string, unknown>>): Record<string, unknown> {
   return { quota: { at: 'just now', stale: false, windows }, models: [] };
 }
+
+describe('prepaid credit left', () => {
+  const body = (credit: unknown): unknown => ({ workers: [{
+    id: 'aclaude', name: 'aclaude', enabled: true, status: { kind: 'manual-only', label: 'Only when picked' },
+    models: [], models_total: 0, credit,
+  }] });
+  const texts = (n: unknown): string => {
+    if (!n || typeof n !== 'object') return typeof n === 'string' ? n : '';
+    const el = n as { text?: string; children?: unknown[] };
+    return (el.text ?? '') + (el.children ?? []).map(texts).join('');
+  };
+  const adapt = (credit: unknown): Record<string, unknown> => settingsFns(makeEnv()).adaptSettingsSnapshot(body(credit))[0];
+  const day = 86400000;
+
+  it('shows the amount, the expiry and the age of the reading', () => {
+    const c = adapt({ balance_usd: 152.27, expires_at: new Date(Date.now() + 20 * day).toISOString(), measured_at: new Date().toISOString(), stale: false });
+    const text = texts(realMetaBlock()(c));
+    assert.match(text, /Credit left\$152\.27/);
+    assert.match(text, /Expires \d+ \w+ \d{4}\. Read from the Anthropic console just now$/);
+  });
+
+  it('never shows an amount whose credit has expired, and says when a reading is old', () => {
+    const c = adapt({ balance_usd: 152.27, expires_at: new Date(Date.now() - day).toISOString(), measured_at: new Date(Date.now() - 3 * day).toISOString(), stale: true });
+    const text = texts(realMetaBlock()(c));
+    assert.match(text, /Expired \d+/);
+    assert.doesNotMatch(text, /152\.27/);
+    assert.match(text, /so it may have changed$/);
+  });
+
+  it('shows nothing for an assistant without a reading', () => {
+    assert.equal(adapt(null)['credit'], null);
+    assert.equal(adapt(undefined)['credit'], null);
+  });
+});
 
 describe('quota bar fill width (real h())', () => {
   it('fills exactly the used share of the track, not the whole line', () => {

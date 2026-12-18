@@ -29,9 +29,21 @@ STUBS = {
 [ "$1" = start ] && { echo "am $*" >> "$PHONE/touched"; exit 0; }
 mode=$(cat "$PHONE/mode"); op=""; prev=""
 for a in "$@"; do [ "$prev" = op ] && op=$a; [ "$prev" = edge ] && echo "$a" > "$PHONE/edge"; prev=$a; done
+# The app's own step runner (PhoneJobRunner): "do" starts a job, "do-status" reports it.
+if [ "$op" = do ]; then echo "$*" >> "$PHONE/jobs"; echo "Broadcast completed: result=0, data=\\"$(cat "$PHONE/do-answer")\\""; exit 0; fi
+if [ "$op" = do-status ]; then echo "Broadcast completed: result=0, data=\\"job:$(base64 < "$PHONE/job-status" | tr -d '\n')\\""; exit 0; fi
+if [ "$op" = jev-key ]; then echo "$*" >> "$PHONE/keys"; echo "Broadcast completed: result=0, data=\\"stored\\""; exit 0; fi
+if [ "$op" = read ] && [ "$mode" = ok ]; then
+  touch "$PHONE/read"
+  if [ -s "$PHONE/no-tree" ]; then d="tree-none:$(cat "$PHONE/no-tree")"; else
+    n=$(grep -oE '(text|content-desc|hint)="[^"]' "$PHONE/ui.xml" | wc -l | tr -d ' ')
+    d="tree:$n:$(gzip -c "$PHONE/ui.xml" | base64 | tr -d '\\n')"; fi
+  echo "Broadcast completed: result=0, data=\\"$d\\""; exit 0
+fi
 [ "$mode" = no-app ] && { echo "Broadcast completed: result=0"; exit 0; }
 state=active
-if [ "$mode" = stopped ]; then state=stopped; rm -f "$PHONE/banner"
+if [ "$mode" = stuck ]; then state=not-moved
+elif [ "$mode" = stopped ]; then state=stopped; rm -f "$PHONE/banner"
 elif [ "$op" = end ]; then state=none; rm -f "$PHONE/banner"
 elif [ "$op" = start ]; then touch "$PHONE/banner"
 elif [ ! -e "$PHONE/banner" ]; then state=none; fi
@@ -56,8 +68,6 @@ cat "$PHONE/lock"
     "input": 'echo "input $*" >> "$PHONE/touched"',
     "sleep": "exit 0",
     "screencap": "printf '\\211PNG rest'",
-    "uiautomator": 'touch "$PHONE/read"',
-    "cat": 'case "$1" in /data/local/tmp/*) exec /bin/cat "$PHONE/ui.xml";; *) exec /bin/cat "$@";; esac',
 }
 
 ADB = """#!{python}
@@ -98,6 +108,11 @@ class Phone:
         adb.write_text(ADB.replace("{python}", sys.executable))
         adb.chmod(0o755)
         self.set(mode="ok", hide="none", size="1080x2400", front="com.android.chrome", lock="isKeyguardShowing=false")
+        # By default the app hands every job straight back as one a picture may help with,
+        # so the steps go on from the Mac (mac_steps), as the tests of phone_steps.py expect.
+        self.set(**{"do-answer": "started", "job-status": json.dumps({
+            "finished": True, "status": "handed_back", "why": "nothing on this screen fits the step",
+            "picture_may_help": True, "done": [], "did": []})})
         (self.dir / "ui.xml").write_text(UI)
         self.online = "1.2.3.4:5555\tdevice"
         (self.home / "voice-inbox" / "phone-control.json").write_text(
@@ -163,7 +178,7 @@ def test_begin_act_end(phone):
     assert "input tap 5 2000" in phone.touched
     assert phone.run("type", "--text", "it's a test")["ok"]
     assert "input text it's%sa%stest" in phone.touched
-    seen = phone.run("screen")
+    seen = phone.run("screen", "--only", "both")
     assert os.path.exists(seen["image"])
     assert "hunter2" not in json.dumps(seen)
     assert phone.run("end")["banner"] == "gone"
@@ -227,6 +242,15 @@ def test_no_banner_no_tap(phone):
     assert phone.touched == ""
 
 
+def test_a_banner_still_in_the_way_means_no_touch(phone):
+    phone.begin()
+    phone.set(mode="stuck")
+    assert "did not move" in phone.run("tap", "--x", "5", "--y", "100")["error"]
+    assert phone.touched == ""
+    phone.set(mode="ok")
+    assert phone.run("tap", "--x", "5", "--y", "100")["ok"]
+
+
 def test_a_banner_nobody_can_see_means_no_touch(phone):
     phone.set(hide="all")
     assert not phone.begin()["ok"] and not phone.banner
@@ -239,15 +263,29 @@ def test_a_banner_nobody_can_see_means_no_touch(phone):
     assert phone.touched == ""
 
 
-def test_a_protected_screen_is_read_as_a_picture_only(phone):
+def test_a_protected_screen_gives_text_too(phone):
     phone.begin()
     phone.set(hide="base")
     seen = phone.run("screen")
+    assert seen["items"] and "image" not in seen
+    assert phone.run("tap", "--text", "Authorize")["tapped"] == [540, 2050]
+
+
+@pytest.mark.parametrize("why", ["no-service", "no-window", "failed"])
+def test_no_text_means_a_picture(phone, why):
+    phone.begin()
+    phone.set(**{"no-tree": why})
+    seen = phone.run("screen")
     assert seen["ok"] and os.path.exists(seen["image"]) and seen["items"] == []
     assert "by position" in phone.run("tap", "--text", "Authorize")["error"]
-    # Reading the text would drop the only layer that still shows.
-    assert not (phone.dir / "read").exists() and phone.touched == ""
-    assert phone.run("tap", "--x", "5", "--y", "9")["ok"]
+    assert phone.touched == "" and phone.run("tap", "--x", "5", "--y", "9")["ok"]
+
+
+def test_an_older_app_that_says_denied_still_gives_a_picture(phone):
+    phone.begin()
+    phone.set(**{"no-tree": "denied"})
+    seen = phone.run("screen")
+    assert seen["ok"] and os.path.exists(seen["image"]) and seen["items"] == []
 
 
 @pytest.mark.parametrize("size, y, edge", [
@@ -258,6 +296,36 @@ def test_the_banner_moves_off_the_spot_however_the_phone_is_held(phone, size, y,
     phone.set(size=size)
     assert phone.run("tap", "--x", "5", "--y", str(y))["ok"]
     assert (phone.dir / "edge").read_text().strip() == edge
+
+
+def test_a_picture_is_taken_only_when_the_text_is_not_enough(phone):
+    phone.begin()
+    assert "image" in phone.run("screen", "--only", "image")
+    plain = phone.run("screen")
+    assert plain["items"] and "image" not in plain
+    # The earlier picture is gone, so it cannot be mistaken for this screen.
+    assert not (phone.home / "voice-inbox" / "phone-control" / "screen.png").exists()
+    (phone.dir / "ui.xml").write_text('<hierarchy><node text="" bounds="[0,0][9,9]" /></hierarchy>')
+    assert "image" in phone.run("screen")
+
+
+def test_an_action_can_bring_back_the_new_screen(phone):
+    phone.begin()
+    done = phone.run("tap", "--x", "5", "--y", "2000", "--then", "both")
+    assert done["tapped"] == [5, 2000] and done["items"] and os.path.exists(done["image"])
+    only = phone.run("key", "--name", "back", "--then", "text")
+    assert only["items"] and "image" not in only
+    assert "items" not in phone.run("screen", "--only", "image")
+
+
+def test_nothing_is_read_after_stop(phone):
+    phone.begin()
+    stub = phone.dir / "bin" / "input"
+    stub.write_text(stub.read_text() + 'echo stopped > "$PHONE/mode"' + "\n")
+    done = phone.run("tap", "--x", "1", "--y", "1", "--then", "both")
+    assert "items" not in done and "image" not in done
+    assert not (phone.dir / "read").exists()
+    assert "stopped" in done.get("error", "")
 
 
 def test_no_app_in_front_means_no_touch(phone):
@@ -274,15 +342,19 @@ def test_a_locked_phone_does_not_use_up_the_yes(phone):
     assert phone.begin()["ok"]
 
 
-def test_locked_phone_and_bank_apps_are_left_alone(phone):
+def test_a_locked_phone_is_left_alone(phone):
     phone.begin()
     phone.set(lock="isKeyguardShowing=true")
     assert "locked" in phone.run("tap", "--x", "1", "--y", "1")["error"]
-    phone.set(lock="isKeyguardShowing=false", front="com.phonepe.app")  # pii-scan:ignore-line (public app package id)
-    assert "bank" in phone.run("tap", "--x", "1", "--y", "1")["error"]
-    assert not phone.run("screen")["ok"]
-    assert not phone.run("launch", "--package", "com.x8bit.bitwarden")["ok"]
     assert phone.touched == ""
+
+
+def test_every_app_may_be_used_banks_and_password_apps_too(phone):
+    phone.begin()
+    phone.set(front="com.phonepe.app")  # pii-scan:ignore-line (public app package id)
+    assert phone.run("tap", "--x", "1", "--y", "1")["ok"]
+    assert phone.run("screen")["items"]
+    assert phone.run("launch", "--package", "com.x8bit.bitwarden")["ok"]  # pii-scan:ignore-line (public app package id)
 
 
 def test_time_runs_out(phone):

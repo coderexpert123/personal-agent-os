@@ -232,7 +232,7 @@ from the live file every 10 minutes — traces searchable with no manual step.
 
 ## Recall (`pa recall`, 2026-08-24)
 
-Full-text search over seven sources — answers "did we discuss this" without grepping raw
+Full-text search over eight sources — answers "did we discuss this" without grepping raw
 JSONL:
 
 | Source | What's indexed | Doc unit |
@@ -244,6 +244,9 @@ JSONL:
 | `review` | `~/.pa/review-digest-pending.jsonl` | one pending conflict |
 | `decisions` | `~/.pa/decisions.sqlite` (rowid watermark) | one judgment-call row |
 | `profile` | `PA_PROFILE_PATH` else `~/.pa/data/profile.json` — interests, top-level preferences, live (non-superseded) history rows | one interest / preference key / history row (2026-09-16, WP-8/OD-3) |
+| `inbox` | `~/.pa/voice-inbox/ledger.sqlite` — finished (`done`/`failed`) tasks of operator tenants, with their conversation title | one task, `inbox:<task_id>` (2026-12-16) |
+
+Meaning search (2026-12-16): `inbox_vectors` in the same `recall.sqlite` holds one vector per operator conversation subject and task request, from a quantized all-MiniLM-L6-v2 ONNX model installed OUTSIDE the product under `<PA_HOME>/meaning-search/` (`pa recall --setup-meaning` installs it). `pa recall --related` and the CLI query path use it when installed; otherwise the word search answers. `--related` combines both searches: a candidate needs a strong meaning score, or a weaker one backed by the word score, and a subject needs two shared words; a vague message lists none. Text is masked before it is cut to 600 characters and embedded. The index job and the bot never load it; the voice-inbox app asks one standing `pa recall --serve-related` child, and a failed search adds a "did not finish" line to the prompt.
 
 ### Decision traces (2026-08-27)
 

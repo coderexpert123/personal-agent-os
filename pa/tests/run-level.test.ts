@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { decideRunLevels, lightestEnough, runModels } from '../src/lib/model-router/run-level.js';
+import { decideRunLevels, lightestEnough, readingCost, runModels } from '../src/lib/model-router/run-level.js';
+import type { OwnCell, ScoreBook } from '../src/lib/model-router/model-scores.js';
 import { SHIPPED_MODEL_GUIDES } from '../src/lib/model-router/model-guides.js';
 import { modelGuide } from '../src/lib/model-router/model-resolution.js';
 import type { ModelResolutionDeps } from '../src/lib/model-router/model-resolution.js';
@@ -78,11 +79,11 @@ describe('modelGuide', () => {
     assert.equal(g.efforts.medium, SHIPPED_MODEL_GUIDES['claude-opus-5-5'].efforts.medium);
     assert.equal(g.efforts.max, undefined);
   });
-  it('every shipped guide carries all three kinds of evidence, and the choice between models shows them', () => {
-    for (const [id, g] of Object.entries(SHIPPED_MODEL_GUIDES)) assert.ok(g.about && g.benchmarks && g.reviews, id);
+  it('every shipped guide says what the model is for and what users report, and the choice shows both', () => {
+    for (const [id, g] of Object.entries(SHIPPED_MODEL_GUIDES)) assert.ok(g.about && g.reviews, id);
     const opus = runModels('claude', deps({ researchedGuides: { 'claude-opus-5-5': { reviews: 'newer users', efforts: {} } } })).find((m) => m.key === 'claude-opus-5-5')!;
     const g = SHIPPED_MODEL_GUIDES['claude-opus-5-5'];
-    assert.equal(opus.about, `${g.about} Benchmarks: ${g.benchmarks} Users: newer users`);
+    assert.equal(opus.about, `${g.about} Users: newer users`);
   });
   it('a model nobody described has no guide', () => assert.equal(modelGuide('claude-opus-4-6', deps()), undefined));
 });
@@ -90,49 +91,208 @@ describe('modelGuide', () => {
 describe('lightestEnough', () => {
   it('a split vote lands on the stronger neighbour, a clear one does not', () => {
     assert.equal(lightestEnough({ a: 0.4, b: 0.3, c: 0.3 }, ['a', 'b', 'c'], 0.65), 'b');
+    assert.equal(lightestEnough({ a: 0.5, b: 0.01, c: 0.49 }, ['a', 'b', 'c'], 0.505), 'c', 'an option nobody voted for is passed over');
     assert.equal(lightestEnough({ a: 0.9, b: 0.1 }, ['a', 'b'], 0.65), 'a');
     assert.equal(lightestEnough({}, ['a', 'b'], 0.65), undefined);
   });
 });
 
+/** Made-up scores, so no provider's data is in the repo. */
+const row = (cost: number, ...v: number[]) => Object.fromEntries(v.map((tests, i) => [ALL[i], { tests, cost: (i + 1) * cost }]));
+const scores = (own: Record<string, OwnCell> = {}): ScoreBook => ({
+  scores: { version: 1, at: 'x', sources: {}, models: {
+    'claude-haiku-5-5': row(0.1, 20, 24, 28, 32, 36), 'claude-sonnet-5-5': row(0.5, 26, 33, 40, 47, 54),
+    'claude-opus-5-5': row(1, 36, 47, 52, 58, 60), 'claude-fable-5-2': row(2.4, 55, 57, 62, 63, 66),
+  } },
+  own: { version: 1, at: 'x', through: '', cells: own },
+});
+const withScores = (extra: Partial<ModelResolutionDeps> = {}) => deps({ scores: scores(), ...extra });
+const four = { tier: 'deep_reasoning' as const, score: 4 as EffortScore };
+const offered = (r: TypeSafeRequest): string[] => Object.keys((r.questions.run as { criteria: Record<string, unknown> }).criteria);
+const picked = (r: { hops: Array<{ model?: string; effort?: string }> }): string => [r.hops[0].model, r.hops[0].effort].filter(Boolean).join(' ');
+
 describe('decideRunLevels', () => {
   it('reaches every level of every model', async () => {
     for (const model of Object.keys(SHIPPED_MODEL_GUIDES).filter((k) => k.startsWith('claude-'))) {
       for (const level of ALL) {
-        const r = await decideRunLevels({ hops, deps: deps(), text: 'do it', needs, ask: judge({ [model]: 1, [level]: 1 }) });
+        const r = await decideRunLevels({ hops, deps: deps(), text: 'do it', needs, ask: judge({ [`${model}@${level}`]: 1 }) });
         assert.deepEqual(r.hops[0], { worker: 'claude', model, effort: level });
       }
     }
   });
-  it('judges the backup worker in the same single request and gives the brain the context', async () => {
+  it('offers only what the difficulty allows, cheapest first, and a few stronger ones', async () => {
     const seen: TypeSafeRequest[] = [];
-    const r = await decideRunLevels({
-      hops, deps: deps(), text: 'do it', contextDigest: 'earlier work', needs, runningNow: 'claude-opus-5-5 at high',
-      headroom: new Map<string, number | 'unknown'>([['claude', 0.81], ['devin', 'unknown']]),
-      ask: judge({ 'claude-opus-5-5': 1, max: 1 }, seen),
+    for (const score of [1, 3, 5] as EffortScore[]) {
+      await decideRunLevels({ hops: [hops[0]], deps: withScores(), text: 'x', needs: { ...four, score }, ask: judge({}, seen) });
+    }
+    assert.ok(offered(seen[0]).includes('claude-haiku-5-5@low'));
+    assert.ok(!offered(seen[1]).some((o) => o.includes('haiku') || o === 'claude-sonnet-5-5@low'));
+    assert.ok(offered(seen[1]).includes('claude-opus-5-5@medium') && !offered(seen[1]).some((o) => o.includes('fable')), 'an expensive model is not offered for ordinary work');
+    assert.ok(offered(seen[2]).every((o) => o.includes('fable') || o.startsWith('claude-opus-5-5@xhigh') || o.startsWith('claude-opus-5-5@max')));
+    for (const r of seen) assert.ok(offered(r).length <= 10);
+  });
+  it('gives the brain the context and the allowance in one request', async () => {
+    const seen: TypeSafeRequest[] = [];
+    await decideRunLevels({
+      hops, deps: withScores(), text: 'do it', contextDigest: 'earlier work', needs: four, runningNow: 'claude-opus-5-5 at high',
+      allowance: new Map([['claude', { left: 0.58, pace: 1.75, days: 5.3 }]]), ask: judge({}, seen),
     });
     assert.equal(seen.length, 1);
-    assert.deepEqual(r.hops[1], { worker: 'devin', model: 'swe-2-1-max' });
     assert.deepEqual(seen[0].state, {
-      text: 'do it', context_digest: 'earlier work', kind_of_work: 'deep_reasoning', difficulty: 4,
-      running_now: 'claude-opus-5-5 at high', allowance: { claude: '81% left' },
+      text: 'do it', context_digest: 'earlier work', kind_of_work: 'deep_reasoning', difficulty: 4, running_now: 'claude-opus-5-5 at high',
+      allowance: { claude: '58% left, refills in 5 days, being used 1.8 times as fast as it lasts' },
     });
   });
+  it('chooses the model wherever it runs; a conversation stays put while its assistant is good enough', async () => {
+    const d = withScores();
+    d.catalog!.workers.devin.live.push('claude-opus-5-5-high');
+    const ask = judge({ 'claude-opus-5-5@high': 1 });
+    const fast = new Map([['claude', { left: 0.2, pace: 2 }]]);
+    const base = { hops, deps: d, text: 'x', needs: four, allowance: fast, ask };
+    const free = await decideRunLevels(base);
+    assert.deepEqual([free.hops[0].model, free.hops[1].worker], ['claude-opus-5-5-high', 'claude'], 'the same model where the allowance is in better shape; the other assistant is the backup');
+    assert.equal((await decideRunLevels({ ...base, home: 'claude' })).hops[0].worker, 'claude');
+    const light = await decideRunLevels({ ...base, deps: withScores(), home: 'devin' });
+    assert.equal(light.hops[0].worker, 'claude', 'nothing on devin clears a 4');
+    assert.equal((await decideRunLevels({ ...base, deps: withScores(), home: 'devin', homeFixed: true })).hops[0].worker, 'devin', 'unless the operator picked it');
+  });
+  it('never offers a free marketplace model, a fusion id or a model nobody can place', async () => {
+    const d = withScores();
+    Object.assign(d.catalog!.workers, { kilo: { live: ['kilo/anthropic/claude-opus-5.5:free', 'kilo/anthropic/claude-opus-5.5'], source: 'f', probed: true, details: { 'kilo/anthropic/claude-opus-5.5:free': { free: true } } } });
+    d.catalog!.workers.devin.live.push('fusion-claude-opus-5-5-medium', 'mystery-9-high');
+    assert.deepEqual(runModels('kilo', d).map((m) => m.key), ['kilo/anthropic/claude-opus-5.5']);
+    assert.deepEqual(runModels('devin', d).map((m) => m.key), ['swe-2-1']);
+  });
   it('an operator-picked model keeps its model and gets a judged level; a fixed level is never asked', async () => {
-    const r = await decideRunLevels({ hops, deps: deps(), text: 'x', needs, fixedModel: { worker: 'claude', model: 'claude-haiku-5-5' }, ask: judge({ 'claude-fable-5-2': 1, high: 1 }) });
+    const r = await decideRunLevels({ hops, deps: withScores(), text: 'x', needs: four, home: 'claude', homeFixed: true, fixedModel: { worker: 'claude', model: 'claude-haiku-5-5' }, ask: judge({ 'claude-haiku-5-5@high': 1 }) });
     assert.deepEqual(r.hops[0], { worker: 'claude', model: 'claude-haiku-5-5', effort: 'high' });
     const seen: TypeSafeRequest[] = [];
     const f = await decideRunLevels({ hops, deps: deps(), text: 'x', needs, skip: new Set(['claude', 'devin']), ask: judge({}, seen) });
     assert.deepEqual(f.hops, hops);
     assert.equal(seen.length, 0);
   });
-  it('no answer, a broken answer or a throw keeps the score rules', async () => {
+  it('no answer = the cheapest option that is good enough, or the run already going; without scores, the fixed rules', async () => {
     const bad = [
       async () => ({ ok: false, error: 'timeout', latencyMs: 1, retries: 0 }) as unknown as TypeSafeResult,
       async () => ({ ok: true, answers: {}, latencyMs: 1, retries: 0 }) as unknown as TypeSafeResult,
-      async () => { throw new Error('down'); },
     ];
-    for (const ask of bad) assert.deepEqual(await decideRunLevels({ hops, deps: deps(), text: 'x', needs, ask }), { hops, judged: {} });
+    for (const ask of bad) {
+      const r = await decideRunLevels({ hops: [hops[0]], deps: withScores(), text: 'x', needs: four, ask });
+      assert.equal(picked(r), 'claude-sonnet-5-5 max');
+      assert.equal(r.pick?.by, 'rule');
+      assert.equal(picked(await decideRunLevels({ hops: [hops[0]], deps: withScores(), text: 'x', needs: four, home: 'claude', lastRun: { model: 'claude-opus-5-5', effort: 'high' }, ask })), 'claude-opus-5-5 high');
+      assert.deepEqual(await decideRunLevels({ hops, deps: deps(), text: 'x', needs, ask }), { hops });
+    }
+    assert.deepEqual(await decideRunLevels({ hops, deps: withScores(), text: 'x', needs, ask: async () => { throw new Error('down'); } }), { hops });
+  });
+});
+
+describe('a follow-up that shows the last answer missed (2026-12-17, vi-e7e4b4678d8b)', () => {
+  const run = async (last: { model: string; effort?: string }, p: Record<string, number>, extra: object = {}) =>
+    decideRunLevels({ hops, deps: withScores(), text: 'I keep telling you this', contextDigest: 'earlier', needs: { ...needs, score: 2 as EffortScore }, home: 'claude', lastRun: last, lastScore: 3, ask: judge(p), ...extra });
+  const sonnetLow = { model: 'claude-sonnet-5-5', effort: 'low' };
+
+  it('never runs the same option again, even when the brain picks it, and logs the verdict', async () => {
+    const r = await run(sonnetLow, { 'claude-sonnet-5-5@low': 1, missed: 0.8, fine: 0.2 });
+    assert.notEqual(picked(r), 'claude-sonnet-5-5 low');
+    assert.ok(r.pick!.score! > 26);
+    assert.equal(r.raised, true);
+    assert.deepEqual(r.lastAnswer, { ...sonnetLow, missed: 0.8, score: 3 });
+  });
+  it('the strongest run stays where it is', async () => {
+    assert.equal(picked(await run({ model: 'claude-fable-5-2', effort: 'max' }, { missed: 1 })), 'claude-fable-5-2 max');
+  });
+  it('when more thinking was tried and missed too, the model itself changes', async () => {
+    const r = await run({ model: 'claude-opus-5-5', effort: 'medium' }, { missed: 1 }, { needs: four, effortTried: true, hold: true });
+    assert.doesNotMatch(picked(r), /opus/);
+    assert.ok(r.pick!.score! > 47);
+  });
+  it('an ordinary follow-up, or an unsure answer, changes nothing', async () => {
+    for (const missed of [0, 0.5]) {
+      const r = await run(sonnetLow, { 'claude-sonnet-5-5@low': 1, missed, fine: 1 - missed });
+      assert.equal(picked(r), 'claude-sonnet-5-5 low');
+      assert.equal(r.raised, undefined);
+    }
+  });
+  it('holds a recent raise without climbing further', async () => {
+    const r = await run({ model: 'claude-opus-5-5', effort: 'high' }, { 'claude-haiku-5-5@medium': 1, fine: 1 }, { hold: true });
+    assert.ok(r.pick!.score! >= 52);
+    assert.equal(r.raised, undefined);
+  });
+  it('a model the operator picked stays; only its level rises', async () => {
+    const r = await run({ model: 'claude-haiku-5-5', effort: 'low' }, { missed: 1 }, { homeFixed: true, fixedModel: { worker: 'claude', model: 'claude-haiku-5-5' } });
+    assert.equal(picked(r), 'claude-haiku-5-5 medium');
+  });
+  it('is not asked when the conversation has no earlier answer', async () => {
+    const seen: TypeSafeRequest[] = [];
+    await decideRunLevels({ hops, deps: deps(), text: 'x', needs, ask: judge({}, seen) });
+    assert.equal('last_answer' in seen[0].questions, false);
+  });
+  it('a raised turn is read back from the log', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'run-level-'));
+    try {
+      const p = join(dir, 's.jsonl');
+      writeFileSync(p, JSON.stringify({ store: 'voice-inbox', conversation: 'vi-1', topicKey: '0_0', score: 3, raised: true, chosen: { worker: 'claude', model: 'm', effort: 'high' } }) + '\n');
+      assert.equal(readEffortHistory(p, '0_0', 'voice-inbox', 2, 'vi-1')[0].raised, true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('off an expensive model again (2026-12-17, vi-b1a481c5979f)', () => {
+  const at = (model: string, effort: string, minutes: number, worker = 'claude') => ({ worker, model, effort, minutes });
+  const fable = { model: 'claude-fable-5-2', effort: 'low' };
+  const recent = [at('claude-fable-5-2', 'low', 2), at('claude-opus-5-5', 'high', 5), at('claude-opus-5-5', 'medium', 9)];
+  const run = (p: Record<string, number>, extra: object = {}, seen: TypeSafeRequest[] = []) => decideRunLevels({
+    hops: [hops[0]], deps: withScores(), text: 'post it in the thread', contextDigest: 'earlier', needs: { ...needs, score: 3 as EffortScore },
+    home: 'claude', lastRun: fable, hold: true, recent, ask: judge(p, seen), ...extra });
+
+  it('simple work after a raise goes back to the run from before it, even when the brain likes the expensive one', async () => {
+    const r = await run({ 'claude-fable-5-2@low': 1, fine: 1, cheaper: 1 });
+    assert.equal(picked(r), 'claude-opus-5-5 high');
+    assert.equal(r.pick!.steppedDown, true);
+  });
+  it('the same hard part, or another miss, keeps it', async () => {
+    assert.equal(picked(await run({ 'claude-fable-5-2@low': 1, fine: 1, still_hard: 1 })), 'claude-fable-5-2 low');
+    const missed = await run({ missed: 1, cheaper: 1 });
+    assert.ok(missed.pick!.score! > 55);
+    assert.equal(missed.raised, true);
+  });
+  it('unsure, or no answer at all, means the cheaper one; the hardest work may keep it', async () => {
+    assert.doesNotMatch(picked(await run({ 'claude-fable-5-2@low': 1, still_hard: 0.5, cheaper: 0.5 })), /fable/);
+    assert.doesNotMatch(picked(await run({}, { ask: async () => ({ ok: false, error: 'timeout' }) })), /fable/);
+    const seen: TypeSafeRequest[] = [];
+    await run({}, { needs: { ...needs, score: 5 as EffortScore }, lastRun: undefined, hold: false }, seen);
+    assert.ok(offered(seen[0]).some((o) => o.includes('fable')));
+  });
+  it('a simple message inside the hardest work steps down too', async () => {
+    const r = await run({ 'claude-fable-5-2@medium': 1, cheaper: 1 }, { needs: { ...needs, score: 1 as EffortScore }, difficulty: 5 as EffortScore, hold: false });
+    assert.match(picked(r), /^claude-(opus|sonnet)/);
+    assert.ok(r.pick!.score! <= 54, picked(r));
+  });
+  it('a raise that changed assistant does not jump back: a cheaper model here takes over', async () => {
+    const r = await run({ 'claude-fable-5-2@low': 1 }, { hops, recent: [recent[0], at('swe-2-1-medium', '', 5, 'devin')] });
+    assert.equal(r.hops[0].worker, 'claude');
+    assert.doesNotMatch(picked(r), /fable/);
+  });
+  it('a model the operator picked is never stepped down, and the question is not asked elsewhere', async () => {
+    const seen: TypeSafeRequest[] = [];
+    const r = await run({ 'claude-fable-5-2@low': 1 }, { homeFixed: true, fixedModel: { worker: 'claude', model: 'claude-fable-5-2' } }, seen);
+    assert.match(picked(r), /fable/);
+    await run({}, { lastRun: { model: 'claude-opus-5-5', effort: 'high' }, recent: recent.slice(1) }, seen);
+    for (const q of seen) assert.equal('stay' in q.questions, false);
+    await run({}, {}, seen);
+    assert.equal('stay' in seen[2].questions, true);
+  });
+  it('a raise takes one step when the votes were all for lighter options', async () => {
+    const r = await run({ 'claude-opus-5-5@medium': 0.95, 'claude-fable-5-2@high': 0.02, missed: 1 }, { lastRun: { model: 'claude-opus-5-5', effort: 'high' }, recent: recent.slice(1), hold: false });
+    assert.ok(r.pick!.score! > 52 && r.pick!.score! <= 58, picked(r));
+    assert.equal(r.raised, true);
+  });
+  it('reading a long conversation counts: less for a model that just read it, more for a dearer one', () => {
+    const cost = (key: string, price: number, list = recent) => readingCost(price, 'claude', key, list);
+    assert.ok(cost('claude-opus-5-5', 20) < cost('claude-opus-5-5', 20, []) + cost('claude-opus-5-5', 20, recent.map((x) => ({ ...x, minutes: 90 }))));
+    assert.ok(cost('claude-opus-5-5', 20) < cost('claude-opus-5-5', 20, recent.map((x) => ({ ...x, minutes: 90 }))), 'an hour later it has to be read again');
+    assert.ok(cost('claude-fable-5-2', 40) > cost('claude-opus-5-5', 20));
   });
 });
 
@@ -142,7 +302,7 @@ describe('what feeds it', () => {
     try {
       const p = join(dir, 's.jsonl');
       writeFileSync(p, JSON.stringify({ store: 'voice-inbox', conversation: 'vi-1', topicKey: '0_0', score: 4, effortScore: 4, chosen: { worker: 'claude', model: 'claude-opus-5-5', effort: 'high' } }) + '\n');
-      assert.deepEqual(readEffortHistory(p, '0_0', 'voice-inbox', 2, 'vi-1'), [{ score: 4, effortScore: 4, ran: 'claude-opus-5-5 at high' }]);
+      assert.deepEqual(readEffortHistory(p, '0_0', 'voice-inbox', 2, 'vi-1'), [{ score: 4, effortScore: 4, ran: 'claude-opus-5-5 at high', run: { model: 'claude-opus-5-5', effort: 'high' }, worker: 'claude' }]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
   it('the daily research can refresh a level only with a dated source, a known level and a short text', () => {
@@ -165,5 +325,30 @@ describe('what feeds it', () => {
       assert.deepEqual(readResearchedGuides(dir), { 'claude-opus-5-5': { efforts: {}, benchmarks: 'index 60' } });
     } finally { rmSync(dir, { recursive: true, force: true }); }
     assert.deepEqual(guidedLiveModels(deps().catalog).sort(), ['claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-sonnet-5-5', 'swe-2-1']);
+  });
+});
+
+describe('the run working on a turn asks to hand it up (2026-12-18, vi-63317cb50b8e)', () => {
+  const up = async (last: { model: string; effort?: string }, p: Record<string, number>, extra: object = {}, seen: TypeSafeRequest[] = []) =>
+    decideRunLevels({ hops, deps: withScores(), text: 'The previous run asked for more', contextDigest: 'earlier', needs: { ...needs, score: 2 as EffortScore }, home: 'claude', lastRun: last, lastScore: 3, askedUp: true, ask: judge(p, seen), ...extra });
+
+  it('only something above the run that asked is chosen, it is stamped raised, and no verdict on an answer is asked or logged', async () => {
+    const seen: TypeSafeRequest[] = [];
+    const r = await up({ model: 'claude-sonnet-5-5', effort: 'low' }, { 'claude-sonnet-5-5@low': 1 }, {}, seen);
+    assert.notEqual(picked(r), 'claude-sonnet-5-5 low');
+    assert.equal(r.raised, true);
+    assert.equal(r.lastAnswer, undefined);
+    assert.equal('last_answer' in seen[0].questions, false);
+  });
+  it('a model the operator picked stays; only its level rises', async () => {
+    const r = await up({ model: 'claude-haiku-5-5', effort: 'low' }, {}, { homeFixed: true, fixedModel: { worker: 'claude', model: 'claude-haiku-5-5' } });
+    assert.equal(picked(r), 'claude-haiku-5-5 medium');
+  });
+  it('already at the top, the same run goes on', async () => {
+    assert.equal(picked(await up({ model: 'claude-fable-5-2', effort: 'max' }, {})), 'claude-fable-5-2 max');
+  });
+  it('without the ask, the same easy turn stays where it is', async () => {
+    const r = await decideRunLevels({ hops, deps: withScores(), text: 'x', contextDigest: 'earlier', needs: { ...needs, score: 2 as EffortScore }, home: 'claude', lastRun: { model: 'claude-sonnet-5-5', effort: 'low' }, lastScore: 3, ask: judge({ 'claude-sonnet-5-5@low': 1, fine: 1 }) });
+    assert.equal(picked(r), 'claude-sonnet-5-5 low');
   });
 });

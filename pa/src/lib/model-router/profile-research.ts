@@ -40,6 +40,8 @@ import type { ModelRouterConfig } from '../../types.js';
 export const RESEARCH_SKILL = 'model-profile-research';
 
 const DAY_MS = 86_400_000;
+/** Sites whose licence forbids work use (2026-12-17): their numbers are never stored. */
+const NO_WORK_USE = /^https:\/\/([^/]*\.)?benchlm\.ai(\/|$)/i;
 /** §2.9: a source must be an https URL no longer than this. */
 const MAX_SOURCE_CHARS = 300;
 /** One guide text (an effort level, the benchmarks, the reviews): it rides every routed turn's run-level ask. */
@@ -275,7 +277,7 @@ interface EvidenceField {
 
 /** `https://…` and no longer than §2.9's 300 chars. */
 function isUsableSource(source: string): boolean {
-  return source.startsWith('https://') && source.length <= MAX_SOURCE_CHARS;
+  return source.startsWith('https://') && source.length <= MAX_SOURCE_CHARS && !NO_WORK_USE.test(source);
 }
 
 /**

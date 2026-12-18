@@ -81,16 +81,10 @@ describe('command palette UI — source pins (spec WP-3 a–g)', () => {
     assert.ok(src.includes("showNotice(cmd.label + ' started"), 'success notice must compose the GET label verbatim');
   });
 
-  it('d: the topNavActions button is before sign-out, labelled Commands, wired to openCommandsSheet', () => {
-    const nav = sliceFn(src, 'topNavActions');
-    const commandsAt = nav.indexOf("'aria-label': 'Commands'");
-    const signoutAt = nav.indexOf("'aria-label': 'Sign out'");
-    assert.ok(commandsAt !== -1, "topNavActions button missing aria-label 'Commands'");
-    assert.ok(signoutAt !== -1, 'sign-out button not found');
-    assert.ok(commandsAt < signoutAt, 'Commands button must sit BEFORE sign-out');
-    assert.ok(nav.includes("title: 'Commands'"), "button missing title 'Commands'");
-    assert.ok(nav.includes('onclick: openCommandsSheet'), 'button onclick must be openCommandsSheet');
-    assert.ok(nav.includes("commandIcon(16, 'currentColor')"), 'button glyph is commandIcon(16, currentColor)');
+  it('d: Commands opens from the Settings list, not the top bar', () => {
+    assert.ok(!sliceFn(src, 'topNavActions').includes('openCommandsSheet'), 'no Commands button in the top bar');
+    assert.ok(sliceFn(src, 'systemSettingsSection').includes("row('Commands', () => openCommandsSheet())"),
+      'the Settings list must carry the Commands row');
     assert.ok(src.includes('function openCommandsSheet('), 'openCommandsSheet is not defined');
     // The sheet itself: dialog semantics + the frozen pill header.
     const sheet = sliceFn(src, 'openCommandsSheet');

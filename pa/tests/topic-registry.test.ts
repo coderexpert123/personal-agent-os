@@ -98,6 +98,44 @@ describe('parseTopicRegistryJson', () => {
     assert.equal(entry.hidden, undefined);
   });
 
+  it('parses lineage_chain into lineageChain, keeping only well-formed items', () => {
+    const chain = [
+      { parent: '0_2', splitAt: '2026-12-16T01:00:00Z' },
+      { parent: '-1000000000000_0', splitAt: '2026-12-16T02:00:00Z' },
+    ];
+    const [entry] = parseTopicRegistryJson({ '0': { '5': { name: 'Shopping', lineage_chain: chain } } });
+    assert.deepEqual(entry.lineageChain, chain);
+    const [mixed] = parseTopicRegistryJson({
+      '0': {
+        '5': {
+          name: 'Shopping',
+          lineage_chain: [
+            { parent: '0_2', splitAt: '2026-12-16T01:00:00Z' },
+            { parent: '0_3' },                      // missing splitAt
+            { parent: 7, splitAt: 'x' },            // non-string parent
+            { parent: '0_4', splitAt: 9 },          // non-string splitAt
+            'junk',
+            null,
+            [1],
+          ],
+        },
+      },
+    });
+    assert.deepEqual(mixed.lineageChain, [{ parent: '0_2', splitAt: '2026-12-16T01:00:00Z' }]);
+  });
+
+  it('omits lineageChain (no own key) when lineage_chain is absent, not a list, or has no valid item', () => {
+    for (const bad of [undefined, 'x', 5, { parent: '0_2', splitAt: 'a' }, [], [{ parent: '0_2' }], [null]]) {
+      const row: Record<string, unknown> = { name: 'Money' };
+      if (bad !== undefined) row.lineage_chain = bad;
+      const [entry] = parseTopicRegistryJson({ '0': { '6': row } });
+      assert.equal('lineageChain' in entry, false, `lineage_chain ${JSON.stringify(bad)} must leave no lineageChain key`);
+    }
+    assert.deepEqual(parseTopicRegistryJson({ '0': { '6': { name: 'Money' } } }), [
+      { chatId: '0', threadId: 6, key: '0_6', name: 'Money', legacyString: false },
+    ]);
+  });
+
   it('parses merged_into into mergedInto (lane librarian libn SPEC §2.1)', () => {
     const input = {
       '0': {

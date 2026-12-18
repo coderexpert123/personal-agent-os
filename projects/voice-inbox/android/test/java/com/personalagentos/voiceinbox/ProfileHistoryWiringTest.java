@@ -45,7 +45,7 @@ public final class ProfileHistoryWiringTest {
     // the new profile, and ONLY on a profile-key change — a same-profile
     // direct/relay path change must keep the in-profile history.
     String clearBlock = "if (profileChanged) {\n      web.stopLoading();\n"
-        + "      web.clearHistory();\n    }\n    web.loadUrl(";
+        + "      web.clearHistory();\n    }\n    if (sameDocument) {\n";
     check("applyPath stops loading and clears history in the profile-key-change arm before loadUrl",
         apply.contains(clearBlock));
     check("clearHistory happens exactly once, inside applyPath",
@@ -107,6 +107,39 @@ public final class ProfileHistoryWiringTest {
     check("pageBreadcrumb escapes via JSONObject.quote",
         src.contains("void pageBreadcrumb(String msg)")
             && src.contains("clientLog(\"") && src.contains("JSONObject.quote(msg)"));
+
+    // 2.1.18: the name and the notification taps follow the page ON SCREEN.
+    String open = slice(src, "private void openCurrent() {", "\n  }\n");
+    int stale = open.indexOf("if (seq != openSeq) return;");
+    check("a superseded path answer never loads a page",
+        open.contains("final int seq = ++openSeq;") && stale >= 0
+            && stale < open.indexOf("probingSwitch = false;")
+            && stale < open.indexOf("applyPath(p, path, convId);"));
+    check("superseding a probe for the same profile keeps its conversation",
+        open.contains("if (wanted == null && p.key().equals(openingKey)) wanted = openingConv;"));
+    String label = slice(src, "String currentProfileLabel() {", "\n  }\n");
+    check("the label names the page on screen before the chosen profile",
+        label.contains("profileOnScreen()")
+            && label.indexOf("profileOnScreen()") < label.indexOf("labelOf(profiles, currentKey)"));
+    String tap = slice(src, "protected void onNewIntent(", "openConversationLive(id);");
+    check("a tap during a switch opens with the load, not in the old page",
+        tap.contains("|| !pageIsCurrentProfile()) {\n      pendingConversationId = id;\n      openCurrent();\n      return;"));
+    String started = slice(src, "public void onPageStarted(", "\n    }\n");
+    check("a page of another profile starting is checked",
+        started.contains("else scheduleProfileCheck();"));
+    String heal = slice(src, "private void healProfileMismatch() {", "\n  }\n");
+    check("the heal is bounded and waits for a choice in flight",
+        heal.contains("healTries >= 2") && heal.contains("!openingKey.isEmpty()")
+            && heal.contains("openCurrent();"));
+    String resume = slice(src, "private void maybeRechooseOnResume() {", "\n  }\n");
+    check("a resume probe about a route left behind changes nothing",
+        resume.contains("if (!p.key().equals(currentKey) || !path.equals(currentPath)"));
+    String onScreen = slice(src, "static String conversationOnScreen(", "\n  }\n");
+    check("the other profile's page never counts as this profile's open conversation",
+        onScreen.contains("!a.pageIsCurrentProfile()"));
+    String next = slice(src, "boolean switchToNextProfile() {", "\n  }\n");
+    check("a second tap while a switch loads does not undo it",
+        next.contains("if ((probingSwitch || floorPending) && now - switchStartedMs < 8000) return;"));
 
     System.out.println((failures == 0 ? "PASS" : "FAIL") + " - " + checks + " checks, " + failures + " failed");
     if (failures > 0) System.exit(1);

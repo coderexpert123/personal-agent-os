@@ -301,6 +301,43 @@ describe('pa update', () => {
     assert.ok(optsAny.detached === undefined, 'sync is NOT detached (fast, local, awaited)');
   });
 
+  it('the build spawn drops PA_FREE_STACK_LANE from the child env (a lane build writes only dist-test and exits 0)', async () => {
+    // 2026-12-16: an update must never rebuild in lane mode. Windows env names
+    // are case-insensitive, so any spelling of the name is the same setting.
+    const laneKeys = ['PA_FREE_STACK_LANE', ...(process.platform === 'win32' ? ['Pa_Free_Stack_Lane'] : [])];
+    const saved = new Map(laneKeys.map((k) => [k, process.env[k]]));
+    for (const k of laneKeys) process.env[k] = '1';
+    try {
+      const { EventEmitter } = await import('node:events');
+      const spawns: Array<{ opts: Record<string, unknown> }> = [];
+      const fakeChild = (): ChildProcess => {
+        const e = new EventEmitter() as unknown as ChildProcess;
+        queueMicrotask(() => e.emit('close', 0));
+        return e;
+      };
+      const log: string[][] = [];
+      const r = await runUpdate(baseDeps(baseTable({ value: HEAD_A }), log, {
+        buildFn: undefined,
+        verifyFn: async () => ({ verdict: 'PASS' as const }),
+        syncFn: async () => 0,
+        spawnFn: (_file, _args, opts) => {
+          spawns.push({ opts: opts as Record<string, unknown> });
+          return fakeChild();
+        },
+      }));
+      assert.strictEqual(r.code, 0, `stderr: ${r.err.join('\n')}`);
+      assert.ok(spawns.length > 0, 'the default build spawns at least once');
+      for (const s of spawns) {
+        const env = s.opts.env as Record<string, string | undefined>;
+        assert.ok(env, 'the build spawn passes an explicit env');
+        assert.deepStrictEqual(Object.keys(env).filter((k) => k.toUpperCase() === 'PA_FREE_STACK_LANE'), [],
+          'the build child must not see PA_FREE_STACK_LANE');
+      }
+    } finally {
+      for (const [k, v] of saved) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  });
+
   it('updateBuildDirs: pa, then the inbox server when installed; an inbox without its dependencies is skipped', () => {
     const root = mkdtempSync(join(tmpdir(), 'pa-update-dirs-'));
     try {

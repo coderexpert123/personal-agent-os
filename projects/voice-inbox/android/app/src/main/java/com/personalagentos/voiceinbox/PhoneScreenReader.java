@@ -1,0 +1,196 @@
+package com.personalagentos.voiceinbox;
+
+import android.graphics.Rect;
+import android.os.Build;
+import android.os.SystemClock;
+import android.util.Base64;
+import android.util.Log;
+import android.view.accessibility.AccessibilityNodeInfo;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.zip.GZIPOutputStream;
+
+/**
+ * Reads the screen in front as text for a running phone-control session, through
+ * the dictation service. It replaces uiautomator, which took about four seconds
+ * a look and switched this service (and the banner's top layer) off meanwhile.
+ *
+ * Only PhoneControlReceiver calls it, and only while the banner is up: nothing
+ * is read at any other time, kept, or logged. Every app is read; a password
+ * field still gives no text.
+ *
+ * The reply is "tree:<pieces of text>:<gzip, base64>", the XML shape uiautomator
+ * wrote with false and empty attributes left out, or "tree-none:<why>".
+ */
+final class PhoneScreenReader {
+
+  private static final String TAG = "VoiceInbox";
+  /** Two equal looks this far apart mean the screen has stopped moving. */
+  private static final long SETTLE_GAP_MS = 120;
+  /** A screen that never rests (video, counters) is taken as it is after this. */
+  private static final long SETTLE_LIMIT_MS = 1500;
+  private static final int MAX_NODES = 1500;
+  private static final int MAX_DEPTH = 60;
+  private static final int MAX_TEXT = 300;
+
+  private int nodes = 0;
+  private int texts = 0;
+  private final StringBuilder out = new StringBuilder(16_384);
+
+  private final Rect banner;
+  /** For a job on the phone (PhoneJobRunner): every node read, by its i="..." number. */
+  private final java.util.List<AccessibilityNodeInfo> keep;
+
+  private PhoneScreenReader(Rect banner, java.util.List<AccessibilityNodeInfo> keep) {
+    this.banner = banner;
+    this.keep = keep;
+  }
+
+  /**
+   * The settled screen as plain XML for PhoneSteps, each node numbered (i="n")
+   * and kept in nodes so the job can act on it; front gets the app's package.
+   * null when there is no window to read.
+   */
+  static String readForJob(DictationAccessibilityService service, Rect banner,
+      java.util.List<AccessibilityNodeInfo> nodes, String[] front) {
+    if (service == null) return null;
+    long limit = SystemClock.elapsedRealtime() + SETTLE_LIMIT_MS;
+    String last = "";
+    try {
+      while (true) {
+        if (Build.VERSION.SDK_INT >= 33) service.clearCache();
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        String now = "";
+        java.util.List<AccessibilityNodeInfo> kept = new java.util.ArrayList<AccessibilityNodeInfo>();
+        if (root != null) {
+          if (Build.VERSION.SDK_INT < 33) root.refresh();
+          front[0] = root.getPackageName() == null ? "" : root.getPackageName().toString();
+          PhoneScreenReader one = new PhoneScreenReader(banner, kept);
+          one.out.append("<hierarchy>");
+          one.node(root, 0);
+          now = one.out.append("</hierarchy>").toString();
+        }
+        boolean over = SystemClock.elapsedRealtime() >= limit;
+        // The numbers differ between looks only through the nodes themselves.
+        if (!now.isEmpty() && (now.equals(last) || over)) {
+          nodes.addAll(kept);
+          return now;
+        }
+        if (over) return null;
+        last = now;
+        SystemClock.sleep(SETTLE_GAP_MS);
+      }
+    } catch (Exception e) {
+      Log.w(TAG, "phone screen read for a job failed: " + e.getClass().getSimpleName());
+      return null;
+    }
+  }
+
+  /** Blocks for up to two seconds or so: never call it on the main thread. */
+  static String read(DictationAccessibilityService service, Rect banner) {
+    if (service == null) return "tree-none:no-service";
+    long limit = SystemClock.elapsedRealtime() + SETTLE_LIMIT_MS;
+    String last = "";
+    int texts = 0;
+    try {
+      while (true) {
+        // Changes inside an app do not reach this service as events, so look afresh.
+        if (Build.VERSION.SDK_INT >= 33) service.clearCache();
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        String now = "";
+        if (root != null) {
+          if (Build.VERSION.SDK_INT < 33) root.refresh();
+          PhoneScreenReader one = new PhoneScreenReader(banner, null);
+          one.out.append("<hierarchy>");
+          one.node(root, 0);
+          root.recycle();
+          now = one.out.append("</hierarchy>").toString();
+          texts = one.texts;
+        }
+        boolean over = SystemClock.elapsedRealtime() >= limit;
+        if (!now.isEmpty() && (now.equals(last) || over)) return "tree:" + texts + ":" + pack(now);
+        if (over) return "tree-none:no-window";
+        last = now;
+        SystemClock.sleep(SETTLE_GAP_MS);
+      }
+    } catch (Exception e) {
+      Log.w(TAG, "phone screen read failed: " + e.getClass().getSimpleName());
+      return "tree-none:failed";
+    }
+  }
+
+  private void node(AccessibilityNodeInfo n, int depth) {
+    if (nodes >= MAX_NODES || depth > MAX_DEPTH) return;
+    Rect r = new Rect();
+    n.getBoundsInScreen(r);
+    // Android calls whatever lies under our own banner invisible, which hid the search
+    // boxes of Maps and the Play Store (2026-12-17). A tap there moves the banner first.
+    if (!n.isVisibleToUser() && (r.isEmpty() || !banner.contains(r.centerX(), r.centerY()))) return;
+    nodes++;
+    if (keep != null) {
+      out.append("<node i=\"").append(keep.size()).append('"');
+      keep.add(n);
+    } else {
+      out.append("<node");
+    }
+    boolean password = n.isPassword();
+    boolean hintShown = n.isShowingHintText();
+    text("class", n.getClassName());
+    text("package", n.getPackageName());
+    text("resource-id", n.getViewIdResourceName());
+    boolean said = text("text", password || hintShown ? null : n.getText());
+    said |= text("content-desc", n.getContentDescription());
+    said |= text("hint", n.getHintText());
+    if (said) texts++;
+    flag("clickable", n.isClickable());
+    flag("checkable", n.isCheckable());
+    flag("checked", n.isCheckable() && n.isChecked());
+    flag("editable", n.isEditable());
+    flag("focused", n.isFocused());
+    flag("selected", n.isSelected());
+    flag("scrollable", n.isScrollable());
+    flag("password", password);
+    if (!n.isEnabled()) out.append(" enabled=\"false\"");
+    out.append(" bounds=\"[").append(r.left).append(',').append(r.top).append("][")
+        .append(r.right).append(',').append(r.bottom).append("]\">");
+    for (int i = 0; i < n.getChildCount(); i++) {
+      AccessibilityNodeInfo child = n.getChild(i);
+      if (child == null) continue;
+      node(child, depth + 1);
+      if (keep == null) child.recycle();
+    }
+    out.append("</node>");
+  }
+
+  private void flag(String name, boolean on) {
+    if (on) out.append(' ').append(name).append("=\"true\"");
+  }
+
+  private boolean text(String name, CharSequence value) {
+    if (value == null || value.length() == 0) return false;
+    out.append(' ').append(name).append("=\"");
+    int end = Math.min(value.length(), MAX_TEXT);
+    for (int i = 0; i < end; i++) {
+      char c = value.charAt(i);
+      if (c == '&') out.append("&amp;");
+      else if (c == '<') out.append("&lt;");
+      else if (c == '>') out.append("&gt;");
+      else if (c == '"') out.append("&quot;");
+      else if (c < ' ' || c >= '\uFFFE') out.append(' ');
+      else if (Character.isHighSurrogate(c) && i + 1 < end
+          && Character.isLowSurrogate(value.charAt(i + 1))) out.append(c).append(value.charAt(++i));
+      else if (!Character.isSurrogate(c)) out.append(c);
+    }
+    out.append('"');
+    return true;
+  }
+
+  private static String pack(String xml) throws java.io.IOException {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (GZIPOutputStream zip = new GZIPOutputStream(bytes)) {
+      zip.write(xml.getBytes(StandardCharsets.UTF_8));
+    }
+    return Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP);
+  }
+}

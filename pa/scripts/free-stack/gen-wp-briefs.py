@@ -18,7 +18,7 @@ HEADER = """**Rules (binding):**
 - Never write live state (`~/.pa/*`, the live ledger, or the live bot/server). Use a temp `PA_HOME` or the suite's harness.
 - Never stash, reset, checkout, clean or `git add -u`. Never kill a process by image name.
 - Scratch copies live under `{repo}/scratch/urb-tmp/<label>/`. Delete a junction LINK non-recursively (`[IO.Directory]::Delete(<link>, $false)`) before removing its folder.
-- Build with `npm run build` and its own `@build` lock (never `PA_BUILD_LOCK=0` on a build). Run tests with `PA_BUILD_LOCK=0 PA_NO_AUTOBUILD=1 npm test -- <basenames>`.
+- Build with `npm run build` and its own `@build` lock (never `PA_BUILD_LOCK=0` on a build). Run tests with `PA_BUILD_LOCK=0 PA_NO_AUTOBUILD=1 npm test -- <basenames>`. In a lane, voice-inbox builds land in the test copy (`dist-test`); the orchestrator puts the change live after verification.
 - BLAST RADIUS ONLY: test the files you changed plus their direct importers, named by basename. Never run a whole suite. If the spec's gate names extra tests outside that radius, keep them only when the spec calls them part of this WP's gate.
 - Keep a running report at `{report}`. Append each finding and gate line the moment you have it, and end it with the FINAL section. A time limit can cut you off at any moment.
 - If another session's uncommitted edit blocks a file you own, STOP and report. Never overwrite it.

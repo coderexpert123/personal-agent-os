@@ -18,6 +18,7 @@ Options:
   --from <ctx>       Source context label (e.g., "lane", "skill", "run-tracked")
   --model <id>       Model identifier (optional)
   --timeout <secs>   Kill child after N seconds (exit code 124 on timeout)
+  --owner-pid <pid>  End the child when this process is gone (exit code 143)
   --guard git-stash  Prepend a PATH shim that refuses 'git stash' subcommands
   --dispatch <id>    Write dispatch-window observation rows (start/terminal)
   --log <path>       Caller-declared run-log path recorded in the row (null when omitted)
@@ -37,6 +38,8 @@ interface ParsedHopArgs {
   from?: string;
   model?: string | null;
   timeoutSecs?: number;
+  ownerPid?: number;
+  ownerPidBad?: boolean;
   guard?: 'git-stash' | null;
   dispatchId?: string | null;
   logPath?: string | null;
@@ -93,6 +96,17 @@ function parseHopArgs(args: string[]): ParsedHopArgs {
 
     if (!doubleDashSeen && arg === '--timeout') {
       parsed.timeoutSecs = parseInt(args[++i], 10);
+      i++;
+      continue;
+    }
+
+    if (!doubleDashSeen && arg === '--owner-pid') {
+      const raw = args[++i];
+      if (raw !== undefined && /^[0-9]+$/.test(raw) && Number(raw) > 0) {
+        parsed.ownerPid = Number(raw);
+      } else {
+        parsed.ownerPidBad = true;
+      }
       i++;
       continue;
     }
@@ -166,6 +180,12 @@ export async function hopCommand(args: string[]): Promise<number> {
     return 0;
   }
 
+  if (parsed.ownerPidBad) {
+    console.error(USAGE);
+    console.error('Error: --owner-pid must be a positive integer.');
+    return 2;
+  }
+
   if (parsed.unknownFlags && parsed.unknownFlags.length > 0) {
     console.error(USAGE);
     console.error(`Unrecognized option(s): ${parsed.unknownFlags.join(', ')}`);
@@ -192,6 +212,7 @@ export async function hopCommand(args: string[]): Promise<number> {
     from: parsed.from,
     model: parsed.model ?? null,
     timeoutSecs: parsed.timeoutSecs,
+    ownerPid: parsed.ownerPid,
     guard: parsed.guard ?? null,
     dispatchId: parsed.dispatchId ?? null,
     logPath: parsed.logPath ?? null,

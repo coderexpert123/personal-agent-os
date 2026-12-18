@@ -491,14 +491,80 @@ def _close(tmp_path, *extra):
                           *extra, pa_home=tmp_path)
 
 
-def test_dropped_recap_arms_refresh_marker(tmp_path, monkeypatch):
+# Invented example pair: a stored line and a newer line that says something new.
+SAMPLE_STORED = ("The 40 coin voucher has not arrived yet; the weekly reminder stays on, and the "
+                 "parcel is expected around 4:10 PM.")
+SAMPLE_OFFERED = ("The 40 coin voucher has arrived: one 15 coin purchase at about 4 PM, and the "
+                  "balance is 31.50 coins; the weekly reminder stays on.")
+
+
+def _seed_extra_tasks(db_path, count, newer=False):
+    """count more tasks in the same conversation; newer=True puts them AFTER the
+    closing task (so the closing turn is no longer the newest), else before."""
+    from datetime import datetime, timedelta, timezone
+    for i in range(count):
+        delta = timedelta(minutes=(10 + i) if newer else -(10 + i))
+        stamp = (datetime.now(timezone.utc) + delta).isoformat(
+            timespec="milliseconds").replace("+00:00", "Z")
+        tws.seed_task(db_path, task_id=f"vi-extra{i:02d}{'n' if newer else 'o'}",
+                      state="running" if newer else "done", conversation_id=tws.TASK_ID,
+                      created_at=stamp)
+
+
+def test_dropped_recap_is_stored(tmp_path, monkeypatch):
     db_path = _close_case(tmp_path, monkeypatch, STALE_RECAP, 28)
     before = _meta(db_path)
     proc = _close(tmp_path, "--recap", NEW_RECAP)
     assert proc.returncode == 0, proc.stderr
     meta = _meta(db_path)
+    assert meta["recap"] == NEW_RECAP
+    assert meta["recap_updated_at"] != before["recap_updated_at"]
+    assert meta["recap_refresh_at"] is None
+    assert meta["title"] == before["title"]
+
+
+def test_sample_pair_voucher_arrived_is_stored(tmp_path, monkeypatch):
+    db_path = _close_case(tmp_path, monkeypatch, SAMPLE_STORED, 51)
+    proc = _close(tmp_path, "--recap", SAMPLE_OFFERED)
+    assert proc.returncode == 0, proc.stderr
+    meta = _meta(db_path)
+    assert meta["recap"] == SAMPLE_OFFERED
+    assert meta["recap_refresh_at"] is None
+
+
+def test_negation_only_change_is_stored(tmp_path, monkeypatch):
+    for minutes in (28, 120):
+        case = tmp_path / f"m{minutes}"
+        case.mkdir()
+        db_path = _close_case(case, monkeypatch, "The credit has not landed", minutes)
+        proc = _close(case, "--recap", "The credit has landed")
+        assert proc.returncode == 0, proc.stderr
+        meta = _meta(db_path)
+        assert meta["recap"] == "The credit has landed", minutes
+        assert meta["recap_refresh_at"] is None
+
+
+def test_older_turn_keeps_recap_and_arms_marker(tmp_path, monkeypatch):
+    db_path = _close_case(tmp_path, monkeypatch, STALE_RECAP, 28)
+    _seed_extra_tasks(db_path, 1, newer=True)
+    proc = _close(tmp_path, "--recap", NEW_RECAP)
+    assert proc.returncode == 0, proc.stderr
+    meta = _meta(db_path)
     assert meta["recap"] == STALE_RECAP
-    assert meta["recap_updated_at"] == before["recap_updated_at"]
+    marker = meta["recap_refresh_at"]
+    assert marker and marker.endswith("Z") and len(marker) == 24
+
+
+def test_flip_on_6_task_conversation_keeps_recap_and_arms_marker(tmp_path, monkeypatch):
+    db_path = _close_case(tmp_path, monkeypatch, STALE_RECAP, 28)
+    _seed_extra_tasks(db_path, 5, newer=False)
+    assert task_complete.summary_containment(
+        task_complete.summary_tokens(NEW_RECAP),
+        task_complete.summary_tokens(STALE_RECAP)) < task_complete.RECAP_FLIP_MAX_OVERLAP
+    proc = _close(tmp_path, "--recap", NEW_RECAP)
+    assert proc.returncode == 0, proc.stderr
+    meta = _meta(db_path)
+    assert meta["recap"] == STALE_RECAP
     marker = meta["recap_refresh_at"]
     assert marker and marker.endswith("Z") and len(marker) == 24
 
@@ -532,4 +598,4 @@ def test_close_survives_ledger_without_refresh_column(tmp_path, monkeypatch):
     assert proc.returncode == 0, proc.stderr
     meta = _meta(db_path)
     assert "recap_refresh_at" not in meta
-    assert meta["recap"] == STALE_RECAP
+    assert meta["recap"] == NEW_RECAP

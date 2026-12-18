@@ -123,6 +123,19 @@ function makeDefaultBuildFn(repoRoot: string, doSpawn: NonNullable<UpdateDeps['s
   };
 }
 
+/** The environment of a package build: this process's env minus the free-stack
+ *  lane marker (matched case-insensitively — Windows env names are). Under
+ *  PA_FREE_STACK_LANE=1 a build writes only dist-test and exits 0, so an
+ *  update that inherited the marker would report the code live while live dist
+ *  is unchanged. Exported for tests. */
+export function packageBuildEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'PA_FREE_STACK_LANE') delete env[key];
+  }
+  return env;
+}
+
 /** `npm run build` in one package, inherited stdio. The build acquires the
  *  @build lock itself (never claimed by hand). */
 function buildPackage(dir: string, doSpawn: NonNullable<UpdateDeps['spawnFn']>): Promise<number> {
@@ -135,6 +148,7 @@ function buildPackage(dir: string, doSpawn: NonNullable<UpdateDeps['spawnFn']>):
           cwd: dir,
           stdio: 'inherit',
           windowsHide: true,
+          env: packageBuildEnv(),
           // .cmd shims need a shell to resolve on Windows (auth.ts precedent);
           // Node >= 20.12 rejects bare npm.cmd with spawn EINVAL.
           shell: true,

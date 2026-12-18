@@ -479,3 +479,33 @@ describe('unread fold: mail rule, snapshot at open (2026-11-09)', () => {
     assert.deepEqual(fold({ conversation_id: 'x', state: 'done', tasks }).recapped, ['a']);
   });
 });
+
+describe('removed follow-up never folds the running turn (2026-12-18)', () => {
+  it('a removed message after a still-working turn keeps that turn open, outside the fold', () => {
+    const recapped: string[] = [];
+    const rendered: string[] = [];
+    const factory = new Function(
+      'isWaitingTask', 'newestAnsweredRequest', 'turnHasAnswer', 'earlierRecapSection', 'renderTurnContent', 'isPendingFollowup',
+      sliceFn(APP_SRC, 'conversationTurns') + '\n; return { conversationTurns };',
+    );
+    const api = factory(
+      () => false, () => null,
+      (t: { state?: string }) => t.state === 'done' || t.state === 'cancelled',
+      (tasks: { task_id: string }[]) => { recapped.push(...tasks.map((t) => t.task_id)); return { recap: true }; },
+      (t: { task_id: string }) => { rendered.push(t.task_id); return [{ turn: t.task_id }]; },
+      (t: { followup?: { state?: string } }) => !!t.followup && ['new', 'deciding', 'queued'].includes(String(t.followup.state)),
+    ) as { conversationTurns: (c: unknown) => unknown[] };
+    const at = '2026-12-17T23:00:00Z';
+    const nodes = api.conversationTurns({
+      conversation_id: 'x', state: 'running', viewed_at: '2026-12-18T00:30:00Z',
+      tasks: [
+        { task_id: 'old1', state: 'done', created_at: at, updated_at: at },
+        { task_id: 'old2', state: 'done', created_at: at, updated_at: at },
+        { task_id: 'work', state: 'running', created_at: at, updated_at: at },
+        { task_id: 'gone', state: 'cancelled', created_at: '2026-12-18T00:32:06Z', updated_at: '2026-12-18T00:32:32Z', followup: { state: 'removed' } },
+      ],
+    });
+    assert.deepEqual(recapped, ['old1'], 'only the older seen turns fold');
+    assert.deepEqual((nodes as { turn?: string }[]).filter((n) => n.turn).map((n) => n.turn), ['old2', 'work', 'gone'], 'the working turn (and the one before it) render in full, the removed message trails it');
+  });
+});

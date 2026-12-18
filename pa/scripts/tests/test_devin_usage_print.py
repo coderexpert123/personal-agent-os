@@ -55,7 +55,7 @@ def mfield(fnum, body):
     return tag(fnum, 2) + varint(len(body)) + body
 
 
-def fixture_bin(plan, remaining, reset, fetched=None):
+def fixture_bin(plan, remaining, reset, fetched=None, wk_remaining=None, wk_reset=None):
     now = int(time.time())
     plan_msg = sfield(2, plan)
     acct = mfield(1, plan_msg)
@@ -63,6 +63,10 @@ def fixture_bin(plan, remaining, reset, fetched=None):
         acct += vfield(14, remaining)
     if reset is not None:
         acct += vfield(17, reset)
+    if wk_remaining is not None:
+        acct += vfield(15, wk_remaining)
+    if wk_reset is not None:
+        acct += vfield(18, wk_reset)
     payload = acct + mfield(13, acct)
     return {
         "version": 1,
@@ -125,6 +129,50 @@ class DevinUsagePrint(unittest.TestCase):
             "payload": __import__("base64").b64encode(payload).decode(),
         }
         rc, out, _ = run(bin_obj)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+
+    def test_weekly_line_printed_second(self):
+        now = int(time.time())
+        rc, out, err = run(fixture_bin("Pro", 100, now + 3600, wk_remaining=68, wk_reset=now + 3 * 86_400 + 7200))
+        self.assertEqual(rc, 0, err)
+        lines = out.strip().split("\n")
+        self.assertEqual(len(lines), 2, out)
+        self.assertTrue(lines[0].startswith("Pro · 100% remaining (resets in "), lines[0])
+        self.assertRegex(lines[1], r"^Pro weekly · 68% remaining \(resets in 3d \d+h\)$")
+
+    def test_weekly_percent_absent_with_reset_present_is_zero(self):
+        now = int(time.time())
+        rc, out, err = run(fixture_bin("Pro", 100, now + 3600, wk_remaining=None, wk_reset=now + 86_400))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(out.strip().split("\n")[1].startswith("Pro weekly · 0% remaining (resets in "), out)
+
+    def test_daily_percent_absent_with_reset_present_is_zero_not_error(self):
+        now = int(time.time())
+        rc, out, err = run(fixture_bin("Pro", None, now + 3600))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(out.strip().startswith("Pro · 0% remaining (resets in "), out)
+
+    def test_both_percentages_absent_and_no_reset_fails_closed(self):
+        rc, out, _ = run(fixture_bin("Pro", None, None))
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+
+    def test_weekly_reset_absent_gives_one_line(self):
+        now = int(time.time())
+        rc, out, err = run(fixture_bin("Pro", 40, now + 3600, wk_remaining=50))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.count("\n"), 1, out)
+
+    def test_weekly_reset_implausible_gives_one_line(self):
+        now = int(time.time())
+        rc, out, err = run(fixture_bin("Pro", 40, now + 3600, wk_remaining=50, wk_reset=INT64_MAX))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.count("\n"), 1, out)
+
+    def test_weekly_percent_out_of_range_fails_closed_with_empty_stdout(self):
+        now = int(time.time())
+        rc, out, _ = run(fixture_bin("Pro", 40, now + 3600, wk_remaining=140, wk_reset=now + 86_400))
         self.assertNotEqual(rc, 0)
         self.assertEqual(out, "")
 

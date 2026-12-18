@@ -49,6 +49,7 @@ import { quotaPollJob } from './jobs/quota-poll.js';
 import { quotaSourceDriftJob } from './jobs/quota-source-drift.js';
 import { routingPolicyCycleJob } from './jobs/routing-policy-cycle.js';
 import { routingPolicyAuditJob } from './jobs/routing-policy-audit.js';
+import { modelScoresRefreshJob } from './jobs/model-scores-refresh.js';
 import { modelProfileRecalibrateJob } from './jobs/model-profile-recalibrate.js';
 import { modelProfileResearchJob } from './jobs/model-profile-research.js';
 import { modelArrivalAutopilotJob } from './jobs/model-arrival-autopilot.js';
@@ -208,6 +209,7 @@ export const MAINTENANCE_JOBS: readonly MaintenanceJob[] = [
   routingPolicyCycleJob,
   routingPolicyAuditJob,
   modelProfileRecalibrateJob,
+  modelScoresRefreshJob,
   modelProfileResearchJob,
   modelArrivalAutopilotJob,
   cliModelCatalogJob,

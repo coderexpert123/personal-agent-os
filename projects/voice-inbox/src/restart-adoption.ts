@@ -184,6 +184,26 @@ function rebootNoteForRecord(rec: ThreadRecord, bootTimeMs: number): string | un
   return undefined;
 }
 
+/** The in-flight note (2026-12-18, vi-f4dfa12b8f79). A lane record is reused
+ *  for the conversation's later messages: they arrive as queued input, so the
+ *  record's goal stays its FIRST turn while voiceTaskIds moves on. A restart
+ *  then handed the resumed worker that first message (already answered, with
+ *  its task id) and nothing about the one in flight; twice in one morning the
+ *  worker had to find the real message in the ledger by itself. When the goal
+ *  the worker will read names none of the record's task ids, this sentence
+ *  names them and says where their text is. Undefined otherwise, so a
+ *  first-turn record's goal stays byte-identical. */
+export function inFlightNote(rec: ThreadRecord, shownGoal: string): string | undefined {
+  const ids = (rec.voiceTaskIds ?? []).filter((id) => typeof id === 'string' && id !== '');
+  if (ids.length === 0 || ids.some((id) => shownGoal.includes(id))) return undefined;
+  return (
+    `The messages this run was working on are voice tasks ${ids.join(', ')}. ` +
+    'The text below is this session\'s first turn, kept as background; when it names a different message or task id, do not answer that one again: ' +
+    'read the messages in flight from the ledger\'s tasks table (request_text and state, by task_id), answer the ones still open, ' +
+    'and use their task ids for task_telemetry.py and task_complete.py.'
+  );
+}
+
 /** The resume record's goal: the restart fact, the resume pointer (the same
  *  phrasing composeBatchRecoveryGoal uses for recovery goals), the reboot fact
  *  when the run spans the machine's current boot, and the one-shot guard —
@@ -200,15 +220,21 @@ export function composeResumeGoal(rec: ThreadRecord, opts?: { bootTimeMs?: numbe
       : '';
   const bootTimeMs = opts?.bootTimeMs ?? machineBootTimeMs();
   const note = rebootNoteForRecord(rec, bootTimeMs);
-  const head =
+  const baseHead =
     'The app server restarted while this run was in flight and its worker process is gone. ' +
     pointer +
     (note !== undefined ? ` ${note}` : '') +
     ` ${ONE_SHOT_GUARD}`;
-  const budget = 4000 - head.length - 1;
   const goal = stripRestartHead(rec.goal);
-  const truncatedGoal = goal.length > budget ? goal.slice(0, Math.max(0, budget)) : goal;
-  return `${head}\n${truncatedGoal}`;
+  const cut = (head: string): string => {
+    const budget = 4000 - head.length - 1;
+    return goal.length > budget ? goal.slice(0, Math.max(0, budget)) : goal;
+  };
+  // Judged on the text the worker will actually read (after the tail cut); a
+  // longer head only cuts more, so the verdict holds for the final goal.
+  const inFlight = inFlightNote(rec, cut(baseHead));
+  const head = inFlight !== undefined ? `${baseHead} ${inFlight}` : baseHead;
+  return `${head}\n${cut(head)}`;
 }
 
 /** OS pid liveness: signal 0 — ESRCH means dead, EPERM means alive-but-foreign. */
@@ -309,9 +335,13 @@ export async function redispatchLaneRecord(
   } else {
     const base = stripRestartHead(rec.goal);
     const note = rebootNoteForRecord(rec, bootTimeMs);
+    const inFlight = inFlightNote(rec, base);
     goal =
-      note !== undefined
-        ? `The app server restarted while this run was in flight. ${note} ${ONE_SHOT_GUARD}\n${base}`
+      note !== undefined || inFlight !== undefined
+        ? 'The app server restarted while this run was in flight.' +
+          (note !== undefined ? ` ${note} ${ONE_SHOT_GUARD}` : '') +
+          (inFlight !== undefined ? ` ${inFlight}` : '') +
+          `\n${base}`
         : base;
   }
   const title = stripTitlePrefixes(rec.title);

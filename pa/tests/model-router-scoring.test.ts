@@ -140,41 +140,9 @@ describe('model-router scoring (WP-RP8, SPEC §2.11)', () => {
     );
   });
 
-  it('SC4: measured stats blend in with lambda = min(0.5, n / (n + 50))', () => {
-    // n = 50, successRate 0.5, earlyQuitRate 0 → q = 0.5, lambda = 50/100 = 0.5,
-    // fit = 0.5·0.3 + 0.5·0.5 = 0.4.
-    close(profileFit('deep_reasoning', { strengths: { reasoning: 0.3 }, measured: NO_MEASURED }), 0.4, 'SC4 n=50 blend');
-
-    // The cap holds above the knee: n = 200 → lambda would be 0.8, capped to 0.5.
-    close(
-      profileFit('deep_reasoning', {
-        strengths: { reasoning: 0.3 },
-        measured: { ...NO_MEASURED, n: 200 },
-      }),
-      0.4,
-      'SC4 n=200 blend cap',
-    );
-    // Below the knee the blend is proportional: n = 10 → lambda = 1/6,
-    // q = 0.8 → (5/6)·0.3 + (1/6)·0.8.
-    close(
-      profileFit('deep_reasoning', {
-        strengths: { reasoning: 0.3 },
-        measured: { ...NO_MEASURED, n: 10, successRate: 0.8 },
-      }),
-      (5 / 6) * 0.3 + (1 / 6) * 0.8,
-      'SC4 n=10 blend knee',
-    );
-    // q carries (1 - earlyQuitRate): successRate 0.6, earlyQuitRate 0.5 → q = 0.3.
-    close(
-      profileFit('deep_reasoning', {
-        strengths: { reasoning: 0.3 },
-        measured: { ...NO_MEASURED, successRate: 0.6, earlyQuitRate: 0.5 },
-      }),
-      0.5 * 0.3 + 0.5 * 0.3,
-      'SC4 early-quit term',
-    );
-    // Without measured stats the shipped/researched value stands unchanged.
-    close(profileFit('deep_reasoning', { strengths: { reasoning: 0.3 } }), 0.3, 'SC4 unmeasured');
+  it('SC4: how often runs finished does not change the fit (2026-12-17)', () => {
+    const profile = { strengths: { reasoning: 0.3 }, measured: NO_MEASURED };
+    close(profileFit('deep_reasoning', profile), 0.3, 'SC4');
   });
 
   it('SC7: rows failing the need are excluded by max_tier and max_score', () => {

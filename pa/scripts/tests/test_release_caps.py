@@ -3,7 +3,7 @@
 Spec 2.8 / 10.1: the base path must fit the 410-minute wall cap, and a fix attempt is
 admitted only when the sum of its step caps ends before the deadline minus 10 minutes.
 Since 2026-12-10 the one privacy read before main has a 120-minute cap and also runs on a
-repaired commit, so a worst-case night (base 333 + fix 177 + read 120 = 630 min) no longer
+repaired commit, so a worst-case night (base 408 + fix 177 + read 120 = 705 min) no longer
 guarantees room for a repair: the runner admits one only when the time actually left covers
 the fix caps plus the read (push-flow-run fixLoop). The old "base + one fix fits" invariant
 was retired with that decision; the admission tests below are the contract now. The numbers come from
@@ -24,7 +24,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SCRIPT = _REPO_ROOT / 'pa' / 'scripts' / 'push-flow-run.mjs'
 _NODE = shutil.which('node') or 'node'
 
-BASE_STEPS = ['precheck', 'env', 'power', 'disk', 'lock', 'status', 'worktree', 'install',
+BASE_STEPS = ['share', 'precheck', 'env', 'power', 'disk', 'lock', 'status', 'worktree', 'install',
               'gate', 'privacy', 'ci', 'promote', 'pullback', 'report']
 FIX_STEPS = ['fixwt', 'fix', 'fixcheck', 'verify', 'fixcommit', 'fixgate', 'fixpublish', 'fixci']
 

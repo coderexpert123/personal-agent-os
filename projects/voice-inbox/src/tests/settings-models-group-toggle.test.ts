@@ -171,7 +171,7 @@ function freshState() {
     settingsSectionPage: new Map<string, number>(),
     settingsSubview: 'models',
     settingsQuery: '',
-    settingsOnlyOff: false,
+    settingsOffOpen: false,
     view: 'settings',
     offline: false,
   };
@@ -217,7 +217,7 @@ function settingsFns(env: Env): SettingsApi {
     'state', 'h', 'svgEl', 'api', 'showNotice', 'viewRoot', 'backBar',
     'topNavActions', 'isSplitViewport', 'stopPolling', 'stopLiveWatch',
     'disconnectStream', 'stopAllAudio', 'focusViewHeading', 'emptyBlock',
-    `${relativeTimeSrc}\n${splitSlice}\n${workerModelSlice}\n${modelDisplaySlice}\n${prettifySlice}\n${slice}\n; return { settingsGroupState, settingsToggleModelGroup, settingsCliCard, settingsModelEnabled };`
+    `${relativeTimeSrc}\n${sliceFn(src, 'plainWorkerLabel')}\n${splitSlice}\n${workerModelSlice}\n${modelDisplaySlice}\n${prettifySlice}\n${slice}\n; return { settingsGroupState, settingsToggleModelGroup, settingsCliCard, settingsModelEnabled };`
   );
 
   const fakePane = makeEl('div', { class: 'settings-pane' });

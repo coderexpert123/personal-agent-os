@@ -23,6 +23,11 @@ import {
   CLOSE_RESUME_MAX,
   CLOSE_RESUME_PROGRESS_NOTE,
   CLOSE_RESUME_TRY_AGAIN_NOTE,
+  armStepUp,
+  buildStepUpTurn,
+  carriesStepUpNote,
+  STEP_UP_MAX,
+  STEP_UP_PROGRESS_NOTE,
 } from '../src/lib/lane-engine/close-resume.js';
 import * as engine from '../src/lib/lane-engine/executor.js';
 
@@ -218,5 +223,70 @@ describe('auto-rescue (bounded, 2026-11-13)', () => {
     const rec = await getThread(KEY, id);
     assert.equal(rec!.autoRescues ?? 0, 0, 'failed attempts never count');
     assert.equal(rec!.pendingInput.length, 0);
+  });
+});
+
+
+describe('in-turn step up (operator, 2026-12-18, vi-63317cb50b8e)', () => {
+  let home: string;
+  let id: string;
+
+  beforeEach(async () => {
+    home = mkdtempSync(join(tmpdir(), 'step-up-'));
+    process.env.PA_HOME = join(home, 'pa-home');
+    mkdirSync(join(home, 'pa-home'), { recursive: true });
+    _resetThreadStoreConfigForTest();
+    _setStoreDirForTest(join(home, 'tg'));
+    _clearThreadsForTest();
+    const res = await createThread(KEY, { title: 't', goal: 'g', workdir: home });
+    assert.ok(res.ok);
+    id = res.thread.id;
+  });
+
+  afterEach(() => {
+    _setStoreDirForTest(undefined);
+    _resetThreadStoreConfigForTest();
+    _clearThreadsForTest();
+    delete process.env.PA_HOME;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it('queues the hand-up with the reason and notes, counts it on its own field, and re-exports through the executor', async () => {
+    assert.equal(engine.armStepUp, armStepUp);
+    const posted: Array<[string, string]> = [];
+    const out = await armStepUp({ key: KEY, id, openTaskIds: ['vi-a'], reason: 'the proof is subtle', notes: 'read the spec', from: 'claude-sonnet-5-5 at low', postProgress: async (t, s) => { posted.push([t, s]); } });
+    assert.equal(out, 'queued');
+    const rec = await getThread(KEY, id);
+    const text = rec!.pendingInput[0];
+    assert.ok(carriesStepUpNote(text));
+    assert.match(text, /the proof is subtle/);
+    assert.match(text, /read the spec/);
+    assert.match(text, /claude-sonnet-5-5 at low/);
+    assert.equal(text, buildStepUpTurn(['vi-a'], 'the proof is subtle', 'read the spec', 'claude-sonnet-5-5 at low'));
+    assert.equal(rec!.stepUps, 1);
+    assert.equal(rec!.closeResumes ?? 0, 0, 'the close nudge stays unspent');
+    assert.deepEqual(posted, [['vi-a', STEP_UP_PROGRESS_NOTE]]);
+    assert.equal(carriesStepUpNote(buildCloseResumeNudge(['vi-a'])), false);
+  });
+
+  it('goes ahead of waiting operator input, and stops after STEP_UP_MAX', async () => {
+    await queueThreadInput(KEY, id, 'operator words');
+    assert.equal(await armStepUp({ key: KEY, id, openTaskIds: ['vi-a'], reason: 'r1', postProgress: async () => {} }), 'queued');
+    let rec = await getThread(KEY, id);
+    assert.ok(carriesStepUpNote(rec!.pendingInput[0]));
+    assert.equal(rec!.pendingInput[1], 'operator words');
+    for (let i = 1; i < STEP_UP_MAX; i++) {
+      assert.equal(await armStepUp({ key: KEY, id, openTaskIds: ['vi-a'], reason: 'again', postProgress: async () => {} }), 'queued');
+    }
+    assert.equal(await armStepUp({ key: KEY, id, openTaskIds: ['vi-a'], reason: 'once more', postProgress: async () => {} }), 'exhausted');
+    rec = await getThread(KEY, id);
+    assert.equal(rec!.stepUps, STEP_UP_MAX);
+  });
+
+  it('edges: no reason or no ids is invalid, an unknown record is missing, long notes are clipped', async () => {
+    assert.equal(await armStepUp({ key: KEY, id, openTaskIds: [], reason: 'r', postProgress: async () => {} }), 'invalid');
+    assert.equal(await armStepUp({ key: KEY, id, openTaskIds: ['vi-a'], reason: '  ', postProgress: async () => {} }), 'invalid');
+    assert.equal(await armStepUp({ key: KEY, id: 'nope', openTaskIds: ['vi-a'], reason: 'r', postProgress: async () => {} }), 'missing');
+    assert.ok(buildStepUpTurn(['vi-a'], 'r'.repeat(5000), 'n'.repeat(9000)).length < 4000);
   });
 });

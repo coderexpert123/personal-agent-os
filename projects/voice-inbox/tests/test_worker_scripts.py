@@ -186,7 +186,8 @@ CREATE TABLE IF NOT EXISTS conversation_meta (
   manual_select   TEXT,                        -- v24 (operator model select, 2026-11-13): the operator's model pick for the conversation — raw JSON-TEXT as validated by the PUT endpoint; NULL = Auto
   pinned_at       TEXT,                        -- v29 (pinned conversations, 2026-11-30): ISO Z time the operator pinned the conversation; NULL = not pinned. Written only by POST /conversations/:id/pin
   forked_from     TEXT,                        -- v32 (conversation forks, 2026-12-07): 'vi-<12 hex>' id of the conversation this one was forked from; NULL = not a fork. Written once, at fork creation
-  recap_refresh_at TEXT                        -- v32 (title rename, 2026-12-07): ISO Z time the recap became due for a refresh to match the current title; NULL = none. Set by a rename or a fork; cleared by the summary-refresh job
+  recap_refresh_at TEXT,                       -- v32 (title rename, 2026-12-07): ISO Z time the recap became due for a refresh to match the current title; NULL = none. Set by a rename or a fork; cleared by the summary-refresh job
+  deleted_at      TEXT                         -- v34 (deleted conversations, 2026-12-16): ISO Z time the operator deleted the conversation; NULL = not deleted. Every row is kept; hiddenTurnSql hides them
 );
 CREATE INDEX IF NOT EXISTS conversation_meta_tenant ON conversation_meta(tenant_id);
 CREATE TABLE IF NOT EXISTS conversation_shares (
@@ -260,7 +261,9 @@ CREATE TABLE IF NOT EXISTS todos (
   text        TEXT NOT NULL,                -- v27: trimmed, 1..500 chars
   done        INTEGER NOT NULL DEFAULT 0,   -- v27: 0 = active, 1 = done
   created_at  TEXT NOT NULL,                -- v27: ISO-8601 Z, server-stamped
-  updated_at  TEXT NOT NULL                 -- v27: ISO-8601 Z, server-stamped
+  updated_at  TEXT NOT NULL,                -- v27: ISO-8601 Z, server-stamped
+  note        TEXT,                         -- v33: longer detail, <=2000 chars; NULL = none
+  conversation_id TEXT                      -- v33: the conversation a tap opens; NULL = none (never set together with note)
 );
 CREATE INDEX IF NOT EXISTS todos_tenant ON todos(tenant_id, created_at);
 CREATE TABLE IF NOT EXISTS conversation_notes (
@@ -300,7 +303,8 @@ CREATE TABLE IF NOT EXISTS conversation_asks (
   usage_json        TEXT,                       -- v28: token counts incl. cache reads/writes, latency
   client_request_id TEXT,                       -- v28: the client's idempotency key for one send
   created_at        TEXT NOT NULL,
-  answered_at       TEXT
+  answered_at       TEXT,
+  passed_task_id    TEXT                        -- v35 (asks in the next prompt, 2026-12-17): the turn whose prompt carried this question and answer; NULL = not passed on yet
 );
 CREATE UNIQUE INDEX IF NOT EXISTS conversation_asks_conv ON conversation_asks(tenant_id, conversation_id, seq);
 CREATE UNIQUE INDEX IF NOT EXISTS conversation_asks_client ON conversation_asks(tenant_id, client_request_id) WHERE client_request_id IS NOT NULL;
@@ -7073,6 +7077,13 @@ def test_wants_action(tmp_path):
     assert route_task.wants_action(conn, task) is False
     conn.execute("UPDATE followups SET requested = 'work'")
     assert route_task.wants_action(conn, task) is True
+    conn.execute("UPDATE followups SET requested = 'work_now'")
+    assert route_task.wants_action(conn, task) is True
+    assert route_task.action_framing(conn, task) == route_task.ACT_NOT_ANSWER_FRAMING
+    conn.execute("UPDATE followups SET requested = 'redo_now'")
+    assert route_task.action_framing(conn, task) == route_task.ANSWER_NOT_GOOD_FRAMING
+    redo = route_task.ANSWER_NOT_GOOD_FRAMING
+    assert route_task.route_text_max_for_framing(redo) == route_task.ROUTE_TEXT_MAX + len(redo)
     framing = route_task.ACT_NOT_ANSWER_FRAMING
     assert route_task.route_text_max_for_framing(framing) == route_task.ROUTE_TEXT_MAX + len(framing)
     assert route_task.work_contract_for_framing(framing) == route_task.ORIGINAL_WORK_CONTRACT

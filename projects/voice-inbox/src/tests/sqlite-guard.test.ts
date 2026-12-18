@@ -26,7 +26,9 @@ import {
 
 const VI_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
-const VI_DIST = join(VI_ROOT, 'dist');
+// The folder this test was compiled into (dist or dist-test) is the parent
+// of the tests folder.
+const VI_DIST = fileURLToPath(new URL('../', import.meta.url));
 const GUARD_URL = pathToFileURL(join(VI_DIST, 'sqlite-guard.js')).href;
 
 const VI = '/r/vi/node_modules/better-sqlite3';
@@ -305,7 +307,7 @@ describe('sqlite guard in the real server (VD7)', () => {
       mkdirSync(voiceDir, { recursive: true });
       openLedger(join(voiceDir, 'ledger.sqlite')).close();
       const port = await getFreePort();
-      proc = spawn(process.execPath, ['dist/server.js'], {
+      proc = spawn(process.execPath, [join(VI_DIST, 'server.js')], {
         cwd: VI_ROOT,
         env: {
           ...process.env,

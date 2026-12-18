@@ -518,6 +518,45 @@ function readQuotaState(worker: string, dir: string, nowMs: number): SettingsMod
   };
 }
 
+// --- Prepaid credit ----------------------------------------------------------
+
+/** What the provider's own billing page says is left for a worker billed to
+ *  prepaid credit. Always a reading, never a figure computed from usage. */
+export interface SettingsModelCredit {
+  balance_usd: number;
+  expires_at: string | null;
+  measured_at: string;
+  /** Older than CREDIT_FRESH_MS: the daily reading did not arrive. */
+  stale: boolean;
+}
+
+/** One reading a day, plus half a day of grace before it reads as old. */
+const CREDIT_FRESH_MS = 36 * 60 * MINUTE_MS;
+
+/** `<PA_HOME>/credit-state/<worker>.json`; null when absent or malformed. */
+function readCreditState(worker: string, dir: string, nowMs: number): SettingsModelCredit | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(join(dir, `${worker}.json`), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const file = parsed as Record<string, unknown>;
+  const balance = file['balanceUsd'];
+  const at = file['at'];
+  if (file['schemaVersion'] !== 1) return null;
+  if (typeof balance !== 'number' || !Number.isFinite(balance) || balance < 0) return null;
+  if (typeof at !== 'string' || Number.isNaN(Date.parse(at))) return null;
+  const expires = file['expiresAt'];
+  return {
+    balance_usd: balance,
+    expires_at: typeof expires === 'string' && !Number.isNaN(Date.parse(expires)) ? expires : null,
+    measured_at: at,
+    stale: nowMs - Date.parse(at) > CREDIT_FRESH_MS,
+  };
+}
+
 // --- Cooldowns / per-model limits -------------------------------------------
 
 export interface SettingsModelCooldown {
@@ -1089,6 +1128,41 @@ function availabilityModule(overridePath?: string): AvailabilityModuleShape | nu
   }
 }
 
+// --- What the routing brain reads (operator, 2026-12-17) ----------------------
+
+/** pa's own view of it (brain-view.ts), built from the functions the routing
+ *  ask uses. A worker + model id answers one model; without them, the
+ *  overview for the assistants work can be sent to. null = no such model, or
+ *  no pa build that has the view. */
+export async function readBrainView(
+  want?: { worker: string; model: string },
+  opts: { home?: string; configPath?: string } = {},
+): Promise<Record<string, unknown> | null> {
+  const home = opts.home ?? paHome();
+  try {
+    const view = paRequire('../../../pa/dist/src/lib/model-router/brain-view.js') as {
+      brainOverview(workers: readonly string[], deps: unknown, allowance?: unknown): Record<string, unknown>;
+      brainModel(worker: string, id: string, deps: unknown): Record<string, unknown> | undefined;
+    };
+    const deps = (paRequire('../../../pa/dist/src/lib/model-router/model-resolution.js') as {
+      loadModelResolutionDeps(home?: string): { catalog: unknown };
+    }).loadModelResolutionDeps(home);
+    if (want) return view.brainModel(want.worker, want.model, deps) ?? null;
+    const prefs = readModelPrefs(modelPrefsPath(home));
+    const workers = readModelRoster({ configPath: opts.configPath ?? join(home, 'config.yaml') })
+      .filter((w) => !w.manualOnly && isCliEnabled(prefs, w.id)).map((w) => w.id);
+    const quota = paRequire('../../../pa/dist/src/lib/model-router/quota-headroom.js') as {
+      readQuotaStates(dir?: string): Promise<Record<string, unknown>>;
+      computeAllowance(file: unknown, nowMs: number): unknown;
+    };
+    const files = await quota.readQuotaStates(join(home, 'quota-state'));
+    const allowance = new Map(Object.entries(files).map(([w, f]) => [w, quota.computeAllowance(f, Date.now())] as const));
+    return view.brainOverview(workers, deps, allowance);
+  } catch {
+    return null;
+  }
+}
+
 // --- Snapshot ---------------------------------------------------------------
 
 export type SettingsModelSource =
@@ -1184,6 +1258,8 @@ export interface SettingsModelWorker {
    *  always-present field). */
   benches: SettingsModelBench[];
   cost: SettingsModelCost | null;
+  /** Prepaid credit left, for a worker that has a reading; null otherwise. */
+  credit: SettingsModelCredit | null;
   price: PriceSummary | null;
 }
 
@@ -1566,6 +1642,7 @@ export async function buildSettingsModelsSnapshot(
       cooldown,
       benches,
       cost: costs.get(worker.id) ?? null,
+      credit: readCreditState(worker.id, join(home, 'credit-state'), nowMs),
       price: summarizePrice(worker.id, models.map((m) => m.id), pricing, pricingTable),
     });
   }

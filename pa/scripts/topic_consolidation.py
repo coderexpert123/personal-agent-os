@@ -270,6 +270,33 @@ def is_member_row(entry: object) -> bool:
     return isinstance(entry, dict) and 'tenant' in entry
 
 
+def is_catch_all(key: str, entry: object) -> bool:
+    """True for the general catch-all row (2026-12-17): thread 0, kind
+    'bucket', or a row moved from thread 0 of a NON-zero chat (area_id or
+    lineage.parent parses as '<chat>_0' with chat != '0'; '_20' never
+    matches). The catch-all is never a structural candidate — never merged,
+    split or retired, including after it moved to chat '0'."""
+    match = TOPIC_KEY_PATTERN.match(key or '')
+    if match and int(match.group(2)) == 0:
+        return True
+    if not isinstance(entry, dict):
+        return False
+    if entry.get('kind') == 'bucket':
+        return True
+    addresses = [entry.get('area_id')]
+    lineage = entry.get('lineage')
+    if isinstance(lineage, dict):
+        addresses.append(lineage.get('parent'))
+    for address in addresses:
+        if not isinstance(address, str):
+            continue
+        address_match = TOPIC_KEY_PATTERN.match(address)
+        if (address_match and address_match.group(1) != '0'
+                and int(address_match.group(2)) == 0):
+            return True
+    return False
+
+
 def operator_view(registry: Dict[str, Dict[str, dict]]
                   ) -> Dict[str, Dict[str, dict]]:
     """The operator-side snapshot (SPEC §3.9.7-2): a deep copy with every
@@ -1150,7 +1177,8 @@ def merge_lineage_breadcrumb(entry: dict, deleted_key: str, split_at: str
     of a deleted chat-'0' successor row gains a lineage breadcrumb pointing at
     the deleted row, so route_task.remap_dead_destination and the fallback's
     successorForDeadTopic keep resolving any old key whose successor got
-    merged (both consumers match lineage.parent one hop, newest splitAt wins).
+    merged (both consumers match lineage.parent AND every lineage_chain
+    parent, newest splitAt wins, a two-row tie is no match).
     An existing lineage map with the SAME parent is an idempotent no-op; a
     DIFFERENT existing parent is never overwritten — the new breadcrumb
     appends to a `lineage_chain` list instead."""
@@ -1167,6 +1195,57 @@ def merge_lineage_breadcrumb(entry: dict, deleted_key: str, split_at: str
     chain.append({'parent': deleted_key, 'splitAt': split_at})
 
 
+def _lineage_addresses(entry: object) -> List[str]:
+    """Every address a registry row carries as lineage history: its area_id,
+    its lineage parent, then every lineage_chain parent. Malformed values are
+    ignored (never raises)."""
+    addresses: List[str] = []
+    if not isinstance(entry, dict):
+        return addresses
+    area_id = entry.get('area_id')
+    if isinstance(area_id, str) and area_id:
+        addresses.append(area_id)
+    lineage = entry.get('lineage')
+    if isinstance(lineage, dict) and isinstance(lineage.get('parent'), str):
+        addresses.append(lineage['parent'])
+    chain = entry.get('lineage_chain')
+    if isinstance(chain, list):
+        for item in chain:
+            if isinstance(item, dict) and isinstance(item.get('parent'), str):
+                addresses.append(item['parent'])
+    return addresses
+
+
+def inherit_deleted_addresses(survivor: dict, survivor_key: str,
+                              deleted_entry: object, split_at: str) -> None:
+    """Contract C (2026-12-17): the surviving chat-'0' target also keeps the
+    deleted row's own older addresses (its area_id, lineage.parent and every
+    lineage_chain parent) as lineage_chain breadcrumbs, so a reminder holding
+    any of them still forwards. Skips the survivor's own key, duplicates and
+    anything already in its lineage/lineage_chain/area_id."""
+    if not isinstance(deleted_entry, dict):
+        return
+    known = {survivor_key, *_lineage_addresses(survivor)}
+    for parent in _lineage_addresses(deleted_entry):
+        if parent in known:
+            continue
+        known.add(parent)
+        chain = survivor.get('lineage_chain')
+        if not isinstance(chain, list):
+            survivor['lineage_chain'] = []
+            chain = survivor['lineage_chain']
+        chain.append({'parent': parent, 'splitAt': split_at})
+
+
+def carry_successor_addresses(target: dict, target_key: str,
+                              deleted_key: str, deleted_entry: object,
+                              split_at: str) -> None:
+    """ONE helper for both merge_topic write paths (locked file and memory):
+    the deleted row's breadcrumb plus its older inherited addresses."""
+    merge_lineage_breadcrumb(target, deleted_key, split_at)
+    inherit_deleted_addresses(target, target_key, deleted_entry, split_at)
+
+
 def merge_topic(merge: dict, registry: Dict[str, Dict[str, dict]],
                 registry_path: str, paths: Dict[str, str],
                 merged_date: str, now_utc: datetime) -> dict:
@@ -1179,6 +1258,12 @@ def merge_topic(merge: dict, registry: Dict[str, Dict[str, dict]],
     surviving target with a lineage breadcrumb pointing at the deleted row
     (merge_lineage_breadcrumb — FENCE 2, 2026-11-17)."""
     source_key, target_key = merge['source'], merge['target']
+    if _stored_row(registry, source_key) is None:
+        # Contract A (2026-12-17): the in-run registry is popped by the first
+        # merge, so a second merge of the same source is refused here, BEFORE
+        # any brain or registry write (no absorbed section, no stamp).
+        return {**merge, 'ok': False,
+                'error': 'source is not registered (already merged)'}
     source_content = read_brain(paths, source_key)
 
     if not append_absorbed_section(paths, target_key, merge['target_name'],
@@ -1198,19 +1283,29 @@ def merge_topic(merge: dict, registry: Dict[str, Dict[str, dict]],
     t_chat, _, t_thread = target_key.rpartition('_')
 
     def apply_merge_pop(fresh: Dict[str, Dict[str, dict]]) -> None:
-        fresh.get(chat_key, {}).pop(thread_key, None)
-        # FENCE 2: only chat-'0' merges leave a breadcrumb — a telegram-scope
-        # merge's surviving row is frozen history and remap successors live
-        # only in chat '0'.
+        source_chat = fresh.get(chat_key)
+        deleted_entry = (source_chat.get(thread_key)
+                         if isinstance(source_chat, dict) else None)
+        if isinstance(source_chat, dict):
+            source_chat.pop(thread_key, None)
+        # FENCE 2: only chat-'0' merges leave a breadcrumb (plus the deleted
+        # row's older addresses) — a telegram-scope merge's surviving row is
+        # frozen history and remap successors live only in chat '0'.
         if chat_key == '0':
             target = fresh.get(t_chat, {}).get(t_thread)
             if isinstance(target, dict):
-                merge_lineage_breadcrumb(target, source_key, split_at)
+                carry_successor_addresses(target, target_key, source_key,
+                                          deleted_entry, split_at)
 
     target_in_memory = registry.get(t_chat, {}).get(t_thread)
-    registry.get(chat_key, {}).pop(thread_key, None)
+    source_chat_in_memory = registry.get(chat_key)
+    deleted_in_memory = (source_chat_in_memory.get(thread_key)
+                         if isinstance(source_chat_in_memory, dict) else None)
+    if isinstance(source_chat_in_memory, dict):
+        source_chat_in_memory.pop(thread_key, None)
     if chat_key == '0' and isinstance(target_in_memory, dict):
-        merge_lineage_breadcrumb(target_in_memory, source_key, split_at)
+        carry_successor_addresses(target_in_memory, target_key, source_key,
+                                  deleted_in_memory, split_at)
     try:
         update_registry_locked(registry_path, apply_merge_pop)
     except (OSError, ValueError, json.JSONDecodeError) as e:
@@ -2546,6 +2641,70 @@ def _canonical_thread_key(chat_str: str, thread_str: str) -> Optional[str]:
     return None if m is None else f'{chat_str}_{int(m.group(0))}'
 
 
+def _stored_row(registry: Dict[str, Dict[str, dict]],
+                key: str) -> object:
+    """The registry value stored for `key` (thread keys matched through their
+    canonical integer form), or None. Any value shape counts as a row."""
+    chat_str, sep, thread_str = (key or '').rpartition('_')
+    if not sep:
+        return None
+    chat = registry.get(chat_str)
+    if not isinstance(chat, dict):
+        return None
+    for stored_thread, value in chat.items():
+        if _canonical_thread_key(chat_str, stored_thread) == key:
+            return value
+    return None
+
+
+def _lineage_split_for(entry: dict, key: str) -> Optional[str]:
+    """The newest splitAt this row's lineage or lineage_chain records for
+    `key`, or None when it names key nowhere. Malformed shapes are ignored:
+    a non-list chain, non-dict items, non-string parents/splitAts (a missing
+    or non-string splitAt counts as '')."""
+    best: Optional[str] = None
+    lineage = entry.get('lineage')
+    if isinstance(lineage, dict) and lineage.get('parent') == key:
+        split = lineage.get('splitAt')
+        best = split if isinstance(split, str) else ''
+    chain = entry.get('lineage_chain')
+    if isinstance(chain, list):
+        for item in chain:
+            if not isinstance(item, dict) or item.get('parent') != key:
+                continue
+            split = item.get('splitAt')
+            split = split if isinstance(split, str) else ''
+            if best is None or split > best:
+                best = split
+    return best
+
+
+def _lineage_successor(chat0: Dict[str, dict], key: str) -> Optional[str]:
+    """Arm (b): the chat-'0' row whose lineage/lineage_chain names `key` with
+    the newest splitAt; None when no row matches OR two DIFFERENT rows tie on
+    the newest splitAt (an ambiguous address is no address)."""
+    best_key: Optional[str] = None
+    best_split: Optional[str] = None
+    tied = False
+    for stored_thread, value in chat0.items():
+        canonical = _canonical_thread_key('0', stored_thread)
+        if canonical is None or not isinstance(value, dict):
+            continue
+        if value.get('hidden'):
+            continue
+        name = value.get('name')
+        if not isinstance(name, str) or not name:
+            continue
+        split = _lineage_split_for(value, key)
+        if split is None:
+            continue
+        if best_key is None or split > (best_split or ''):
+            best_key, best_split, tied = canonical, split, False
+        elif split == best_split and canonical != best_key:
+            tied = True
+    return None if tied else best_key
+
+
 def dead_channel_row(chat_str: str, entry: dict) -> bool:
     """§1 dead-row classification (fold-fence arm)."""
     if chat_str == '0':
@@ -2561,24 +2720,29 @@ def successor_for_dead_topic(registry: Dict[str, Dict[str, dict]],
                              ) -> Optional[Tuple[str, dict]]:
     """§1 successor lookup — (live successor key, entry) or None. Arm order
     (lane librarian wave SPEC §2.1): (0) the dead row's own merged_into;
-    (a) area_id; (b) lineage.parent (newest splitAt wins); (c) case-
-    insensitive name."""
+    (a) area_id; (b) lineage.parent or any lineage_chain parent (newest
+    splitAt wins, a two-row tie is no match); (c) case-insensitive name.
+
+    A chat-'0' key WITH a row has no successor (None). A chat-'0' key with NO
+    row in a non-empty chat '0' is a RETIRED area: arm (b) alone runs for it,
+    and no match returns None (2026-12-17)."""
     chat_str, sep, thread_str = dead_key.rpartition('_')
     if not sep or not chat_str.lstrip('-').isdigit() or not thread_str.isdigit():
         return None
     if chat_str == '0':
-        return None
-    dead_entry = None
-    dead_chat = registry.get(chat_str)
-    if isinstance(dead_chat, dict):
-        for stored_thread, value in dead_chat.items():
-            if _canonical_thread_key(chat_str, stored_thread) != dead_key:
-                continue
-            if isinstance(value, dict):
-                dead_entry = value
-            elif isinstance(value, str) and value:
-                dead_entry = {'name': value}
-            break
+        chat0 = registry.get('0')
+        if not isinstance(chat0, dict):
+            return None
+        if _stored_row(registry, dead_key) is not None:
+            return None
+        successor = _lineage_successor(chat0, dead_key)
+        if successor is None:
+            return None
+        entry = _stored_row(registry, successor)
+        return successor, (entry if isinstance(entry, dict) else {})
+    dead_entry = _stored_row(registry, dead_key)
+    if isinstance(dead_entry, str) and dead_entry:
+        dead_entry = {'name': dead_entry}
     # Arm (0) merged-into (SPEC §2.1): a ^0_\d+$ str that is not the dead key
     # and names an EXISTING non-hidden chat-'0' row outranks the mechanical
     # arms; a missing, malformed, self-referencing or dead-targeting value
@@ -2595,8 +2759,6 @@ def successor_for_dead_topic(registry: Dict[str, Dict[str, dict]],
     chat0 = registry.get('0')
     if not isinstance(chat0, dict):
         return None
-    lineage_key = None
-    lineage_split = ''
     name_key = None
     name_entry = None
     for stored_thread, value in chat0.items():
@@ -2610,19 +2772,16 @@ def successor_for_dead_topic(registry: Dict[str, Dict[str, dict]],
             continue
         if value.get('area_id') == dead_key:
             return canonical, value
-        lineage = value.get('lineage')
-        if isinstance(lineage, dict) and lineage.get('parent') == dead_key:
-            split = lineage.get('splitAt')
-            split = split if isinstance(split, str) else ''
-            if lineage_key is None or split > lineage_split:
-                lineage_key, lineage_split = canonical, split
+        if _lineage_split_for(value, dead_key) is not None:
             continue
         if (name_key is None and isinstance(dead_name, str) and dead_name
                 and name.lower() == dead_name.lower()):
             name_key = canonical
             name_entry = value
+    lineage_key = _lineage_successor(chat0, dead_key)
     if lineage_key is not None:
-        return lineage_key, _registry_entry(registry, lineage_key) or {}
+        entry = _stored_row(registry, lineage_key)
+        return lineage_key, (entry if isinstance(entry, dict) else {})
     return (name_key, name_entry) if name_key is not None else None
 
 
@@ -2927,8 +3086,8 @@ def _structural_candidates(paths: Dict[str, str],
 
     # ── split ──
     for key, entry in sorted(_standing_areas(registry).items()):
-        if key.rpartition('_')[2] == '0':
-            continue  # thread 0 is the general catch-all — never structural
+        if is_catch_all(key, entry):
+            continue  # the general catch-all is never structural
         b_bytes = brain_bytes(paths, key)
         convos = convos_lookup(key, cfg['split_traffic_days'])
         if b_bytes < cfg['split_min_brain_bytes'] and len(convos) < SPLIT_TRAFFIC_MIN:
@@ -2980,7 +3139,7 @@ def _structural_candidates(paths: Dict[str, str],
     # inseparable (containment ≥ merge_overlap) AND the smaller < 3 turns/24 h
     for area_items in [sorted((k, e) for k, e in
                               _standing_areas(registry).items()
-                              if k.rpartition('_')[2] != '0')]:
+                              if not is_catch_all(k, e))]:
         conv_union: Dict[str, Set[str]] = {}
         for key, _entry in area_items:
             union: Set[str] = set()
@@ -3019,10 +3178,10 @@ def _structural_candidates(paths: Dict[str, str],
 
     # ── retire (non-seed areas; seed areas HIDE instead — the hide pass) ──
     for key, entry in sorted(_standing_areas(registry).items()):
-        if entry.get('seed_id') or entry.get('kind') == 'bucket':
+        if entry.get('seed_id'):
             continue
-        if key.rpartition('_')[2] == '0':
-            continue  # thread 0 is the general catch-all — never structural
+        if is_catch_all(key, entry):
+            continue  # the general catch-all is never retired
         if convos_lookup(key, cfg['retire_days']):
             continue
         try:
@@ -3427,7 +3586,9 @@ def taxonomy_undo(paths: Dict[str, str], ref_id: str) -> int:
             fresh.setdefault(ck, {})[tk] = {
                 'name': names.get('from') or f'Restored {tk}',
                 'description': names.get('description') or '',
-                'channel': 'telegram'}
+                # Contract G (2026-12-17): chat '0' is the pwa scope; only a
+                # telegram-keyed un-merge restores a telegram row.
+                'channel': 'pwa' if ck == '0' else 'telegram'}
         update_registry_locked(paths['topic_names'], re_register)
         undo_row('add', None, from_key,
                  f'undo of {ref_id}: un-merge re-registered')

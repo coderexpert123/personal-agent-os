@@ -15,16 +15,20 @@ re-decoded seconds later):
     13.14   remaining percent, 0..100    -> 40   (was 100 earlier the same day)
     13.17   reset epoch, UTC seconds     -> fetch + 62,193 s == "17h 16m"
 
-A second window exists (13.15 remaining, 13.18 reset, ~5.7-day cadence -
-likely weekly); the banner does not render it, so neither do we. Field
+The second window is the WEEKLY one (13.15 remaining, 13.18 reset; confirmed
+17 Dec 2026 when a weekly-quota refusal arrived while 13.14 read 100): a second
+stdout line `<Plan> weekly · N% remaining (resets in ...)`. Protobuf omits a
+zero, so 13.14 / 13.15 ABSENT beside a plausible reset epoch means 0% left
+(a fully spent window), not an error. No plausible 13.18 = no second line. Field
 numbers in an unannotated protobuf can shift with CLI updates: every value
 is range/sanity-checked and the script FAILS CLOSED (non-zero exit, note on
 stderr) rather than print a wrong number - the pa parser treats a non-zero
 exit as `spawn-failed`, never `headroom: 0`.
 
-stdout carries ONLY the status line:
+stdout carries ONLY the status lines (the daily one, then the weekly one when present):
     Pro · 40% remaining (resets in 17h 16m)
-(the one shape pa/src/lib/model-router/quota-sources.ts parseDevinUsage binds).
+    Pro weekly · 68% remaining (resets in 3d 2h)
+(the shape pa/src/lib/model-router/quota-sources.ts parseDevinUsage binds).
 
 Usage (the config.yaml quota command):
     <python> -I pa/scripts/devin-usage-print.py
@@ -115,6 +119,23 @@ def raw_field(buf, fnum):
     raise KeyError(fnum)
 
 
+def fmt_reset(reset, now):
+    """The "(resets ...)" clause; a past reset keeps the reading, no invented expiry."""
+    if reset <= now:
+        return "resets soon"
+    secs = int(reset - now)
+    days, rem = divmod(secs, 86_400)
+    hours, rem = divmod(rem, 3_600)
+    minutes = rem // 60
+    if days > 0:
+        dur = f"{days}d {hours}h"
+    elif hours > 0:
+        dur = f"{hours}h {minutes}m"
+    else:
+        dur = f"{minutes}m"
+    return f"resets in {dur}"
+
+
 def main():
     # The pa parser matches the MIDDLE DOT (U+00B7) byte-exact; piped stdout
     # on Windows defaults to cp1252, which would emit 0xB7 and decode as U+FFFD.
@@ -152,31 +173,35 @@ def main():
     # 14 (remaining pct) and 17 (reset epoch) are fields OF the account
     # submessage 13 (observed nested: 13.14 / 13.17), not top-level siblings.
     acct_fields = fields(acct)
-    remaining = acct_fields.get(14)
-    reset = acct_fields.get(17)
-
-    if not isinstance(remaining, int) or not 0 <= remaining <= 100:
-        die(f"{os.path.basename(path)}: remaining percent (14) = {remaining!r} out of range")
-    if not isinstance(reset, int) or reset <= 1_700_000_000 or reset >= INT64_MAX - 1000:
-        die(f"{os.path.basename(path)}: reset epoch (17) = {reset!r} not a plausible epoch")
-
     now = time.time()
-    if reset <= now:
-        # Stale cache whose window already rolled over: keep the reading, no
-        # invented expiry (the parser stores resetsAt: null for this shape).
-        print(f"{plan} · {remaining}% remaining (resets soon)")
-    else:
-        secs = int(reset - now)
-        days, rem = divmod(secs, 86_400)
-        hours, rem = divmod(rem, 3_600)
-        minutes = rem // 60
-        if days > 0:
-            dur = f"{days}d {hours}h"
-        elif hours > 0:
-            dur = f"{hours}h {minutes}m"
-        else:
-            dur = f"{minutes}m"
-        print(f"{plan} · {remaining}% remaining (resets in {dur})")
+    name = os.path.basename(path)
+
+    def plausible(e):
+        return isinstance(e, int) and 1_700_000_000 < e < INT64_MAX - 1000
+
+    def window(label, pct_field, reset_field, required):
+        """One window's output line, or None when optional and absent.
+        protobuf omits a zero, so an absent percent beside a plausible reset
+        means 0% left; a present percent outside 0..100 always fails closed."""
+        remaining = acct_fields.get(pct_field)
+        reset = acct_fields.get(reset_field)
+        if not plausible(reset):
+            if required:
+                die(f"{name}: reset epoch ({reset_field}) = {reset!r} not a plausible epoch")
+            return None
+        if remaining is None:
+            remaining = 0
+        if not isinstance(remaining, int) or not 0 <= remaining <= 100:
+            die(f"{name}: remaining percent ({pct_field}) = {remaining!r} out of range")
+        return f"{label} · {remaining}% remaining ({fmt_reset(reset, now)})"
+
+    # Print nothing until every check has passed.
+    lines = [window(plan, 14, 17, True)]
+    weekly = window(f"{plan} weekly", 15, 18, False)
+    if weekly:
+        lines.append(weekly)
+    for line in lines:
+        print(line)
 
     age_h = (now - fetched) / 3600
     print(f"cache fetched {age_h:.1f}h ago", file=sys.stderr)

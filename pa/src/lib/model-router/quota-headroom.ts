@@ -16,7 +16,7 @@
 //
 // Every export is fault-tolerant: no IO fault ever throws to the caller.
 
-import { createReadStream } from 'fs';
+import { createReadStream, readFileSync, readdirSync } from 'fs';
 import { mkdir, readFile, readdir } from 'fs/promises';
 import { createInterface } from 'readline';
 import { join } from 'path';
@@ -81,6 +81,19 @@ export function quotaStateDir(): string {
   return join(paHome(), 'quota-state');
 }
 
+/** The one validity check for a quota file's parsed body: schemaVersion 1 and a
+ *  known source. readQuotaStates and spentPaidWorkers both read it. */
+function isValidQuotaFile(parsed: unknown): parsed is QuotaStateFile {
+  if (!parsed || typeof parsed !== 'object') return false;
+  const f = parsed as QuotaStateFile;
+  return f.schemaVersion === 1 && VALID_SOURCES.has(f.source as string);
+}
+
+/** The worker a quota file speaks for: its own `worker`, else the file stem. */
+function quotaWorkerName(parsed: QuotaStateFile, fileName: string): string {
+  return typeof parsed.worker === 'string' && parsed.worker ? parsed.worker : fileName.slice(0, -'.json'.length);
+}
+
 /** Read every `<worker>.json` in the quota-state dir. Corrupt or
  *  wrong-schemaVersion files are skipped; a missing dir reads as {}. */
 export async function readQuotaStates(dir?: string): Promise<Record<string, QuotaStateFile>> {
@@ -97,13 +110,46 @@ export async function readQuotaStates(dir?: string): Promise<Record<string, Quot
   for (const name of names) {
     try {
       const parsed = JSON.parse(await readFile(join(target, name), 'utf8')) as QuotaStateFile;
-      if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== 1) continue;
-      if (!VALID_SOURCES.has(parsed.source as string)) continue;
-      const stem = name.slice(0, -'.json'.length);
-      out[typeof parsed.worker === 'string' && parsed.worker ? parsed.worker : stem] = parsed;
+      if (!isValidQuotaFile(parsed)) continue;
+      out[quotaWorkerName(parsed, name)] = parsed;
     } catch {
       // corrupt file — skipped, never thrown
     }
+  }
+  return out;
+}
+
+/**
+ * Workers whose plan allowance is spent right now: a fresh measurement with a
+ * `scope: 'paid'` window at 100% used whose reset is still ahead (operator
+ * rule 2026-12-04: a fresh 100% reading rests the provider until that window
+ * resets, then it lifts itself). Synchronous and never throws; a missing dir,
+ * a corrupt or wrong-schema file, a stale file, or a null, past or unparseable
+ * `resetsAt` yields nothing for that file. Callers rest only the worker's
+ * PAID models: its free models keep answering.
+ */
+export function spentPaidWorkers(home?: string, nowMs: number = Date.now()): string[] {
+  const out: string[] = [];
+  try {
+    const dir = join(home ?? paHome(), 'quota-state');
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const parsed: unknown = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+        if (!isValidQuotaFile(parsed) || !quotaFileFresh(parsed, nowMs)) continue;
+        const spent = (Array.isArray(parsed.windows) ? parsed.windows : []).some(
+          (w) => !!w && w.scope === 'paid' && w.usedPct >= 100
+            && typeof w.resetsAt === 'string' && Date.parse(w.resetsAt) > nowMs,
+        );
+        if (!spent) continue;
+        const worker = quotaWorkerName(parsed, name);
+        if (!out.includes(worker)) out.push(worker);
+      } catch {
+        // corrupt file — skipped, never thrown
+      }
+    }
+  } catch {
+    // missing dir — nothing spent
   }
   return out;
 }
@@ -187,6 +233,34 @@ export function computeHeadroom(file: QuotaStateFile, nowMs: number, opts?: Comp
   }
   if (typeof maxPct !== 'number' || Number.isNaN(maxPct)) return 'unknown';
   return Math.round(Math.min(1, Math.max(0, 1 - maxPct / 100)) * 100) / 100;
+}
+
+/** How a worker's allowance stands, for the routing brain's choice. */
+export interface Allowance {
+  /** Share left, 0..1. */
+  left: number;
+  /** Share used over share of the window gone: 1 = exactly on pace, 2 = it runs
+   *  out halfway. Absent = too early in the window to tell. */
+  pace?: number;
+  /** Days until it refills. */
+  days?: number;
+}
+
+/** The longest live window (a day or more) decides: it is the one that a turn's
+ *  choice of model can still do something about. undefined = not measured. */
+export function computeAllowance(file: QuotaStateFile, nowMs: number): Allowance | undefined {
+  if (!quotaFileFresh(file, nowMs)) return undefined;
+  const w = (Array.isArray(file.windows) ? file.windows : [])
+    .filter((x) => x && x.resetsAt != null && Date.parse(x.resetsAt) > nowMs && x.minutes >= 1440 && Number.isFinite(x.usedPct))
+    .sort((a, b) => b.minutes - a.minutes || b.usedPct - a.usedPct)[0];
+  if (!w) return undefined;
+  const leftMin = (Date.parse(w.resetsAt as string) - nowMs) / MIN_MS;
+  const gone = 1 - leftMin / w.minutes;
+  return {
+    left: Math.min(1, Math.max(0, 1 - w.usedPct / 100)),
+    ...(gone >= 0.05 ? { pace: Math.round((w.usedPct / 100 / gone) * 100) / 100 } : {}),
+    days: Math.round((leftMin / 1440) * 10) / 10,
+  };
 }
 
 /** `<n>m|<n>h|<n>d` → minutes; anything else → undefined. */

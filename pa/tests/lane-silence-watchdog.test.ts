@@ -21,7 +21,7 @@ import {
   type LaneAlertOpts,
 } from '../src/lib/maintenance/jobs/lane-silence-watchdog.js';
 import type { QuotaStateFile } from '../src/lib/model-router/quota-headroom.js';
-import { infraAlertsPath, readInfraAlerts } from '../src/lib/maintenance/jobs/async-escalation-router.js';
+import { infraAlertsPath, readInfraAlerts, writeInfraAlerts } from '../src/lib/maintenance/jobs/async-escalation-router.js';
 import { findJob } from '../src/lib/maintenance/registry.js';
 import { walkUpToRepoRoot } from '../src/lib/git-root.js';
 import type { MaintenanceJobResult } from '../src/lib/maintenance/types.js';
@@ -82,6 +82,7 @@ interface Harness {
   relaunches: LaneRelaunchRequest[];
   nextPid: number;
   notifications: NotifyRecord[];
+  logLines: Array<{ level: string; message: string; ctx?: Record<string, unknown> }>;
   deps: LaneSilenceWatchdogDeps;
 }
 
@@ -114,6 +115,7 @@ function makeHarness(opts?: {
     relaunches: [] as LaneRelaunchRequest[],
     nextPid: 100001,
     notifications: [] as NotifyRecord[],
+    logLines: [] as Array<{ level: string; message: string; ctx?: Record<string, unknown> }>,
   } as Harness;
 
   h.deps = {
@@ -155,7 +157,9 @@ function makeHarness(opts?: {
       h.notifications.push({ subject, body, opts });
     },
     terminalTaskIds: opts?.terminalTaskIds ?? ((ids: readonly string[]) => new Set<string>()),
-    log: () => {},
+    log: (level: string, message: string, ctx?: Record<string, unknown>) => {
+      h.logLines.push({ level, message, ctx });
+    },
     statusFileLogDir: (statusFilePath: string) => '/fake/logs',
     runLogMtimeMs: (path: string) => h.runLogMtimes[path] ?? 0,
   };
@@ -252,7 +256,7 @@ describe('lane-silence-watchdog runLaneSilenceWatchdog', () => {
     assert.equal(h.killedPids.length, 0);
   });
 
-  it('3. Check (a): silent launch >= 10 minutes -> kills pid, relaunches, increments count, writes the relaunch infra alert', async () => {
+  it('3. Check (a): silent launch >= 10 minutes -> kills pid, relaunches, increments count, logs info (2026-12-17: no infra row — a restart is not a problem)', async () => {
     const h = makeHarness({
       launches: {
         'wp2-dispatch': makeLaunch({
@@ -280,14 +284,17 @@ describe('lane-silence-watchdog runLaneSilenceWatchdog', () => {
     assert.equal(written['wp2-dispatch'].relaunchCount, 1);
     assert.equal(written['wp2-dispatch'].pid, 100001);
     assert.equal(written['wp2-dispatch'].launchedAt, new Date(h.now).toISOString());
-    // 2026-11-11: the relaunch notice is a System-surface infra alert (keyed
-    // per launchedAt), never a minted inbox thread.
-    const relaunchKey = `lane-watchdog:wp2-dispatch:relaunch:${written['wp2-dispatch'].launchedAt}`;
-    const alert = laneAlerts()[relaunchKey];
-    assert.ok(alert, `expected infra alert keyed ${relaunchKey}`);
-    assert.match(alert.subject, /relaunching wp2-dispatch/);
-    assert.match(alert.body, /Killed PID 12345/);
-    assert.match(alert.body, /attempt 1\/3/);
+    // 2026-12-17: a successful restart is not a problem — an info log line,
+    // never an attention row.
+    assert.equal(
+      Object.keys(laneAlerts()).filter((k) => k.startsWith('lane-watchdog:wp2-dispatch:relaunch:')).length,
+      0,
+      'no relaunch infra row is written any more',
+    );
+    assert.ok(
+      h.logLines.some((l) => l.level === 'info' && l.message === 'lane relaunched' && l.ctx?.label === 'wp2-dispatch'),
+      'the relaunch is logged at info level',
+    );
   });
 
   it('4. Check (a): retry exhaustion — 3 relaunch attempts -> marks exhausted_retries, sends alert, no relaunch', async () => {
@@ -311,9 +318,9 @@ describe('lane-silence-watchdog runLaneSilenceWatchdog', () => {
     const written = writtenLaunches(h);
     assert.equal(written['wp2-dispatch'].state, 'exhausted_retries');
     const alert = laneAlerts()['lane-watchdog:wp2-dispatch:exhausted'];
-    assert.ok(alert, 'expected the exhaustion infra alert on the System surface');
-    assert.match(alert.subject, /Lane launch failed · wp2-dispatch/);
-    assert.match(alert.body, /3 relaunch attempts/);
+    assert.ok(alert, 'the exhaustion row is the one watchdog row still written');
+    assert.equal(alert.subject, 'Background job could not be restarted: wp2-dispatch');
+    assert.equal(alert.body, 'It stopped three times and was not started again.');
   });
 
   // ---- Check (b): incomplete wave ----
@@ -537,9 +544,15 @@ describe('lane-silence-watchdog: registered runner whose process died (reboot ca
     assert.equal(written['wp3-run']!.relaunchCount, 1);
     assert.equal(written['wp3-run']!.pid, 100001);
     assert.equal(written['wp3-run']!.state, 'pending', 'a relaunched run is judged afresh (silence check)');
-    const relaunchAlert = laneAlerts()[`lane-watchdog:wp3-run:relaunch:${written['wp3-run']!.launchedAt}`];
-    assert.ok(relaunchAlert, 'expected the relaunch infra alert on the System surface');
-    assert.match(relaunchAlert.subject, /relaunching wp3-run/);
+    assert.equal(
+      Object.keys(laneAlerts()).filter((k) => k.startsWith('lane-watchdog:wp3-run:relaunch:')).length,
+      0,
+      '2026-12-17: the relaunch is a log line, never an infra row',
+    );
+    assert.ok(
+      h.logLines.some((l) => l.level === 'info' && l.message === 'lane relaunched' && l.ctx?.mode === 'died'),
+      'the died relaunch is logged at info level',
+    );
     const d = result.detail?.[CHECK_LAUNCH] as CheckLaunchDetail & { died?: number };
     assert.equal(d.relaunched, 1);
     assert.equal(d.died, 1);
@@ -731,24 +744,24 @@ describe('lane-silence-watchdog terminal-task guard + System-surface alerts (202
     });
   }
 
-  it('T1. healthy record, dead pid, bound task CANCELLED -> marked done, NO relaunch, ONE stopped infra alert', async () => {
+  it('T1. healthy record, dead pid, bound task CANCELLED -> marked done, NO relaunch, log line (2026-12-17: no stopped row)', async () => {
     const h = boundHarness((ids) => new Set(ids));
     const result = await runLaneSilenceWatchdog(h.now, h.deps);
     const written = writtenLaunches(h);
     assert.equal(written['wp3-run']!.state, 'done', 'a lane whose task is ended is terminal');
     assert.equal(h.relaunches.length, 0, 'the operator stopped the task — the lane is never resurrected');
     assert.deepEqual(h.killedPids, [], 'the guard fires before the kill/relaunch judgment');
-    const alert = laneAlerts()['lane-watchdog:wp3-run:stopped'];
-    assert.ok(alert, 'expected ONE infra alert keyed lane-watchdog:wp3-run:stopped');
     assert.equal(
-      alert.subject,
-      'Background lane stopped: its task was ended by the operator'
+      laneAlerts()['lane-watchdog:wp3-run:stopped'],
+      undefined,
+      '2026-12-17: a stopped lane is not a problem — no infra row',
     );
-    assert.equal(
-      alert.body,
-      'The lane for task ' + CANCELLED + ' was not relaunched — the task it served is finished. No action needed.'
+    assert.ok(
+      h.logLines.some(
+        (l) => l.level === 'info' && /not relaunched: its task was ended/.test(l.message) && l.ctx?.laneTaskId === CANCELLED,
+      ),
+      'the stop is logged at info level',
     );
-    assert.equal(alert.taskId, CANCELLED);
     const d = result.detail?.[CHECK_LAUNCH] as CheckLaunchDetail & { stoppedByTask?: number };
     assert.equal(d.stoppedByTask, 1, 'the new stoppedByTask counter counts the stopped lane');
   });
@@ -762,9 +775,10 @@ describe('lane-silence-watchdog terminal-task guard + System-surface alerts (202
       undefined,
       'no stopped alert for a live task'
     );
-    const written = writtenLaunches(h);
-    const relaunchAlert = laneAlerts()[`lane-watchdog:wp3-run:relaunch:${written['wp3-run']!.launchedAt}`];
-    assert.ok(relaunchAlert, 'expected the relaunch infra alert');
+    assert.ok(
+      h.logLines.some((l) => l.level === 'info' && l.message === 'lane relaunched'),
+      '2026-12-17: the relaunch is logged, not rowed',
+    );
     const d = result.detail?.[CHECK_LAUNCH] as CheckLaunchDetail & { stoppedByTask?: number };
     assert.equal(d.stoppedByTask, 0);
   });
@@ -780,7 +794,7 @@ describe('lane-silence-watchdog terminal-task guard + System-surface alerts (202
     assert.equal(d.stoppedByTask, 0);
   });
 
-  it('T4. relaunch alert key is idempotent: a second relaunch at the same clock overwrites, never duplicates', async () => {
+  it('T4. a second relaunch in the same pass clock logs again (2026-12-17: rows are gone entirely)', async () => {
     const h = boundHarness();
     await runLaneSilenceWatchdog(h.now, h.deps);
     // Force a SECOND relaunch in the same pass clock: the relaunched run "died" again
@@ -794,8 +808,16 @@ describe('lane-silence-watchdog terminal-task guard + System-surface alerts (202
     };
     h.pidAlive[4243] = false;
     await runLaneSilenceWatchdog(h.now, h.deps);
-    const relaunchKeys = Object.keys(laneAlerts()).filter((k) => /^lane-watchdog:wp3-run:relaunch:/.test(k));
-    assert.equal(relaunchKeys.length, 1, 'same launchedAt => same key => one record');
+    assert.equal(
+      Object.keys(laneAlerts()).filter((k) => /^lane-watchdog:wp3-run:relaunch:/.test(k)).length,
+      0,
+      'no relaunch rows exist any more',
+    );
+    assert.equal(
+      h.logLines.filter((l) => l.level === 'info' && l.message === 'lane relaunched').length,
+      2,
+      'each relaunch logs once',
+    );
   });
 });
 
@@ -842,6 +864,117 @@ describe('lane-silence-watchdog can-fail proofs', () => {
       'utf8',
     );
     assert.equal(compiled.includes('Personal Assistant'), false);
+  });
+});
+
+// 2026-12-17 (operator directive, intent vi-b0cef5174361): retired rows are
+// swept every pass, and the record is re-read from disk directly before a
+// relaunch so a lane cancelled mid-pass is never resurrected.
+describe('lane-silence-watchdog: stale-row sweep + pre-relaunch re-read (2026-12-17)', () => {
+  const STATUS_PATH = DEFAULT_STATUS_FILES[0]!;
+
+  function alertRow(key: string, atMsAgo = 0) {
+    return {
+      key,
+      subject: 's',
+      body: 'b',
+      refId: 's-000000000000',
+      laneId: key.split(':')[1] ?? '',
+      brief: '',
+      taskId: null,
+      at: new Date(NOW - atMsAgo).toISOString(),
+    };
+  }
+
+  it('W1. old relaunch + stopped rows are removed every pass; unrelated rows survive', async () => {
+    rmSync(infraAlertsPath(), { force: true });
+    writeInfraAlerts(infraAlertsPath(), {
+      'lane-watchdog:gone-lane:relaunch:2026-12-16T15:31:20.557Z': alertRow('lane-watchdog:gone-lane:relaunch:2026-12-16T15:31:20.557Z'),
+      'lane-watchdog:gone-lane:stopped': alertRow('lane-watchdog:gone-lane:stopped'),
+      'lane-watchdog:dead-lane:exhausted': alertRow('lane-watchdog:dead-lane:exhausted'),
+      'lane-watchdog:live-lane:exhausted': alertRow('lane-watchdog:live-lane:exhausted'),
+      'some-lane:some-brief': alertRow('some-lane:some-brief'),
+    });
+    const h = makeHarness({
+      launches: {
+        // An exhausted row whose lane later finished is no longer an open problem.
+        'dead-lane': makeLaunch({ label: 'dead-lane', state: 'done' }),
+        // An exhausted row whose lane is still exhausted_retries stays.
+        'live-lane': makeLaunch({ label: 'live-lane', state: 'exhausted_retries' }),
+      },
+    });
+    const result = await runLaneSilenceWatchdog(h.now, h.deps);
+    const alerts = laneAlerts();
+    assert.equal(alerts['lane-watchdog:gone-lane:relaunch:2026-12-16T15:31:20.557Z'], undefined, 'relaunch row swept');
+    assert.equal(alerts['lane-watchdog:gone-lane:stopped'], undefined, 'stopped row swept');
+    assert.equal(alerts['lane-watchdog:dead-lane:exhausted'], undefined, 'exhausted row of a done lane swept');
+    assert.ok(alerts['lane-watchdog:live-lane:exhausted'], 'exhausted row of a still-exhausted lane stays');
+    assert.ok(alerts['some-lane:some-brief'], 'the router family is never touched here');
+    const d = result.detail?.[CHECK_LAUNCH] as CheckLaunchDetail & { alertsSwept?: string[] };
+    assert.deepEqual(d.alertsSwept?.sort(), [
+      'lane-watchdog:dead-lane:exhausted',
+      'lane-watchdog:gone-lane:relaunch:2026-12-16T15:31:20.557Z',
+      'lane-watchdog:gone-lane:stopped',
+    ]);
+  });
+
+  it('W2. a record cancelled on disk between the pass read and the relaunch is NOT relaunched and NOT overwritten', async () => {
+    const h = makeHarness({
+      statusFiles: { [STATUS_PATH]: statusLines(40) + '\n16:30:51 START wp3 (opencode m)\n' },
+      launches: {
+        'wp3-run': makeLaunch({
+          label: 'wp3-run',
+          pid: 4242,
+          statusFile: STATUS_PATH,
+          initialLines: 3,
+          launchedAt: iso(3 * 60 * MINUTE),
+          state: 'healthy',
+        }),
+      },
+      pidAlive: { 4242: false },
+    });
+    // The operator runs stop-lane.sh while the pass is in flight: the pid-liveness
+    // probe is the last read before the relaunch branch.
+    const realIsAlive = h.deps.isPidAlive!;
+    h.deps.isPidAlive = (pid: number) => {
+      h.launches['wp3-run'] = { ...h.launches['wp3-run']!, state: 'cancelled' };
+      return realIsAlive(pid);
+    };
+    await runLaneSilenceWatchdog(h.now, h.deps);
+    assert.equal(h.relaunches.length, 0, 'a lane cancelled on disk is never resurrected');
+    assert.equal(h.launchesWritten, null, 'nothing is written over the cancelled record');
+    assert.ok(
+      h.logLines.some((l) => l.level === 'info' && /terminal state on disk/.test(l.message)),
+      'the skip is logged',
+    );
+  });
+
+  it('W3. a record cancelled on disk is neither marked exhausted nor given a row (re-read before the exhausted branch)', async () => {
+    const h = makeHarness({
+      statusFiles: { [STATUS_PATH]: statusLines(40) + '\n' },
+      launches: {
+        'wp3-run': makeLaunch({
+          label: 'wp3-run',
+          pid: 4242,
+          statusFile: STATUS_PATH,
+          initialLines: 3,
+          launchedAt: iso(3 * 60 * MINUTE),
+          state: 'healthy',
+          relaunchCount: MAX_RELAUNCH_COUNT,
+        }),
+      },
+      pidAlive: { 4242: false },
+    });
+    // stop-lane.sh cancels the record on disk while the pass is in flight.
+    const realIsAlive = h.deps.isPidAlive!;
+    h.deps.isPidAlive = (pid: number) => {
+      h.launches['wp3-run'] = { ...h.launches['wp3-run']!, state: 'cancelled' };
+      return realIsAlive(pid);
+    };
+    await runLaneSilenceWatchdog(h.now, h.deps);
+    assert.equal(h.launchesWritten, null, 'the cancelled record is never overwritten');
+    assert.equal(h.launches['wp3-run']!.state, 'cancelled');
+    assert.equal(laneAlerts()['lane-watchdog:wp3-run:exhausted'], undefined, 'no exhaustion row for a cancelled lane');
   });
 });
 

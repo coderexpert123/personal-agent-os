@@ -11,8 +11,13 @@ import type Database from 'better-sqlite3';
 
 /** `work` (2026-12-16) is never a composer pick (POST /tasks refuses it): the
  *  operator got a quick answer and tapped "Act on this instead". The brain
- *  picks between Redirect, After this and Answer; Ask is not on offer. */
-export type FollowupRequested = 'auto' | 'queue' | 'redirect' | 'ask' | 'answer' | 'work';
+ *  picks between Redirect, After this and Answer; Ask is not on offer.
+ *  `work_now` / `redo_now` (2026-12-18) are the two choices on a quick
+ *  answer: "Work on this instead" (the message should have been work) and
+ *  "Not happy with the answer" (the answer fell short). No brain pick: the
+ *  running work is redirected at once (operator-decided, no undo window), each
+ *  with its own framing; with nothing running it is the next turn. */
+export type FollowupRequested = 'auto' | 'queue' | 'redirect' | 'ask' | 'answer' | 'work' | 'work_now' | 'redo_now';
 export type FollowupKind = 'queue' | 'redirect' | 'ask' | 'answer';
 export type FollowupState =
   | 'new'

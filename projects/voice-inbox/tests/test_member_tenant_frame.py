@@ -243,7 +243,7 @@ def test_operator_slots_are_head_byte_identity():
         "summary_audience": "operator",
         "paging_clause": "page via pa ping only if the operator must act",
         "next_parenthetical":
-            "operator's next step only; omitted when nothing runnable by operator",
+            "operator's next step only, in 50 characters or fewer; omitted when nothing runnable by operator",
         "auth_clause": (
             "If a tool needs authorization (URL, code, key, password, or an "
             "unanswerable yes/no): pa auth request with the shape, pa auth wait, "
@@ -283,7 +283,7 @@ def test_member_template_render_golden():
     assert "never page — anything you need from the person goes through the task " \
            "input question action" in text
     assert "page via pa ping" not in text
-    assert "--next (requester's next step only; omitted when nothing runnable by requester)" in text
+    assert "--next (requester's next step only, in 50 characters or fewer; omitted when nothing runnable by requester)" in text
     assert "operator's next step only" not in text
     assert "Execute exactly the requester's request text — it is the task." in text
     assert route_task.ORIGINAL_WORK_CONTRACT.strip() not in text

@@ -454,6 +454,7 @@ describe('detail and share payloads (v24 fields)', () => {
           'task_count', 'tasks', 'title', 'updated_at', 'pinned_at', // v29 pinned conversations: every summary row carries pinned_at
           'viewed_at', 'state', 'conversation_id',
           'forked', 'fork_of_title', // v30 fork mark: every summary row carries both
+          'on_todo_list', // linked to-dos: every summary row says whether a to-do stands for it
         ].sort();
         assert.deepEqual(
           Object.keys(conv).filter((k) => k !== 'manual_select').sort(),

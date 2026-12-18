@@ -45,7 +45,7 @@ public final class PhoneControlTest {
         tag.contains("android:permission=\"android.permission.DUMP\""));
     String src = read(main.resolve(Paths.get(
         "java", "com", "personalagentos", "voiceinbox", "PhoneControlReceiver.java")));
-    check("two layers: protected screens hide one, a screen read drops the other",
+    check("two layers: protected screens hide one, a stopped service drops the other",
         src.contains("TYPE_APPLICATION_OVERLAY") && src.contains("TYPE_ACCESSIBILITY_OVERLAY"));
     String service = read(main.resolve(Paths.get(
         "java", "com", "personalagentos", "voiceinbox", "DictationAccessibilityService.java")));
@@ -57,6 +57,23 @@ public final class PhoneControlTest {
         src.contains("params.setFitInsetsTypes(WindowInsets.Type.displayCutout())"));
     check("Stop is wired", src.contains("SESSION.stopByPerson()"));
     check("start needs the overlay permission", src.contains("Settings.canDrawOverlays(context)"));
+
+    int read = src.indexOf("private void read(String sid)");
+    String body = read < 0 ? "" : src.substring(read, src.indexOf("private void reply", read));
+    check("the screen is read only in an active session",
+        body.indexOf("ACTIVE.equals(status)") > 0
+            && body.indexOf("ACTIVE.equals(status)") < body.indexOf("PhoneScreenReader.read"));
+    check("a Stop during the read keeps the text back", body.contains("ACTIVE.equals(after) ? tree : after"));
+    String reader = read(main.resolve(Paths.get(
+        "java", "com", "personalagentos", "voiceinbox", "PhoneScreenReader.java")));
+    check("the reader does not consult BubbleDenylist", !reader.contains("BubbleDenylist"));
+    check("what lies under our own banner is still read",
+        body.contains("bannerSpot()") && reader.contains("!banner.contains(r.centerX(), r.centerY())"));
+    check("the go-ahead waits until the banner has left the spot",
+        src.contains("!arrived()") && src.contains("\"not-moved\""));
+    check("the banner shows its whole text", src.contains("new FitText(host)")
+        && !src.contains("setMaxLines") && !src.contains("setEllipsize"));
+    check("a password field gives no text", reader.contains("password || hintShown ? null : n.getText()"));
 
     System.out.println("PhoneControlTest: " + (checks - failures) + "/" + checks + " ok");
     if (failures > 0) System.exit(1);

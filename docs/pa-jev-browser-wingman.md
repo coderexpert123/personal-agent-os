@@ -1,10 +1,25 @@
 # jev-browser-wingman and PA
 
-How PA consumes `jev-browser-wingman`, an open-source-destined browser step tool that lives in its own repository and ships as an npm package.
+How PA uses `jev-browser-wingman`, its main browser tool. It lives in its own repository and ships as an npm package.
 
 ## What it is
 
-`jev-browser-wingman` is a companion MCP server and CLI. An agent may hand one bounded step on the already-open page to its `wingman_do` or `wingman_check` tools. The tool attaches to the running Chrome over CDP, never navigates and never opens tabs. It refuses sensitive surfaces (sign-in, banking, mail, and the configured host list) and returns `needs_confirmation` before any submit-like action. Playwright MCP stays the default and the fallback.
+`jev-browser-wingman` is an MCP server and CLI. Since 0.5.0 it is the only browser tool a worker needs. It serves four tools:
+
+- `browse_step` acts: a goal, its ordered steps, and the texts and addresses in `values`. It reads the page as text (never a screenshot), asks TypeSafe's Jev which element fits each step, acts over CDP on the running Chrome, and checks the result. With `read` the same call returns the page. When it is unsure it hands the step back with the part of the page around it; the worker calls again with `pick`.
+- `wingman_read` returns the page's accessibility tree, whole or only the parts matching `find`. Local: nothing goes to TypeSafe.
+- `wingman_check` answers one yes/no question as a probability.
+- `wingman_page` does tabs, dialogs, screenshots, dragging, a click at a position and the page's console. The tab a worker opens stays that worker's tab, so two workers can share the browser.
+
+Register it in every CLI:
+
+```
+jev-browser-wingman    jev-browser-wingman mcp
+```
+
+It starts the shared Chrome itself at the first call. A machine still on 0.4 needs the reader beside it: `jev-browser-wingman with-browser -- npx -y @playwright/mcp@0.0.80 --browser chrome`. Keep the `npx -y @playwright/mcp` form there; started as plain `playwright-mcp` it gets no shared endpoint and opens its own blank browser (seen 2026-12-16).
+
+**What leaves the machine:** for `browse_step` and `wingman_check`, the goal, the step and up to 60,000 characters of the page's text go to TypeSafe (0.4 sent the first 3,000). A longer page is cut on the machine to its opening and the passages about the step. Supplied values do not; only their names do. With `"policy": {"mode": "enforce"}` in the machine's config, pages on the sensitive lists (webmail, banking, sign-in and the hosts added under `sensitive_hosts`) and pages with a password field send nothing and come back for `pick`; the same setting makes a final press return `needs_confirmation` first. The default is off.
 
 ## Where it lives and how PA finds it
 
@@ -43,7 +58,7 @@ The wrap rule: the Playwright entry's command becomes `jev-browser-wingman with-
 ## Gotchas
 
 - Chrome 136+ ignores the remote-debugging port on its default user-data dir; the port never binds. Always use a dedicated profile directory.
-- The shared Chrome starts at the first browser tool call, in an off-screen window by default. A `minimized` window stalls Playwright clicks (screenshots still work); keep the default.
+- The shared Chrome starts at the first browser tool call, from either server, in an off-screen window by default. A `minimized` window stalls Playwright clicks (screenshots still work); keep the default.
 - To see the off-screen window, activate it from the taskbar and maximise it (Win+Up). This path is a suggestion, not a verified procedure.
 - Chrome saves the window position in the profile, so a later launch without a position flag — PA's own launcher included — can open mostly off-screen.
 - While only some CLIs are wrapped, an unwrapped CLI's Playwright MCP cannot launch its own Chrome while the shared Chrome runs: Chrome allows one process per profile.

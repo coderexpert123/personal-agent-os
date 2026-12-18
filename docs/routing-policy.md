@@ -219,6 +219,7 @@ it and only its worker, model and effort can change.
 | `routing-policy-cycle` | 5 min | compiles a changed policy, checks it, applies the safe part, opens the cards; prunes apply snapshots past the undo window |
 | `quota-poll` | 5 min | reads each worker's quota source into its own file, and estimates where no provider read exists; after each successful fresh write it asks the availability module whether the measurement retires a stale cooldown record |
 | `routing-policy-audit` | 24 h, idle | checks yesterday's decisions against your rules and reports walls and profile drift |
+| `model-scores-refresh` | 24 h, idle | fetches test scores and user votes per model and thinking level, and adds up this person's own corrections; the routing brain chooses by them |
 | `model-profile-recalibrate` | 24 h, idle | folds this fleet's measured statistics into the profile store — router telemetry plus free-stack lane run outcomes (opencode/kilo hop ledger; rate-limited runs excluded) |
 | `model-profile-research` | 24 h, idle | refreshes the researched profile layer from public dated sources |
 

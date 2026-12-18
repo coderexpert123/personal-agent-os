@@ -61,7 +61,8 @@ import { log } from './log.js';
 import { notifyUser } from './notify.js';
 import { deliverOperatorOutput } from './operator-output.js';
 import { busAddressKind } from './bus-addresses.js';
-import { conversationTurnStep, laneMintGate, startLaneTurn, type PeerTurnDeps } from './bus-peer-turn.js';
+import { conversationTurnStep, laneMintGate, peerTurnTitle, startLaneTurn, type PeerTurnDeps } from './bus-peer-turn.js';
+import { peerExcerpt, readPeerBody } from './bus-peer-text.js';
 import type { BusDeliveryConfig, PaConfig } from '../types.js';
 
 const MODULE = 'bus-deliver';
@@ -322,13 +323,25 @@ async function deliverCardsForAddress(
     }
     const fromLabel = env.from + (env.origin ? ` on ${env.origin.machine} (${env.origin.profile})` : '');
     const full = typeof env.body === 'string' ? env.body : JSON.stringify(env.body);
-    const shown = full.length > BUS_CARD_BODY_CHARS
-      ? `${full.slice(0, BUS_CARD_BODY_CHARS)}\n… [TRUNCATED — pa bus inbox ${address} prints the full body]`
-      : full;
-    const body = `${shown}\n\n(Message ${env.id} from ${fromLabel}. Full text: pa bus inbox ${address})`;
+    // Mail from the operator's other profile is for them to read: no sender
+    // codes, the sending conversation by name, the message as the lead.
+    const peer = env.origin?.turn === true ? readPeerBody(full) : null;
+    const text = peer ? peer.text : full;
+    const shown = text.length <= BUS_CARD_BODY_CHARS
+      ? text
+      : `${text.slice(0, BUS_CARD_BODY_CHARS)}\n` + (peer
+        ? '… (cut here: the message is longer than this card holds)'
+        : `… [TRUNCATED — pa bus inbox ${address} prints the full body]`);
+    // The ref keeps two identical messages apart in the card door's duplicate guard.
+    const body = peer
+      ? `${shown}\n\n(Ref ${env.id})`
+      : `${shown}\n\n(Message ${env.id} from ${fromLabel}. Full text: pa bus inbox ${address})`;
+    const subject = peer
+      ? peerTurnTitle(env.origin!.profile) + (peer.about ? `: ${peer.about}` : '')
+      : `Message from ${fromLabel}`;
     const root = address.slice('conv:'.length);
     const result = await deliverOutput({
-      subject: `Message from ${fromLabel}`,
+      subject,
       body,
       destination: kind === 'lane' ? { conversation: address.slice('lane:'.length) } : undefined,
       opts: {
@@ -338,6 +351,7 @@ async function deliverCardsForAddress(
         skillName: opensTurn ? 'pa-bus-turn' : 'pa-bus',
         quiet: true,
         dedupKey: `bus-card:${env.id}`,
+        ...(peer ? { short: peerExcerpt(peer.text) } : {}),
         ...(kind === 'conversation' ? { originTask: root } : {}),
       },
     });

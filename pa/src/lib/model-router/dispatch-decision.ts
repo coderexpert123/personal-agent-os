@@ -65,6 +65,9 @@ export interface LaneDispatchInput {
   /** The running turn's newest work-step progress lines, oldest first
    *  (`voiceInboxProgressLog`). Rides a fresh ask only; a carry ignores it. */
   progressLog?: readonly string[];
+  /** The run working on this turn asked to hand it to a stronger model or more
+   *  thinking (voice-inbox step_up.py). Rides a fresh ask only. */
+  askedUp?: boolean;
   /** Phase C seam: rung 3's floor chain (default resolveFloorChain). */
   floorChainFn?: typeof resolveFloorChain;
   ask?: RouteTurnInput['ask'];
@@ -495,6 +498,7 @@ async function decideLaneWorker(input: LaneDispatchInput): Promise<LaneDispatchD
         : classified.text,
       textSource: classified.source,
       ...(input.progressLog !== undefined && input.progressLog.length > 0 ? { progressLog: input.progressLog } : {}),
+      ...(input.askedUp ? { askedUp: true } : {}),
       ...(input.topic ? { topic: input.topic } : {}),
       pinPresent: false,
       baselineWorker: firstAutoWorker,

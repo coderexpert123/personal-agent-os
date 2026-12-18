@@ -66,6 +66,19 @@ foreach ($ep in $endpoints) {
   & $adb connect $ep | Out-Null
 }
 
+# Off the home network mDNS finds nothing: the phone app reports its current
+# Wireless debugging port to this machine's server (adb-port.json, 18 Dec 2026);
+# reach it over Tailscale.
+$attached = & $adb devices | Select-String -Pattern '^\S+\s+device$'
+if (-not $attached -and $tsIp) {
+  $paHomeDir = if ($env:PA_HOME) { $env:PA_HOME } else { Join-Path $env:USERPROFILE '.pa' }
+  $portFile = Join-Path $paHomeDir 'voice-inbox\phone-control\adb-port.json'
+  if (Test-Path $portFile) {
+    try { $reported = (Get-Content $portFile -Raw | ConvertFrom-Json).port } catch { $reported = $null }
+    if ($reported) { & $adb connect "$tsIp`:$reported" | Out-Null }
+  }
+}
+
 $attached = & $adb devices | Select-String -Pattern '^\S+\s+device$'
 if (-not $attached) { exit 0 }
 

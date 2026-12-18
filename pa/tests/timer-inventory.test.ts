@@ -46,6 +46,8 @@ interface TimerAllowlistEntry { file: string; pattern: string; count: number; re
 export const TIMER_ALLOWLIST: TimerAllowlistEntry[] = [
   { file: 'pa/src/lib/browser-launcher.ts', pattern: 'due-check', count: 1,
     reason: 'NOT a schedule (member capabilities wave, 2026-11-30): the `Date.now() >= deadline` in openMemberProfile is a bounded foreground wait for her Chrome profile window to appear, inside ONE `pa browser ensure` CLI call; it throws on the deadline, uses no setInterval, and leaves nothing running or persisted afterwards. Not a hidden background schedule.' },
+  { file: 'pa/src/lib/cli-hop-ledger.ts', pattern: 'setInterval', count: 1,
+    reason: 'In-flight only (2026-12-16): `pa hop --owner-pid` polls every 3 s whether the process that started this ONE helper is still alive, and ends the helper when it is gone. Armed only with --owner-pid, scoped to one CLI invocation, writes no durable state. Not a hidden background schedule.' },
   { file: 'pa/src/worker-exec.ts', pattern: 'setInterval-alias', count: 1,
     reason: 'In-flight only: 30s heartbeat for ONE worker process; cleared when the child exits. Re-keyed 2026-10-11 (BUGWAVE-MECH, recheck F3): the AI-406 deflake wave moved the bare call behind the _setHeartbeatClockForTest injectable clock (null default = the global timer), so the entry now pins the clock-resolution site instead of a direct call — same single timer, same in-flight-only justification, runtime behavior unchanged.' },
   { file: 'pa/src/blackboard.ts', pattern: 'setInterval', count: 1,

@@ -583,7 +583,7 @@ describe('pwa continuation (WP-2) — the adapter resume arm', () => {
     assert.ok(
       withConv.prompt.includes(
         'The entries above are lane-wide recent history and may describe OTHER conversations. '
-        + `Your turn below is bound to conversation ${VI_A} — treat only its own record as this task's context.\n\n`
+        + `Your turn below is bound to conversation ${VI_A} — its own record is this task's context. Use another conversation only when it covers the same matter.\n\n`
         + '## Your turn\n',
       ),
       withConv.prompt,

@@ -4,6 +4,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { resolveBuildTarget } from './build-target.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = join(__dirname, '..');
@@ -37,7 +38,7 @@ async function withBuildLockOrRun(repoRoot, pkg, fn) {
 // below). The mtime is the load-bearing signal (bot self-restart maintenance
 // job compares it to the running process's start time); the JSON body is
 // diagnostics only. dist/ is gitignored, so the stamp is never committed.
-function writeBuildStamp() {
+function writeBuildStamp(dirName = 'dist') {
   try {
     let sha = 'unknown';
     try {
@@ -45,7 +46,7 @@ function writeBuildStamp() {
         { cwd: repoRoot, encoding: 'utf8', windowsHide: true });
       if (r.status === 0 && r.stdout.trim()) sha = r.stdout.trim();
     } catch { /* not a git checkout — 'unknown' is fine */ }
-    const dist = join(pkgRoot, 'dist');
+    const dist = join(pkgRoot, dirName);
     mkdirSync(dist, { recursive: true });
     writeFileSync(join(dist, '.build-stamp'),
       JSON.stringify({ builtAt: new Date().toISOString(), sha, pkg: 'voice-inbox' }) + '\n', 'utf8');
@@ -55,6 +56,7 @@ function writeBuildStamp() {
 }
 
 async function main() {
+  const target = resolveBuildTarget(process.argv.slice(2), process.env);
   const tsc = join(pkgRoot, 'node_modules/typescript/bin/tsc');
   if (!existsSync(tsc)) {
     console.error('build: typescript not installed — run npm ci');
@@ -62,7 +64,7 @@ async function main() {
   }
   const spawnTsc = () =>
     new Promise((res) => {
-      const c = spawn(process.execPath, [tsc], {
+      const c = spawn(process.execPath, [tsc, '--outDir', join(pkgRoot, target.dirName)], {
         stdio: 'inherit',
         cwd: pkgRoot,
         env: process.env,
@@ -73,8 +75,13 @@ async function main() {
     });
   const run = async () => {
     const code = await spawnTsc();
-    if (code !== 0) console.error(`build: FAILED (tsc exit ${code}) — dist and .build-stamp NOT updated; npm test will refuse this dist (AI-180)`);
-    if (code === 0) writeBuildStamp();
+    if (code !== 0) console.error(`build: FAILED (tsc exit ${code}) — ${target.dirName} and .build-stamp NOT updated; npm test will refuse this ${target.dirName} (AI-180)`);
+    if (code === 0) {
+      writeBuildStamp(target.dirName);
+      if (!target.live) {
+        console.log('build: TEST COPY written to dist-test. The live app is unchanged and was not restarted. To put this code live: npm run build -- --live');
+      }
+    }
     return code;
   };
   process.exit(await withBuildLockOrRun(repoRoot, 'voice-inbox', run));

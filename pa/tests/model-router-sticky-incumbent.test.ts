@@ -361,6 +361,24 @@ describe('MS — operator model-select displacement (SPEC §1.8 + Correction 8)'
     assert.deepEqual(res.hops?.[0], { worker: 'zclaude', model: 'glm-5.3-flash', effort: 'medium' });
   });
 
+  it('MS-3b with scores, a picked assistant keeps its turn and the record names the model that ran there (2026-12-17)', async () => {
+    msHome();
+    const row = (tests: number): Record<string, { tests: number; cost: number }> => Object.fromEntries(['low', 'medium', 'high'].map((l, i) => [l, { tests: tests + i, cost: 1 + i }]));
+    writeFileSync(join(tempDir, 'model-scores.json'), JSON.stringify({
+      version: 1, at: '2026-12-17T00:00:00Z', sources: {}, models: { 'gpt-5-1': row(30), 'gpt-5-1-codex': row(60), 'glm-5-3': row(60), 'glm-5-3-flash': row(60) },
+    }));
+    const shadow: ShadowRecord[] = [];
+    const res = await routeTurn({
+      ...msInput(), incumbentWorker: 'codex', manualSelect: { cli: 'codex' }, shadowSink: (r: ShadowRecord) => shadow.push(r),
+    });
+    assert.equal(res.hops?.[0].worker, 'codex');
+    const rec = shadow.find((r) => r.reason === res.reason);
+    assert.ok(rec?.pick, 'the choice is on the record');
+    assert.equal(rec.pick.worker, 'codex');
+    assert.equal(rec.pick.option, `${rec.chosen?.model}@${rec.chosen?.effort}`);
+    assert.match(rec.pick.option, /^gpt-5[.-]1-codex@/, 'the one that is good enough');
+  });
+
   it('MS-4 a NOT-resolvable pick (retired model) is byte-identical to the no-pick run — result AND shadow line', async () => {
     msHome();
     const baselineShadow: ShadowRecord[] = [];

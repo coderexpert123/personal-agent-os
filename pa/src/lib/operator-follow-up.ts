@@ -32,6 +32,8 @@ export interface FollowUpInput {
   prompt: string;
   createdBy: string;
   originTask?: string;
+  /** What the turn's request bubble shows; default: the title. */
+  triggerSummary?: string;
   mode: FollowUpMode;
   quiet?: boolean;
 }
@@ -91,7 +93,7 @@ export async function deliverFollowUp(input: FollowUpInput, deps?: FollowUpDeps)
     const dedupKey = followUpDedupKey(input.key, input.title, input.prompt);
 
     if (input.mode === 'run' && input.originTask !== undefined) {
-      const ok = await resumeFn(input.originTask, input.prompt, undefined, input.title);
+      const ok = await resumeFn(input.originTask, input.prompt, undefined, input.triggerSummary ?? input.title);
       return ok
         ? { status: 'started', conversationId: input.originTask }
         : { status: 'turn-failed', conversationId: input.originTask };
@@ -112,7 +114,7 @@ export async function deliverFollowUp(input: FollowUpInput, deps?: FollowUpDeps)
       if (isDedup(delivery)) return { status: 'deduped', delivery };
       if (!delivery.delivered) return { status: 'not-delivered', delivery };
       if (!delivery.taskId) return { status: 'turn-failed', conversationId: '' };
-      const ok = await resumeFn(delivery.taskId, input.prompt, undefined, input.title);
+      const ok = await resumeFn(delivery.taskId, input.prompt, undefined, input.triggerSummary ?? input.title);
       return ok
         ? { status: 'started', conversationId: delivery.taskId, ...(delivery.key !== undefined ? { deliverKey: delivery.key } : {}) }
         : { status: 'turn-failed', conversationId: delivery.taskId };

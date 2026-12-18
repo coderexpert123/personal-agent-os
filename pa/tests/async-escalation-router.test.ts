@@ -20,7 +20,7 @@
 import './test-env-guard.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createTempPaHome, cleanup } from './helpers.js';
 import {
@@ -101,6 +101,14 @@ function row(over: Partial<AsyncWorkRowLike> = {}): AsyncWorkRowLike {
   };
 }
 
+/** A `taskStates` mock that answers only for the ids it was ASKED for, like
+ *  the real `voiceInboxTaskStates`: a constant map would hand the router
+ *  owners it never requested and hide a held key whose owner was never read. */
+function ledger(states: Record<string, string>) {
+  return (ids: readonly string[]): ReadonlyMap<string, { state: string }> =>
+    new Map(ids.filter((id) => states[id] !== undefined).map((id) => [id, { state: states[id]! }]));
+}
+
 function runWith(rows: AsyncWorkRowLike[], now = NOW) {
   return runAsyncEscalationRouter(now, {
     readLiveAsyncWork: async () => rows,
@@ -133,8 +141,8 @@ describe('async-escalation-router — can-fail proof', () => {
     assert.equal(r1.touched, 1, 'touched counts the routed escalation');
     const alerts1 = readInfraAlerts(alertsPath);
     assert.equal(alerts1[KEY].taskId, TASK, 'the task/conversation pointer rides the record');
-    assert.match(alerts1[KEY].subject, new RegExp(LANE));
-    assert.match(alerts1[KEY].body, /Fall back to the global waterfall/);
+    assert.match(alerts1[KEY].subject, /transcription resilience/);
+    assert.match(alerts1[KEY].body, new RegExp(`Reference: ${LANE}`));
 
     // The attempt is PERSISTED, not just held in memory.
     const persisted = readEscalationDedup(statePath);
@@ -299,17 +307,18 @@ describe('async-escalation-router — the escalation record', () => {
     assert.notEqual(other, refId, 'a different escalation gets a different ref');
   });
 
-  it('labels a lane-terminal escalation without inventing a brief name', () => {
+  it('labels a nameless escalation with the generic title (2026-12-17 text)', () => {
     const c = selectEscalations([row({ state: 'escalated', brief: null, taskId: null, note: 'escalated' })])[0];
     const input = buildEscalationDelivery(c);
-    assert.match(input.subject, /\(lane finished with an escalation\)/);
-    assert.match(input.body, /Task: none/);
+    assert.equal(input.subject, 'A background job stopped without finishing');
+    assert.match(input.body, /The reason was not recorded\./);
+    assert.match(input.body, new RegExp(`Reference: ${LANE}`));
   });
 
-  it('does not call a brief-less failed row a finished lane', () => {
+  it('a brief-less failed row gets the same generic title', () => {
     const c = selectEscalations([row({ brief: null, note: `failed:${TASK}` })])[0];
     assert.equal(c.state, 'failed');
-    assert.match(buildEscalationDelivery(c).subject, /\(brief not recorded\)/);
+    assert.equal(buildEscalationDelivery(c).subject, 'A background job stopped without finishing');
   });
 });
 
@@ -326,8 +335,8 @@ describe('async-escalation-router — no-junk-threads (can-fail proofs)', () => 
     assert.equal(Object.keys(alerts).length, 1, 'exactly one attention row');
     const record = alerts[KEY];
     assert.ok(record, 'the row is keyed by the dedup key');
-    assert.match(record.subject, new RegExp(BRIEF));
-    assert.match(record.body, /Fall back to the global waterfall/,
+    assert.match(record.subject, /stopped without finishing/);
+    assert.match(record.body, /No later run has finished it, and no open conversation is working on it\./,
       'the same plain-language text the thread would have carried');
     assert.match(record.refId, /^s-[0-9a-f]{12}$/, 'the ref pointer is present');
     assert.equal(record.taskId, null, 'the unbound alert carries no task id');
@@ -345,9 +354,9 @@ describe('async-escalation-router — no-junk-threads (can-fail proofs)', () => 
     assert.ok(record, 'the bound escalation lands on the System attention feed');
     assert.equal(record.taskId, TASK, 'the task/conversation pointer rides the record');
     assert.match(record.refId, /^s-[0-9a-f]{12}$/);
-    assert.match(record.subject, new RegExp(`${LANE} escalated: ${BRIEF}`));
-    assert.match(record.body, /Fall back to the global waterfall/);
-    assert.match(record.body, new RegExp(`Task: ${TASK}`));
+    assert.match(record.subject, /Background job stopped without finishing: transcription resilience/);
+    assert.match(record.body, /No later run has finished it/);
+    assert.match(record.body, new RegExp(`Reference: ${LANE}`));
     assert.deepEqual(r.detail?.attentionDelivered, [KEY]);
     assert.equal(r.touched, 1);
     // NO card/conversation write anywhere in the fake ledger: the delivery
@@ -817,5 +826,1038 @@ describe('async-escalation-router — WP-I unbound predicate + adoption identity
     assert.match(refId, /^s-[0-9a-f]{12}$/, 'ref shape');
     assert.equal(adoptionRefId({ ...c, lastTransitionAt: TS2 }), refId, 'the same run keeps one ref');
     assert.notEqual(adoptionRefId({ ...c, lastStartedAt: TS2 }), refId, 'a new run gets a new ref');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2026-12-17 (operator directive, intent vi-b0cef5174361): escalation rows
+// clear themselves. The pass judges every candidate AND every stored row
+// against lane-launches.json + the lanes' status files + the vi task ledger:
+// resolved by a later run (same briefs dir, END with no later HALT), resolved
+// by its owner (done/cancelled), or held by a live owner. Every read failure
+// = "not resolved": the row stays.
+// ---------------------------------------------------------------------------
+
+import {
+  defaultReadLaunches,
+  laneStatusSlice,
+  resolvedByLaterRun,
+  ownerClearance,
+  escalationReason,
+  statusTokenBrief,
+  statusSkipHelper,
+  endWithoutLaterHalt,
+  sameBriefsDir,
+  routerLaneLaunchesPath,
+  type LaneLaunchRecordLike,
+} from '../src/lib/maintenance/jobs/async-escalation-router.js';
+
+describe('async-escalation-router — self-clearing (2026-12-17)', () => {
+  const LDIR = () => join(tempDir, 'logs');
+
+  /** A launch record like launch-lane.ps1 writes (statusFile repointed into
+   *  the temp home, one lane-private log dir per label). */
+  function mkLaunch(label: string, over: Partial<LaneLaunchRecordLike> = {}): LaneLaunchRecordLike {
+    return {
+      label,
+      briefs: 'D:/repo/plans/some-briefs',
+      queue: 'D:/repo/plans/some-briefs/queue.txt',
+      statusFile: join(LDIR(), label, 'lane.status'),
+      initialLines: 0,
+      launchedAt: '2026-12-17T00:00:00Z',
+      relaunchCount: 0,
+      state: 'done',
+      ...over,
+    };
+  }
+
+  /** Write the temp PA_HOME fixture: lane-launches.json + one status file per
+   *  labelled content entry. */
+  function writeLaneFixture(
+    records: Record<string, LaneLaunchRecordLike>,
+    statuses: Record<string, string>,
+  ): string {
+    const launchesPath = join(tempDir, 'lane-launches.json');
+    writeFileSync(launchesPath, JSON.stringify(records, null, 2) + '\n', 'utf8');
+    for (const [label, content] of Object.entries(statuses)) {
+      const file = join(LDIR(), label, 'lane.status');
+      mkdirSync(join(LDIR(), label), { recursive: true });
+      writeFileSync(file, content, 'utf8');
+    }
+    return launchesPath;
+  }
+
+  function alertRowFor(laneId: string, brief = '', taskId: string | null = null): InfraAlertRecord {
+    return {
+      key: brief === '' ? laneId : `${laneId}:${brief}`,
+      subject: 'old',
+      body: 'old',
+      refId: 's-000000000000',
+      laneId,
+      brief,
+      taskId,
+      at: new Date(NOW).toISOString(),
+    };
+  }
+
+  const TS = '12:00:00';
+  const L = (s: string) => `${TS} ${s}`;
+
+  it('later run of the same queue ENDed the brief -> the stored row is removed', async () => {
+    const records = {
+      old: mkLaunch('old', { launchedAt: '2026-12-16T03:00:00Z', initialLines: 0 }),
+      later: mkLaunch('later', { launchedAt: '2026-12-16T04:00:00Z', initialLines: 0 }),
+    };
+    writeLaneFixture(records, {
+      old: `${L('STARTUP')} \n${L('ESCALATE 03-verify — free stack exhausted')}\n${L('QUEUE DONE')}\n`,
+      later: `${L('START 03-verify (opencode m)')}\n${L('END   03-verify (opencode m) rc=0')}\n${L('QUEUE DONE')}\n`,
+    });
+    writeInfraAlerts(alertsPath, { old: alertRowFor('old') });
+    const r = await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: () => new Map(),
+    });
+    assert.equal(readInfraAlerts(alertsPath)['old'], undefined, 'a finished-later alert clears itself');
+    assert.deepEqual(r.detail?.cleared, ['old']);
+    assert.equal(r.detail?.resolved, 1);
+  });
+
+  it('later run escalated on the same brief too -> the row stays', async () => {
+    const records = {
+      old: mkLaunch('old', { launchedAt: '2026-12-16T03:00:00Z' }),
+      later: mkLaunch('later', { launchedAt: '2026-12-16T04:00:00Z' }),
+    };
+    writeLaneFixture(records, {
+      old: `${L('ESCALATE 03-verify')}\n`,
+      later: `${L('START 03-verify')}\n${L('ESCALATE 03-verify')}\n`,
+    });
+    writeInfraAlerts(alertsPath, { old: alertRowFor('old') });
+    const r = await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: () => new Map(),
+    });
+    assert.ok(readInfraAlerts(alertsPath)['old'], 'still unresolved — the later run failed the same way');
+    assert.equal(r.detail?.resolved, 0);
+  });
+
+  it('later run HALTed on that brief after ENDing it -> stays (a HALT is still open)', async () => {
+    const records = {
+      old: mkLaunch('old', { launchedAt: '2026-12-16T03:00:00Z' }),
+      later: mkLaunch('later', { launchedAt: '2026-12-16T04:00:00Z' }),
+    };
+    writeLaneFixture(records, {
+      old: `${L('ESCALATE 03-verify')}\n`,
+      later: `${L('END   03-verify (opencode m) rc=0')}\n${L('HALT 03-verify — a FAIL verdict')}\n`,
+    });
+    writeInfraAlerts(alertsPath, { old: alertRowFor('old') });
+    await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: () => new Map(),
+    });
+    assert.ok(readInfraAlerts(alertsPath)['old'], 'a later HALT keeps the alert open');
+  });
+
+  it('an EARLIER run ENDing the brief never resolves the row', async () => {
+    const records = {
+      old: mkLaunch('old', { launchedAt: '2026-12-16T05:00:00Z' }),
+      earlier: mkLaunch('earlier', { launchedAt: '2026-12-16T04:00:00Z' }),
+    };
+    writeLaneFixture(records, {
+      old: `${L('ESCALATE 03-verify')}\n`,
+      earlier: `${L('END   03-verify (opencode m) rc=0')}\n`,
+    });
+    writeInfraAlerts(alertsPath, { old: alertRowFor('old') });
+    await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: () => new Map(),
+    });
+    assert.ok(readInfraAlerts(alertsPath)['old']);
+  });
+
+  it('a different briefs dir with the same brief name does not resolve it', async () => {
+    const records = {
+      old: mkLaunch('old', { launchedAt: '2026-12-16T03:00:00Z' }),
+      other: mkLaunch('other', {
+        launchedAt: '2026-12-16T04:00:00Z',
+        briefs: 'D:/repo/plans/other-briefs',
+      }),
+    };
+    writeLaneFixture(records, {
+      old: `${L('ESCALATE 03-verify')}\n`,
+      other: `${L('END   03-verify (opencode m) rc=0')}\n`,
+    });
+    writeInfraAlerts(alertsPath, { old: alertRowFor('old') });
+    await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: () => new Map(),
+    });
+    assert.ok(readInfraAlerts(alertsPath)['old'], 'different queue, same brief name — not resolved');
+  });
+
+  it('a same-label relaunch that ENDed the brief after the last ESCALATE resolves it', async () => {
+    const records = {
+      lane: mkLaunch('lane', { launchedAt: '2026-12-16T04:00:00Z', relaunchCount: 1, initialLines: 6 }),
+    };
+    writeLaneFixture(records, {
+      lane: [
+        L('STARTUP'),
+        L('ESCALATE 03-verify — first life'),
+        L('QUEUE DONE'),
+        L('STARTUP'),
+        L('START 03-verify (opencode m)'),
+        L('END   03-verify (opencode m) rc=0'),
+        L('QUEUE DONE'),
+      ].join('\n') + '\n',
+    });
+    writeInfraAlerts(alertsPath, { lane: alertRowFor('lane') });
+    await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: () => new Map(),
+    });
+    assert.equal(readInfraAlerts(alertsPath)['lane'], undefined, 'the relaunch finished what the first life could not');
+  });
+
+  it('owner done -> the stored row is removed', async () => {
+    writeLaneFixture({ lane: mkLaunch('lane') }, { lane: `${L('ESCALATE b1')}\n` });
+    writeInfraAlerts(alertsPath, { lane: alertRowFor('lane', '', TASK) });
+    const r = await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: ledger({ [TASK]: 'done' }),
+    });
+    assert.equal(readInfraAlerts(alertsPath)['lane'], undefined);
+    assert.equal(r.detail?.resolved, 1);
+  });
+
+  it('owner cancelled counts as resolved too', async () => {
+    writeLaneFixture({ lane: mkLaunch('lane') }, { lane: `${L('ESCALATE b1')}\n` });
+    writeInfraAlerts(alertsPath, { lane: alertRowFor('lane', '', TASK) });
+    await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: ledger({ [TASK]: 'cancelled' }),
+    });
+    assert.equal(readInfraAlerts(alertsPath)['lane'], undefined);
+  });
+
+  it('owner running -> candidate writes NO row and NO dedup entry; owner failed -> the row appears', async () => {
+    writeLaneFixture({ [LANE]: mkLaunch(LANE) }, { [LANE]: `${L('ESCALATE ' + BRIEF)}\n` });
+    const rows = [row({ note: `failed:escalate:${TASK}:${BRIEF}` })];
+    let state = 'running';
+    const run = () =>
+      runAsyncEscalationRouter(NOW, {
+        readLiveAsyncWork: async () => rows,
+        statePath: () => statePath,
+        alertsPath: () => alertsPath,
+        taskStates: ledger({ [TASK]: state }),
+      });
+    const r1 = await run();
+    assert.deepEqual(readInfraAlerts(alertsPath), {}, 'a live owner holds the row out of sight');
+    assert.equal(readEscalationDedup(statePath).entries[KEY], undefined, 'a held escalation leaves no dedup trace');
+    assert.equal(r1.detail?.held, 1);
+    state = 'failed';
+    const r2 = await run();
+    assert.ok(readInfraAlerts(alertsPath)[KEY], 'the row comes back when the owner fails');
+    assert.ok(readEscalationDedup(statePath).entries[KEY]);
+    assert.equal((r2.detail?.attentionDelivered as string[]).length, 1);
+  });
+
+  it('a stored row with a live owner is removed WITH its dedup entry; owner failed -> the row comes back', async () => {
+    writeLaneFixture({ [LANE]: mkLaunch(LANE) }, { [LANE]: `${L('ESCALATE ' + BRIEF)}\n` });
+    writeInfraAlerts(alertsPath, { [KEY]: alertRowFor(LANE, BRIEF, TASK) });
+    writeEscalationDedup(statePath, { [KEY]: new Date(NOW).toISOString() });
+    const rows = [row({ note: `failed:escalate:${TASK}:${BRIEF}` })];
+    let state = 'awaiting_input';
+    const run = () =>
+      runAsyncEscalationRouter(NOW, {
+        readLiveAsyncWork: async () => rows,
+        statePath: () => statePath,
+        alertsPath: () => alertsPath,
+        taskStates: ledger({ [TASK]: state }),
+      });
+    const r1 = await run();
+    assert.equal(readInfraAlerts(alertsPath)[KEY], undefined, 'a held row is removed');
+    assert.equal(readEscalationDedup(statePath).entries[KEY], undefined, 'and its dedup entry drops with it');
+    assert.deepEqual(r1.detail?.cleared, [KEY]);
+    assert.equal(r1.detail?.held, 1);
+    state = 'failed';
+    await run();
+    assert.ok(readInfraAlerts(alertsPath)[KEY], 'the row is back the moment the owner fails');
+  });
+
+  it('every read failure = "not resolved": corrupt launches file, unreadable status, failed ledger', async () => {
+    // Corrupt launches file -> resolved-by-later-run can never judge -> stays.
+    writeFileSync(join(tempDir, 'lane-launches.json'), '{not json', 'utf8');
+    writeInfraAlerts(alertsPath, { lane: alertRowFor('lane') });
+    await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: () => new Map(),
+    });
+    assert.ok(readInfraAlerts(alertsPath)['lane'], 'corrupt launches file: the row stays');
+
+    // Unreadable status file -> no known briefs -> stays.
+    rmSync(join(tempDir, 'lane-launches.json'), { force: true });
+    writeLaneFixture({ lane: mkLaunch('lane') }, {});
+    writeInfraAlerts(alertsPath, { lane: alertRowFor('lane') });
+    await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      readStatusText: () => null,
+      taskStates: () => new Map(),
+    });
+    assert.ok(readInfraAlerts(alertsPath)['lane'], 'unreadable status file: the row stays');
+
+    // Ledger failure -> owner clearance is 'none' (never 'held', never 'resolved').
+    writeInfraAlerts(alertsPath, { lane: alertRowFor('lane', '', TASK) });
+    const r = await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: () => null,
+    });
+    assert.ok(readInfraAlerts(alertsPath)['lane'], 'failed ledger: the row stays');
+    assert.equal(r.detail?.held, 0);
+    assert.equal(r.detail?.resolved, 0);
+  });
+
+  it('a throwing readLaunches dep is a read failure too', async () => {
+    writeInfraAlerts(alertsPath, { lane: alertRowFor('lane') });
+    await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      readLaunches: () => {
+        throw new Error('boom');
+      },
+      taskStates: () => new Map(),
+    });
+    assert.ok(readInfraAlerts(alertsPath)['lane']);
+  });
+
+  it('two failed briefs of which only one finished later -> the row stays', async () => {
+    const records = {
+      old: mkLaunch('old', { launchedAt: '2026-12-16T03:00:00Z' }),
+      later: mkLaunch('later', { launchedAt: '2026-12-16T04:00:00Z' }),
+    };
+    writeLaneFixture(records, {
+      old: `${L('ESCALATE b1')}\n${L('ESCALATE b2')}\n`,
+      later: `${L('END   b1 (opencode m) rc=0')}\n`,
+    });
+    writeInfraAlerts(alertsPath, { old: alertRowFor('old') });
+    await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: () => new Map(),
+    });
+    assert.ok(readInfraAlerts(alertsPath)['old'], 'b2 is still open — the alert stays');
+  });
+
+  it('a held row comes back when the owner fails AND a held candidate never suppresses a later one', async () => {
+    writeLaneFixture({ [LANE]: mkLaunch(LANE) }, { [LANE]: `${L('ESCALATE ' + BRIEF)}\n` });
+    let state = 'running';
+    const run = () =>
+      runAsyncEscalationRouter(NOW, {
+        readLiveAsyncWork: async () => [row({ note: `failed:escalate:${TASK}:${BRIEF}` })],
+        statePath: () => statePath,
+        alertsPath: () => alertsPath,
+        taskStates: ledger({ [TASK]: state }),
+      });
+    await run(); // held: nothing written
+    assert.deepEqual(readInfraAlerts(alertsPath), {});
+    state = 'failed';
+    await run();
+    assert.ok(readInfraAlerts(alertsPath)[KEY], 'held never suppresses the eventual row');
+  });
+
+  it('lane-watchdog rows are never touched by the router', async () => {
+    writeLaneFixture({ lane: mkLaunch('lane') }, { lane: `${L('ESCALATE b1')}\n` });
+    writeInfraAlerts(alertsPath, {
+      'lane-watchdog:lane:relaunch:2026-12-16T00:00:00.000Z': alertRowFor('lane-watchdog:lane:relaunch:2026-12-16T00:00:00.000Z'),
+      'lane-watchdog:lane:stopped': alertRowFor('lane-watchdog:lane:stopped'),
+    });
+    await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: ledger({ [LANE]: 'done' }),
+    });
+    assert.ok(readInfraAlerts(alertsPath)['lane-watchdog:lane:stopped'], 'the watchdog sweeps its own family');
+  });
+
+  it('pure helpers: token lines, skip helpers, briefs-dir compare, owner states', () => {
+    // The status-line grammar the clearing rules are built on.
+    assert.equal(statusTokenBrief('09:35:52 ESCALATE 03-verify — x', ['ESCALATE']), '03-verify');
+    assert.equal(statusTokenBrief('10:19:48 END   03-verify (opencode m) rc=0', ['END']), '03-verify');
+    assert.equal(statusTokenBrief('10:19:48 HALT 03-verify — x', ['HALT']), '03-verify');
+    assert.equal(statusTokenBrief('ESCALATEd 03-verify', ['ESCALATE']), null, 'the token needs its space');
+    assert.equal(statusSkipHelper('00:08:57 SKIP b (opencode opencode/tidepool-alpha-free) — probe failed'), 'opencode opencode/tidepool-alpha-free');
+    assert.equal(statusSkipHelper('00:20:45 SKIP b (z.ai: weekday quiet window 11:30-15:30)'), null);
+    assert.equal(sameBriefsDir('D:/x/y', 'd:\\x\\y\\'), true);
+    assert.equal(sameBriefsDir('', ''), false);
+    assert.equal(endWithoutLaterHalt(['END   b x', 'HALT b — y'], 'b'), false);
+    assert.equal(endWithoutLaterHalt(['HALT b — y', 'END   b x'], 'b'), true);
+    assert.equal(endWithoutLaterHalt(['START b x'], 'b'), false);
+    // ownerClearance: live owner = held; failed/unknown/no owner = none.
+    const live = new Map([[TASK, { state: 'running' }]]);
+    assert.equal(ownerClearance(TASK, live), 'held');
+    assert.equal(ownerClearance(TASK, new Map([[TASK, { state: 'done' }]])), 'resolved');
+    assert.equal(ownerClearance(TASK, new Map([[TASK, { state: 'failed' }]])), 'none');
+    assert.equal(ownerClearance(TASK, new Map([[TASK, { state: 'transcribe_failed' }]])), 'none');
+    assert.equal(ownerClearance(TASK, new Map()), 'none');
+    assert.equal(ownerClearance('not-a-vi-id', live), 'none');
+    assert.equal(ownerClearance(null, live), 'none');
+    assert.equal(ownerClearance(TASK, null), 'none', 'a read failure is never held/resolved');
+    assert.equal(routerLaneLaunchesPath(), join(tempDir, 'lane-launches.json'));
+    assert.equal(defaultReadLaunches(join(tempDir, 'missing.json')) !== null, true, 'a missing file reads as empty, not corrupt');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The checker's gaps (2026-12-17, second pass): each fix has its test first,
+// RED against the code as it stood.
+// ---------------------------------------------------------------------------
+
+describe('async-escalation-router — the checker gaps (2026-12-17)', () => {
+  const LDIR = () => join(tempDir, 'logs');
+
+  function mkLaunch(label: string, over: Partial<LaneLaunchRecordLike> = {}): LaneLaunchRecordLike {
+    return {
+      label,
+      briefs: 'D:/repo/plans/some-briefs',
+      queue: 'D:/repo/plans/some-briefs/queue.txt',
+      statusFile: join(LDIR(), label, 'lane.status'),
+      initialLines: 0,
+      launchedAt: '2026-12-17T00:00:00Z',
+      relaunchCount: 0,
+      state: 'done',
+      ...over,
+    };
+  }
+
+  function writeLaunches(records: Record<string, LaneLaunchRecordLike>): string {
+    const launchesPath = join(tempDir, 'lane-launches.json');
+    writeFileSync(launchesPath, JSON.stringify(records, null, 2) + '\n', 'utf8');
+    return launchesPath;
+  }
+
+  function writeStatus(label: string, content: string): string {
+    const file = join(LDIR(), label, 'lane.status');
+    mkdirSync(join(LDIR(), label), { recursive: true });
+    writeFileSync(file, content, 'utf8');
+    return file;
+  }
+
+  function alertRowFor(laneId: string, brief = '', taskId: string | null = null): InfraAlertRecord {
+    return {
+      key: brief === '' ? laneId : `${laneId}:${brief}`,
+      subject: 'old',
+      body: 'old',
+      refId: 's-000000000000',
+      laneId,
+      brief,
+      taskId,
+      at: new Date(NOW).toISOString(),
+    };
+  }
+
+  const TS = '12:00:00';
+  const L = (s: string) => `${TS} ${s}`;
+  const runClear = (
+    over: Partial<{
+      readLiveAsyncWork: (now?: number) => Promise<AsyncWorkRowLike[]>;
+      taskStates: (ids: readonly string[]) => ReadonlyMap<string, { state: string }> | null;
+      machineClosed: () => ReadonlySet<string>;
+    }> = {},
+  ) =>
+    runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: () => new Map(),
+      ...over,
+    });
+
+  it("F1: END evidence from a SHARED log directory proves nothing about which queue finished", async () => {
+    const shared = join(LDIR(), 'urb-logs', 'lane.status');
+    writeLaunches({
+      'lane-a': mkLaunch('lane-a', { statusFile: shared, launchedAt: '2026-12-16T03:00:00Z', initialLines: 0 }),
+      'lane-c': mkLaunch('lane-c', { statusFile: shared, launchedAt: '2026-12-16T04:00:00Z', initialLines: 1 }),
+    });
+    mkdirSync(join(LDIR(), 'urb-logs'), { recursive: true });
+    writeFileSync(shared, `${L('ESCALATE 03-verify')}\n${L('END   03-verify (opencode m) rc=0')}\n`, 'utf8');
+    writeInfraAlerts(alertsPath, { 'lane-a': alertRowFor('lane-a') });
+    await runClear();
+    assert.ok(readInfraAlerts(alertsPath)['lane-a'], 'the END line in a shared dir may belong to another lane');
+  });
+
+  it("F2: a row about a brief the lane never failed is never resolved by another brief's END", async () => {
+    writeLaunches({
+      L: mkLaunch('L', { launchedAt: '2026-12-16T03:00:00Z' }),
+      later: mkLaunch('later', { launchedAt: '2026-12-16T04:00:00Z' }),
+    });
+    writeStatus('L', `${L('ESCALATE 03-other')}\n`);
+    writeStatus('later', `${L('END   03-other (opencode m) rc=0')}\n`);
+    writeInfraAlerts(alertsPath, { 'L:03-mine': alertRowFor('L', '03-mine') });
+    await runClear();
+    assert.ok(readInfraAlerts(alertsPath)['L:03-mine'], 'the row is about 03-mine, which no later run finished');
+  });
+
+  it("F2: the candidate's own brief gates the later-run rule too", async () => {
+    writeLaunches({
+      L: mkLaunch('L', { launchedAt: '2026-12-16T03:00:00Z' }),
+      later: mkLaunch('later', { launchedAt: '2026-12-16T04:00:00Z' }),
+    });
+    writeStatus('L', `${L('ESCALATE 03-other')}\n`);
+    writeStatus('later', `${L('END   03-other (opencode m) rc=0')}\n`);
+    const r = await runClear({
+      readLiveAsyncWork: async () => [
+        row({ laneId: 'L', brief: '03-mine', taskId: null, note: 'failed:escalate::03-mine' }),
+      ],
+    });
+    assert.deepEqual(r.detail?.attentionDelivered, ['L:03-mine']);
+  });
+
+  it('F3: a held alert survives the 2 h registry window, is rebuilt from the dedup file, and surfaces once', async () => {
+    writeLaunches({ L: mkLaunch('L') });
+    writeStatus('L', `${L('ESCALATE 03-verify')}\n`);
+    let owner = 'running';
+    const rows = () => [
+      row({ laneId: 'L', brief: '03-verify', taskId: TASK, note: `failed:escalate:${TASK}:03-verify` }),
+    ];
+    const run = (now: number, r: AsyncWorkRowLike[]) =>
+      runAsyncEscalationRouter(now, {
+        readLiveAsyncWork: async () => r,
+        statePath: () => statePath,
+        alertsPath: () => alertsPath,
+        taskStates: ledger({ [TASK]: owner }),
+      });
+    const heldKeys = () =>
+      Object.keys(readEscalationDedup(statePath).entries).filter((k) => k.startsWith('held|'));
+    await run(NOW, rows());
+    assert.deepEqual(readInfraAlerts(alertsPath), {}, 'held: nothing shown');
+    assert.equal(heldKeys().length, 1, 'the held alert is remembered in the dedup file');
+    // Ten minutes later: a held key younger than 1 h is NOT re-stamped (no rewrite).
+    const quiet = await run(NOW + 10 * 60_000, []);
+    assert.equal(quiet.detail?.stateWritten, false, 'the held key is not rewritten every pass');
+    // 3 h later the registry has forgotten the run; the owner is still running.
+    await run(NOW + 3 * HOUR_MS, []);
+    assert.deepEqual(readInfraAlerts(alertsPath), {}, 'still held after the registry window');
+    assert.equal(heldKeys().length, 1, 'and still remembered');
+    // Hourly passes up to 29 h: the 24 h prune never drops a held key.
+    for (let h = 4; h <= 29; h++) await run(NOW + h * HOUR_MS, []);
+    assert.equal(heldKeys().length, 1, 'the held key survives the 24 h prune');
+    owner = 'failed';
+    await run(NOW + 30 * HOUR_MS, []);
+    assert.deepEqual(Object.keys(readInfraAlerts(alertsPath)), ['L:03-verify'], 'the row appears once the owner failed');
+    assert.equal(heldKeys().length, 0, 'and the held key is gone');
+    await run(NOW + 31 * HOUR_MS, []);
+    assert.deepEqual(Object.keys(readInfraAlerts(alertsPath)), ['L:03-verify'], 'exactly once');
+  });
+
+  it('F3: owner done -> no row and the held key is gone', async () => {
+    writeLaunches({ L: mkLaunch('L') });
+    writeStatus('L', `${L('ESCALATE 03-verify')}\n`);
+    let owner = 'running';
+    const run = (now: number, r: AsyncWorkRowLike[]) =>
+      runAsyncEscalationRouter(now, {
+        readLiveAsyncWork: async () => r,
+        statePath: () => statePath,
+        alertsPath: () => alertsPath,
+        taskStates: ledger({ [TASK]: owner }),
+      });
+    await run(NOW, [row({ laneId: 'L', brief: '03-verify', taskId: TASK, note: `failed:escalate:${TASK}:03-verify` })]);
+    assert.equal(
+      Object.keys(readEscalationDedup(statePath).entries).filter((k) => k.startsWith('held|')).length,
+      1,
+      'held: remembered',
+    );
+    owner = 'done';
+    await run(NOW + HOUR_MS, []);
+    assert.deepEqual(readInfraAlerts(alertsPath), {}, 'resolved: no row');
+    assert.deepEqual(
+      Object.keys(readEscalationDedup(statePath).entries).filter((k) => k.startsWith('held|')),
+      [],
+      'the held key is dropped',
+    );
+  });
+
+  it('F4: a turn closed by the machine is not handled', async () => {
+    writeLaunches({ L: mkLaunch('L') });
+    writeStatus('L', `${L('ESCALATE 03-verify')}\n`);
+    writeInfraAlerts(alertsPath, { L: alertRowFor('L', '', TASK) });
+    writeFileSync(
+      join(tempDir, 'orchestration-turn-close-state.json'),
+      JSON.stringify({ deadSince: {}, closed: { [TASK]: new Date(NOW).toISOString() } }),
+      'utf8',
+    );
+    await runClear({ taskStates: ledger({ [TASK]: 'done' }) });
+    assert.ok(readInfraAlerts(alertsPath)['L'], 'the machine closed the turn because the work died: the row stays');
+  });
+
+  it('F4: a corrupt close state is a read failure (empty), so a person-done turn is resolved', async () => {
+    writeLaunches({ L: mkLaunch('L') });
+    writeStatus('L', `${L('ESCALATE 03-verify')}\n`);
+    writeInfraAlerts(alertsPath, { L: alertRowFor('L', '', TASK) });
+    writeFileSync(join(tempDir, 'orchestration-turn-close-state.json'), '{not json', 'utf8');
+    await runClear({ taskStates: ledger({ [TASK]: 'done' }) });
+    assert.equal(readInfraAlerts(alertsPath)['L'], undefined, 'done by a person: handled');
+  });
+
+  it('F4: the machineClosed dep overrides the file read', async () => {
+    writeLaunches({ L: mkLaunch('L') });
+    writeStatus('L', `${L('ESCALATE 03-verify')}\n`);
+    writeInfraAlerts(alertsPath, { L: alertRowFor('L', '', TASK) });
+    await runClear({
+      taskStates: ledger({ [TASK]: 'done' }),
+      machineClosed: () => new Set([TASK]),
+    });
+    assert.ok(readInfraAlerts(alertsPath)['L']);
+  });
+
+  it('F5: a resolved alert leaves no dedup entry, so a re-ESCALATE after its END shows again', async () => {
+    writeLaunches({ L: mkLaunch('L') });
+    writeStatus('L', `${L('ESCALATE 03-verify')}\n${L('END   03-verify (opencode m) rc=0')}\n`);
+    const rows = [row({ laneId: 'L', brief: '03-verify', taskId: null, note: 'failed:escalate::03-verify' })];
+    const run = (now: number) =>
+      runAsyncEscalationRouter(now, {
+        readLiveAsyncWork: async () => rows,
+        statePath: () => statePath,
+        alertsPath: () => alertsPath,
+        taskStates: () => new Map(),
+      });
+    await run(NOW);
+    assert.deepEqual(readInfraAlerts(alertsPath), {}, 'resolved: no row');
+    assert.equal(readEscalationDedup(statePath).entries['L:03-verify'], undefined, 'resolved: no dedup entry');
+    writeStatus('L', `${L('ESCALATE 03-verify')}\n${L('END   03-verify (opencode m) rc=0')}\n${L('ESCALATE 03-verify')}\n`);
+    await run(NOW + 60_000);
+    assert.ok(readInfraAlerts(alertsPath)['L:03-verify'], 'a new escalation after the END is shown');
+  });
+
+  it('F5: two passes over the same resolved candidate write the state file once and touch nothing', async () => {
+    writeLaunches({ L: mkLaunch('L') });
+    writeStatus('L', `${L('ESCALATE 03-verify')}\n${L('END   03-verify (opencode m) rc=0')}\n`);
+    writeEscalationDedup(statePath, { 'L:03-verify': new Date(NOW - HOUR_MS).toISOString() });
+    const rows = [row({ laneId: 'L', brief: '03-verify', taskId: null, note: 'failed:escalate::03-verify' })];
+    const run = (now: number) =>
+      runAsyncEscalationRouter(now, {
+        readLiveAsyncWork: async () => rows,
+        statePath: () => statePath,
+        alertsPath: () => alertsPath,
+        taskStates: () => new Map(),
+      });
+    const r1 = await run(NOW);
+    assert.equal(r1.detail?.stateWritten, true, 'the stale entry is dropped');
+    const r2 = await run(NOW + 60_000);
+    assert.equal(r2.detail?.stateWritten, false, 'nothing left to write');
+    assert.equal(r2.touched, 0);
+  });
+
+  it('G2: a lane with a per-brief and a lane-terminal held key yields ONE row, in both key orders', async () => {
+    const stamp = new Date(NOW).toISOString();
+    const heldPerBrief = `held|L|03-verify|${TASK}`;
+    const heldLane = `held|L||${TASK}`;
+    for (const order of [
+      { [heldPerBrief]: stamp, [heldLane]: stamp },
+      { [heldLane]: stamp, [heldPerBrief]: stamp },
+    ]) {
+      writeEscalationDedup(statePath, { ...order });
+      writeInfraAlerts(alertsPath, {});
+      const r = await runClear({ taskStates: ledger({ [TASK]: 'failed' }) });
+      assert.deepEqual(
+        Object.keys(readInfraAlerts(alertsPath)).length,
+        1,
+        `one row when ${Object.keys(order)[0]} is judged first`,
+      );
+      assert.equal((r.detail?.attentionDelivered as string[]).length, 1);
+    }
+  });
+
+  it('G3: an unreadable owner keeps a held alert for 2 h, then surfaces it exactly once', async () => {
+    writeLaunches({ L: mkLaunch('L') });
+    writeStatus('L', `${L('ESCALATE 03-verify')}\n`);
+    const rows = [row({ laneId: 'L', brief: '03-verify', taskId: TASK, note: `failed:escalate:${TASK}:03-verify` })];
+    let states: (ids: readonly string[]) => ReadonlyMap<string, { state: string }> | null = ledger({ [TASK]: 'running' });
+    const run = (now: number, r: AsyncWorkRowLike[]) =>
+      runAsyncEscalationRouter(now, {
+        readLiveAsyncWork: async () => r,
+        statePath: () => statePath,
+        alertsPath: () => alertsPath,
+        taskStates: states,
+      });
+    const heldKeys = () =>
+      Object.keys(readEscalationDedup(statePath).entries).filter((k) => k.startsWith('held|'));
+    await run(NOW, rows);
+    assert.equal(heldKeys().length, 1, 'held first');
+    const heldKey = heldKeys()[0]!;
+    const stamp = readEscalationDedup(statePath).entries[heldKey];
+    // One unreadable pass (voiceInboxTaskStates answers an empty map): no row,
+    // the key kept, and its stamp NOT refreshed.
+    states = () => new Map();
+    await run(NOW + 10 * 60_000, []);
+    assert.deepEqual(readInfraAlerts(alertsPath), {}, 'a failed read shows nothing');
+    assert.equal(readEscalationDedup(statePath).entries[heldKey], stamp, 'the failed read never re-stamps');
+    // Healthy again: still held.
+    states = ledger({ [TASK]: 'running' });
+    await run(NOW + 20 * 60_000, []);
+    assert.deepEqual(readInfraAlerts(alertsPath), {}, 'still held after the read recovers');
+    // Unreadable past the 2 h bound: the row appears, once.
+    states = () => new Map();
+    await run(NOW + 2 * HOUR_MS + 60_000, []);
+    assert.deepEqual(Object.keys(readInfraAlerts(alertsPath)), ['L:03-verify'], 'the 2 h bound surfaces it');
+    assert.deepEqual(heldKeys(), [], 'and the key is gone');
+    await run(NOW + 2 * HOUR_MS + 120_000, []);
+    assert.deepEqual(Object.keys(readInfraAlerts(alertsPath)), ['L:03-verify'], 'exactly once');
+  });
+
+  it('G3: a live candidate with an unreadable held owner stays held, not re-rowed', async () => {
+    writeLaunches({ L: mkLaunch('L') });
+    writeStatus('L', `${L('ESCALATE 03-verify')}\n`);
+    const rows = [row({ laneId: 'L', brief: '03-verify', taskId: TASK, note: `failed:escalate:${TASK}:03-verify` })];
+    let states: (ids: readonly string[]) => ReadonlyMap<string, { state: string }> | null = ledger({ [TASK]: 'running' });
+    const run = (now: number) =>
+      runAsyncEscalationRouter(now, {
+        readLiveAsyncWork: async () => rows,
+        statePath: () => statePath,
+        alertsPath: () => alertsPath,
+        taskStates: states,
+      });
+    await run(NOW);
+    states = () => new Map();
+    await run(NOW + 10 * 60_000);
+    assert.deepEqual(readInfraAlerts(alertsPath), {}, 'no row while the owner read fails inside 2 h');
+    assert.equal(
+      Object.keys(readEscalationDedup(statePath).entries).filter((k) => k.startsWith('held|')).length,
+      1,
+      'the held memory is kept',
+    );
+  });
+
+  it('G4: a held key survives the 24 h prune, so a later owner failure still surfaces the row', async () => {
+    writeLaunches({ L: mkLaunch('L') });
+    writeStatus('L', `${L('ESCALATE 03-verify')}\n`);
+    const rows = [row({ laneId: 'L', brief: '03-verify', taskId: TASK, note: `failed:escalate:${TASK}:03-verify` })];
+    await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => rows,
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: ledger({ [TASK]: 'running' }),
+    });
+    // No pass for 25 h. The owner then fails; the registry has forgotten the run.
+    const r = await runAsyncEscalationRouter(NOW + 25 * HOUR_MS, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: ledger({ [TASK]: 'failed' }),
+    });
+    assert.deepEqual(r.detail?.pruned, [], 'a held key is never age-pruned');
+    assert.ok(readInfraAlerts(alertsPath)['L:03-verify'], 'the held row still surfaces after the window');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The operator-facing text (2026-12-17 §B): plain English, no lane label, no
+// machinery words. The app shows the title plus ~200 chars of body.
+// ---------------------------------------------------------------------------
+
+describe('async-escalation-router — the 2026-12-17 message text', () => {
+  const c: EscalationCandidate = {
+    laneId: 'pastwork15b-20261217',
+    brief: '15-mask-scope',
+    taskId: null,
+    state: 'escalated',
+    lastTransitionAt: '',
+    live: false,
+  };
+  const FORBIDDEN = [/free stack/i, /waterfall/i, /escalat/i, /\bbrief\b/i, /QUEUE/];
+  const stripRef = (body: string) => body.split('\n').filter((l) => !l.startsWith('Reference:')).join('\n');
+
+  it('INCOMPLETE evidence only -> the stopped-before-final-result sentence', () => {
+    const { subject, body } = buildEscalationDelivery(c, {
+      names: ['mask scope'],
+      incomplete: true,
+      skipHelpers: 0,
+    });
+    assert.equal(subject, 'Background job stopped without finishing: mask scope');
+    assert.match(body, /A helper started the work but stopped before giving a final result\./);
+    assert.doesNotMatch(body, /reached their limits/, 'an INCOMPLETE line alone never claims a limit');
+  });
+
+  it('SKIP evidence only -> the could-not-take-the-work sentence naming N helpers', () => {
+    const { body } = buildEscalationDelivery(c, { names: ['x'], incomplete: false, skipHelpers: 8 });
+    assert.match(body, /None of the 8 helpers it tried could take the work: they had reached their limits or did not answer\./);
+    assert.doesNotMatch(body, /started the work but stopped/);
+  });
+
+  it('both -> both sentences; neither -> "The reason was not recorded."', () => {
+    const both = buildEscalationDelivery(c, { names: ['x'], incomplete: true, skipHelpers: 3 });
+    assert.match(both.body, /stopped before giving a final result\./);
+    assert.match(both.body, /None of the 3 helpers/);
+    const neither = buildEscalationDelivery(c, { names: ['x'], incomplete: false, skipHelpers: 0 });
+    assert.match(neither.body, /The reason was not recorded\./);
+  });
+
+  it('no name known -> the generic title', () => {
+    assert.equal(
+      buildEscalationDelivery(c, { names: [], incomplete: false, skipHelpers: 0 }).subject,
+      'A background job stopped without finishing',
+    );
+  });
+
+  it('every case is free of the forbidden machinery words and the lane label', () => {
+    for (const reason of [
+      { names: ['mask scope'], incomplete: true, skipHelpers: 0 },
+      { names: ['mask scope'], incomplete: false, skipHelpers: 8 },
+      { names: [], incomplete: false, skipHelpers: 0 },
+    ]) {
+      const { subject, body } = buildEscalationDelivery(c, reason);
+      const visible = `${subject}\n${stripRef(body)}`;
+      for (const re of FORBIDDEN) {
+        assert.doesNotMatch(visible, re, `forbidden word ${re} in: ${visible}`);
+      }
+      assert.doesNotMatch(visible, new RegExp(c.laneId), 'the lane label stays out of the visible text');
+      assert.match(body, new RegExp(`Reference: ${c.laneId}`), 'the pointer is the one place the label lives');
+    }
+  });
+
+  it('escalationReason reads the reason off the status slice (distinct helpers, per-brief lines)', () => {
+    const lines = [
+      '22:55:00 SKIP 13-masking (opencode opencode/muse-ember-1.1-free) — probe failed/rate-limited',
+      '22:55:17 START 13-masking (opencode opencode/subq-savant-1.4-free) attempt=1',
+      '00:08:57 SKIP 13-masking (opencode opencode/tidepool-alpha-free) — probe failed/rate-limited',
+      '00:09:02 SKIP 13-masking (kgzclaude glm-5.3-flash) — probe failed/rate-limited',
+      '00:09:07 ESCALATE 13-masking — free stack exhausted',
+      '00:19:52 INCOMPLETE 15-mask-scope (dclaude swe2) rc=1 — no final verdict in log',
+      '00:20:45 SKIP 15-mask-scope (z.ai: weekday quiet window 11:30-15:30)',
+    ];
+    const info = { lines, failedBriefs: ['13-masking'] };
+    const r = escalationReason(info, ['13-masking']);
+    assert.equal(r.skipHelpers, 3, 'three distinct cli+model helpers for this brief');
+    assert.equal(r.incomplete, false, 'INCOMPLETE on another brief does not count');
+    const r2 = escalationReason({ lines, failedBriefs: ['15-mask-scope'] }, []);
+    assert.equal(r2.incomplete, true);
+    assert.equal(r2.skipHelpers, 0, 'a prose SKIP line is not a helper');
+  });
+
+  it('F6: a brief given as a path displays its last part without .md, then the number rule', () => {
+    assert.deepEqual(
+      escalationReason({ lines: [], failedBriefs: ['D:/x/brief-01-receipt-flush-local.md'] }, []).names,
+      ['brief 01 receipt flush local'],
+    );
+    assert.deepEqual(escalationReason({ lines: [], failedBriefs: ['03-verify'] }, []).names, ['verify']);
+  });
+
+  it('F6: exactly one helper gets the singular sentence', () => {
+    const { body } = buildEscalationDelivery(c, { names: ['x'], incomplete: false, skipHelpers: 1 });
+    assert.match(
+      body,
+      /The one helper it tried could not take the work: it had reached its limit or did not answer\./,
+    );
+    assert.doesNotMatch(body, /None of the 1 helpers/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// REPLAY — the real rows of 2026-12-17 (the incident that named this change):
+// the real lane-launches records and lane.status contents of tbc3, tbc4,
+// pastwork13, pastwork15, 15b, 15c, 15d, 15e plus today's stored rows. After
+// ONE router pass + ONE watchdog pass the store must be EMPTY.
+// ---------------------------------------------------------------------------
+
+import { runLaneSilenceWatchdog } from '../src/lib/maintenance/jobs/lane-silence-watchdog.js';
+
+describe('REPLAY: the seven rows of 2026-12-17 all clear', () => {
+  const PB = 'D:/my project/plans/2026-12-16-past-work-recall-briefs';
+  const TB = 'D:/repo/plans/2026-12-16-test-builds-separate-copy-briefs';
+  const O1 = 'vi-68c72d49aee7';
+  const O2 = 'vi-5c488c3b9841';
+
+  /** The real launch records (statusFile repointed into the temp home). */
+  function replayRecords(dir: string): Record<string, LaneLaunchRecordLike> {
+    const sf = (label: string) => join(dir, 'logs', label, 'lane.status');
+    return {
+      'tbc3-20261216': { label: 'tbc3-20261216', briefs: TB, queue: `${TB}/queue-3.txt`, statusFile: sf('tbc3-20261216'), initialLines: 1, launchedAt: '2026-12-16T03:21:36Z', relaunchCount: 0, state: 'done' },
+      'tbc4-20261216': { label: 'tbc4-20261216', briefs: TB, queue: `${TB}/queue-3.txt`, statusFile: sf('tbc4-20261216'), initialLines: 4, launchedAt: '2026-12-16T04:31:54Z', relaunchCount: 0, state: 'done' },
+      'pastwork13-20261216': { label: 'pastwork13-20261216', briefs: PB, queue: `${PB}/queue13.txt`, statusFile: sf('pastwork13-20261216'), initialLines: 2, launchedAt: '2026-12-16T18:36:50Z', relaunchCount: 1, state: 'done' },
+      'pastwork15-20261217': { label: 'pastwork15-20261217', briefs: PB, queue: `${PB}/queue15.txt`, statusFile: sf('pastwork15-20261217'), initialLines: 0, launchedAt: '2026-12-16T18:34:57Z', relaunchCount: 0, state: 'done' },
+      'pastwork15b-20261217': { label: 'pastwork15b-20261217', briefs: PB, queue: `${PB}/queue15.txt`, statusFile: sf('pastwork15b-20261217'), initialLines: 1, launchedAt: '2026-12-16T18:41:39Z', relaunchCount: 0, state: 'done' },
+      'pastwork15c-20261217': { label: 'pastwork15c-20261217', briefs: PB, queue: `${PB}/queue15.txt`, statusFile: sf('pastwork15c-20261217'), initialLines: 1, launchedAt: '2026-12-16T18:50:44Z', relaunchCount: 0, state: 'cancelled' },
+      'pastwork15d-20261217': { label: 'pastwork15d-20261217', briefs: PB, queue: `${PB}/queue15.txt`, statusFile: sf('pastwork15d-20261217'), initialLines: 1, launchedAt: '2026-12-17T00:19:17Z', relaunchCount: 0, state: 'done' },
+      'pastwork15e-20261217': { label: 'pastwork15e-20261217', briefs: PB, queue: `${PB}/queue15.txt`, statusFile: sf('pastwork15e-20261217'), initialLines: 1, launchedAt: '2026-12-17T00:23:34Z', relaunchCount: 0, state: 'done' },
+    };
+  }
+
+  /** The real lane.status contents, verbatim from scratch/urb-logs/<label>/. */
+  const REPLAY_STATUS: Record<string, string> = {
+    'tbc3-20261216': [
+      '08:51:32 STARTUP queue=D:/repo/plans/2026-12-16-test-builds-separate-copy-briefs/queue-3.txt LANE_TASK_ID=UNSET',
+      '08:51:40 PICK 03-verify zclaude:glm-5.3-flash opencode:opencode/muse-ember-1.1-free (source=brief)',
+      '08:51:53 SKIP 03-verify (zclaude glm-5.3-flash) — shared verdict until 03:22 UTC (set by lane:tbc2-20261216)',
+      '08:52:14 START 03-verify (opencode opencode/muse-ember-1.1-free) attempt=1',
+      '09:35:42 INCOMPLETE 03-verify (opencode opencode/muse-ember-1.1-free) rc=0 — no final verdict in log; next candidate',
+      '09:35:52 ESCALATE 03-verify — manual pick did not complete (picked zclaude:glm-5.3-flash opencode:opencode/muse-ember-1.1-free — every picked candidate was rate-limited/down; no reset <= 300s advertised); orchestrator: fall back to the global waterfall',
+      '09:36:27 QUEUE DONE D:/repo/plans/2026-12-16-test-builds-separate-copy-briefs/queue-3.txt',
+    ].join('\n'),
+    'tbc4-20261216': [
+      '09:44:41 STARTUP queue=D:/repo/plans/2026-12-16-test-builds-separate-copy-briefs/queue-3.txt LANE_TASK_ID=UNSET',
+      '09:44:48 PICK 03-verify zclaude:glm-5.3-flash opencode:opencode/muse-ember-1.1-free (source=brief)',
+      '09:48:08 SKIP 03-verify (zclaude glm-5.3-flash) — probe failed/rate-limited',
+      '09:48:29 START 03-verify (opencode opencode/muse-ember-1.1-free) attempt=1',
+      '10:04:58 SKIP 03-verify (opencode opencode/flint-v1.1-free) — probe failed/rate-limited',
+      '10:05:12 START 03-verify (opencode opencode/muse-ember-1.1-free) attempt=1',
+      '10:19:48 END   03-verify (opencode opencode/muse-ember-1.1-free) rc=0',
+      '10:20:19 QUEUE DONE D:/repo/plans/2026-12-16-test-builds-separate-copy-briefs/queue-3.txt',
+    ].join('\n'),
+    'pastwork13-20261216': [
+      '22:55:00 SKIP 13-masking (opencode opencode/muse-ember-1.1-free) — probe failed/rate-limited',
+      '22:55:17 START 13-masking (opencode opencode/subq-savant-1.4-free) attempt=1',
+      '00:07:15 SKIP 13-masking (opencode opencode/muse-ember-1.1-free) — probe failed/rate-limited',
+      '00:07:36 SKIP 13-masking (opencode opencode/subq-savant-1.4-free) — probe failed/rate-limited',
+      '00:07:59 SKIP 13-masking (opencode opencode/deepseek-v4.1-flash-free) — probe failed/rate-limited',
+      '00:08:20 SKIP 13-masking (opencode opencode/mimo-v2.6-flash-free) — probe failed/rate-limited',
+      '00:08:41 SKIP 13-masking (opencode opencode/flint-v1.1-free) — probe failed/rate-limited',
+      '00:08:57 SKIP 13-masking (opencode opencode/tidepool-alpha-free) — probe failed/rate-limited',
+      '00:09:02 SKIP 13-masking (kgzclaude glm-5.3-flash) — probe failed/rate-limited',
+      '00:09:07 SKIP 13-masking (kgqclaude qwen3.8-27b) — probe failed/rate-limited',
+      '00:09:07 ESCALATE 13-masking — free stack exhausted (all candidates rate-limited/down; no reset <= 300s advertised); orchestrator: fall back to the global waterfall',
+      '00:09:38 QUEUE DONE D:/my project/plans/2026-12-16-past-work-recall-briefs/queue13.txt',
+    ].join('\n'),
+    'pastwork15-20261217': [
+      '00:05:17 SKIP 15-mask-scope (opencode opencode/muse-ember-1.1-free) — probe failed/rate-limited',
+      '00:05:34 SKIP 15-mask-scope (opencode opencode/subq-savant-1.4-free) — probe failed/rate-limited',
+      '00:05:50 SKIP 15-mask-scope (opencode opencode/deepseek-v4.1-flash-free) — probe failed/rate-limited',
+      '00:06:07 SKIP 15-mask-scope (opencode opencode/mimo-v2.6-flash-free) — probe failed/rate-limited',
+      '00:06:25 SKIP 15-mask-scope (opencode opencode/flint-v1.1-free) — probe failed/rate-limited',
+      '00:06:43 SKIP 15-mask-scope (opencode opencode/tidepool-alpha-free) — probe failed/rate-limited',
+      '00:06:49 SKIP 15-mask-scope (kgzclaude glm-5.3-flash) — probe failed/rate-limited',
+      '00:06:59 SKIP 15-mask-scope (kgqclaude qwen3.8-27b) — probe failed/rate-limited',
+      '00:06:59 ESCALATE 15-mask-scope — free stack exhausted (all candidates rate-limited/down; no reset <= 300s advertised); orchestrator: fall back to the global waterfall',
+      '00:07:31 QUEUE DONE D:/my project/plans/2026-12-16-past-work-recall-briefs/queue15.txt',
+    ].join('\n'),
+    'pastwork15b-20261217': [
+      '00:11:38 STARTUP queue=D:/my project/plans/2026-12-16-past-work-recall-briefs/queue15.txt LANE_TASK_ID=UNSET',
+      '00:11:40 PICK 15-mask-scope dclaude:swe2 (source=env)',
+      '00:11:59 START 15-mask-scope (dclaude swe2) attempt=1',
+      '00:19:52 INCOMPLETE 15-mask-scope (dclaude swe2) rc=1 — no final verdict in log; next candidate',
+      '00:19:54 ESCALATE 15-mask-scope — manual pick did not complete (picked dclaude:swe2 — every picked candidate was rate-limited/down; no reset <= 300s advertised); orchestrator: fall back to the global waterfall',
+      '00:20:24 QUEUE DONE D:/my project/plans/2026-12-16-past-work-recall-briefs/queue15.txt',
+    ].join('\n'),
+    'pastwork15c-20261217': [
+      '00:20:42 STARTUP queue=D:/my project/plans/2026-12-16-past-work-recall-briefs/queue15.txt LANE_TASK_ID=UNSET',
+      '00:20:45 PICK 15-mask-scope dclaude:swe2 (source=env)',
+      '00:20:50 START 15-mask-scope (dclaude swe2) attempt=1',
+      '00:31:11 CANCELLED 15-mask-scope — lane stopped by signal TERM; partial edits may remain: 0 path(s) changed since brief start',
+    ].join('\n'),
+    'pastwork15d-20261217': [
+      '05:49:16 STARTUP queue=D:/my project/plans/2026-12-16-past-work-recall-briefs/queue15.txt LANE_TASK_ID=vi-5c488c3b9841',
+      '05:49:18 PICK 15-mask-scope dclaude:swe2 (source=env)',
+      '05:49:33 SKIP 15-mask-scope (dclaude swe2) — probe failed/rate-limited',
+      '05:49:34 ESCALATE 15-mask-scope — manual pick did not complete (picked dclaude:swe2 — every picked candidate was rate-limited/down; no reset <= 300s advertised); orchestrator: fall back to the global waterfall',
+      '05:50:05 QUEUE DONE D:/my project/plans/2026-12-16-past-work-recall-briefs/queue15.txt',
+    ].join('\n'),
+    'pastwork15e-20261217': [
+      '05:53:33 STARTUP queue=D:/my project/plans/2026-12-16-past-work-recall-briefs/queue15.txt LANE_TASK_ID=vi-5c488c3b9841',
+      '05:53:34 PICK 15-mask-scope dclaude:--swe2 (source=env)',
+      '05:53:48 START 15-mask-scope (dclaude --swe2) attempt=1',
+      '06:16:56 END   15-mask-scope (dclaude --swe2) rc=0',
+      '06:17:27 QUEUE DONE D:/my project/plans/2026-12-16-past-work-recall-briefs/queue15.txt',
+    ].join('\n'),
+  };
+
+  function replayRow(laneId: string, taskId: string | null): InfraAlertRecord {
+    return {
+      key: laneId,
+      subject: `Background lane ${laneId} escalated: (lane finished with an escalation)`,
+      body: 'x',
+      refId: 's-000000000000',
+      laneId,
+      brief: '',
+      taskId,
+      at: '2026-12-17T02:30:00Z',
+    };
+  }
+
+  /** Seed the fixture into the temp PA_HOME (launches + status files + the
+   *  stored rows) and run one router pass + one watchdog pass. */
+  async function replay(opts?: { dropTbc4?: boolean }) {
+    const dir = join(tempDir, 'replay');
+    const records = replayRecords(dir);
+    if (opts?.dropTbc4) delete records['tbc4-20261216'];
+    writeFileSync(join(tempDir, 'lane-launches.json'), JSON.stringify(records, null, 2) + '\n', 'utf8');
+    for (const [label, content] of Object.entries(REPLAY_STATUS)) {
+      if (opts?.dropTbc4 && label === 'tbc4-20261216') continue;
+      mkdirSync(join(dir, 'logs', label), { recursive: true });
+      writeFileSync(join(dir, 'logs', label, 'lane.status'), content + '\n', 'utf8');
+    }
+    // The rows of today: the 7 the operator pressed "fix these" on + the newer
+    // winstart relaunch row.
+    writeInfraAlerts(alertsPath, {
+      'tbc3-20261216': replayRow('tbc3-20261216', null),
+      'pastwork13-20261216': replayRow('pastwork13-20261216', O1),
+      'pastwork15-20261217': replayRow('pastwork15-20261217', O1),
+      'pastwork15b-20261217': replayRow('pastwork15b-20261217', null),
+      'pastwork15d-20261217': replayRow('pastwork15d-20261217', O2),
+      'lane-watchdog:pastwork6-20261216:relaunch:2026-12-16T15:31:20.557Z': {
+        ...replayRow('pastwork6-20261216', null),
+        key: 'lane-watchdog:pastwork6-20261216:relaunch:2026-12-16T15:31:20.557Z',
+      },
+      'lane-watchdog:pastwork13-20261216:relaunch:2026-12-16T18:36:46.339Z': {
+        ...replayRow('pastwork13-20261216', O1),
+        key: 'lane-watchdog:pastwork13-20261216:relaunch:2026-12-16T18:36:46.339Z',
+      },
+      'lane-watchdog:winstart-20261217:relaunch:2026-12-17T02:07:58.892Z': {
+        ...replayRow('winstart-20261217', null),
+        key: 'lane-watchdog:winstart-20261217:relaunch:2026-12-17T02:07:58.892Z',
+      },
+    });
+    const routerResult = await runAsyncEscalationRouter(NOW, {
+      readLiveAsyncWork: async () => [],
+      statePath: () => statePath,
+      alertsPath: () => alertsPath,
+      taskStates: ledger({ [O1]: 'done', [O2]: 'done' }),
+    });
+    const watchdogResult = await runLaneSilenceWatchdog(NOW, {
+      isPidAlive: () => false,
+      statusFiles: () => [],
+      notifyUser: async () => {},
+      readQuotaStates: async () => ({}),
+      relaunch: async () => {
+        throw new Error('must never relaunch a finished/cancelled lane');
+      },
+      killPid: () => true,
+      pidStartMs: () => null,
+      log: () => {},
+    });
+    return { routerResult, watchdogResult, alerts: readInfraAlerts(alertsPath) };
+  }
+
+  it('one router pass + one watchdog pass -> the store is EMPTY', async () => {
+    const { routerResult, watchdogResult, alerts } = await replay();
+    assert.equal(Object.keys(alerts).length, 0, `rows left: ${JSON.stringify(Object.keys(alerts))}`);
+    assert.equal(routerResult.detail?.resolved, 5, 'tbc3 + 15b (later run) + 13/15/15d (owner or later run)');
+    const swept = (watchdogResult.detail?.['launch-silent'] as { alertsSwept?: string[] } | undefined)?.alertsSwept ?? [];
+    assert.equal(swept.length, 3, 'the three relaunch leftovers are swept');
+  });
+
+  it('the same fixture without tbc4 keeps exactly the tbc3 row', async () => {
+    const { alerts } = await replay({ dropTbc4: true });
+    assert.deepEqual(Object.keys(alerts), ['tbc3-20261216'], 'nothing resolved tbc3 without the later run');
   });
 });

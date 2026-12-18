@@ -91,6 +91,17 @@ if ($LaneTaskId) { $cmd = "export LANE_TASK_ID='$LaneTaskId'; " + $cmd }
 # -Resume (the watchdog's relaunch of a run that DIED mid-queue): the runner skips the briefs it already completed.
 if ($Resume) { $cmd = "export LANE_RESUME='1'; " + $cmd }
 if ($PrintCmdOnly) { $cmd; exit 0 }
+# The runner's bash -c redirects into '$LogDir/lane-<Label>.out' BEFORE
+# lane-v2.sh can mkdir it — a -LogDir that does not exist makes the redirect
+# fail and the run dies instantly and silently (seen 2026-12-17 07:14, the
+# alerts1-20261217 launch). Create it here, before the launch.
+try {
+  if (-not (Test-Path -LiteralPath $LogDir)) {
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+  }
+} catch {
+  [Console]::Error.WriteLine("launch-lane: WARNING could not create LogDir '$LogDir': $($_.Exception.Message)")
+}
 $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
 $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
   CommandLine = "`"$bash`" -c `"$cmd`""

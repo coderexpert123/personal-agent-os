@@ -6,14 +6,11 @@
 
 import { TIER_ORDER } from './policy-table.js';
 import type { CapabilityTier, EffortScore, ModelRouterPolicyRow, ModelRouterScoringConfig } from '../../types.js';
-import type { MeasuredStats, MergedProfiles, StrengthKey } from './profiles.js';
+import type { MergedProfiles, StrengthKey } from './profiles.js';
 import type { CostBasis } from './metadata.js';
 
 /** A strength field that is absent (or not a finite number) reads as neutral. */
 const NEUTRAL_STRENGTH = 0.5;
-/** §2.18: lambda = min(MEASURED_BLEND_CAP, n / (n + MEASURED_BLEND_K)). */
-const MEASURED_BLEND_K = 50;
-const MEASURED_BLEND_CAP = 0.5;
 /** The `standard` tier's mean runs over these keys only (not speed, not tool_use). */
 const STANDARD_KEYS: readonly StrengthKey[] = ['coding', 'agentic', 'reasoning', 'writing', 'research'];
 const DEFAULT_WEIGHTS = { fit: 0.25, p: 0.35, headroom: 0.15, rank: 0.25 };
@@ -74,12 +71,12 @@ export function resolveScoring(cfg: ModelRouterScoringConfig | undefined): Resol
  * `standard` → the mean of the PRESENT values among coding/agentic/reasoning/
  * writing/research (0.5 when none is present), `deep_reasoning` → reasoning,
  * `rich_toolchain` → 0.5·agentic + 0.5·tool_use. Any missing single field reads
- * 0.5. Measured stats then blend in: `q = successRate × (1 − earlyQuitRate)`,
- * `λ = min(0.5, n / (n + 50))`, `fit = (1 − λ)·fit + λ·q`.
+ * 0.5. How often a run finished is not read here (2026-12-17): it said nothing
+ * about the answer. This person's corrections are, in model-scores.ts.
  */
 export function profileFit(
   tier: CapabilityTier,
-  profile: { strengths: Partial<Record<StrengthKey, number>>; measured?: MeasuredStats },
+  profile: { strengths: Partial<Record<StrengthKey, number>> },
 ): number {
   const s = profile.strengths;
   let base: number;
@@ -99,11 +96,7 @@ export function profileFit(
     }
     base = present.length > 0 ? present.reduce((a, b) => a + b, 0) / present.length : NEUTRAL_STRENGTH;
   }
-  const measured = profile.measured;
-  if (!measured) return base;
-  const q = measured.successRate * (1 - measured.earlyQuitRate);
-  const lambda = Math.min(MEASURED_BLEND_CAP, measured.n / (measured.n + MEASURED_BLEND_K));
-  return (1 - lambda) * base + lambda * q;
+  return base;
 }
 
 export interface ScoredRow {

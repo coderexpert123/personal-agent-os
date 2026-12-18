@@ -56,6 +56,17 @@ def _fail_command(code_int: int) -> str:
     return f'{_PY} -c "import sys;sys.exit({code_int})"'
 
 
+def _env_probe_command(probe_path: Path) -> str:
+    """A fake phase command that records every PA_FREE_STACK_LANE-spelled key
+    it sees in $LANE_PROBE (one per line; empty file = none)."""
+    code = (
+        "import os,pathlib;"
+        "pathlib.Path(os.environ['LANE_PROBE']).write_text("
+        "'\\n'.join(sorted(k for k in os.environ if k.upper() == 'PA_FREE_STACK_LANE')))"
+    )
+    return f'{_PY} -c "{code}"'
+
+
 class GatePushJournalTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='gate-push-test-'))
@@ -248,6 +259,25 @@ class GatePushJournalTestCase(unittest.TestCase):
         self.assertEqual(res.returncode, 0)
         last = [l for l in res.stdout.splitlines() if l.strip()][-1]
         self.assertEqual(last, 'GATE_EXIT=0')
+
+    # 2026-12-16: a push check must never inherit the lane marker. Under
+    # PA_FREE_STACK_LANE=1 a build writes only dist-test and exits 0, so the
+    # gate would report the code live while live dist is unchanged.
+    def test_phase_env_drops_free_stack_lane(self):
+        probe = self.tmp / 'lane-env.txt'
+        cmds = {name: {'cwd': '.', 'command': _marker_command(name)}
+                for name in PHASE_NAMES}
+        cmds['pa-build'] = {'cwd': '.', 'command': _env_probe_command(probe)}
+        path = self.tmp / 'commands-lane-env.json'
+        path.write_text(json.dumps(cmds), encoding='utf-8')
+        extra = {'PA_FREE_STACK_LANE': '1', 'LANE_PROBE': str(probe)}
+        if os.name == 'nt':
+            # Windows env names are case-insensitive: any spelling is the same setting.
+            extra['Pa_Free_Stack_Lane'] = '1'
+        res = self._run_gate_with_commands(path, extra_env=extra)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(probe.read_text(encoding='utf-8'), '',
+                         'the phase child must not see PA_FREE_STACK_LANE')
 
     # --- per-phase wall-clock cap (2026-10-31, npm-test-speed wave) ---------
     #
@@ -559,6 +589,26 @@ class GatePushLaneTestCase(unittest.TestCase):
         self.assertEqual(sorted(npm_lines), ['npm test'])
         doc = self._journal()
         self.assertEqual(doc['lane'], 'full')
+
+    # PA_GATE_FULL=code (the release flow): a text or picture change still skips the suites.
+    def test_release_mode_skips_suites_for_text_and_pictures(self):
+        self._commit('README.md', '# front page\n')
+        self._commit('docs/images/hero.webp', 'x')
+        res = self._run_gate(extra_env={'PA_GATE_FULL': 'code'})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(sorted(self._marker_lines()), ['pa-build', 'vi-build'])
+        self.assertEqual(self._journal()['lane'], 'docs')
+
+    # PA_GATE_FULL=code CAN-FAIL: a small code change runs every test, never the blast radius.
+    def test_release_mode_runs_everything_for_a_small_code_change(self):
+        self._commit('pa/tests/auth.test.ts', "// exercises pa/src/lib/auth\nimport { test } from 'node:test';\ntest('x', () => {});\n")
+        self._commit('pa/src/lib/auth.ts', 'export const auth = 1;\n')
+        res = self._run_gate(extra_env={'PA_GATE_FULL': 'code'})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('code changed, full gate', res.stdout)
+        self.assertEqual(self._npm_lines(), ['npm test'])
+        self.assertIn('py-test', self._marker_lines())
+        self.assertEqual(self._journal()['lane'], 'full')
 
     def _advance_base(self):
         """Move origin/main to HEAD so later commits form the pending diff."""

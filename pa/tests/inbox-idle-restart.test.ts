@@ -419,6 +419,28 @@ describe('inbox idle-restart waits only for builds and tests', () => {
     assert.equal(restarts, 1);
   });
 
+  it('an unreadable server start time never restarts and warns once per interval', async () => {
+    const logHome = process.env.PA_HOME!;
+    const unreadable = async () => {
+      const rows = await readFile(join(logHome, 'app.log.jsonl'), 'utf8').catch(() => '');
+      return rows.split('\n').filter((r) => r.includes('server start time unreadable')).length;
+    };
+    let restarts = 0;
+    setInboxIdleRestartDepsForTest(baseDeps({
+      processStartTime: () => null,
+      restart: async () => { restarts += 1; return 0; },
+    }));
+
+    for (const at of [NOW0, NOW0 + MINUTE, NOW0 + 2 * MINUTE, NOW0 + 59 * MINUTE]) await tick(at);
+    await waitForQueueDrain(APP_LOG_QUEUE_KEY);
+    assert.equal(restarts, 0, 'no start time → never a restart');
+    assert.equal(await unreadable(), 1, 'exactly one warning across several ticks inside the interval');
+
+    await tick(NOW0 + 61 * MINUTE);
+    await waitForQueueDrain(APP_LOG_QUEUE_KEY);
+    assert.equal(await unreadable(), 2, 'the warning re-arms after the interval');
+  });
+
   it('warns after 6 h when restarts keep failing while idle', async () => {
     const logHome = process.env.PA_HOME!;
     setInboxIdleRestartDepsForTest(baseDeps({ restart: async () => 1 }));
@@ -732,5 +754,79 @@ describe('inbox idle-restart build/test command matcher', () => {
     assert.equal(isRunTrackedWrapper('pa run-tracked --task vi-000000000000'), true);
     assert.equal(isRunTrackedWrapper('claude -p then use node dist/bin/pa.js run-tracked --task vi-000000000000'), false);
     assert.equal(isRunTrackedWrapper('node /x/codex exec node /x/pa.js run-tracked --task vi-000000000000'), false);
+  });
+});
+
+// Windows: `svcCommand restart` is fire-and-forget (the launcher writes the
+// new pid into server.lock 15-120 s later), so the job cannot confirm the new
+// start time in the same tick. A triggered restart must still arm the cooldown.
+describe('inbox idle-restart on win32 arms the cooldown after a triggered restart', () => {
+  let home: string;
+  let previousHome: string | undefined;
+
+  beforeEach(async () => {
+    resetInboxIdleRestartStateForTest();
+    previousHome = process.env.PA_HOME;
+    home = await mkdtemp(join(tmpdir(), 'pa-idle-restart-win-'));
+    process.env.PA_HOME = home;
+    await mkdir(join(home, 'voice-inbox'), { recursive: true });
+    await writeFile(join(home, 'voice-inbox', 'server.lock'), JSON.stringify({ pid: SERVER_PID }));
+  });
+
+  afterEach(async () => {
+    if (previousHome === undefined) delete process.env.PA_HOME;
+    else process.env.PA_HOME = previousHome;
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  function winDeps(overrides: Partial<InboxIdleRestartDeps> = {}): InboxIdleRestartDeps {
+    return baseDeps({
+      svcDeps: { platform: 'win32', paHomeDir: home, isAliveFn: (pid) => pid === SERVER_PID },
+      ...overrides,
+    });
+  }
+
+  it('restart returns 0 but the lock still names the old start: 2 restarts in 12 ticks, 10 min apart', async () => {
+    const at: number[] = [];
+    let now = NOW0;
+    setInboxIdleRestartDepsForTest(winDeps({
+      restart: async () => { at.push(now); return 0; },
+    }));
+    for (let i = 0; i < 12; i++) {
+      now = NOW0 + i * MINUTE;
+      await tick(now);
+    }
+    await waitForQueueDrain(APP_LOG_QUEUE_KEY);
+    assert.deepEqual(at, [NOW0 + MINUTE, NOW0 + 11 * MINUTE], 'ticks 1 and 11 only');
+    const rows = await readFile(join(home, 'app.log.jsonl'), 'utf8');
+    assert.doesNotMatch(rows, /not confirmed/);
+    assert.match(rows, /restart triggered, the launcher brings the new server up/);
+  });
+
+  it('the new start time appears on the tick after the restart: no further restart in 15 ticks', async () => {
+    let restarts = 0;
+    let now = NOW0;
+    let serverStart = NOW0;
+    let launcherPending = false;
+    setInboxIdleRestartDepsForTest(winDeps({
+      processStartTime: () => serverStart,
+      restart: async () => { restarts += 1; launcherPending = true; return 0; },
+    }));
+    for (let i = 0; i < 15; i++) {
+      now = NOW0 + i * MINUTE;
+      // The launcher writes the new pid after the restart tick, never within it.
+      if (launcherPending) { serverStart = now - 20_000; launcherPending = false; }
+      await tick(now);
+    }
+    assert.equal(restarts, 1);
+  });
+
+  it('a restart that fails every time is attempted twice in 12 ticks, not every tick', async () => {
+    let attempts = 0;
+    setInboxIdleRestartDepsForTest(winDeps({
+      restart: async () => { attempts += 1; return 1; },
+    }));
+    for (let i = 0; i < 12; i++) await tick(NOW0 + i * MINUTE);
+    assert.equal(attempts, 2);
   });
 });

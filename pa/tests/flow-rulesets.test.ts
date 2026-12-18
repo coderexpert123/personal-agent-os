@@ -308,7 +308,7 @@ describe('step caps read from the runner (O33)', () => {
     }
     assert.equal(capMinutes(c, 'drift-range'), null, 'a cap the runner does not own must not exist');
     assert.deepEqual(runnerCaps(c)?.order, doc.order);
-    assert.equal(currentStepOf({ startedAtMs: 0, steps: { precheck: { status: 'done', completedAtMs: 1 }, env: { status: 'done', completedAtMs: 2 } } }, doc.order).step, 'power');
+    assert.equal(currentStepOf({ startedAtMs: 0, steps: { share: { status: 'done', completedAtMs: 1 }, precheck: { status: 'done', completedAtMs: 1 }, env: { status: 'done', completedAtMs: 2 } } }, doc.order).step, 'power');
   });
 
   it('flow.caps overrides a single entry the way the runner merges it', () => {

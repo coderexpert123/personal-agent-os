@@ -56,6 +56,11 @@ is_selfprobe=0; [ "${1:-}" = "--self-probe" ] && is_selfprobe=1   # §11.2(c) di
 # and are denied pa-core edits/builds by the hook.
 export PA_FREE_STACK_LANE=1
 LOGDIR="${LANE_LOG_DIR:-${PA_HOME:-$HOME/.pa-work}/scratch/lane-logs}"; mkdir -p "$LOGDIR"; STATUS="$LOGDIR/lane.status"
+# Private opencode store per run (2026-12-16): a runner killed from outside leaves its
+# store files behind (no trap fires on a force-kill), so anything older than a day is
+# pruned here; this run's own files are removed by invoke, on_cancel and the EXIT trap.
+find "$LOGDIR" -maxdepth 1 \( -name 'oc-*.db' -o -name 'oc-*.db-wal' -o -name 'oc-*.db-shm' \) -mmin +1440 -delete 2>/dev/null || true
+oc_store_clean() { rm -f "$LOGDIR"/oc-*-$$.db "$LOGDIR"/oc-*-$$.db-wal "$LOGDIR"/oc-*-$$.db-shm 2>/dev/null || true; }
 # Async work registry writer (async-work-visibility SPEC 2026-10-28 §6.1). One append-only
 # observation line per STATE TRANSITION (never per candidate): the conversation's background-
 # work chip and the escalation router read it via readLiveAsyncWork (pa/src/lib/observations.ts).
@@ -105,7 +110,7 @@ if ! mkdir "$QLOCK" 2>/dev/null; then
   mkdir "$QLOCK" 2>/dev/null || { echo "$(date +%H:%M:%S) REFUSED queue=$1 (lock race)" >> "$STATUS"; exit 4; }
 fi
 echo "$$" > "$QLOCK/pid"
-trap '[ "$(cat "$QLOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$QLOCK"' EXIT
+trap '[ "$(cat "$QLOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$QLOCK"; oc_store_clean' EXIT
 . "$PA_REPO_ROOT/pa/scripts/free-stack/lane-register.sh"   # defines lane_post_step (used by emit_step) + lane_register_*
 # Cancellation trace (2026-11-25 incident: a cancelled lane left partial edits with no REPORT, no
 # status line, no event, and a registry record reading 'done'). TERM/INT/HUP -> on_cancel, once.
@@ -176,6 +181,7 @@ on_cancel() { # $1 = signal name, $2 = exit code
   type release_brief_claims >/dev/null 2>&1 && release_brief_claims
   type release_file_locks >/dev/null 2>&1 && release_file_locks
   [ -n "$MSLOT" ] && rm -rf "$MSLOT" 2>/dev/null
+  oc_store_clean
   [ -n "$CUR_SNAP" ] && rm -f "$CUR_SNAP"
   exit "$2"   # the EXIT trap above still releases the queue lock
 }
@@ -309,7 +315,34 @@ admit_gate() { # Memory admission is decided ONLY by the global control (pa/src/
     lane_sleep 60
   done
 }
+# A stopped helper must really stop (2026-12-16): `pa hop --owner-pid` ends the
+# child tree when this runner is killed from outside, and `opencode run
+# --standalone` keeps the work in a private server that dies with the client.
+# Both capabilities are probed ONCE per run and the answer is remembered.
+HOP_STOP_SUPPORT=""; OC_STANDALONE=""
+hop_probe() { # a FILE check: --owner-pid ships in this checkout's build (no pa call, no timer, no ps)
+  HOP_STOP_SUPPORT=0
+  grep -q -- '--owner-pid' "$PA_REPO_ROOT/pa/dist/src/commands/hop.js" 2>/dev/null && HOP_STOP_SUPPORT=1
+  return 0
+}
+hop_stop_args() { # $1 = candidate timeout secs; prints "--timeout N --owner-pid P" when pa hop supports it
+  [ "$HOP_STOP_SUPPORT" = 1 ] || return 0
+  printf -- '--timeout %s --owner-pid %s' "$1" "$ASYNC_PID"
+}
+oc_standalone() { # $1 = opencode cli; prints --standalone when `run --help` advertises it
+  if [ -z "$OC_STANDALONE" ]; then
+    if "$1" run --help 2>&1 | grep -q -- '--standalone'; then OC_STANDALONE=1; else OC_STANDALONE=0; fi
+  fi
+  [ "$OC_STANDALONE" = 1 ] && printf '%s' '--standalone'
+  return 0
+}
 invoke() { # cli model msg log timeout
+  # `dclaude:swe2` means the FREE pick (`dclaude --swe2`) — a bare `swe2` word
+  # after dclaude starts the PAID default model (pastwork15d ran the weekly
+  # quota that way, 2026-12-17). As invoke()'s first act, promote a bare model
+  # word for dclaude to its flag form; a word already starting with `--`
+  # stays untouched.
+  set -- "$1" "$([ "$1" = dclaude ] && [ -n "${2:-}" ] && [ "${2#--}" = "$2" ] && printf '%s' "--$2" || printf '%s' "${2:-}")" "${@:3}"
   # WP-D (cli-fleet): `pa hop` wraps every CLI call (hop ledger row + git-stash shim + dispatch window);
   # argv after `--` is byte-identical to the direct form. `pa` absent => direct invoke, one STATUS note.
   # POSIX port (P1-6, §11.2a): Windows keeps the argv exactly as before (bash shim prefix, cmd //c);
@@ -317,33 +350,48 @@ invoke() { # cli model msg log timeout
   local hopd="lane:$ASYNC_LANE_ID:${brief:-probe}"
   local oc kc
   if [ "$LANE_OS" = windows ]; then oc="$(npm_cli_path opencode)"; kc="$(npm_cli_path kilo)"; else oc="$(command -v opencode 2>/dev/null || echo opencode)"; kc="$(command -v kilo 2>/dev/null || echo kilo)"; fi
+  # --standalone is decided ONCE, here in the shell: a value set inside $( ) is lost, so
+  # the calls below would otherwise probe `run --help` again on every single run.
+  local ocdb="" ocdb_prev="" ocdb_had=0
+  if [ "$1" = opencode ]; then
+    oc_standalone "$oc" >/dev/null
+    if [ "$OC_STANDALONE" = 1 ]; then
+      # One private opencode store per run (2026-12-16): the shared store resumes every
+      # unfinished session when its background server starts, so each run gets its own.
+      local ob; ob="$(basename "$4")"; ob="${ob%.*}"
+      ocdb="$LOGDIR/oc-$ob-$$.db"
+      command -v cygpath >/dev/null 2>&1 && ocdb="$(cygpath -m "$ocdb" 2>/dev/null || printf '%s' "$ocdb")"
+      if [ -n "${OPENCODE_DB+x}" ]; then ocdb_had=1; ocdb_prev="$OPENCODE_DB"; fi
+      export OPENCODE_DB="$ocdb"
+    fi
+  fi
   if command -v pa >/dev/null 2>&1; then
     if [ "$LANE_OS" = windows ]; then
     case "$1" in
       # `bash` prefix: the npm-global {opencode,kilo} shims are extensionless sh shims, which pa hop's Node spawn
       # cannot exec directly on Windows (ENOENT, found by test-model-verdicts E2E); argv after the shim is unchanged.
-      opencode) lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- bash "$oc" run --auto -m "$2" "$3" > "$4" 2>&1;;
-      kilo)     lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- bash "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
-      dclaude)  lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- cmd //c dclaude -p "$3" --dangerously-skip-permissions "$2" > "$4" 2>&1;;
-      kgzclaude|kgqclaude) lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
+      opencode) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- bash "$oc" run $(oc_standalone "$oc") --auto -m "$2" "$3" > "$4" 2>&1;;
+      kilo)     lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- bash "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      dclaude)  lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- cmd //c dclaude -p "$3" --dangerously-skip-permissions "$2" > "$4" 2>&1;;
+      kgzclaude|kgqclaude) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
       # zclaude (operator 2026-11-25 "zclaude first"): the z.ai GLM wrapper; --model sonnet is
       # PINNED here (the wrapper maps it to glm-5.3-flash), the chain's model part is a label only.
-      zclaude) lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- cmd //c "$1" -p "$3" --model sonnet --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
+      zclaude) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- cmd //c "$1" -p "$3" --model sonnet --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
     esac
     else
     case "$1" in
-      opencode) lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- "$oc" run --auto -m "$2" "$3" > "$4" 2>&1;;
-      kilo)     lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
-      dclaude)  lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- dclaude -p "$3" --dangerously-skip-permissions "$2" > "$4" 2>&1;;
-      kgzclaude|kgqclaude) lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
-      zclaude) lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- "$1" -p "$3" --model sonnet --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
+      opencode) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- "$oc" run $(oc_standalone "$oc") --auto -m "$2" "$3" > "$4" 2>&1;;
+      kilo)     lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      dclaude)  lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- dclaude -p "$3" --dangerously-skip-permissions "$2" > "$4" 2>&1;;
+      kgzclaude|kgqclaude) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
+      zclaude) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- "$1" -p "$3" --model sonnet --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
     esac
     fi
   else
     if [ "${hopnote_logged:-0}" = 0 ]; then echo "$(date +%H:%M:%S) NOTE pa not on PATH — stash guard + dispatch window inactive for this run" >> "$STATUS"; hopnote_logged=1; fi
     if [ "$LANE_OS" = windows ]; then
     case "$1" in
-      opencode) lane_timeout "$5" "$oc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      opencode) lane_timeout "$5" "$oc" run $(oc_standalone "$oc") --auto -m "$2" "$3" > "$4" 2>&1;;
       kilo)     lane_timeout "$5" "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
       dclaude)  lane_timeout "$5" cmd //c dclaude -p "$3" --dangerously-skip-permissions "$2" > "$4" 2>&1;;
       kgzclaude|kgqclaude) lane_timeout "$5" cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
@@ -351,14 +399,20 @@ invoke() { # cli model msg log timeout
     esac
     else
     case "$1" in
-      opencode) lane_timeout "$5" "$oc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      opencode) lane_timeout "$5" "$oc" run $(oc_standalone "$oc") --auto -m "$2" "$3" > "$4" 2>&1;;
       kilo)     lane_timeout "$5" "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
       dclaude)  lane_timeout "$5" dclaude -p "$3" --dangerously-skip-permissions "$2" > "$4" 2>&1;;
       kgzclaude|kgqclaude) lane_timeout "$5" "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
       zclaude) lane_timeout "$5" "$1" -p "$3" --model sonnet --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
     esac
     fi
-  fi; }
+  fi
+  local rc=$?
+  if [ -n "$ocdb" ]; then
+    if [ "$ocdb_had" = 1 ]; then export OPENCODE_DB="$ocdb_prev"; else unset OPENCODE_DB; fi
+    rm -f "$ocdb" "$ocdb-wal" "$ocdb-shm" 2>/dev/null
+  fi
+  return $rc; }
 # WP-D advisory claims (audit defect-1a): one `pa claim` per brief-declared FILES: path, held beside the
 # filelock (which stays the lane-vs-lane authority). Fail-open: pa missing / claim refused => ONE STATUS line.
 BRIEF_CLAIMS=""
@@ -514,6 +568,7 @@ self_probe() {
   done
   echo "$(date +%H:%M:%S) SELF-PROBE end" >> "$STATUS"
 }
+hop_probe   # ONCE per run, in this shell (the self-probe path below too): a value set inside $( ) is lost
 if [ "$is_selfprobe" = 1 ]; then self_probe; exit 0; fi
 if [ -n "${2:-}" ]; then until grep -q "END   $2 " "$STATUS"; do lane_sleep 30; done; fi
 # P2 silent-exit guard (2026-11-12 MV1 incident): the runner once printed QUEUE DONE one second
@@ -716,7 +771,7 @@ while IFS= read -r line || [ -n "$line" ]; do
         case "$brief" in *verify*|*-r[0-9]*) emit_step "Verifying: $name check is underway on the background lane." "$cli" "$model";; *) emit_step "Building: $name is underway on the background build lane." "$cli" "$model";; esac
         brief_started=1
       fi
-      invoke "$cli" "$model" "$(prompt "$brief")" "$log" 5400; rc=$?
+      invoke "$cli" "$model" "$(prompt "$brief")" "$log" "${LANE_CANDIDATE_TIMEOUT:-5400}"; rc=$?
       [ -n "$MSLOT" ] && rm -rf "$MSLOT" 2>/dev/null
       if ratelimited "$log"; then
         verdict_write_dead "$tag" "$log" "lane:$ASYNC_LANE_ID" "$mtag"

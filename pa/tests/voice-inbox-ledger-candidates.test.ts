@@ -82,6 +82,22 @@ async function buildLedger(tasks: TaskRow[], meta: MetaRow[] = []): Promise<void
   }
 }
 
+describe('voiceInboxPlacementCandidates — deleted conversations', async () => {
+  it('never offers a conversation the operator deleted, unless a newer message brought it back', async () => {
+    await buildLedger([
+      { conversation_id: vid(1), state: 'done', updated_at: '2026-12-16T08:00:00.000Z' },
+      { conversation_id: vid(2), state: 'done', updated_at: '2026-12-16T08:00:00.000Z' },
+      { conversation_id: vid(2), state: 'received', updated_at: '2026-12-16T10:00:00.000Z' },
+      { conversation_id: vid(3), state: 'done', updated_at: '2026-12-16T07:00:00.000Z' },
+    ], [{ conversation_id: vid(1) }, { conversation_id: vid(2) }]);
+    const db = new Database(voiceInboxLedgerPath());
+    db.exec('ALTER TABLE conversation_meta ADD COLUMN deleted_at TEXT');
+    db.exec("UPDATE conversation_meta SET deleted_at = '2026-12-16T09:00:00.000Z'");
+    db.close();
+    assert.deepEqual(voiceInboxPlacementCandidates(25).map((c) => c.conversationId), [vid(2), vid(3)]);
+  });
+});
+
 describe('voiceInboxPlacementCandidates — candidate shape', async () => {
   it('returns newest row per conversation, newest-updated first, title folded from conversation_meta', async () => {
     // Conv A has TWO rows: the NEWEST (08:20) must supply every surfaced field.

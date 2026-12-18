@@ -150,6 +150,15 @@ describe('parseDevinUsage — fail-closed edges', () => {
     assert.equal(at('45m'), new Date(NOW + 45 * MIN_MS).toISOString());
   });
 
+  it('the real script two-line output (daily + weekly) gives two paid windows; a spent weekly is usedPct 100', () => {
+    const out = 'Pro · 100% remaining (resets in 14h 3m)\nPro weekly · 0% remaining (resets in 2d 14h)\n';
+    const file = parseDevinUsage(out, NOW);
+    assert.equal(file.error, undefined);
+    assert.deepEqual(file.windows.map((w) => [w.label, w.usedPct, w.scope]), [['Pro', 0, 'paid'], ['Pro weekly', 100, 'paid']]);
+    assert.equal(file.windows[1].resetsAt, new Date(NOW + 62 * H_MS).toISOString());
+    assert.equal(file.headroom, 0);
+  });
+
   it('one window per label, newest render wins; distinct labels stay distinct', () => {
     const out = [
       'Pro · 91% remaining (resets in 15h 57m)',

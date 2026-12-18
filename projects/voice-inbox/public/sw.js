@@ -528,7 +528,43 @@
 // v328: picking a model now carries into the next message of that conversation (it is tried first unless the work needs a stronger model), and the Devin model list shows each model once instead of once per effort level (app.js, sw.js).
 // v330: you can pin a model to a conversation from the model picker, so every message there uses it until you unpin it; the model button shows a pin mark while one is pinned (app.js, sw.js, styles.css).
 // v332: "Act on this instead" on a quick answer makes the assistant do something about the message, now or after the current work, and never just answers again; a question with no quick answer goes to the assistant by itself (app.js, sw.js).
-const SHELL_CACHE = 'voice-inbox-shell-v332';
+// v333: a draft shown in an answer keeps the space between its paragraphs (styles.css, sw.js).
+// v334: searching Older conversations lists conversations only (a word in a conversation's notes finds that conversation); the separate "In notes" results are gone (app.js, sw.js, styles.css).
+// v335: on a conversation with a pinned model the model picker offers "Unpin" (chosen already) in place of "Just this message", so any choice there takes the pin off (app.js, sw.js).
+// v336: a Needs You conversation can become a to-do that opens it; to-dos show two lines and open with a note (app.js, sw.js, styles.css).
+// v337: a conversation you turned into a to-do leaves the list until something new happens in it, and holding a conversation that needs you offers "Make it a to-do" first; lifting the finger after a hold no longer presses a menu row (app.js, sw.js).
+// v338: opening a newer answer brings the conversation's to-do up to date: it takes the new step, or goes away when nothing is left (app.js, sw.js).
+// v339: the top bar no longer shows the "needs you" count; each conversation row already marks the ones that do (app.js, sw.js).
+// v340: one tidy Settings screen - problems show only when something is wrong, with a button to have the assistant fix them; Commands moved inside; technical details are folded away (app.js, sw.js, styles.css).
+// v341: a conversation can be deleted from its menu or a selection, with Undo; it leaves every list and is kept on the server (app.js, sw.js, styles.css).
+// v342: the pages inside Settings are tidier - Models lists what is on and folds away what is off, Passwords and Health read in plain words, About is now This app with the newest Android version, and Back returns to the Settings list (app.js, sw.js, styles.css).
+// v343: This app offers Android 2.1.19 (app.js, sw.js, releases.html).
+// v344: This app offers Android 2.1.20 (app.js, sw.js, releases.html).
+// v345: a refresh, an app update or a profile switch comes back to the same passage with the same parts open, the Notes panel and a half-typed reply included (app.js, sw.js).
+// v346: a to-do made from a conversation carries the actual step or question, with the conversation's name small under it; only conversations that read Needs You or Waiting can become one (app.js, sw.js, styles.css).
+// v347: Settings, Models: a tap on a model's name shows what the routing brain reads about it, and one line at the top shows how a model is picked (app.js, sw.js, styles.css).
+// v348: Settings, Models: each thinking level shows its score and what that rests on, and the page on how a model is picked says the lowest score for each difficulty and what is left of each plan (app.js, sw.js, styles.css).
+// v350: Settings, Models: the page on how a model is picked says when an expensive model is used and left again, with the question it is asked; v349 was withdrawn (app.js, sw.js).
+// v351: Settings, Models: an assistant paid from prepaid credit shows the credit left, when it expires and when that was read (app.js, sw.js).
+// v352: the credit left fits the line on a phone (app.js, sw.js, styles.css).
+// v353: the question cards are tidier - the options are clear boxes, the microphone sits inside the answer field, Send is a labelled button, and in a multi-step form Back, Next and Submit sit under the answer (app.js, sw.js, styles.css).
+// v354: a question card keeps your recordings and can be sent straight away, the words follow on their own; a large paste in the message box stays as a block exactly where the cursor was (app.js, sw.js, styles.css).
+// v355: a recording on a question card says whether it is a comment on the option you picked or your own answer, the assistant is told the same, and tapping a picked option again unpicks it (app.js, sw.js, styles.css).
+// v356: a long press anywhere on a quick answer opens its options with "Act on this instead" (only the small "You asked" label did); while the work runs it also has "Not it? Stop the work and do this" under it, which redirects the work at once with your question (app.js, sw.js).
+// v357: the options and the stop button on a quick answer also appear when the answer sits in a turn that joined several of your messages (they were missing there) (app.js, sw.js).
+// v358: a quick answer has one "Not happy with this?" link (and a long press) that opens a box in the middle of the screen with two choices - "Not happy with the answer" and "Work on this instead"; either one stops the current work and starts on it, and which one is recorded (app.js, sw.js, styles.css).
+// v359: a part shared during the work and a quick answer are the same card - a bar with a small tag ("Shared 5:31 am" or "You asked") over the heading, open by default, tap the bar to fold it; the "35 minutes into the turn" line sits quietly at the foot (app.js, sw.js, styles.css).
+// v360: answers to your messages keep one place inside a turn that joined several of them - they no longer jump out as their own card while the turn waits for you, swap for another answer when it finishes, or fold away under "Shared earlier in this turn"; a fuller answer updates in place (app.js, sw.js).
+// v361: a message you removed no longer folds the turn that is still working into the earlier-messages list - the working turn stays open below the history (app.js, sw.js).
+// v362: a shared part or quick answer you have already seen starts folded the next time you open the conversation, like full answers from older turns; one that arrived since your last look stays open, and a tap on the bar still opens or folds it (app.js, sw.js).
+// v363: the list of progress updates in a turn opens on the newest updates, inside its own box that scrolls; a newer update keeps it at the bottom unless you scrolled up, and a floating "Top" button takes you back to the first update (app.js, sw.js, styles.css).
+// v364: the Top button of the progress list sits in its own row under the list instead of over it, so it never covers an update (app.js, sw.js, styles.css).
+// v365: opening the progress list shows a short scroll from the first update down to the newest, so it is clear the list moved; touching the list stops it (app.js, sw.js).
+// v366: once the progress list reaches its end, swiping further scrolls the page itself instead of stopping at the list (app.js, sw.js, styles.css).
+// v366: a message a turn already answered with a shared part stays inside that turn when the turn starts again (a restart or a stronger model) - it no longer shows a second time as its own card below the turn (app.js, sw.js).
+// v367: the progress list has two see-through round arrow buttons, up for the first update and down for the newest, side by side in the lower middle of the screen where either thumb reaches them; they replace the Top button and show only while the list is there and there is somewhere to go (app.js, sw.js, styles.css).
+// v368: tapping the progress line to open it also moves the page so the newest update sits on screen with room to spare above the bottom bar (app.js, sw.js).
+const SHELL_CACHE = 'voice-inbox-shell-v368';
 
 const SHELL_ASSETS = [
   './',

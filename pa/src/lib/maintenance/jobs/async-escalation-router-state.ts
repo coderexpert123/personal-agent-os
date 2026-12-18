@@ -90,11 +90,16 @@ export function readEscalationDedup(path: string): EscalationDedupRead {
 /**
  * Drop entries older than `retentionMs`. Pure — returns a new map plus the keys
  * it removed, so the caller decides whether the file needs rewriting.
+ *
+ * `keep` exempts a key from the AGE rule (a held-alert memory is judged and
+ * ended by every router pass, so its age must not forget it). An unparseable
+ * value is still dropped: without a stamp the entry cannot be judged at all.
  */
 export function pruneEscalationDedup(
   entries: Record<string, string>,
   now: number,
   retentionMs: number = ESCALATION_DEDUP_RETENTION_MS,
+  keep?: (key: string) => boolean,
 ): { entries: Record<string, string>; pruned: string[] } {
   const kept: Record<string, string> = {};
   const pruned: string[] = [];
@@ -102,7 +107,15 @@ export function pruneEscalationDedup(
     const at = Date.parse(value);
     // Unparseable values cannot reach here (readEscalationDedup drops them),
     // but this function is exported and may be handed a hand-built map.
-    if (!Number.isFinite(at) || now - at > retentionMs) {
+    if (!Number.isFinite(at)) {
+      pruned.push(key);
+      continue;
+    }
+    if (keep?.(key) === true) {
+      kept[key] = value;
+      continue;
+    }
+    if (now - at > retentionMs) {
       pruned.push(key);
       continue;
     }

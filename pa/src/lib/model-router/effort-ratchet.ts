@@ -36,6 +36,13 @@ export interface EffortHistoryEntry {
   effortScore?: EffortScore;
   /** What that turn was sent to, e.g. "claude-opus-5-5 at medium". */
   ran?: string;
+  /** The same, as ids. */
+  run?: { model: string; effort?: string };
+  /** The assistant that turn was sent to, and when (ms). */
+  worker?: string;
+  at?: number;
+  /** That turn was moved up because the answer before it missed. */
+  raised?: true;
 }
 
 /** Default tail-read budget: 256 KiB of the shadow log. */
@@ -160,15 +167,17 @@ function parseUsableLine(
   conversation: string | undefined,
 ): EffortHistoryEntry | undefined {
   try {
-    const rec = JSON.parse(line) as { topicKey?: unknown; store?: unknown; conversation?: unknown; score?: unknown; effortScore?: unknown; chosen?: { model?: unknown; effort?: unknown } };
+    const rec = JSON.parse(line) as { at?: unknown; topicKey?: unknown; store?: unknown; conversation?: unknown; score?: unknown; effortScore?: unknown; chosen?: { worker?: unknown; model?: unknown; effort?: unknown }; raised?: unknown };
     if (rec.store !== store) return undefined;
     if (conversation !== undefined ? rec.conversation !== conversation : rec.topicKey !== topicKey) return undefined;
     const score = asScore(rec.score);
     if (score === undefined) return undefined;
     const effortScore = asScore(rec.effortScore);
-    const { model, effort } = rec.chosen ?? {};
-    const ran = typeof model === 'string' ? `${model}${typeof effort === 'string' ? ` at ${effort}` : ''}` : undefined;
-    return { score, ...(effortScore !== undefined ? { effortScore } : {}), ...(ran !== undefined ? { ran } : {}) };
+    const { worker, model, effort } = rec.chosen ?? {};
+    const at = typeof rec.at === 'string' ? Date.parse(rec.at) : NaN;
+    const run = typeof model === 'string' ? { model, ...(typeof effort === 'string' ? { effort } : {}) } : undefined;
+    const ran = run && `${run.model}${run.effort !== undefined ? ` at ${run.effort}` : ''}`;
+    return { score, ...(effortScore !== undefined ? { effortScore } : {}), ...(run ? { ran, run } : {}), ...(typeof worker === 'string' ? { worker } : {}), ...(Number.isFinite(at) ? { at } : {}), ...(rec.raised === true ? { raised: true as const } : {}) };
   } catch {
     return undefined;
   }

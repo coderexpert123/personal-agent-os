@@ -53,12 +53,14 @@ import { decideRawFrame, deriveFrameTicketKey, RAW_FRAME_REFUSAL_HEADERS, RAW_FR
 import { repoRootFromModule } from './repo-root.js';
 import { startChannelEngine } from './channel-engine.js';
 import { WAITING_AUTO_START_GRACE_MS, runWaitingSweep } from './waiting-sweep.js';
+import { resumeHeldVoiceAnswers } from './voice-answer.js';
 import { registerRouteQueueKick } from './bridge-writer.js';
 import { conditionalJson } from './conditional-get.js';
 import { startDescriptorPublish } from './gateway-publish.js';
 import { startDoctorWatcher, stopDoctorWatcher } from './doctor.js';
 import { prewarmSystemStatus } from './system-status.js';
 import { prewarmLaneRows } from './system-surface.js';
+import { startPhoneQueueWatcher } from './phone-remote-route.js';
 
 // dist is FLAT (tsconfig pins rootDir: ./src → compiled server is dist/server.js,
 // not dist/src/server.js) — the package root is ONE level up from the module.
@@ -418,6 +420,9 @@ async function main(): Promise<number> {
     eventHub.broadcast('changed');
     channelEngine.kick();
   });
+  // A phone step waiting for the app (adb's backup, phone-remote-route.ts): nudge it to fetch.
+  const phoneQueueWatcher = startPhoneQueueWatcher(join(dirname(ledgerPath()), 'phone-control', 'remote'),
+    () => eventHub.broadcast('changed'));
   // WP-5 (2026-09-22): persist the live frame at ask/answer/step boundaries —
   // its own readonly connection + the same change-watcher cadence; frames are
   // write-once-read-now, so a missed tick loses the moment forever.
@@ -671,11 +676,35 @@ async function main(): Promise<number> {
   }, 10_000);
   waitingSweepTimer.unref();
 
+  // Answers sent as recordings whose words were still on their way at the last stop.
+  resumeHeldVoiceAnswers({
+    db,
+    filesDir: routeDeps.filesDir,
+    routeQueuePath: routeDeps.routeQueuePath,
+    answersDir: routeDeps.answersDir,
+    inputStore: routeDeps.screencastInputStore,
+  });
+
+  // How much of each plan is left, for the routing brain's choice of model. The
+  // scheduled quota-poll job cannot do this on a Mac: it runs with a sign-in
+  // that is only allowed to run work, and the one that may read the allowance
+  // sits in the Keychain, which this process can open. A fresh file makes the
+  // scheduled job skip its own try.
+  const quotaTimer = setInterval(() => {
+    void (async () => {
+      const { quotaPollJob } = await import('../../../pa/dist/src/lib/maintenance/jobs/quota-poll.js');
+      await quotaPollJob.run({ now: Date.now() } as Parameters<typeof quotaPollJob.run>[0]);
+    })().catch((e) => console.error('voice-inbox: allowance read failed:', e instanceof Error ? e.message : e));
+  }, 5 * 60_000);
+  quotaTimer.unref();
+
   const shutdown = (signal: string) => {
     console.log(`voice-inbox: ${signal} — closing`);
     clearInterval(waitingSweepTimer);
+    clearInterval(quotaTimer);
     void channelEngine.stop();
     changeWatcher.stop();
+    phoneQueueWatcher.stop();
     shellWatcher.stop();
     stepSnapshots.stop();
     stopDoctorWatcher();

@@ -202,6 +202,8 @@ export interface ThreadRecord {
   closeResumes?: number;
   /** auto-rescue inputs queued for this record after the nudge was spent (auto-rescue wave 2026-11-13); additive, old stores load fine. */
   autoRescues?: number;
+  /** in-turn step ups queued for this record (operator 2026-12-18); additive, old stores load fine. */
+  stepUps?: number;
   /** Follow-ups v2 (2026-11-15): operator follow-ups waiting on this record
    *  (After this / Redirect), each keyed by its own voice task id. Delivered by
    *  the executor's input takes beside `pendingInput`; a taken item stays here
@@ -1029,6 +1031,33 @@ export async function queueAutoRescueInput(key: string, id: string, text: string
     if (trimmed.length < 1 || trimmed.length > 4000) return 'invalid';
     rec.pendingInput.push(trimmed);
     rec.autoRescues = (rec.autoRescues ?? 0) + 1;
+    rec.updatedAt = new Date().toISOString();
+    await persist(key, map);
+    return 'queued';
+  });
+}
+
+
+export type QueueStepUpResult = 'queued' | 'exhausted' | 'missing' | 'invalid';
+
+/**
+ * In-turn step up (operator, 2026-12-18, vi-63317cb50b8e): queue the hand-up
+ * note and bump `stepUps` atomically under the key lock — the discipline of
+ * queueCloseResumeInput, counted on its own field so the nudge, rescue and
+ * step-up bounds stay independent. Unlike the nudge, a record already holding
+ * operator input still takes the note, at the FRONT, so the stepped-up turn
+ * reads the hand-up first and the operator's words right after it.
+ */
+export async function queueStepUpInput(key: string, id: string, text: string, max: number): Promise<QueueStepUpResult> {
+  return withKeyLock(key, async () => {
+    const map = await load(key);
+    const rec = map.get(id);
+    if (!rec) return 'missing';
+    if ((rec.stepUps ?? 0) >= max) return 'exhausted';
+    const trimmed = text.trim();
+    if (trimmed.length < 1 || trimmed.length > 4000) return 'invalid';
+    rec.pendingInput.unshift(trimmed);
+    rec.stepUps = (rec.stepUps ?? 0) + 1;
     rec.updatedAt = new Date().toISOString();
     await persist(key, map);
     return 'queued';

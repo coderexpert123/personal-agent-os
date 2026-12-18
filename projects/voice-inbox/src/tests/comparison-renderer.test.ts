@@ -437,9 +437,10 @@ describe('P2 comparison styles', () => {
     // removal — inside the comparison section or before it — fails here.
     const all = readPublic('styles.css');
     const occurrences = all.split('text-decoration: none;').length - 1;
-    // WP-8b (2026-09-22) added a 6th: .ask-expand[aria-expanded="true"].
-    assert.equal(occurrences, 6,
-      'styles.css carries exactly 6 `text-decoration: none;` declarations — a removal anywhere must fail this suite');
+    // WP-8b (2026-09-22) added a 6th: .ask-expand[aria-expanded="true"];
+    // the Settings pages (2026-12-16) a 7th: .set-line, a row that can be a link.
+    assert.equal(occurrences, 7,
+      'styles.css carries exactly 7 `text-decoration: none;` declarations — a removal anywhere must fail this suite');
   });
 
   it('attribute-value links carry the answer link colour', () => {

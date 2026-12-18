@@ -380,6 +380,8 @@ interface SheetApi {
   open: (conv: unknown, opts?: { currentSel?: unknown }) => void;
   /** The REAL send-path gate (WP3c): consume the in-flight clear marker. */
   awaitClear: () => Promise<string | null>;
+  /** The operator swiped the sheet away: the slot no longer holds it. */
+  dismiss: () => void;
   /** Resolve a deferredPut PUT (records 'put-resolved' into `order`). */
   releasePut: () => void;
   state: { settingsModels: unknown };
@@ -427,11 +429,11 @@ function sheetApi(fixture: {
   const factory = new Function(
     'h', 'document', 'state', 'api', 'adaptSettingsSnapshot',
     'sheetEl', 'scrimEl', 'sheetTrigger', 'closeSheet', 'armSheetKeyboard',
-    `${clearMarkerDecl()}\n${splitSlices()}\n${sliceFn(APP_SRC, 'plainWorkerLabel')}\n${sliceFn(APP_SRC, 'openModelSelectSheet')}\n${sliceFn(APP_SRC, 'awaitModelSelectClear')}\n; return { openModelSelectSheet, awaitModelSelectClear };`,
+    `${clearMarkerDecl()}\n${splitSlices()}\n${sliceFn(APP_SRC, 'plainWorkerLabel')}\n${sliceFn(APP_SRC, 'openModelSelectSheet')}\n${sliceFn(APP_SRC, 'awaitModelSelectClear')}\n; return { openModelSelectSheet, awaitModelSelectClear, dismiss: () => { sheetEl = null; } };`,
   );
   const api = factory(fakeH, doc, state, apiImpl, adaptSettingsSnapshot,
     null, null, null, closeSheet, armSheetKeyboard) as
-    { openModelSelectSheet: SheetApi['openModelSelectSheet']; awaitModelSelectClear: () => Promise<string | null> };
+    { openModelSelectSheet: SheetApi['openModelSelectSheet']; awaitModelSelectClear: () => Promise<string | null>; dismiss: () => void };
   return {
     ...api,
     state,
@@ -668,7 +670,7 @@ describe('model select sheet (WP-G)', () => {
     assert.equal(s.calls.filter((c) => c.init.method === 'PUT').length, 1, 'exactly one PUT');
   });
 
-  it('a specific pick over a standing default stays one-shot — the default survives for later turns', async () => {
+  it('a specific pick over a pinned model takes the pin off and rides the next message only (2026-12-16)', async () => {
     const s = sheetApi({});
     const conv: { conversation_id: string; manual_select?: unknown } = {
       conversation_id: 'c1', manual_select: { cli: 'zclaude' },
@@ -676,10 +678,11 @@ describe('model select sheet (WP-G)', () => {
     s.open(conv);
     fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Claude'))!);
     await fireAsync(levelRows(s.sheet()!).find((r) => rowText(r) === 'Auto')!);
-    assert.equal(s.calls.filter((c) => c.init.method === 'PUT').length, 0, 'no PUT for a pick');
+    const puts = s.calls.filter((c) => c.init.method === 'PUT');
+    assert.equal(puts.length, 1);
+    assert.equal(JSON.parse(puts[0].init.body as string).manual_select, null, 'the pin is cleared, the pick is never stored');
     assert.deepEqual(s.picks[0], { cli: 'claude' }, 'the one-shot pick reaches the composer');
-    assert.deepEqual(conv.manual_select, { cli: 'zclaude' },
-      'the standing default survives — later turns follow it once the one-shot is spent');
+    assert.equal(conv.manual_select, null, 'later turns are Auto');
   });
 
   it('availability marks, never excludes — cooling shows its label, manual-only says Only when picked', () => {
@@ -1099,6 +1102,48 @@ describe('pin to this conversation (2026-12-15)', () => {
     assert.equal(conv.manual_select, null);
   });
 
+  it('a pinned conversation opens on "Unpin": a pick clears the pin and is held for the next message', async () => {
+    const s = sheetApi({});
+    const conv: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c1', manual_select: { cli: 'zclaude' } };
+    s.open(conv, { pinnedLabel: 'Z-Claude' } as never);
+    const scope = findBy(s.sheet()!, 'model-select-scope')!.children as FakeNode[];
+    assert.ok(textOf(scope[0]).startsWith('Unpin'));
+    assert.equal(scope[0].getAttribute('aria-checked'), 'true', 'Unpin is the default');
+    assert.ok(!textOf(s.sheet()!).includes('Just this message'));
+    fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Qwen'))!);
+    await tick();
+    const puts = s.calls.filter((c) => c.init.method === 'PUT');
+    assert.equal(puts.length, 1);
+    assert.equal(JSON.parse(puts[0].init.body as string).manual_select, null, 'the pin goes');
+    assert.equal(conv.manual_select, null);
+    assert.deepEqual(s.picks, [{ cli: 'qwen4' }], 'the pick rides the next message');
+    assert.equal(s.closes, 1);
+  });
+
+  it('a pinned conversation can change its pin: the new model replaces the old one', async () => {
+    const s = sheetApi({});
+    const conv: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c1', manual_select: { cli: 'zclaude' } };
+    s.open(conv, { pinnedLabel: 'Z-Claude' } as never);
+    fire(pinOpt(s.sheet()!));
+    assert.equal(pinRows(s.sheet()!).length, 0, 'no Unpin row while pinning');
+    fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Qwen'))!);
+    await tick();
+    assert.deepEqual(conv.manual_select, { cli: 'qwen4' });
+    assert.deepEqual(s.picks, [null], 'nothing held: the pin serves');
+  });
+
+  it('a failed unpin keeps the sheet open with a notice and holds nothing', async () => {
+    const s = sheetApi({ putImpl: () => Promise.reject(new Error('offline')) });
+    const conv: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c1', manual_select: { cli: 'zclaude' } };
+    s.open(conv, { pinnedLabel: 'Z-Claude' } as never);
+    fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Qwen'))!);
+    await tick();
+    assert.deepEqual(conv.manual_select, { cli: 'zclaude' });
+    assert.deepEqual(s.picks, []);
+    assert.equal(s.closes, 0);
+    assert.ok(textOf(s.sheet()!).includes('Could not save that'));
+  });
+
   it('the pick already armed for the next message can be pinned in one tap', async () => {
     const s = sheetApi({});
     s.open({ conversation_id: 'c1' }, { currentSel: { cli: 'claude' }, heldLabel: 'Claude' } as never);
@@ -1302,6 +1347,23 @@ describe('WP3c race: the send waits for the in-flight default clear', () => {
     await fireAsync(levelRows(s.sheet()!)[0]);
     await tick();
     assert.equal(await s.awaitClear(), null, '401 resolves null — createTask surfaces the expiry itself');
+  });
+
+  it('the picker closed mid-save: the pick is held before the send leaves, and survives a failed save', async () => {
+    for (const fails of [false, true]) {
+      let settle: () => void = () => {};
+      const s = sheetApi({ putImpl: (env) => new Promise((resolve, reject) => {
+        settle = () => (fails ? reject({ status: 500, message: 'nope' }) : resolve({ ok: true, manual_select: env }));
+      }) });
+      s.open({ conversation_id: 'c1', manual_select: { cli: 'zclaude' } });
+      await fireAsync(levelRows(s.sheet()!).find((r) => rowText(r).includes('Qwen'))!);
+      assert.deepEqual(s.picks, []);
+      s.dismiss();
+      settle();
+      const notice = await s.awaitClear();
+      assert.equal(notice === null, !fails);
+      assert.deepEqual(s.picks, [{ cli: 'qwen4' }], 'the next message goes to the chosen model');
+    }
   });
 
   it('with nothing in flight the send path resolves instantly (no PUT, no wait)', async () => {

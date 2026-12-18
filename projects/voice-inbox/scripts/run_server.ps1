@@ -146,6 +146,12 @@ if ($listenerPid -gt 0) {
     Write-Error $msg
     exit 1
   }
+  $currentLockPath = Join-Path $paHome 'voice-inbox\server.lock'
+  $buildStampPath = Join-Path $ProjectDir 'dist\.build-stamp'
+  if (Test-VoiceInboxListenerServingCurrentBuild -ListenerPid $listenerPid -LockPath $currentLockPath -BuildStampPath $buildStampPath) {
+    Write-RunServerLog "voice-inbox run: pid $listenerPid is already serving the current build - nothing to do"
+    exit 0
+  }
   Write-RunServerLog "voice-inbox run: port $port is still held by our own stale server pid $listenerPid - stopping it before relaunch"
   $stopResult = Invoke-VoiceInboxStopServer -ServerPid $listenerPid -Port $port -ExpectedServerJsPath $serverJs
   Write-RunServerLog $stopResult.Message

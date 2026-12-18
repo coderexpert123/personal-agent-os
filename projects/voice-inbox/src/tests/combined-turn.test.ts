@@ -331,28 +331,132 @@ describe('CT2: after completion (member answered_in) → one answer region from 
   });
 });
 
-describe('CT3: an awaiting_input member renders separately (no grouping when only 1 non-awaiting_input)', () => {
-  it('does not group when only 1 non-awaiting_input task in turn group', () => {
+describe('CT3: stable answer cards (2026-12-18) — a member waiting for the operator stays in its turn and anchors it', () => {
+  const convOf = (tasks: Array<Record<string, unknown>>) => ({
+    conversation_id: 'vi-test3', state: 'awaiting_input', updated_at: NOW, tasks, task_count: tasks.length,
+    status: 'awaiting_input', next_action: 'waiting', next_action_suppressed: false, viewed_at: NOW,
+  });
+  it('groups the waiting member with the running one, the waiting member as the anchor (its question card renders there)', () => {
     const { app } = loadApp();
-    const conv = {
-      conversation_id: 'vi-test3',
-      state: 'awaiting_input',
-      updated_at: NOW,
-      tasks: [
-        baseTask(A, 'running', [turnMarkerEvent('turn-3', [A, B])]),
-        baseTask(B, 'awaiting_input', [turnMarkerEvent('turn-3', [A, B])]),
-      ],
-      task_count: 2,
-      status: 'awaiting_input',
-      next_action: 'waiting',
-      next_action_suppressed: false,
-      viewed_at: NOW,
-    };
-    const grouped = app.groupCombinedTurns(conv) as unknown as GroupedConv;
-    // With only 1 non-awaiting_input task, no grouping happens (spec: groups ≥2 non-awaiting_input)
-    assert.equal(grouped.tasks.length, 2, 'awaiting_input member should render separately');
-    assert.ok(!grouped.tasks[0].turn_requests, 'running task should not have turn_requests (no grouping)');
-    assert.ok(!grouped.tasks[1].turn_requests, 'awaiting_input task should not have turn_requests');
+    const grouped = app.groupCombinedTurns(convOf([
+      baseTask(A, 'running', [turnMarkerEvent('turn-3', [A, B])]),
+      baseTask(B, 'awaiting_input', [turnMarkerEvent('turn-3', [A, B])]),
+    ])) as unknown as GroupedConv;
+    assert.equal(grouped.tasks.length, 1, 'one turn while it waits for the operator');
+    assert.equal(grouped.tasks[0].task_id, B, 'the waiting member anchors the turn');
+    assert.equal(grouped.tasks[0].turn_requests!.length, 2);
+  });
+  it('a second waiting member still renders on its own, so its question card is kept', () => {
+    const { app } = loadApp();
+    const C = 'vi-cccccccccccc';
+    const grouped = app.groupCombinedTurns(convOf([
+      baseTask(A, 'awaiting_input', [turnMarkerEvent('turn-3', [A, B, C])]),
+      baseTask(B, 'running', [turnMarkerEvent('turn-3', [A, B, C])]),
+      baseTask(C, 'awaiting_input', [turnMarkerEvent('turn-3', [A, B, C])]),
+    ])) as unknown as GroupedConv;
+    assert.deepEqual(grouped.tasks.map((t) => t.task_id), [A, C]);
+    assert.equal(grouped.tasks[0].turn_requests!.length, 2);
+  });
+});
+
+describe('CT5: stable answer cards (2026-12-18) — an answer never jumps out of the turn or swaps for another', () => {
+  const Q = 'vi-dddddddddddd';
+  const part = { id: 'w-' + A + '-picture', origin: 'worker', order: 10, at: NOW, rev: 1, title: 'Picture straight from the phone', text: 'The phone could send it.', for_task: Q, folded: true, after_final: false };
+  const carrier = (state: string, events: Array<Record<string, unknown>>, extra: Record<string, unknown> = {}) =>
+    ({ ...baseTask(A, state, [turnMarkerEvent('turn-5', [A, Q]), ...events]), result_summary: state === 'done' ? 'All three changes built.' : null, answer_parts: [part], ...extra });
+  const question = (events: Array<Record<string, unknown>>) =>
+    ({ ...baseTask(Q, 'done', [turnMarkerEvent('turn-5', [A, Q]), ...events]), request_text: 'why does the picture go back to the Mac?', result_summary: 'The phone could send it. The build waits for your yes.', answer_parts: [] });
+  const conv = (tasks: Array<Record<string, unknown>>) => ({ conversation_id: A, state: 'running', updated_at: NOW, tasks, task_count: 2, status: 'running', next_action: null, next_action_suppressed: false, viewed_at: NOW });
+  const own = { kind: 'task.completed', event_id: 11, ts: NOW, payload: { answered_in: null } };
+  const fin = { kind: 'task.completed', event_id: 20, ts: NOW, payload: { answered_in: null } };
+
+  for (const [label, state, events] of [
+    ['while the work runs', 'running', [] as Array<Record<string, unknown>>],
+    ['while the turn waits for the operator', 'awaiting_input', [] as Array<Record<string, unknown>>],
+    ['after the turn closes', 'done', [fin]],
+  ] as const) {
+    it(`${label}: the carrier anchors, the message answered on its own keeps its fuller answer in its part, open`, () => {
+      const { app } = loadApp();
+      const grouped = app.groupCombinedTurns(conv([carrier(state, [...events]), question([own])])) as unknown as GroupedConv;
+      assert.equal(grouped.tasks.length, 1, 'one turn, never a separate card');
+      assert.equal(grouped.tasks[0].task_id, A, 'the anchor never flips to the answered message');
+      const parts = (grouped.tasks[0] as Record<string, unknown>).answer_parts as Array<Record<string, unknown>>;
+      assert.equal(parts.length, 1);
+      assert.equal(parts[0].text, 'The phone could send it. The build waits for your yes.', 'updated in place with the fuller answer');
+      assert.equal(parts[0].folded, false, 'an answer to a message never folds');
+    });
+  }
+
+  it('a message answered on its own with no shared part gets its own open part, named by the message', () => {
+    const { app } = loadApp();
+    const grouped = app.groupCombinedTurns(conv([carrier('done', [fin], { answer_parts: [] }), question([own])])) as unknown as GroupedConv;
+    const parts = (grouped.tasks[0] as Record<string, unknown>).answer_parts as Array<Record<string, unknown>>;
+    assert.equal(parts.length, 1);
+    assert.equal(parts[0].for_task, Q);
+    assert.equal(parts[0].folded, false);
+    assert.match(String(parts[0].title), /^Your message: \u201cwhy does the picture go back to the Mac\?\u201d$/);
+  });
+
+  it('a message closed by the shared part (answered_in the carrier) is not shown twice', () => {
+    const { app } = loadApp();
+    const by = { kind: 'task.completed', event_id: 11, ts: NOW, payload: { answered_in: A, answered_by_part: 'picture' } };
+    const grouped = app.groupCombinedTurns(conv([carrier('done', [fin]), { ...question([by]), result_summary: 'The phone could send it.' }])) as unknown as GroupedConv;
+    const parts = (grouped.tasks[0] as Record<string, unknown>).answer_parts as Array<Record<string, unknown>>;
+    assert.equal(parts.length, 1);
+    assert.equal(parts[0].text, 'The phone could send it.');
+    assert.equal(parts[0].folded, false);
+  });
+});
+
+// 2026-12-18 (vi-f4dfa12b8f79): a turn dispatched again writes a fresh marker
+// that lists only the messages still open. A message the turn had already
+// answered with a shared part kept the old marker, fell out of the turn and
+// rendered a second time as its own card below it.
+describe('CT7: a message answered by a shared part stays in its turn when the turn is dispatched again', () => {
+  const Q = 'vi-dddddddddddd';
+  const T1 = '2026-12-18T00:18:00.000Z';
+  const T2 = '2026-12-18T00:25:00.000Z';
+  const T3 = '2026-12-18T00:40:00.000Z';
+  const mk = (g: string, ids: string[], ts: string) => ({ ...turnMarkerEvent(g, ids), ts });
+  const part = { id: 'w-' + A + '-deid', origin: 'worker', order: 10, at: T2, rev: 2, title: 'De-identification', text: 'Built, run and checked four times.', for_task: Q, folded: true, after_final: false };
+  const by = { kind: 'task.completed', event_id: 11, ts: T2, payload: { answered_in: A, turn_group: 'turn-1', answered_by_part: 'deid' } };
+  const answered = { ...baseTask(Q, 'done', [mk('turn-1', [A, B, Q], T1), by]), request_text: 'would it take a lot of effort?', result_summary: 'Built and run once.', answer_parts: [] };
+  const conv = (tasks: Array<Record<string, unknown>>) => ({ conversation_id: A, state: 'running', updated_at: T3, tasks, task_count: tasks.length, status: 'running', next_action: null, next_action_suppressed: false, viewed_at: T3 });
+
+  it('while the restarted turn still works: one turn, the answered message inside it, its part shown once and open', () => {
+    const { app } = loadApp();
+    const grouped = app.groupCombinedTurns(conv([
+      { ...baseTask(A, 'running', [mk('turn-1', [A, B, Q], T1), mk('turn-2', [A, B], T3)]), answer_parts: [part] },
+      baseTask(B, 'running', [mk('turn-1', [A, B, Q], T1), mk('turn-2', [A, B], T3)]),
+      answered,
+    ])) as unknown as GroupedConv;
+    assert.equal(grouped.tasks.length, 1, 'no second card for the answered message');
+    assert.equal(grouped.tasks[0].task_id, A, 'a member still working carries the turn');
+    assert.deepEqual(grouped.tasks[0].turn_requests?.map((r) => r.task_id), [A, B, Q]);
+    const parts = (grouped.tasks[0] as Record<string, unknown>).answer_parts as Array<Record<string, unknown>>;
+    assert.equal(parts.length, 1);
+    assert.equal(parts[0].text, 'Built, run and checked four times.', 'the newest shared text, not the older stored one');
+    assert.equal(parts[0].folded, false);
+  });
+
+  it('after the restarted turn closes: still one turn, carried by the message that closed it', () => {
+    const { app } = loadApp();
+    const fin = { kind: 'task.completed', event_id: 30, ts: T3, payload: { answered_in: null, turn_tasks: [B] } };
+    const inA = { kind: 'task.completed', event_id: 31, ts: T3, payload: { answered_in: A, turn_group: 'turn-2' } };
+    const grouped = app.groupCombinedTurns(conv([
+      { ...baseTask(A, 'done', [mk('turn-1', [A, B, Q], T1), mk('turn-2', [A, B], T3), fin]), result_summary: 'All done.', answer_parts: [part] },
+      baseTask(B, 'done', [mk('turn-1', [A, B, Q], T1), mk('turn-2', [A, B], T3), inA]),
+      answered,
+    ])) as unknown as GroupedConv;
+    assert.equal(grouped.tasks.length, 1);
+    assert.equal(grouped.tasks[0].task_id, A);
+    assert.equal(((grouped.tasks[0] as Record<string, unknown>).answer_parts as unknown[]).length, 1);
+  });
+
+  it('a part-answered message whose answering turn is not in the list keeps its own card (never hide the only copy)', () => {
+    const { app } = loadApp();
+    const grouped = app.groupCombinedTurns(conv([answered, baseTask(B, 'running', [mk('turn-9', [B, C], T3)]), baseTask(C, 'running', [mk('turn-9', [B, C], T3)])])) as unknown as GroupedConv;
+    assert.deepEqual(grouped.tasks.map((t) => t.task_id), [Q, B]);
   });
 });
 

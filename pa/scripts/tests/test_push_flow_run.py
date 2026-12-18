@@ -87,9 +87,26 @@ if a[:2] == ['flow', 'promote']:
     subprocess.run(['git', 'push', 'public', to + ':refs/heads/main'], check=True, capture_output=True)
     emit('FLOW PROMOTE PROMOTED release=%s..%s' % (a[a.index('--expect') + 1][:12], to[:12]))
     sys.exit(0)
+if a[:2] == ['flow', 'share']:
+    record('pa-flow-share')
+    line = CFG.get('share_line', 'FLOW SHARE NOTHING-NEW merge=x')
+    if CFG.get('share_publishes'):
+        subprocess.run(['git', 'push', 'public', CFG['share_publishes'] + ':refs/heads/merge'], check=True, capture_output=True)
+    emit(line)
+    sys.exit(CFG.get('share_exit', 0))
 if a[:2] == ['run', 'release-fix']:
     record('pa-release-fix')
     emit('FIX GAVE-UP not in this suite')
+    sys.exit(0)
+if a[:3] == ['update', '--from', 'merge']:
+    record('pa-share-sync', dry='--dry-run' in a)
+    if '--dry-run' in a:
+        subprocess.run(['git', 'fetch', 'public', '+refs/heads/merge:refs/remotes/public/merge'], check=True, capture_output=True)
+        for l in CFG.get('share_plan', []):
+            emit(l)
+        emit('SYNC-IN DRY tip=x')
+    else:
+        emit('UPDATE FROM merge DONE')
     sys.exit(0)
 if a[:2] == ['update', '--from']:
     record('pa-update-from', which=a[2] if len(a) > 2 else '')
@@ -795,7 +812,7 @@ class TestDegenerateRelease(FlowCase):
         p = self.start_flow(extra={'PA_PUSH_FLOW_HEARTBEAT_MS': '150'})
         self.assertTrue(self.wait_for(lambda: (self.shim / 'gate-started').exists(), 120), self.out_of(p))
         first = self.journal()['heartbeatAtMs']
-        self.assertTrue(self.wait_for(lambda: self.journals() and self.journals()[0]['heartbeatAtMs'] > first, 10),
+        self.assertTrue(self.wait_for(lambda: any(j['heartbeatAtMs'] > first for j in self.journals()), 10),
                         'heartbeatAtMs never advanced')
         self.assertEqual(self.journals()[0]['status'], 'running')
         barrier.write_text('go')
@@ -853,7 +870,8 @@ class TestReleaseFlow(FlowCase):
         self.assertEqual((promote[0]['to'], promote[0]['expect']), (self.sha1, self.sha0))
         gate = self.calls('gate')
         self.assertEqual(len(gate), 1)
-        self.assertEqual(gate[0]['env']['PA_GATE_FULL'], '1')
+        self.assertEqual(gate[0]['env']['PA_GATE_FULL'], 'code')
+        self.assertEqual(gate[0]['env']['PA_GATE_BASE'], self.sha0)
         self.assertEqual(gate[0]['env']['PA_GATE_SHA'], self.sha1)
         self.assertEqual(gate[0]['env']['PA_PYTHON'], self.flow_python())
         self.assertEqual(self.calls('pa-update-from')[0]['which'], 'release')
@@ -871,6 +889,74 @@ class TestReleaseFlow(FlowCase):
         argv = lists[0]['argv']
         self.assertEqual(argv[argv.index('-R') + 1], 'owner/name')
         self.assertEqual(argv[argv.index('--commit') + 1], self.sha1)
+
+    # ---- share: finished changes go to the merge branch by themselves (operator, 17 Dec 2026) ----
+    def machine_branch(self, rev):
+        self._git('branch', '-f', 'mac', rev)
+
+    def test_finished_changes_are_shared_first_and_released_the_same_night(self):
+        sha2 = self._commit('g.txt', 'three')
+        self.machine_branch(sha2)
+        self.cfg(share_publishes=sha2, share_line=f'FLOW SHARE PUBLISHED approval=a merge=x..y commit={sha2}')
+        res = self.run_flow()
+        self.assertEqual(_last(res), f'RELEASE PROMOTED release={self.sha0[:12]}..{sha2[:12]} pullback=done', res.stdout)
+        self.assertEqual(self.public_ref('main'), sha2)
+        self.assertEqual(self.calls('gate')[0]['env']['PA_GATE_SHA'], sha2, 'the tests judge the commit just shared')
+        self.assertEqual(self.journal()['steps']['share']['verdict'], 'published')
+
+    def test_a_private_hit_before_sharing_stops_the_night_and_pages(self):
+        self.machine_branch(self._commit('g.txt', 'three'))
+        self.cfg(share_line='FLOW SHARE HIT locations=3', share_exit=6)
+        res = self.run_flow()
+        self.assertEqual(_last(res), 'RELEASE STOPPED reason=privacy-hit', res.stdout)
+        self.assertEqual((self.public_ref('merge'), self.public_ref('main')), (self.sha1, self.sha0))
+        self.assertEqual(self.calls('gate'), [])
+        self.assertEqual(len(self.pages()), 1)
+        self.assertIn('nothing was published', self.calls('notify')[0]['body'])
+
+    def test_a_read_that_does_not_finish_never_shares_and_pages(self):
+        self.machine_branch(self._commit('g.txt', 'three'))
+        self.cfg(share_line='FLOW SHARE FAILED reason=scan-incomplete detail=strict judged 1/9, stopped class=quota', share_exit=1)
+        res = self.run_flow()
+        self.assertIn('flow crashed at share', res.stdout)
+        self.assertEqual(len(self.calls('pa-flow-share')), 2, 'one retry')
+        self.assertEqual(self.public_ref('main'), self.sha0)
+        self.assertEqual(self.calls('gate'), [])
+        self.assertIn('stopped class=quota', self.calls('notify')[0]['body'])
+
+    def test_nothing_new_skips_the_read_and_still_releases_merge(self):
+        self.machine_branch(self.sha1)
+        res = self.run_flow()
+        self.assertTrue(_last(res).startswith('RELEASE PROMOTED'), res.stdout)
+        self.assertEqual(self.calls('pa-flow-share'), [])
+        self.assertEqual(self.journal()['steps']['share']['verdict'], 'nothing-new')
+
+    def test_outside_commits_on_merge_are_released_before_this_machine_shares(self):
+        self.machine_branch(self._commit('g.txt', 'three'))
+        self.cfg(share_plan=['SYNC-IN PLAN aaaaaaaaaaaa own', 'SYNC-IN PLAN bbbbbbbbbbbb stretch'])
+        res = self.run_flow()
+        self.assertEqual(_last(res), f'RELEASE PROMOTED release={self.sha0[:12]}..{self.sha1[:12]} pullback=done', res.stdout)
+        self.assertEqual(self.calls('pa-flow-share'), [])
+        self.assertEqual([c['dry'] for c in self.calls('pa-share-sync')], [True], 'the live trunk is not touched')
+
+    def test_own_publications_are_recorded_before_sharing(self):
+        self.machine_branch(self._commit('g.txt', 'three'))
+        self.cfg(share_plan=['SYNC-IN PLAN aaaaaaaaaaaa own'])
+        res = self.run_flow()
+        self.assertTrue(_last(res).startswith('RELEASE PROMOTED'), res.stdout)
+        self.assertEqual([c['dry'] for c in self.calls('pa-share-sync')], [True, False])
+        self.assertEqual(len(self.calls('pa-flow-share')), 1)
+
+    def test_a_run_that_is_already_pinned_does_not_share_again(self):
+        self.machine_branch(self._commit('g.txt', 'three'))
+        self.cfg(share_line='FLOW SHARE HIT locations=3', share_exit=6, gate=[{'exit': 0, 'out': 'died'}])
+        self.jdir.mkdir(parents=True, exist_ok=True)
+        path = self.jdir / 'pf-20261217-230000-aaaa.json'
+        path.write_text(json.dumps({'schemaVersion': 1, 'runId': 'pf-20261217-230000-aaaa', 'status': 'running', 'pid': 1,
+                                    'startedAtMs': 1, 'heartbeatAtMs': 1, 'attempts': {}, 'steps': {}, 'night': '2026-12-17',
+                                    'pinned': {'targetSha': self.sha1, 'originTipAtStart': self.sha0}}), encoding='utf-8')
+        self.run_flow(['--resume', str(path)])
+        self.assertEqual(self.calls('pa-flow-share'), [])
 
     def test_merge_equal_to_release_is_quiet_and_touches_nothing(self):
         self._git('push', 'public', f'{self.sha1}:refs/heads/main')
@@ -936,6 +1022,38 @@ class TestCaps(FlowCase):
         doc = json.loads(res.stdout.strip())
         self.assertEqual(doc['wallCapMin'], 410)
         self.assertEqual(self.journals(), [])
+
+
+class TestBuildChildEnv(unittest.TestCase):
+    """2026-12-16: a push check or an update must not inherit the lane setting.
+    Under PA_FREE_STACK_LANE=1 a build writes only dist-test and exits 0, so the
+    flow would report the code live while live dist is unchanged."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='child-env-test-'))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _lane_keys(self, base, pin_path):
+        helper = self.tmp / 'env.mjs'
+        helper.write_text(
+            'import { buildChildEnv } from ' + json.dumps(_SCRIPT.as_uri()) + ';\n'
+            'const env = buildChildEnv(' + json.dumps(base) + ', ' + json.dumps(str(pin_path)) + ', {});\n'
+            'console.log(JSON.stringify(Object.keys(env).filter((k) => k.toUpperCase() === "PA_FREE_STACK_LANE")));\n',
+            encoding='utf-8')
+        res = subprocess.run([_NODE, str(helper)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        return json.loads(res.stdout.strip().splitlines()[-1])
+
+    def test_lane_marker_is_dropped_from_inherited_and_pinned_env(self):
+        base = dict(os.environ)
+        base['PA_FREE_STACK_LANE'] = '1'
+        if _IS_WIN:
+            base['Pa_Free_Stack_Lane'] = '1'  # the same variable on Windows
+        pin = self.tmp / 'pin.json'
+        pin.write_text(json.dumps({'PA_FREE_STACK_LANE': '1'}), encoding='utf-8')
+        self.assertEqual(self._lane_keys(base, pin), [])
 
 
 class TestRedFilesOnSha(unittest.TestCase):

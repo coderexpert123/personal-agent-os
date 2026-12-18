@@ -15,6 +15,7 @@ import { privacyCheck } from '../lib/flow/privacy.js';
 import { promote } from '../lib/flow/promote.js';
 import { publishOne, publishPending, recoverLedger } from '../lib/flow/publish.js';
 import { setupPublisher } from '../lib/flow/setup-publisher.js';
+import { share } from '../lib/flow/share.js';
 import { getStatus, setStatus, StatusError } from '../lib/flow/status.js';
 import { flowNow } from '../lib/flow/run-git.js';
 import { DETECTORS, detectDry, FLOW_SUBJECTS, localDate, pageBody, type DetectInput, type DetectorName } from '../lib/flow/detectors.js';
@@ -26,7 +27,7 @@ import { readPiece } from '../lib/flow/read-piece.js';
 import { watchCycle } from '../lib/flow/watch.js';
 
 export const FLOW_USAGE =
-  'Usage: pa flow <config --json | handover | publish | promote | lock | recover | status | privacy-check | read-piece | setup-publisher | detect | ruleset-check | probe | watch | peer>';
+  'Usage: pa flow <config --json | handover | publish | share | promote | lock | recover | status | privacy-check | read-piece | setup-publisher | detect | ruleset-check | probe | watch | peer>';
 
 /** Trunk root (O10): PA_FRAMEWORK_ROOT, else `git rev-parse --show-toplevel`
  *  of the cwd, else the framework root the pa install resolves. */
@@ -132,6 +133,14 @@ async function publishVerb(args: string[]): Promise<number> {
     return r.code;
   }
   const r = await publishOne(ctx, p.v['--approval'], { waitMin: wait, lockHolder: p.v['--lock-holder'] });
+  console.log(r.line);
+  return r.code;
+}
+
+async function shareVerb(args: string[]): Promise<number> {
+  const p = parseArgs(args, { values: ['--task'] });
+  if (!p || p.pos.length > 0) return usage('Usage: pa flow share [--task <id>]');
+  const r = await share(await loadFlowContext(), { task: p.v['--task'] });
   console.log(r.line);
   return r.code;
 }
@@ -323,6 +332,7 @@ const FLOW_VERBS: Record<string, (args: string[]) => Promise<number>> = {
   config: flowConfigVerb,
   handover: guarded('handover', handoverVerb),
   publish: guarded('publish', publishVerb),
+  share: guarded('share', shareVerb),
   promote: guarded('promote', promoteVerb),
   lock: guarded('lock', lockVerb),
   recover: guarded('recover', recoverVerb),

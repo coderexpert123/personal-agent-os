@@ -69,7 +69,9 @@ Each rename appends an `area-renamed` audit row carrying a 7-day `undoableUntil`
 
 A successor-less dead key merges into a live lane through the merge-mapping pass: `rehome_telegram_topics.py --map <manifest>` stamps `merged_into` on the dead row inside one registry-lock section, and `--undo-map` removes exactly those stamps (value-matched), backed by the applied record `~/.pa/lane-merge-manifest-applied.json`. The manifest is version-1 with typed rows (`from_key`/`into`/`name`, optional `create_row` for a key with no registry row — the marker row is hidden, so it never routes or folds). Every manifest name is verified against the live registry; a mismatch refuses the row. Re-runs are idempotent.
 
-The successor lookup every dead-key consumer runs is ordered: (0) the dead row's own `merged_into` naming a live chat-`0` row, then (a) `area_id`, (b) `lineage.parent`, (c) case-insensitive `name` — no match keeps today's behavior. The three twin implementations (`voice-inbox-fallback.ts`, `route_task.py`, `topic_consolidation.py`) pin the order and are edited only together.
+The successor lookup every dead-key consumer runs (2026-12-17) is ordered: (0) the dead row's own `merged_into` naming a live chat-`0` row, then (a) `area_id`, (b) `lineage.parent` or any `lineage_chain` parent, (c) case-insensitive `name` — no match keeps today's behavior. Arm (b) takes the newest `splitAt`; two different rows tying on it are ambiguous and give no match. A chat-`0` key with a row returns unchanged; one with no row is a retired area resolved by arm (b) alone.
+
+A merge forwards the deleted row's addresses: the survivor keeps its key, its `area_id`, its `lineage.parent` and every `lineage_chain` parent. The catch-all is never merged, split or retired, including after it moved to chat `0`. The three twin implementations (`voice-inbox-fallback.ts`, `route_task.py`, `topic_consolidation.py`) pin the order and are edited only together.
 
 ## Guards
 

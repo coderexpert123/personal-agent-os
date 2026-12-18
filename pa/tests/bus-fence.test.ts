@@ -210,6 +210,14 @@ describe('P6 fence: one case per refusal code (scenario 6)', () => {
     await refuses(wire({ body: 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123' }), 'secret-pattern');
   });
 
+  it('secret-pattern: a token shape in reply_to too', async () => {
+    const m = await import('../src/lib/redact.js');
+    m.resetRedactCache();
+    await refuses(wire({ reply_to: FAKE_SLACK_BOT_SHORT }), 'secret-pattern');
+    await refuses(wire({ reply_to: 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123' }), 'secret-pattern');
+    // A plain reply id stays allowed (the allow path above already covers it).
+  });
+
   it('the refusal reason never carries the body', async () => {
     const v = await verdict(wire({ body: `use ${FAKE_SLACK_BOT_SHORT} to post` }));
     assert.equal(v.code, 'secret-pattern');

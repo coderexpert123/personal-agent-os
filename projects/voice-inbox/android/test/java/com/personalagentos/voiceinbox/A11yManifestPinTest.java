@@ -101,9 +101,12 @@ public final class A11yManifestPinTest {
     check("xml notificationTimeout=10", x.contains("notificationTimeout=\"10\""));
     check("xml description string", x.contains("dictation_accessibility_service_description"));
     check("xml settingsActivity", x.contains("settingsActivity"));
-    // The screen-reader signature the banks reacted to must never come back.
+    // Operator order 18 Dec 2026: the phone app takes its own screen pictures for
+    // phone steps (PhoneJobRunner), and a refused picture is simply skipped.
+    check("xml canTakeScreenshot", x.contains("canTakeScreenshot=\"true\""));
+    // The rest of the screen-reader signature the banks reacted to must never come back.
     for (String banned : new String[]{"typeAllMask", "canPerformGestures",
-        "canTakeScreenshot", "canRequestFilterKeyEvents", "requestA11yButton",
+        "canRequestFilterKeyEvents", "requestA11yButton",
         "flagRequestA11yButton", "typeViewClicked", "typeViewTextChanged",
         "typeViewTextSelectionChanged", "typeWindowStateChanged"}) {
       check("xml has no " + banned, !x.contains(banned));

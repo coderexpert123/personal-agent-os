@@ -51,9 +51,11 @@
  * still never imported bot-side.
  *
  * Sources are indexed, keyed by the `docs.source` column:
- *   conversation | trace | brain | kb | review | decisions | profile
+ *   conversation | trace | brain | kb | review | decisions | profile | inbox
  * See §3.3/C3 in the spec for the exact per-source doc-unit / doc_id /
- * cursor rules this file implements.
+ * cursor rules this file implements. `inbox` (2026-12-16) is the voice-inbox
+ * app's ledger: one doc per finished operator task, so app conversations are
+ * searchable without touching the frozen conversation-history archive.
  */
 
 import type Database from 'better-sqlite3';
@@ -71,11 +73,19 @@ import {
 import { dirname, join, basename, resolve as resolvePath, sep as pathSep } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { SqlParam } from './db.js'; // reuse, do not redeclare
-import { redactSecrets } from './redact.js';
+import { maskBeside, redactCredentials } from './redact.js';
 import { logger } from './log.js';
 import { OPERATOR_BRAIN_DIR_RE } from './knowledge-spaces.js';
 import { voiceInboxLedgerPath } from './voice-inbox-ledger.js';
 import { paHome } from '../paths.js';
+import {
+  ensureMeaningSchema,
+  loadMeaningEmbedder,
+  refreshMeaningVectors,
+  searchByMeaning,
+  type MeaningEmbedder,
+  type MeaningMatch,
+} from './recall-meaning.js';
 
 export const RECALL_SCHEMA_VERSION = 1;
 export const RECALL_MAX_LIMIT = 50;
@@ -203,6 +213,9 @@ export interface RecallSources {
   reviewDigest: { path: string } | null;
   decisions: { dbPath: string } | null;
   profile: { path: string } | null;
+  /** Voice-inbox ledger. OPTIONAL (2026-12-16) so every existing RecallSources
+   *  literal compiles unchanged; a caller that omits it gets no inbox source. */
+  inbox?: { ledgerPath: string } | null;
 }
 
 export interface RecallQuery {
@@ -241,6 +254,25 @@ export interface RecallQueryResult {
   note: string | null;
   indexed: IndexStats | null;
   hits: RecallHit[];
+  /** Meaning-search neighbours of the query (`pa recall "<words>"` CLI path
+   *  only, 2026-12-16). ABSENT when no embedder was handed in. */
+  conversations?: MeaningConversation[];
+}
+
+/** One earlier conversation found by meaning, for the CLI query result. */
+export interface MeaningConversation {
+  conversation_id: string;
+  title: string | null;
+  recap: string | null;
+  last_at: string | null;
+  score: number;
+}
+
+/** Optional meaning dependency of queryRecall: PRESENT only when a caller
+ *  explicitly hands an embedder in. queryRecall itself never loads the model,
+ *  so the 10-minute index job and the long-running bot can never load it. */
+export interface RecallQueryDeps {
+  meaningEmbedder?: MeaningEmbedder | null;
 }
 
 export interface RecallIndexResult {
@@ -417,10 +449,23 @@ function ensureSchemaCurrent(db: Database.Database): void {
   }
 }
 
+/** Store busy timeout, overridable for tests (PA_RECALL_BUSY_TIMEOUT_MS) so a
+ *  lock-contention test does not wait the production 5 s per attempt. */
+export const DEFAULT_RECALL_BUSY_TIMEOUT_MS = 5000;
+
+function recallBusyTimeoutMs(): number {
+  const raw = process.env.PA_RECALL_BUSY_TIMEOUT_MS;
+  if (raw) {
+    const n = parseInt(raw, 10);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return DEFAULT_RECALL_BUSY_TIMEOUT_MS;
+}
+
 function openStore(dbPath: string): Database.Database {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = openSqliteDb(dbPath);
-  db.pragma('busy_timeout = 5000');
+  db.pragma(`busy_timeout = ${recallBusyTimeoutMs()}`);
   db.pragma('journal_mode = WAL');
   // AI-366 (BUGWAVE WP8, 2026-10-10, measurement-gated): the inline WAL
   // auto-checkpoint ran INSIDE whichever unit transaction pushed the WAL past
@@ -515,15 +560,25 @@ function deleteFtsForDoc(stmts: UpsertStmts, docId: string): void {
  *  entry (§3.3/C3) including new_text/existing_text — memory_consolidation.py
  *  never redacts fact text before writing that file, so a secret-shaped fact
  *  value would otherwise sit in plaintext in ~/.pa/recall.sqlite at rest even
- *  though every query-time surface (snippet, and the CLI's redactSecrets(result)
+ *  though every query-time surface (snippet, and the CLI's redactCredentials(result)
  *  pass) already redacts it. Confirmed via a live probe: a planted secret in a
  *  review entry's new_text reached ref_json unredacted before this fix.
- *  redactSecrets on a JSON string only replaces matched substrings, so the
- *  surrounding JSON structure/quoting is preserved. */
+ *  ref_json is JSON, so it is masked after JSON.parse — masking the raw
+ *  string could leave the JSON torn (a masked range can span a quoting or
+ *  escape boundary); only a ref_json that does not parse is masked as a
+ *  string, as before. The title counts as a neighbouring field for the text:
+ *  a password word in it ("Router password admin settings") also covers a
+ *  value in doc.text where the word itself never appears. ref_json gets the
+ *  same neighbour rule through redactCredentials' object walk. */
 function upsertDoc(stmts: UpsertStmts, doc: DocRow): 'added' | 'updated' {
-  const title = redactSecrets(doc.title) as string;
-  const text = redactSecrets(doc.text) as string;
-  const ref_json = redactSecrets(doc.ref_json) as string;
+  const title = redactCredentials(doc.title) as string;
+  const text = maskBeside(doc.title, doc.text);
+  let ref_json: string;
+  try {
+    ref_json = JSON.stringify(redactCredentials(JSON.parse(doc.ref_json)));
+  } catch {
+    ref_json = redactCredentials(doc.ref_json) as string;
+  }
   const existed = !!stmts.exists.get(doc.doc_id);
   stmts.upsertDoc.run({ ...doc, title, text, ref_json });
   deleteFtsForDoc(stmts, doc.doc_id);
@@ -667,11 +722,21 @@ function readNewLinesSync(
 
 const CONVERSATION_TEXT_CAP = 20_000;
 
+/** Cut text for indexing so a secret on the cut line is masked whole, not left
+ *  as a readable fragment: cut to `cap + 400` first, mask that (the value
+ *  finder needs a bounded tail — PASSWORD_VALUE_MAX is 400), then cut to the
+ *  cap. Texts no longer than the cap skip the mask — upsertDoc masks them
+ *  anyway. */
+function maskedCut(text: string, cap: number): string {
+  if (text.length <= cap) return text;
+  return (redactCredentials(text.slice(0, cap + 400)) as string).slice(0, cap);
+}
+
 function buildConversationDoc(parsed: unknown, filePath: string, offset: number): DocRow | null {
   if (!parsed || typeof parsed !== 'object') return null;
   const turn = parsed as Record<string, unknown>;
   const rawText = typeof turn.text === 'string' ? turn.text : '';
-  const text = rawText.slice(0, CONVERSATION_TEXT_CAP);
+  const text = maskedCut(rawText, CONVERSATION_TEXT_CAP);
   if (text.trim().length === 0) return null;
 
   const role = turn.role === 'user' || turn.role === 'assistant' ? turn.role : null;
@@ -1289,8 +1354,9 @@ function buildDecisionDoc(parsed: unknown): DocRow | null {
   const decision = typeof row.decision === 'string' ? row.decision : '';
   const source = typeof row.source === 'string' ? row.source : 'bot';
 
-  // Title: "<skill or source> · <decision.slice(0,60)>"
-  const title = `${skill} · ${decision.slice(0, 60)}`;
+  // Title: "<skill or source> · <decision.slice(0,60)>" — the slice is masked
+  // first so a value on the cut is never left half-readable.
+  const title = `${skill} · ${maskedCut(decision, 60)}`;
 
   // Text: request_excerpt + decision + rationale + all alternatives (newline-joined)
   const requestExcerpt = typeof row.request_excerpt === 'string' ? row.request_excerpt : '';
@@ -1547,6 +1613,159 @@ async function indexDecisionsSource(
   return stats;
 }
 
+// --- inbox: one doc per finished voice-inbox task (2026-12-16) -------------
+//
+// The voice-inbox app's conversations live in ~/.pa/voice-inbox/ledger.sqlite
+// (tasks, conversation_meta, tenants); ~/.pa/conversation-history.jsonl has
+// been frozen since 2026-11-15 and is deliberately kept frozen. This source
+// reads the ledger READ-ONLY (never writes it) and indexes only finished
+// (done/failed) tasks of OPERATOR tenants with a non-empty text.
+
+/** How far the ledger cursor re-reads behind its last row: a row committed
+ *  slightly late (same updated_at, smaller task_id, or a transaction that
+ *  landed after the pass) is still seen. Upserts make the overlap harmless. */
+const INBOX_CURSOR_OVERLAP_MS = 5 * 60 * 1000;
+
+interface InboxTaskRow {
+  task_id: string;
+  conversation_id: string | null;
+  request_text: string | null;
+  result_summary: string | null;
+  result_short: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  routed_to: string | null;
+  conversation_title: string | null;
+}
+
+/** thread id from a "<chatId>_<threadId>" topic key, only for the app's own
+ *  "0_<n>" shape (else null, same as a turn with no thread). */
+function inboxThreadId(routedTo: string | null): number | null {
+  if (typeof routedTo !== 'string' || !/^0_\d+$/.test(routedTo)) return null;
+  const n = Number(routedTo.slice(routedTo.lastIndexOf('_') + 1));
+  return Number.isFinite(n) ? n : null;
+}
+
+/** One ledger task -> one recall doc (doc_id `inbox:<task_id>`). */
+function buildInboxDoc(row: InboxTaskRow): DocRow | null {
+  const requestText = row.request_text ?? '';
+  const summary =
+    row.result_summary && row.result_summary.trim() !== '' ? row.result_summary : (row.result_short ?? '');
+  const text = maskedCut(`${requestText}\n${summary}`, CONVERSATION_TEXT_CAP);
+  if (text.trim().length === 0) return null;
+  const title =
+    row.conversation_title && row.conversation_title.trim() !== ''
+      ? row.conversation_title
+      : maskedCut(requestText, 60);
+  return {
+    doc_id: `inbox:${row.task_id}`,
+    source: 'inbox',
+    ref_json: JSON.stringify({
+      conversation_id: row.conversation_id ?? '',
+      task_id: row.task_id,
+      routed_to: row.routed_to,
+    }),
+    ts: row.created_at,
+    thread_id: inboxThreadId(row.routed_to),
+    role: null,
+    title,
+    text,
+  };
+}
+
+/** Index the voice-inbox ledger incrementally: cursor key `inbox` holding
+ *  { updated_at, task_id } of the last row processed, rows read from
+ *  updated_at >= (cursor updated_at - INBOX_CURSOR_OVERLAP_MS) ordered by
+ *  updated_at, task_id. Units are DECISIONS_CHUNK_ROWS rows or
+ *  unitTimeBudgetMs(), whichever first, each its own transaction with the
+ *  cursor written inside it, yielding between units.
+ *
+ *  A missing ledger file, a ledger without the expected schema (e.g. no
+ *  tenants.role column) or any READ error skips the source with one warn and
+ *  never fails the pass (the decisions source's shape). The ledger read is
+ *  the only part inside that catch on purpose: a failure WRITING the recall
+ *  index (SQLITE_BUSY from a concurrent writer) is real index contention and
+ *  must reach the caller's busy-tolerant wrapper, not be swallowed as
+ *  "ledger unreadable". */
+async function indexInboxSource(
+  db: Database.Database,
+  stmts: UpsertStmts,
+  src: { ledgerPath: string }
+): Promise<IndexStats> {
+  const stats = zeroStats();
+  const ledgerPath = resolvePath(src.ledgerPath);
+  const cursorKey = 'inbox';
+  const cur = getCursorRaw(db, cursorKey) as { updated_at?: string; task_id?: string } | null;
+  const cursorUpdatedAt = typeof cur?.updated_at === 'string' ? cur.updated_at : null;
+  const cursorMs = cursorUpdatedAt ? Date.parse(cursorUpdatedAt) : NaN;
+  const cutoff = Number.isFinite(cursorMs) ? new Date(cursorMs - INBOX_CURSOR_OVERLAP_MS).toISOString() : null;
+
+  let rows: InboxTaskRow[];
+  try {
+    // Read-only, fileMustExist: this source can never create or write the
+    // ledger (the voice-inbox app is its only writer).
+    const ledger = openSqliteDb(ledgerPath, { readonly: true, fileMustExist: true });
+    try {
+      ledger.pragma('busy_timeout = 3000');
+      rows = ledger
+        .prepare(
+          `SELECT t.task_id, t.conversation_id, t.request_text, t.result_summary, t.result_short,
+                  t.created_at, t.updated_at, t.routed_to, cm.title AS conversation_title
+             FROM tasks t
+             JOIN tenants tn ON tn.tenant_id = t.tenant_id
+             LEFT JOIN conversation_meta cm ON cm.conversation_id = t.conversation_id
+            WHERE t.state IN ('done', 'failed')
+              AND tn.role = 'operator'
+              AND (? IS NULL OR t.updated_at >= ?)
+            ORDER BY t.updated_at, t.task_id`
+        )
+        .all(cutoff, cutoff) as InboxTaskRow[];
+    } finally {
+      ledger.close();
+    }
+  } catch (error) {
+    logger.warn('recall-store', 'inbox source unreadable', {
+      ledgerPath,
+      error: (error as Error).message,
+    });
+    return zeroStats();
+  }
+
+  let i = 0;
+  while (i < rows.length) {
+    const budgetMs = unitTimeBudgetMs();
+    const unitStart = Date.now();
+    let processed = 0;
+    let lastUpdatedAt = '';
+    let lastTaskId = '';
+    timedUnit('inbox-chunk', db, () => {
+      while (i < rows.length) {
+        const row = rows[i];
+        i++;
+        processed++;
+        const doc = buildInboxDoc(row);
+        if (doc) {
+          const kind = upsertDoc(stmts, doc);
+          if (kind === 'added') stats.added++;
+          else stats.updated++;
+        }
+        if (typeof row.updated_at === 'string' && row.updated_at !== '') {
+          lastUpdatedAt = row.updated_at;
+          lastTaskId = row.task_id;
+        }
+        if (processed >= DECISIONS_CHUNK_ROWS) break;
+        if (Date.now() - unitStart >= budgetMs) break;
+      }
+      if (lastUpdatedAt !== '') {
+        setCursor(db, cursorKey, JSON.stringify({ updated_at: lastUpdatedAt, task_id: lastTaskId }));
+      }
+    });
+    await yieldToEventLoop();
+  }
+
+  return stats;
+}
+
 // ---------------------------------------------------------------------------
 // Full source pass (shared by indexRecall / rebuildRecall / queryRecall's
 // incremental refresh). Each source function owns its OWN bounded-unit
@@ -1611,6 +1830,13 @@ async function runFullSourcePass(
     const s = await indexDecisionsSource(db, stmts, sources.decisions);
     s.ms = Date.now() - t0;
     result.decisions = s;
+    await yieldToEventLoop();
+  }
+  if (sources.inbox) {
+    const t0 = Date.now();
+    const s = await indexInboxSource(db, stmts, sources.inbox);
+    s.ms = Date.now() - t0;
+    result.inbox = s;
     await yieldToEventLoop();
   }
   if (sources.profile) {
@@ -1887,7 +2113,8 @@ function runQuery(db: Database.Database, query: RecallQuery, indexed: IndexStats
     return { ok: true, total, limit, note, indexed, hits };
   } catch (err) {
     logger.warn('recall-store', 'fts query failed', { error: String(err) });
-    return { ok: true, total: 0, limit, note: null, indexed, hits: [] };
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: true, total: 0, limit, note: `search failed (${message}): this is not an empty result`, indexed, hits: [] };
   }
 }
 
@@ -2039,14 +2266,46 @@ export async function indexRecall(dbPath: string, sources: RecallSources): Promi
   }
 }
 
-/** Drops docs/docs_fts/cursors, recreates the schema, then indexes everything. */
+/** Drops docs/docs_fts/cursors, recreates the schema, then indexes everything.
+ *  Trace docs whose lines rotated out of every trace file cannot be re-read,
+ *  so they are stashed in a TEMP table before the drop and put back through
+ *  upsertDoc (masked, like every index write) afterwards — including when the
+ *  source pass throws: a rebuild must never lose rows that cannot be read
+ *  again (the 17 Dec rebuild dropped 12,065 trace rows that way). */
 export async function rebuildRecall(dbPath: string, sources: RecallSources): Promise<RecallIndexResult> {
   const db = openStore(dbPath);
   try {
+    timedUnit('rebuild-keep-traces', db, () => {
+      db.exec(`DROP TABLE IF EXISTS trace_keep;
+        CREATE TEMP TABLE trace_keep AS SELECT * FROM docs WHERE source = 'trace';`);
+    });
     dropDataTables(db);
     createSchema(db);
     const t0 = Date.now();
-    const perSource = await runFullSourcePass(db, sources);
+    const stmts = prepareUpsertStmts(db);
+    let passError: unknown = null;
+    let perSource: Record<string, IndexStats>;
+    try {
+      perSource = await runFullSourcePass(db, sources);
+    } catch (err) {
+      passError = err;
+      perSource = {};
+    }
+    // A row the pass re-read from a file is already in docs; only rows that
+    // could not be read again are put back.
+    try {
+      timedUnit('rebuild-restore-traces', db, () => {
+        const kept = db.prepare('SELECT * FROM trace_keep').all() as DocRow[];
+        for (const row of kept) {
+          if (!stmts.exists.get(row.doc_id)) upsertDoc(stmts, row);
+        }
+      });
+    } catch (restoreErr) {
+      logger.warn('recall-store', 'rebuild: restoring kept trace rows failed', {
+        error: (restoreErr as Error).message,
+      });
+    }
+    if (passError !== null) throw passError;
     const indexed = combineStats(Object.values(perSource));
     indexed.ms = Date.now() - t0;
     return { ok: true, indexed, sources: perSource };
@@ -2055,25 +2314,651 @@ export async function rebuildRecall(dbPath: string, sources: RecallSources): Pro
   }
 }
 
+/** Runs one refresh step, turning any failure into a NOTE (plus one warn)
+ *  instead of failing the query: a busy/locked index must never read as
+ *  "nothing found" (2026-12-16). The SAME wrapper serves queryRecall's full
+ *  pass / inbox-only pass and relatedConversations' inbox-only pass. */
+async function tolerateRefreshFailure<T>(
+  label: string,
+  fn: () => Promise<T>
+): Promise<{ value: T | null; note: string | null }> {
+  try {
+    return { value: await fn(), note: null };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.warn('recall-store', `${label} skipped; using the existing index`, { error: message });
+    return { value: null, note: `index refresh skipped (${message}): newest items may be missing` };
+  }
+}
+
 /** Query. Runs an incremental pass FIRST when the last full pass is older than
  *  `refreshIfOlderThanMs` or any non-null source is newer than that pass
- *  (AI-341 marker gate); `indexed` reports it. */
+ *  (AI-341 marker gate); `indexed` reports it. When no full pass is needed,
+ *  only the inbox source refreshes (the ledger changes every few seconds and
+ *  is deliberately absent from anySourceNewerThan, which would otherwise force
+ *  a full pass on every query). A failed refresh is a NOTE, never an empty
+ *  result.
+ *
+ *  `deps.meaningEmbedder` (2026-12-16): when a caller hands an embedder in,
+ *  the result also carries the 5 best earlier conversations by meaning. This
+ *  function NEVER loads the model itself, so the index job and the
+ *  long-running bot cannot load it - only the CLI query path does. */
 export async function queryRecall(
   dbPath: string,
   sources: RecallSources,
   query: RecallQuery,
-  refreshIfOlderThanMs: number = RECALL_REFRESH_MS
+  refreshIfOlderThanMs: number = RECALL_REFRESH_MS,
+  deps?: RecallQueryDeps
 ): Promise<RecallQueryResult> {
   const db = openStore(dbPath);
   try {
-    let indexed: IndexStats | null = null;
-    if (needsRefresh(db, sources, refreshIfOlderThanMs)) {
-      const t0 = Date.now();
-      const perSource = await runFullSourcePass(db, sources);
-      indexed = combineStats(Object.values(perSource));
-      indexed.ms = Date.now() - t0;
+    const refresh = await tolerateRefreshFailure('index refresh', async (): Promise<IndexStats | null> => {
+      if (needsRefresh(db, sources, refreshIfOlderThanMs)) {
+        const t0 = Date.now();
+        const perSource = await runFullSourcePass(db, sources);
+        const stats = combineStats(Object.values(perSource));
+        stats.ms = Date.now() - t0;
+        return stats;
+      }
+      if (sources.inbox) {
+        const t0 = Date.now();
+        const stats = await indexInboxSource(db, prepareUpsertStmts(db), sources.inbox);
+        stats.ms = Date.now() - t0;
+        return stats;
+      }
+      return null;
+    });
+    const result = runQuery(db, query, refresh.value);
+    if (refresh.note) result.note = result.note ? `${refresh.note}; ${result.note}` : refresh.note;
+
+    if (
+      deps?.meaningEmbedder &&
+      sources.inbox &&
+      (query.source === undefined || query.source === 'inbox') &&
+      query.thread === undefined &&
+      query.role === undefined &&
+      query.q.trim() !== ''
+    ) {
+      try {
+        result.conversations = await queryMeaningConversations(
+          db,
+          resolvePath(sources.inbox.ledgerPath),
+          deps.meaningEmbedder,
+          query
+        );
+      } catch (err) {
+        logger.warn('recall-store', 'meaning conversations skipped', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
-    return runQuery(db, query, indexed);
+    return result;
+  } finally {
+    db.close();
+  }
+}
+
+/** The CLI query path's meaning neighbours (2026-12-16): the 5 best
+ *  conversations by meaning with score >= 0.30. Skill-started conversations
+ *  are INCLUDED (only bus mail is excluded), and since/until apply to the
+ *  conversation's last_at. Title/recap/last_at read live from the ledger. */
+async function queryMeaningConversations(
+  db: Database.Database,
+  ledgerPath: string,
+  embedder: MeaningEmbedder,
+  query: RecallQuery
+): Promise<MeaningConversation[]> {
+  ensureMeaningSchema(db);
+  const matches: MeaningMatch[] = await searchByMeaning(db, embedder, query.q, {});
+  if (matches.length === 0) return [];
+
+  let ledger: Database.Database;
+  try {
+    ledger = openSqliteDb(ledgerPath, { readonly: true, fileMustExist: true });
+  } catch (err) {
+    logger.warn('recall-store', 'meaning: ledger unreadable', { error: (err as Error).message });
+    return [];
+  }
+  try {
+    ledger.pragma('busy_timeout = 3000');
+    const rootStmt = ledger.prepare('SELECT source, request_text FROM tasks WHERE task_id = ?');
+    const metaStmt = ledger.prepare('SELECT title, recap FROM conversation_meta WHERE conversation_id = ?');
+    const lastStmt = ledger.prepare('SELECT MAX(created_at) AS t FROM tasks WHERE conversation_id = ?');
+    const out: MeaningConversation[] = [];
+    for (const m of matches) {
+      if (out.length >= 5 || m.score < 0.30) break; // matches are best first
+      const root = rootStmt.get(m.conversation_id) as { source: string | null; request_text: string | null } | undefined;
+      if (root && (root.request_text ?? '').startsWith('Message bus-')) continue;
+      const last = lastStmt.get(m.conversation_id) as { t: string | null } | undefined;
+      const lastAt = last?.t ?? null;
+      const day = lastAt ? lastAt.slice(0, 10) : null;
+      if (query.since !== undefined && (day === null || day < query.since)) continue;
+      if (query.until !== undefined && (day === null || day > query.until)) continue;
+      const meta = metaStmt.get(m.conversation_id) as { title: string | null; recap: string | null } | undefined;
+      out.push({
+        conversation_id: m.conversation_id,
+        title: meta?.title ?? null,
+        recap: meta?.recap ?? null,
+        last_at: lastAt,
+        score: m.score,
+      });
+    }
+    return out;
+  } finally {
+    ledger.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Related conversations (`pa recall --related <task_id>`, 2026-12-16)
+// ---------------------------------------------------------------------------
+
+/** The stopwords dropped from related-search terms (the plan's fixed list). */
+const RELATED_STOPWORDS = new Set(
+  `the a an and or of to in on for is are was be it this that you your i me my we our us
+   with what how why when do does did can could should would will not no yes have has had
+   from at as by if so but they them there here now then any all new next please check go
+   get make automatic follow resumes its own once waiting condition met run python worker
+   resumed printed instructions conversation earlier turn turns operator
+   today also well these those week weeks did does mean say said same something thing things one two`.split(/\s+/)
+);
+
+const RELATED_TOKEN_RE = /[\p{L}\p{N}]{3,}/gu;
+/** Ledger ids are noise in a topic query: vi-/cr- prefixed ids and the like. */
+const RELATED_ID_RE = /^(vi|cr)\d/;
+
+function relatedTokens(text: string): string[] {
+  const out: string[] = [];
+  for (const tok of (text ?? '').match(RELATED_TOKEN_RE) ?? []) {
+    const lower = tok.toLowerCase();
+    if (RELATED_STOPWORDS.has(lower)) continue;
+    if (RELATED_ID_RE.test(lower)) continue;
+    out.push(lower);
+  }
+  return out;
+}
+
+/** Automatic follow-up requests wrap their real label: keep only the label
+ *  between "]: " and ". It resumes on its own", then cut the appended
+ *  conversation transcript. Exported for recall-meaning.ts (the request
+ *  vectors embed the same cleaned text). */
+export function cleanRelatedRequest(text: string): string {
+  let t = text ?? '';
+  if (t.startsWith('Automatic follow-up [')) {
+    const open = t.indexOf(']: ');
+    if (open !== -1) {
+      const rest = t.slice(open + 3);
+      const end = rest.indexOf('. It resumes on its own');
+      t = end === -1 ? rest : rest.slice(0, end);
+    }
+  }
+  const cut = t.indexOf(' Conversation so far (');
+  if (cut !== -1) t = t.slice(0, cut);
+  return t;
+}
+
+/** Dedupes ordered terms, keeping the first occurrence, capped at `cap`. */
+function dedupeTerms(ordered: string[], cap: number): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const term of ordered) {
+    if (seen.has(term)) continue;
+    seen.add(term);
+    out.push(term);
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+
+/** The MESSAGE query's terms: the first 40 tokens of the cleaned request only
+ *  (the subject can change mid-conversation, so it never feeds this query). */
+function relatedMessageTerms(requestText: string): string[] {
+  return dedupeTerms(relatedTokens(cleanRelatedRequest(requestText)).slice(0, 40), 50);
+}
+
+/** The SUBJECT query's terms: title tokens, then the first 25 recap tokens,
+ *  capped at 50. */
+function relatedSubjectTerms(title: string | null, recap: string | null): string[] {
+  return dedupeTerms([...relatedTokens(title ?? ''), ...relatedTokens(recap ?? '').slice(0, 25)], 50);
+}
+
+export interface RelatedConversation {
+  conversation_id: string;
+  title: string | null;
+  recap: string | null;
+  last_at: string | null;
+  /** Which query found it: the task's own message, or the conversation subject. */
+  matched: 'message' | 'subject';
+}
+
+interface RelatedSeed {
+  conversationId: string;
+  /** The seed task's raw request text (the meaning path embeds it cleaned). */
+  requestText: string;
+  /** The seed conversation's live subject (the meaning path's SUBJECT text). */
+  title: string | null;
+  recap: string | null;
+  messageTerms: string[];
+  subjectTerms: string[];
+}
+
+/** A bus-mail task is mail, not a person's request: it never runs the
+ *  MESSAGE search (2026-12-16), in the meaning path or the word path. */
+function isBusMailSeed(seed: RelatedSeed): boolean {
+  return seed.requestText.startsWith('Message bus-');
+}
+
+/** Step 1: the task's own row (tenant must be operator), its conversation,
+ *  and that conversation's live title/recap -> query terms. Null on any
+ *  miss/unreadable ledger/member tenant. */
+function readRelatedSeed(ledgerPath: string, taskId: string): RelatedSeed | null {
+  let ledger: Database.Database;
+  try {
+    ledger = openSqliteDb(ledgerPath, { readonly: true, fileMustExist: true });
+  } catch (err) {
+    logger.warn('recall-store', 'related: ledger unreadable', { error: (err as Error).message });
+    return null;
+  }
+  try {
+    ledger.pragma('busy_timeout = 3000');
+    const task = ledger
+      .prepare(
+        `SELECT t.request_text, t.conversation_id, tn.role
+           FROM tasks t JOIN tenants tn ON tn.tenant_id = t.tenant_id
+          WHERE t.task_id = ?`
+      )
+      .get(taskId) as { request_text: string | null; conversation_id: string | null; role: string | null } | undefined;
+    if (!task || task.role !== 'operator') return null;
+    const conversationId =
+      typeof task.conversation_id === 'string' && task.conversation_id !== '' ? task.conversation_id : taskId;
+    const meta = ledger
+      .prepare('SELECT title, recap FROM conversation_meta WHERE conversation_id = ?')
+      .get(conversationId) as { title: string | null; recap: string | null } | undefined;
+    const requestText = task.request_text ?? '';
+    return {
+      conversationId,
+      requestText,
+      title: meta?.title ?? null,
+      recap: meta?.recap ?? null,
+      messageTerms: relatedMessageTerms(requestText),
+      subjectTerms: relatedSubjectTerms(meta?.title ?? null, meta?.recap ?? null),
+    };
+  } catch (err) {
+    logger.warn('recall-store', 'related: ledger read failed', { error: (err as Error).message });
+    return null;
+  } finally {
+    ledger.close();
+  }
+}
+
+/** One raw word candidate of a related query. */
+interface RelatedWordHit {
+  id: string;
+  /** bm25 as returned: negative, lower is better. */
+  score: number;
+  title: string | null;
+  recap: string | null;
+  /** how many of THIS query's terms appear in the live title+recap */
+  n: number;
+}
+
+/** The raw word side of one related query: OR-query the inbox docs with THIS
+ *  query's terms, group by conversation (best bm25), drop the seed's own
+ *  conversation / skill-source roots / bus mail, and count the shared
+ *  title+recap terms. NO score cut and NO shared-term cut - the word-only path
+ *  applies those itself, and the combined search needs every candidate's
+ *  ratio (2026-12-16). */
+function searchRelatedWordHits(
+  db: Database.Database,
+  ledger: Database.Database,
+  seed: RelatedSeed,
+  terms: string[],
+  rowLimit: number
+): RelatedWordHit[] {
+  if (terms.length === 0) return [];
+  const ftsQuery = terms.map((t) => `"${t}"`).join(' OR ');
+
+  let rows: Array<{ ref_json: string; score: number }>;
+  try {
+    rows = db
+      .prepare(
+        `SELECT d.ref_json AS ref_json, bm25(docs_fts, 0, 6.0, 1.0) AS score
+           FROM docs_fts JOIN docs d ON d.doc_id = docs_fts.doc_id
+          WHERE docs_fts MATCH ? AND d.source = 'inbox'
+          ORDER BY score LIMIT ?`
+      )
+      .all(ftsQuery, Math.max(1, Math.trunc(rowLimit))) as Array<{ ref_json: string; score: number }>;
+  } catch (err) {
+    logger.warn('recall-store', 'related: search failed', { error: (err as Error).message });
+    return [];
+  }
+
+  const bestByConversation = new Map<string, number>();
+  for (const row of rows) {
+    let ref: Record<string, unknown>;
+    try {
+      ref = JSON.parse(row.ref_json) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const conv = typeof ref.conversation_id === 'string' ? ref.conversation_id : '';
+    if (conv === '' || conv === seed.conversationId) continue;
+    const prev = bestByConversation.get(conv);
+    if (prev === undefined || row.score < prev) bestByConversation.set(conv, row.score);
+  }
+  if (bestByConversation.size === 0) return [];
+
+  const rootStmt = ledger.prepare('SELECT source, request_text FROM tasks WHERE task_id = ?');
+  const metaStmt = ledger.prepare('SELECT title, recap FROM conversation_meta WHERE conversation_id = ?');
+  const hits: RelatedWordHit[] = [];
+  for (const [conv, score] of bestByConversation) {
+    const root = rootStmt.get(conv) as { source: string | null; request_text: string | null } | undefined;
+    if (root && root.source === 'skill') continue;
+    if (root && (root.request_text ?? '').startsWith('Message bus-')) continue;
+    const meta = metaStmt.get(conv) as { title: string | null; recap: string | null } | undefined;
+    const title = meta?.title ?? null;
+    const recap = meta?.recap ?? null;
+    const hay = new Set(relatedTokens(`${title ?? ''} ${recap ?? ''}`));
+    hits.push({ id: conv, score, title, recap, n: terms.filter((t) => hay.has(t)).length });
+  }
+  return hits;
+}
+
+/** The word-only path: the raw hits cut to conversations whose live
+ *  title+recap share >= 2 of THIS query's terms, then cut at 55% of THIS
+ *  query's best kept score (bm25 is negative: compare absolute values). The
+ *  message and subject queries run this separately and never compare scores
+ *  with each other. */
+function searchRelatedQuery(
+  db: Database.Database,
+  ledger: Database.Database,
+  seed: RelatedSeed,
+  terms: string[],
+  matched: 'message' | 'subject'
+): Array<{ id: string; score: number; title: string | null; recap: string | null; matched: 'message' | 'subject' }> {
+  const kept = searchRelatedWordHits(db, ledger, seed, terms, 200)
+    .filter((h) => h.n >= 2)
+    .sort((a, b) => a.score - b.score);
+  if (kept.length === 0) return [];
+
+  const bestKeptAbs = Math.max(...kept.map((k) => Math.abs(k.score)));
+  const threshold = bestKeptAbs * 0.55;
+  return kept
+    .filter((k) => Math.abs(k.score) >= threshold)
+    .map((k) => ({ id: k.id, score: k.score, title: k.title, recap: k.recap, matched }));
+}
+
+/** Steps 4-7 over the two queries: up to 3 from MESSAGE (best first), then up
+ *  to 3 from SUBJECT that are not already listed, cut at `limit`; title,
+ *  recap and last_at are read live from the ledger for the survivors. */
+function queryRelatedConversations(
+  db: Database.Database,
+  ledgerPath: string,
+  seed: RelatedSeed,
+  limit: number
+): RelatedConversation[] {
+  // Bus mail never runs the MESSAGE query (2026-12-16) - the same rule the
+  // meaning path applies.
+  const messageTerms = isBusMailSeed(seed) ? [] : seed.messageTerms;
+  if (messageTerms.length === 0 && seed.subjectTerms.length === 0) return [];
+
+  let ledger: Database.Database;
+  try {
+    ledger = openSqliteDb(ledgerPath, { readonly: true, fileMustExist: true });
+  } catch (err) {
+    logger.warn('recall-store', 'related: ledger unreadable', { error: (err as Error).message });
+    return [];
+  }
+  try {
+    ledger.pragma('busy_timeout = 3000');
+    // A vague message (fewer than 3 distinct terms) lists no MESSAGE result,
+    // in either path (2026-12-16).
+    const message = messageTerms.length < RELATED_VAGUE_MIN_TERMS
+      ? []
+      : searchRelatedQuery(db, ledger, seed, messageTerms, 'message').slice(0, 3);
+    const listed = new Set(message.map((m) => m.id));
+    const subject = searchRelatedQuery(db, ledger, seed, seed.subjectTerms, 'subject')
+      .filter((s) => !listed.has(s.id))
+      .slice(0, 3);
+
+    const lastStmt = ledger.prepare('SELECT MAX(created_at) AS t FROM tasks WHERE conversation_id = ?');
+    const max = Math.max(0, Math.trunc(limit));
+    return [...message, ...subject].slice(0, max).map((k) => {
+      const last = lastStmt.get(k.id) as { t: string | null } | undefined;
+      return { conversation_id: k.id, title: k.title, recap: k.recap, last_at: last?.t ?? null, matched: k.matched };
+    });
+  } catch (err) {
+    logger.warn('recall-store', 'related: ledger read failed', { error: (err as Error).message });
+    return [];
+  } finally {
+    ledger.close();
+  }
+}
+
+/** Optional dependencies of relatedConversations: `embedder` UNDEFINED means
+ *  load it (the CLI --related path), an explicit null means never load (tests,
+ *  the bot). `refresh` false skips this call's inbox index refresh and
+ *  meaning-vector refresh (the standing --serve-related helper refreshes at
+ *  most once a minute); every other caller leaves it out and refreshes. */
+export interface RelatedConversationDeps {
+  embedder?: MeaningEmbedder | null;
+  refresh?: boolean;
+}
+
+/** A skill-started or bus-mail conversation is never a related suggestion -
+ *  the word path's exclusions, applied to meaning candidates too. The root
+ *  task is looked up by task_id = conversation id, exactly as
+ *  searchRelatedQuery does. */
+function meaningCandidateExcluded(rootStmt: Database.Statement, conversationId: string): boolean {
+  const root = rootStmt.get(conversationId) as { source: string | null; request_text: string | null } | undefined;
+  if (!root) return false;
+  if (root.source === 'skill') return true;
+  return (root.request_text ?? '').startsWith('Message bus-');
+}
+
+// The combined related search's keep rules, measured 16 Dec 2026 on the
+// pre-registered 10-conversation set (08-verify-part2-REPORT.md beside the
+// brief): 9 of 10 found, with few unrelated items.
+const RELATED_MEANING_STRONG = 0.45;
+const RELATED_MEANING_WITH_WORDS = 0.37;
+const RELATED_MEANING_WEAK_WITH_WORDS = 0.26;
+const RELATED_WORD_RATIO = 0.6;
+const RELATED_SHARED_TERMS = 2;
+const RELATED_VAGUE_MIN_TERMS = 3;
+const RELATED_VAGUE_ONE_MEANING = 0.5;
+const RELATED_SUBJECT_MEANING = 0.6;
+const RELATED_WORD_ROW_LIMIT = 400;
+
+/** The combined keep rule (2026-12-16): MESSAGE at m >= 0.45, or m >= 0.37
+ *  with word support (r >= 0.6), or m >= 0.26 with two shared title+recap
+ *  terms and word support; SUBJECT at m >= 0.60 with two shared terms. */
+function keepsRelated(m: number, n: number, r: number, matched: 'message' | 'subject'): boolean {
+  if (matched === 'subject') return m >= RELATED_SUBJECT_MEANING && n >= RELATED_SHARED_TERMS;
+  return (
+    m >= RELATED_MEANING_STRONG ||
+    (m >= RELATED_MEANING_WITH_WORDS && r >= RELATED_WORD_RATIO) ||
+    (m >= RELATED_MEANING_WEAK_WITH_WORDS && n >= RELATED_SHARED_TERMS && r >= RELATED_WORD_RATIO)
+  );
+}
+
+/** The combined path (2026-12-16): each query runs BOTH searches over the same
+ *  candidates (the meaning score m, the shared title+recap term count n, and
+ *  the word score r = best bm25 / best bm25 of the candidates with n >= 2, or
+ *  of all when none has n >= 2, 0 without a word hit), keeps by the rules
+ *  above, and takes up to 3 per query: MESSAGE first, then SUBJECT. A vague
+ *  message lists no MESSAGE result below 3 distinct terms and needs m >= 0.50
+ *  at exactly 3. Title, recap and last_at come live from the ledger. */
+async function queryRelatedByMeaning(
+  db: Database.Database,
+  ledgerPath: string,
+  seed: RelatedSeed,
+  embedder: MeaningEmbedder,
+  limit: number
+): Promise<RelatedConversation[]> {
+  let ledger: Database.Database;
+  try {
+    ledger = openSqliteDb(ledgerPath, { readonly: true, fileMustExist: true });
+  } catch (err) {
+    logger.warn('recall-store', 'related: ledger unreadable', { error: (err as Error).message });
+    return [];
+  }
+  try {
+    ledger.pragma('busy_timeout = 3000');
+    const rootStmt = ledger.prepare('SELECT source, request_text FROM tasks WHERE task_id = ?');
+    const metaStmt = ledger.prepare('SELECT title, recap FROM conversation_meta WHERE conversation_id = ?');
+    const lastStmt = ledger.prepare('SELECT MAX(created_at) AS t FROM tasks WHERE conversation_id = ?');
+    const listed = new Set<string>([seed.conversationId]);
+
+    const runQuery = async (
+      text: string,
+      terms: string[],
+      matched: 'message' | 'subject'
+    ): Promise<Array<{ id: string; score: number }>> => {
+      if (text.trim() === '') return [];
+      // Mask the WHOLE text, then cut to 600: a secret on the cut line was
+      // half masked (2026-12-16).
+      const input = (redactCredentials(text) as string).slice(0, 600);
+      const matches = await searchByMeaning(db, embedder, input, { excludeConversation: seed.conversationId });
+      if (matches.length === 0) return [];
+
+      const words = searchRelatedWordHits(db, ledger, seed, terms, RELATED_WORD_ROW_LIMIT);
+      const wordById = new Map(words.map((w) => [w.id, w]));
+      const shared = words.filter((w) => w.n >= RELATED_SHARED_TERMS);
+      const top =
+        shared.length > 0
+          ? Math.max(...shared.map((w) => Math.abs(w.score)))
+          : Math.max(0, ...words.map((w) => Math.abs(w.score)));
+
+      const out: Array<{ id: string; score: number }> = [];
+      for (const match of matches) {
+        // matches are best first; no rule keeps anything under the lowest one
+        if (out.length >= 3 || match.score < RELATED_MEANING_WEAK_WITH_WORDS) break;
+        if (listed.has(match.conversation_id)) continue;
+        if (meaningCandidateExcluded(rootStmt, match.conversation_id)) continue;
+        const word = wordById.get(match.conversation_id);
+        const meta = metaStmt.get(match.conversation_id) as { title: string | null; recap: string | null } | undefined;
+        const hay = new Set(relatedTokens(`${meta?.title ?? ''} ${meta?.recap ?? ''}`));
+        const n = terms.filter((t) => hay.has(t)).length;
+        const r = word !== undefined && top > 0 ? Math.abs(word.score) / top : 0;
+        if (keepsRelated(match.score, n, r, matched)) out.push({ id: match.conversation_id, score: match.score });
+      }
+      return out;
+    };
+
+    const messageTerms = isBusMailSeed(seed) ? [] : seed.messageTerms;
+    let message: Array<{ id: string; score: number }> = [];
+    if (messageTerms.length >= RELATED_VAGUE_MIN_TERMS) {
+      message = await runQuery(cleanRelatedRequest(seed.requestText), messageTerms, 'message');
+      if (messageTerms.length === RELATED_VAGUE_MIN_TERMS) {
+        message = message.filter((m) => m.score >= RELATED_VAGUE_ONE_MEANING);
+      }
+    }
+    for (const m of message) listed.add(m.id);
+    const subject = await runQuery(`${seed.title ?? ''}. ${seed.recap ?? ''}`.trim(), seed.subjectTerms, 'subject');
+
+    const picked = [
+      ...message.map((m) => ({ ...m, matched: 'message' as const })),
+      ...subject.map((s) => ({ ...s, matched: 'subject' as const })),
+    ];
+    const max = Math.max(0, Math.trunc(limit));
+    return picked.slice(0, max).map((p) => {
+      const meta = metaStmt.get(p.id) as { title: string | null; recap: string | null } | undefined;
+      const last = lastStmt.get(p.id) as { t: string | null } | undefined;
+      return {
+        conversation_id: p.id,
+        title: meta?.title ?? null,
+        recap: meta?.recap ?? null,
+        last_at: last?.t ?? null,
+        matched: p.matched,
+      };
+    });
+  } finally {
+    // No catch here on purpose: an embedder failure must reach
+    // relatedConversations and fall back to the word search, never read as
+    // "no related conversations".
+    ledger.close();
+  }
+}
+
+/** Conversations related to one task (`pa recall --related <task_id>`): the
+ *  task's message and its conversation's subject become TWO independent
+ *  queries, each scored on its own; the best of each wins. With an embedder
+ *  and stored vectors the queries run by MEANING (2026-12-16); without one,
+ *  without vectors, or when anything in the meaning path throws, the present
+ *  word search runs instead. Refreshes only the inbox source first,
+ *  busy-tolerantly (a locked index still answers from the existing one). A
+ *  member task, a missing task, or no usable terms -> []. */
+export async function relatedConversations(
+  dbPath: string,
+  sources: RecallSources,
+  taskId: string,
+  limit = 6,
+  deps?: RelatedConversationDeps
+): Promise<RelatedConversation[]> {
+  if (!sources.inbox) return [];
+  const ledgerPath = resolvePath(sources.inbox.ledgerPath);
+  const seed = readRelatedSeed(ledgerPath, taskId);
+  if (!seed) return [];
+
+  const db = openStore(dbPath);
+  try {
+    // refresh:false (the standing --serve-related helper, at most once a
+    // minute) skips both writes below; every other caller refreshes.
+    const doRefresh = deps?.refresh !== false;
+    // The embedder loads in parallel with the inbox refresh (a no-op promise
+    // when the caller pinned one, so tests never touch the model).
+    const embedderPromise =
+      deps !== undefined && 'embedder' in deps ? Promise.resolve(deps.embedder ?? null) : loadMeaningEmbedder();
+    const refresh = doRefresh
+      ? tolerateRefreshFailure('inbox refresh', () =>
+          indexInboxSource(db, prepareUpsertStmts(db), { ledgerPath })
+        )
+      : null;
+    const embedder = await embedderPromise;
+    if (refresh) await refresh;
+
+    if (embedder) {
+      try {
+        ensureMeaningSchema(db);
+        const hasVectors = db.prepare('SELECT 1 FROM inbox_vectors LIMIT 1').get() !== undefined;
+        if (hasVectors) {
+          if (doRefresh) await refreshMeaningVectors(db, ledgerPath, embedder, { maxTexts: 64, budgetMs: 1500 });
+          return await queryRelatedByMeaning(db, ledgerPath, seed, embedder, limit);
+        }
+      } catch (err) {
+        logger.warn('recall-store', 'related: meaning search failed; using the word search', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return queryRelatedConversations(db, ledgerPath, seed, limit);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Build/maintain the meaning vectors outside the query path, for the CLI's
+ * `--setup-meaning` and `--reindex` only: opens the store, optionally runs the
+ * inbox source refresh first, then refreshes vectors (no limits by default).
+ * The maintenance job never calls this - `runRecallEngine('index')` stays
+ * vector-free, so the 10-minute job never loads the model.
+ */
+export async function refreshMeaningIndex(
+  embedder: MeaningEmbedder,
+  sources: RecallSources,
+  opts: { refreshInbox?: boolean; maxTexts?: number; budgetMs?: number } = {}
+): Promise<{ embedded: number; remaining: number }> {
+  if (!sources.inbox) return { embedded: 0, remaining: 0 };
+  const ledgerPath = resolvePath(sources.inbox.ledgerPath);
+  const db = openStore(join(paHome(), 'recall.sqlite'));
+  try {
+    if (opts.refreshInbox) await indexInboxSource(db, prepareUpsertStmts(db), { ledgerPath });
+    return await refreshMeaningVectors(db, ledgerPath, embedder, {
+      maxTexts: opts.maxTexts ?? Infinity,
+      budgetMs: opts.budgetMs ?? Infinity,
+    });
   } finally {
     db.close();
   }

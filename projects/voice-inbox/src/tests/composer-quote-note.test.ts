@@ -72,7 +72,7 @@ const byLabel = (root: any, label: string) => findAll(root, (x) => x.attrs['aria
 
 const FUNCS = [
   'composerPasteIsInline', 'composerCountHint', 'composerLooksLikeCode', 'composerPartInfo', 'composerQuoteText',
-  'composerPartsText', 'openComposer',
+  'composerPartsText', 'composerPasteToken', 'composerPasteSpans', 'composerExpandPastes', 'composerMendPastes', 'openComposer',
 ];
 
 interface Sandbox {
@@ -136,7 +136,7 @@ function makeSandbox(notesResponse?: any): Sandbox {
     const relativeTime = () => '5 min ago';
     const textLinesIcon = icon('lines'), notesGlyph = icon('notes-glyph');
   `;
-  const consts = sliceConst('COMPOSER_PASTE_INLINE_MAX');
+  const consts = ['COMPOSER_PASTE_INLINE_MAX', 'PASTE_OPEN', 'PASTE_CLOSE', 'PASTE_TOKEN_RE'].map(sliceConst).join('\n');
   const src = stubs + '\n' + consts + '\n' + FUNCS.map(sliceFunction).join('\n') + `
     return { fn: { ${FUNCS.join(', ')} }, state, sheet: () => sheetEl, ui: () => composerUi };`;
   const factory = new Function('makeNode', 'apiCalls', 'previews', 'body', 'notesResponse', src);
@@ -159,6 +159,10 @@ function paste(sb: Sandbox, text: string) {
   });
   return prevented;
 }
+const fieldOf = (sb: Sandbox) => byClass(sb.sheet(), 'composer-field')[0];
+/** The chips the layer behind the field draws, as the operator reads them. */
+const blocks = (sb: Sandbox) => byClass(sb.sheet(), 'composer-paste').map((b) => textOf(b).replace(/[\u2063\u2064]/g, '').replace(/\u00a0/g, ' ').trim());
+const sent = (sb: Sandbox) => sb.fn.composerPartsText(sb.state.composer.items, sb.fn.composerExpandPastes(fieldOf(sb).value, sb.state.composer.pastes));
 const pills = (sb: Sandbox) => byClass(byClass(sb.sheet(), 'composer-items')[0], 'composer-pill');
 const flush = () => new Promise((r) => setImmediate(r));
 
@@ -170,19 +174,17 @@ describe('(a) short single-line paste stays in the field (Cursor rule)', () => {
     assert.equal(sb.state.composer.items.length, 0);
     assert.equal(pills(sb).length, 0);
     assert.equal(paste(sb, 'x'.repeat(120)), false, '120 chars is still inline');
-    assert.equal(paste(sb, 'x'.repeat(121)), true, '121 chars becomes a pill');
+    assert.equal(paste(sb, 'x'.repeat(121)), true, '121 chars becomes a block');
   });
 });
 
-describe('(b) a bulk paste becomes a labelled pill', () => {
+describe('(b) a bulk paste becomes a labelled block at the cursor', () => {
   it('multi-line text is "Pasted text" with "3 lines"', () => {
     const sb = makeSandbox();
     sb.fn.openComposer({});
     assert.equal(paste(sb, 'first line\nsecond line\nthird line'), true);
-    assert.equal(sb.state.composer.items.length, 1);
-    const [pill] = pills(sb);
-    assert.equal(textOf(byClass(pill, 'composer-pill-label')[0]), 'Pasted text');
-    assert.equal(textOf(byClass(pill, 'composer-pill-hint')[0]), '3 lines');
+    assert.equal(sb.state.composer.items.length, 0, 'nothing moves above the field');
+    assert.deepEqual(blocks(sb), ['Pasted text · 3 lines']);
   });
   it('code-looking text is "Pasted code"; a long one-liner says N chars, 1.2k style from 1000', () => {
     const sb = makeSandbox();
@@ -190,11 +192,8 @@ describe('(b) a bulk paste becomes a labelled pill', () => {
     paste(sb, 'function add(a, b) {\n  return a + b;\n}');
     paste(sb, 'y'.repeat(1234));
     paste(sb, 'z'.repeat(300));
-    const [code, big, mid] = pills(sb);
-    assert.equal(textOf(byClass(code, 'composer-pill-label')[0]), 'Pasted code');
-    assert.equal(textOf(byClass(big, 'composer-pill-hint')[0]), '1.2k chars');
-    assert.equal(textOf(byClass(mid, 'composer-pill-hint')[0]), '300 chars');
-    assert.equal(textOf(byClass(big, 'composer-pill-label')[0]), 'Pasted text');
+    paste(sb, 'q'.repeat(300));
+    assert.deepEqual(blocks(sb), ['Pasted code · 3 lines', 'Pasted text · 1.2k chars', 'Pasted text · 300 chars', 'Pasted text 2 · 300 chars']);
   });
   it('code detection needs two lines and a code token', () => {
     const sb = makeSandbox();
@@ -203,11 +202,37 @@ describe('(b) a bulk paste becomes a labelled pill', () => {
     assert.equal(sb.fn.composerLooksLikeCode('a\nimport os'), true);
     assert.equal(sb.fn.composerLooksLikeCode('default\nvalue'), false, '"def" inside a word is not code');
   });
-  it('sent text for a paste is unchanged: the pasted text itself, joined as before', () => {
+  it('the block is sent in the place it was pasted, with its own words', () => {
+    const sb = makeSandbox();
+    sb.fn.openComposer({});
+    const field = fieldOf(sb);
+    field.value = 'before after';
+    field.selectionStart = field.selectionEnd = 7;
+    paste(sb, 'one\ntwo');
+    assert.equal(sent(sb), 'before\n\none\ntwo\n\nafter');
+    const line = 'w'.repeat(130);
+    field.value = 'say  now';
+    field.selectionStart = field.selectionEnd = 4;
+    paste(sb, line);
+    assert.equal(sent(sb), 'say ' + line + '  now', 'a single line stays inside its sentence');
+  });
+  it('an edit that cuts into a block removes all of it; letters landing inside move behind it', () => {
     const sb = makeSandbox();
     sb.fn.openComposer({});
     paste(sb, 'one\ntwo');
-    assert.equal(sb.fn.composerPartsText(sb.state.composer.items, 'tail'), 'one\ntwo\n\ntail');
+    const pastes = sb.state.composer.pastes;
+    const [token] = [...pastes.keys()] as string[];
+    const text = 'a ' + token + ' b';
+    const end = 2 + token.length;
+    assert.deepEqual(sb.fn.composerMendPastes(text, text.slice(0, end - 1) + text.slice(end), pastes), { value: 'a  b', caret: 2 });
+    assert.deepEqual(sb.fn.composerMendPastes(text, text.slice(0, 5) + 'x' + text.slice(5), pastes), { value: 'a ' + token + 'x b', caret: end + 1 });
+    assert.equal(sb.fn.composerMendPastes(text, text + 'c', pastes), null, 'typing elsewhere is left alone');
+    assert.equal(sb.fn.composerMendPastes(text, 'a  b', pastes), null, 'a block removed whole is left alone');
+  });
+  it('a recording made after a pasted block is sent after it', () => {
+    const sb = makeSandbox();
+    assert.equal(sb.fn.composerPartsText([{ kind: 'voice' }, { kind: 'voice', afterField: true }], 'words'),
+      '[Voice note 1]\n\nwords\n\n[Voice note 2]');
   });
 });
 

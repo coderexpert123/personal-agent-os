@@ -46,7 +46,8 @@ import {
   recordOutbound,
 } from '../lib/bus-pairs.js';
 import { deliverOperatorOutput } from '../lib/operator-output.js';
-import { voiceInboxLedgerPath, voiceInboxTaskRow, voiceInboxTenantRole } from '../lib/voice-inbox-ledger.js';
+import { voiceInboxConversationLabel, voiceInboxLedgerPath, voiceInboxTaskRow, voiceInboxTenantRole } from '../lib/voice-inbox-ledger.js';
+import { peerExcerpt, withSenderConversation } from '../lib/bus-peer-text.js';
 import { installBusHooks, busHooksStatus } from '../lib/provision.js';
 import { runQuietStdout } from './verify-install.js';
 import { repoRootFromModule } from '../lib/git-root.js';
@@ -422,7 +423,7 @@ async function busPeer(args: string[], execFn?: ExecFn): Promise<number> {
   const result = await sendCrossMachine({
     to,
     from,
-    body,
+    body: withSenderConversation(local === undefined ? null : voiceInboxConversationLabel(local), body),
     replyTo: bound ? bound.lastIn : null,
     fresh: newConversation,
     id,
@@ -455,8 +456,8 @@ async function busPeer(args: string[], execFn?: ExecFn): Promise<number> {
     // the two lines the calling worker reads.
     const card = await runQuietStdout(() => deliverOperatorOutput({
       subject: `Sent to your ${profile} assistant`,
-      body: `${shown}\n\n(Message ${id} to ${to}. The answer arrives here as a new turn.)`,
-      opts: { skillName: 'pa-bus', quiet: true, originTask: conversation, dedupKey: `bus-sent:${id}` },
+      body: `${shown}\n\n(The answer arrives here as a new turn. Ref ${id})`,
+      opts: { skillName: 'pa-bus', quiet: true, originTask: conversation, dedupKey: `bus-sent:${id}`, short: peerExcerpt(body) },
     }));
     if (!card.delivered) {
       console.error(`pa bus peer: warning: the sent-message card was not delivered (${card.reason})`);

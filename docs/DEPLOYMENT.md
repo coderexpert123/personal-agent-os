@@ -260,6 +260,14 @@ Need CI / GitHub Actions on the substrate?
 
 ---
 
+## Single-remote release flow
+
+A single-remote install keeps one remote and one branch. The release flow ([`release-flow.md`](release-flow.md)) treats it as **degenerate** when `public_remote` equals `private_remote`, `merge_branch` equals `machine_branch`, and `release_branch` equals `merge_branch`; a config with no `git_workflow.refs` block is degenerate by default.
+
+In that mode `pa flow config --json` prints `"degenerate": true`, and both `pa update --from merge` and `pa update --from release` mean `origin/main`, merged by the plain update engine. The nightly push arm runs the release flow directly: the existing gated push of `origin/main` without the publication judge, and the night is classified from the landing check.
+
+No flow job acts until `git_workflow.flow.role` is set, so a single-remote install runs no watch, peer, pull-back or dispatch jobs. The public-write lock, the publisher clone and the records still exist for the day an install grows a second repository.
+
 ## See also
 
 - [`QUICKSTART.md`](QUICKSTART.md) — build, configure, and run your first skill

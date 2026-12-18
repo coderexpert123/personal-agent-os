@@ -53,6 +53,8 @@ export interface HopDeps {
   clockFn?: () => Date;
   exitFn?: (code: number) => never;
   paHomeFn?: () => string;
+  /** --owner-pid poll interval in ms (default 3000); injectable for tests. */
+  ownerCheckIntervalMs?: number;
 }
 
 export interface SpawnOptions {
@@ -290,6 +292,8 @@ export interface HopOptions {
   from: string;
   model?: string | null;
   timeoutSecs?: number;
+  /** When set, the child tree is ended (exit 143) once this process is gone. */
+  ownerPid?: number;
   guard?: 'git-stash' | null;
   dispatchId?: string | null;
   logPath?: string | null;
@@ -319,6 +323,8 @@ export async function runHop(
   let childPid = 0;
   let childExitCode = 0;
   let timedOut = false;
+  let ownerGone = false;
+  let childExited = false;
   let dispatchStartedWritten = false;
 
   const decoder = new StringDecoder('utf8');
@@ -387,6 +393,28 @@ export async function runHop(
     }, opts.timeoutSecs * 1000);
   }
 
+  // --owner-pid: a helper whose owner was killed from outside (taskkill /F
+  // without /T, a closed terminal) would otherwise keep working unseen. Poll
+  // the owner; ESRCH means it is gone (EPERM and any other error mean alive).
+  // Same kill path as --timeout, distinct exit code (143 = SIGTERM).
+  let ownerTimer: NodeJS.Timeout | null = null;
+  const ownerCheckMs = deps.ownerCheckIntervalMs ?? 3000;
+  if (opts.ownerPid && opts.ownerPid > 0) {
+    const ownerPid = opts.ownerPid;
+    ownerTimer = setInterval(() => {
+      if (childExited) return;
+      let alive = true;
+      try {
+        process.kill(ownerPid, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH') alive = false;
+      }
+      if (alive) return;
+      ownerGone = true;
+      signalHandler();
+    }, ownerCheckMs);
+  }
+
   process.on('SIGINT', signalHandler);
   process.on('SIGTERM', signalHandler);
 
@@ -410,18 +438,26 @@ export async function runHop(
     // pending but the event loop has already resolved", 2026-10-31 gate).
     const exitPromise = new Promise<void>((resolve) => {
       child!.on('exit', (code) => {
+        childExited = true;
         if (timedOut) {
           childExitCode = 124;
+        } else if (ownerGone) {
+          childExitCode = 143;
         } else {
           childExitCode = code ?? 0;
         }
         resolve();
       });
       child!.on('error', () => {
+        childExited = true;
         childExitCode = 1;
         resolve();
       });
     });
+
+    // The owner may have been seen gone before the child existed (a tick
+    // between the interval starting and the spawn): end it now.
+    if (ownerGone) signalHandler();
 
     const stdout = child.stdout!;
     const stderr = child.stderr!;
@@ -447,7 +483,9 @@ export async function runHop(
     // Once the child settles, the --timeout timer must neither hold the event
     // loop open for the remaining window nor fire signalHandler at a recycled
     // pid (killTree's taskkill). Clearing an already-fired timer is a no-op.
+    // Same for the --owner-pid poll interval.
     if (timeoutTimer) clearTimeout(timeoutTimer);
+    if (ownerTimer) clearInterval(ownerTimer);
     process.off('SIGINT', signalHandler);
     process.off('SIGTERM', signalHandler);
     await writeDispatchRow('terminal');

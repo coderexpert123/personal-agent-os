@@ -640,8 +640,8 @@ describe('POSIX snapshot createdMs from the elapsed column', () => {
   });
 });
 
-describe('live darwin process snapshot', () => {
-  it('reports this process start time', { skip: platform() !== 'darwin' }, async () => {
+describe('live process snapshot', () => {
+  it('reports this process start time', { skip: platform() !== 'darwin' && platform() !== 'win32' }, async () => {
     const record = (await getProcessSnapshot(undefined, true)).get(process.pid);
     const expected = Date.now() - process.uptime() * 1000;
     assert.ok(record, 'own pid must be in the snapshot');

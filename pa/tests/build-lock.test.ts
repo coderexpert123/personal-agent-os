@@ -740,6 +740,66 @@ describe('build-lock: assertDistFresh (AI-180)', () => {
     }
   });
 
+  it("voice-inbox test copy: distDirName 'dist-test' judges dist-test, not dist", async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pa-dist-vi-testcopy-'));
+    const distDir = join(root, 'projects', 'voice-inbox', 'dist');
+    const testCopyDir = join(root, 'projects', 'voice-inbox', 'dist-test');
+    const srcDir = join(root, 'projects', 'voice-inbox', 'src');
+    await mkdir(distDir, { recursive: true });
+    await mkdir(testCopyDir, { recursive: true });
+    await mkdir(srcDir, { recursive: true });
+    try {
+      await writeFile(join(srcDir, 'server.ts'), '// edited once\n');
+      // Dated after the stale stamp, before any fresh stamp: stale for a
+      // 2020 build, fresh for a now build — no same-tick mtime race.
+      const mid = new Date('2021-01-01T00:00:00.000Z');
+      await utimes(join(srcDir, 'server.ts'), mid, mid);
+      const freshStamp = (dir: string, builtAt: string) =>
+        writeFile(
+          join(dir, '.build-stamp'),
+          JSON.stringify({ builtAt, sha: 'v1c1234', pkg: 'voice-inbox' }) + '\n',
+          'utf8'
+        );
+      const now = new Date().toISOString();
+
+      // dist fresh + dist-test stale: judging the test copy refuses, and the
+      // message names the command that rebuilds the test copy.
+      await freshStamp(distDir, now);
+      await freshStamp(testCopyDir, STALE_DATE);
+      await assert.rejects(
+        () =>
+          assertDistFresh({
+            pkg: 'voice-inbox',
+            repoRoot: root,
+            distDirName: 'dist-test',
+            revParseFn: async () => 'v1c1234',
+          }),
+        (err: Error) => {
+          assert.match(err.message, /DIST STALE \(voice-inbox\)/);
+          assert.match(err.message, /npm run build -- --test-copy/);
+          return true;
+        }
+      );
+
+      // dist stale + dist-test fresh: judging the test copy accepts, while
+      // the default (no distDirName) still judges the live dist and refuses.
+      await freshStamp(distDir, STALE_DATE);
+      await freshStamp(testCopyDir, now);
+      await assertDistFresh({
+        pkg: 'voice-inbox',
+        repoRoot: root,
+        distDirName: 'dist-test',
+        revParseFn: async () => 'v1c1234',
+      });
+      await assert.rejects(
+        () => assertDistFresh({ pkg: 'voice-inbox', repoRoot: root, revParseFn: async () => 'v1c1234' }),
+        /DIST STALE \(voice-inbox\)/
+      );
+    } finally {
+      await cleanupSandbox({ root, distDir, srcDir, testsDir: distDir, stampPath: '' });
+    }
+  });
+
   it(`PA_ALLOW_STALE_DIST=1 warns and continues instead of refusing`, async () => {
     const s = await makePaSandbox('allow');
     const origError = console.error;

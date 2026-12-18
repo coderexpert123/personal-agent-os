@@ -36,7 +36,7 @@ const REQ: TypeSafeRequest = {
   questions: { q: { type: 'choice' as const, instructions: 'pick', criteria: { a: 'A', b: 'B' } } },
 };
 const OK_BODY = {
-  model: 'jev-latest',
+  model: 'jev-1.16.0',
   answers: { q: { type: 'choice', choice: 'a', probabilities: { a: 0.9, b: 0.1 }, confidence: 0.8 } },
   usage: { input_tokens: 12, output_tokens: 3 },
 };
@@ -85,7 +85,7 @@ describe('askSystemOne', () => {
     const headers = calls[0].init.headers as Record<string, string>;
     assert.equal(headers.Authorization, 'Bearer test-key-1');
     const body = JSON.parse(String(calls[0].init.body));
-    assert.equal(body.model, 'jev-latest');
+    assert.equal(body.model, 'jev-1.16.0');
     assert.deepEqual(body.state, REQ.state);
     assert.deepEqual(body.questions, REQ.questions);
   });

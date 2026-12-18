@@ -30,7 +30,9 @@ export interface AnswerPart {
   ask_task_id?: string;
   /** Worker only, when it matches /^vi-[0-9a-f]{12}$/. */
   for_task?: string;
-  /** Worker part, turn state 'done', order < final order. */
+  /** Worker part, turn state 'done', order < final order — never a part that
+   *  answers one of the operator's messages (for_task): an answer keeps its
+   *  place (stable answer cards, operator 2026-12-18). */
   folded: boolean;
   /** A final order exists AND order > final order. */
   after_final: boolean;
@@ -131,7 +133,9 @@ export function projectTurnParts(input: {
       text: win.text,
       ...(win.title !== '' ? { title: win.title } : {}),
       ...(win.forTask !== '' ? { for_task: win.forTask } : {}),
-      folded: folding && finalOrder !== null && first.event_id < finalOrder,
+      // Stable answer cards (operator, 2026-12-18): only work products fold;
+      // a part that answers one of the operator's messages stays open.
+      folded: win.forTask === '' && folding && finalOrder !== null && first.event_id < finalOrder,
       ...place(first.event_id),
     });
   }

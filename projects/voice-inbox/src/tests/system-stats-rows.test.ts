@@ -138,6 +138,7 @@ function renderStatsRows(statsOpen: boolean): FakeEl {
     'function settingsChevron() { return h(\'span\', { class: \'settings-chevron\' }, \'›\'); }',
     'function applySystemFocus() {}',
     'function openFailureSheet() {}',
+    sliceFunction('askToFixButton'),
     sliceFunction('systemAttentionRow'),
     sliceFunction('systemAttentionSection'),
     sliceFunction('systemActivityRow'),

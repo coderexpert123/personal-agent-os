@@ -414,7 +414,7 @@ describe('injection texts — conversation summary flags (AI-222)', () => {
     'things stand now; when unsure, resend the stored lines. Pass --title ' +
     '(short noun phrase, ≤60 chars, never request transcription), --recap ' +
     "(1-2 plain sentences on overall status) and --next (operator's next step " +
-    'only; omitted when nothing runnable by operator) to task_complete.py, ' +
+    'only, in 50 characters or fewer; omitted when nothing runnable by operator) to task_complete.py, ' +
     'and the same three flags to task_input.py create whenever you ask a ' +
     'question.';
   it('buildTargetInjectionText contains the AI-222 segment exactly once', () => {

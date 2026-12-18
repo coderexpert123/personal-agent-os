@@ -81,7 +81,7 @@ import {
 } from './bus-queue.js';
 import { log } from './log.js';
 import { notifyUser } from './notify.js';
-import { redactSecrets } from './redact.js';
+import { containsCredential } from './redact.js';
 import { safeLockOptions } from './safe-lock.js';
 import { voiceInboxLedgerPath, voiceInboxTaskRow, voiceInboxTenantRole } from './voice-inbox-ledger.js';
 import { TOPIC_KEY_RE, readVoiceInboxRoutingFileConfig } from './voice-inbox-routing-config.js';
@@ -601,8 +601,11 @@ export async function sendCrossMachine(
   if (input.body.length > BUS_XM_MAX_BODY_CHARS || Buffer.byteLength(json, 'utf8') > BUS_XM_MAX_BYTES) {
     return fail('oversize', `a cross-machine message is at most ${BUS_XM_MAX_BODY_CHARS} characters and ${BUS_XM_MAX_BYTES} bytes on the wire`);
   }
-  if (redactSecrets(input.body) !== input.body) {
+  if (containsCredential(input.body)) {
     return fail('secret-pattern', 'the body matches a secret pattern');
+  }
+  if (typeof input.replyTo === 'string' && containsCredential(input.replyTo)) {
+    return fail('secret-pattern', 'reply_to matches a secret pattern');
   }
   await input.beforeSpool?.(id);
 

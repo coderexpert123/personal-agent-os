@@ -466,3 +466,70 @@ def test_j9_operator_alone_writes_no_origin_keys(tmp_path, monkeypatch):
                      pa_home=tmp_path)
     assert bad.returncode == 2, bad.stdout + bad.stderr
     assert "--origin" in bad.stderr, bad.stderr
+
+
+# ---------------------------------------------------------------------------
+# T6 (2026-12-17): a resume forwards a retired area before routing
+# ---------------------------------------------------------------------------
+
+
+def write_registry(tmp_path: Path, registry: dict) -> None:
+    (tmp_path / "telegram-topic-names.json").write_text(
+        json.dumps(registry), encoding="utf-8")
+
+
+def test_t6_resume_forwards_retired_area(tmp_path, monkeypatch):
+    """The conversation's own routed_to 0_5 is retired into 0_7: the new task
+    routes to 0_7 (pwa queue) and the reason names the area it runs in."""
+    db_path = make_case(tmp_path, monkeypatch)
+    write_registry(tmp_path, {
+        str(CHAT_ID): {str(TELEGRAM_THREAD): {"name": "Shopping"}},
+        "0": {"0": {"name": "Inbox", "channel": "pwa", "kind": "ops"},
+              "7": {"name": "Money", "channel": "pwa",
+                    "lineage": {"parent": "0_3",
+                                "splitAt": "2026-12-01T10:00:00Z"},
+                    "lineage_chain": [
+                        {"parent": PWA_KEY,
+                         "splitAt": "2026-12-16T10:00:00Z"}]}},
+    })
+    proc = run_script("create_conversation_task.py", *join_argv(), pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    result = out_json(proc)
+    assert result["routed_to"] == "0_7", result
+    lines = pwa_queue_lines(tmp_path)
+    assert len(lines) == 1 and lines[0]["thread_id"] == 7, lines
+    assert fetch_one(db_path, "SELECT routed_to FROM tasks WHERE task_id = ?",
+                     (result["task_id"],))["routed_to"] == "0_7"
+    assert routing_reason(db_path, result["task_id"]) == (
+        "Resumed by a reminder; its old area was removed, so it runs in Money")
+
+
+def test_t6_resume_without_forwarding_lands_in_inbox(tmp_path, monkeypatch):
+    """A retired key with no forwarding note falls back to a live 0_0."""
+    db_path = make_case(tmp_path, monkeypatch)
+    write_registry(tmp_path, {
+        "0": {"0": {"name": "Inbox", "channel": "pwa", "kind": "ops"},
+              "9": {"name": "Shopping", "channel": "pwa"}},
+    })
+    proc = run_script("create_conversation_task.py", *join_argv(), pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    result = out_json(proc)
+    assert result["routed_to"] == "0_0", result
+    lines = pwa_queue_lines(tmp_path)
+    assert len(lines) == 1 and lines[0]["thread_id"] == 0, lines
+    assert fetch_one(db_path, "SELECT routed_to FROM tasks WHERE task_id = ?",
+                     (result["task_id"],))["routed_to"] == "0_0"
+    assert routing_reason(db_path, result["task_id"]) == (
+        "Resumed by a reminder; its old area was removed, so it runs in Inbox")
+
+
+def test_t6_missing_registry_keeps_todays_behaviour(tmp_path, monkeypatch):
+    """No registry: no remap, no 0_0 fallback, and route_task refuses the
+    unknown topic exactly as before (fail-open result with a route_error)."""
+    make_case(tmp_path, monkeypatch)
+    (tmp_path / "telegram-topic-names.json").unlink()
+    proc = run_script("create_conversation_task.py", *join_argv(), pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    result = out_json(proc)
+    assert result["routed_to"] is None, result
+    assert "topics file missing" in result["route_error"], result

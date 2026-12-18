@@ -29,7 +29,7 @@
 
 import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
 import { createRequire } from 'node:module';
@@ -77,6 +77,16 @@ import {
   lookupLine,
 } from './conversation-briefing.js';
 import { answerAndResume, type AnswerInput } from './answer-resume.js';
+import {
+  VOICE_PENDING_WORDS,
+  dropVoiceHold,
+  fillVoiceRefs,
+  holdVoiceAnswer,
+  readVoiceRef,
+  settledVoiceValue,
+  voiceRefs,
+  watchHeldVoiceAnswer,
+} from './voice-answer.js';
 import { conversationIsBusy, conversationLaneKey, type FollowupActionName, type FollowupEngine } from './followup-engine.js';
 import { ACTION_ID_RE, FOLLOWUP_REQUESTED, findFollowupAction, getFollowup, listConversationFollowups, publicFollowup, recordFollowupAction, transitionFollowup, type FollowupRequested, type FollowupRow } from './followups.js';
 import { projectTurnParts } from './turn-parts.js';
@@ -95,10 +105,9 @@ import {
   listAsks,
   listNotes,
   notesSummary,
-  searchNotes,
   seedForkNotes,
 } from './thread-notes-store.js';
-import { clearDoneTodos, createTodo, deleteTodo, listTodos, setTodo, TodoError } from './todos.js';
+import { clearDoneTodos, createTodo, deleteTodo, listTodos, setTodo, TodoError, TODO_SHORT_MAX } from './todos.js';
 import { kickEngine } from './bridge-writer.js';
 import {
   defaultWriteTokenFile,
@@ -117,6 +126,7 @@ import {
 import { isStatusChaseText } from './status-chase.js';
 import {
   acknowledgeConversation,
+  settleNextActionForTodo,
   appendEvent,
   ATTACHMENTS_PLACEHOLDER,
   conversationWorkerResource,
@@ -158,6 +168,7 @@ import {
   getActiveConversationShare,
   seedForkConversation,
   setConversationMeta,
+  setConversationDeleted,
   setConversationPinned,
   setConversationViewed,
   summarizeConversationById,
@@ -193,6 +204,7 @@ import { totpSnapshot } from './settings-totp.js';
 import {
   applyModelPrefsBody,
   buildSettingsModelsSnapshot,
+  readBrainView,
   isCliEnabled,
   isModelEnabled,
   readEffortProjection,
@@ -205,6 +217,7 @@ import type { ScreencastStore } from './screencast-store.js';
 import type { ScreencastInputStore } from './screencast-input-store.js';
 import { handleLiveRoute } from './routes-live.js';
 import { handleFrameTicketRoute } from './frame-ticket-route.js';
+import { handlePhoneRoute, phoneQueueDir } from './phone-remote-route.js';
 import { createCommandPalette } from './command-palette.js';
 import { createClientLogger, formatClientLogLine } from './client-log.js';
 import { handleDoctorRun, handleDoctorStatus, type DoctorDeps } from './doctor.js';
@@ -1884,6 +1897,8 @@ export function createRouter(deps: RouteDeps): Router {
     if (!tenant) return { status: 401, body: UNAUTHORIZED };
     // Raw-html frame tickets (2026-11-23): frame-ticket-route.ts owns the mint.
     if (rest[0] === 'frames') return handleFrameTicketRoute(req, method, rest, tenant.tenant_id, deps.now);
+    // Phone jobs through the app's own link, adb's backup (phone-remote-route.ts).
+    if (rest[0] === 'phone') return handlePhoneRoute(req, method, rest, tenant.role, phoneQueueDir(deps.db));
 
     // --- Dictation endpoints (WP-1) -----------------------------------------
 
@@ -1966,7 +1981,8 @@ export function createRouter(deps: RouteDeps): Router {
         // Create the dictation record (pending state) — store uses route-supplied id
         const record = createDictation(fullDir, tenant.tenant_id, audioExt, durationMs, dictationId, targetApp);
 
-        return json({ id: record.id });
+        // in_answers: this server fills recordings into answers (voice-answer.ts).
+        return json({ id: record.id, in_answers: true });
       } catch (err) {
         console.error('dictation POST error:', err);
         // Clean up partial dir
@@ -2174,6 +2190,17 @@ export function createRouter(deps: RouteDeps): Router {
       return errorBody(405, 'method not allowed');
     }
 
+    // What the routing brain reads about the models (2026-12-17): the overview,
+    // or one model with `?worker=&model=`. Operator state like the list above.
+    if (rest.length === 3 && rest[0] === 'settings' && rest[1] === 'models' && rest[2] === 'brain') {
+      if (tenant.role !== 'operator') return errorBody(403, 'operator role required');
+      if (method !== 'GET') return errorBody(405, 'method not allowed');
+      const worker = req.query.get('worker');
+      const model = req.query.get('model');
+      const view = await readBrainView(worker && model ? { worker, model } : undefined);
+      return view ? json({ ok: true, ...view }) : errorBody(404, 'nothing to show');
+    }
+
     // Settings → Passwords (2026-11-09): the ONLY place the operator can see a
     // saved password. Same position/gating as Settings → Models above — below
     // the session gate, Bearer-gated, machine-global (the vault is the
@@ -2245,13 +2272,17 @@ export function createRouter(deps: RouteDeps): Router {
     if (rest[0] === 'todos') {
       if (rest.length === 1) {
         if (method === 'GET') {
-          return json({ ok: true, todos: listTodos(deps.db, tenant.tenant_id) });
+          // short_max doubles as the client's cue that this server links to-dos.
+          return json({ ok: true, todos: listTodos(deps.db, tenant.tenant_id), short_max: TODO_SHORT_MAX });
         }
         if (method === 'POST') {
           const body = asObject(req.body);
           if (!body) return errorBody(400, 'invalid json');
           try {
-            const todo = createTodo(deps.db, tenant.tenant_id, body['text']);
+            const todo = createTodo(deps.db, tenant.tenant_id, body['text'], {
+              note: body['note'],
+              conversationId: body['conversation_id'],
+            });
             return json({ ok: true, todo });
           } catch (e) {
             if (e instanceof TodoError) return errorBody(e.status, e.message);
@@ -2275,7 +2306,11 @@ export function createRouter(deps: RouteDeps): Router {
             const todo = setTodo(deps.db, tenant.tenant_id, todoId, {
               ...(Object.prototype.hasOwnProperty.call(body, 'done') ? { done: body['done'] } : {}),
               ...(Object.prototype.hasOwnProperty.call(body, 'text') ? { text: body['text'] } : {}),
+              ...(Object.prototype.hasOwnProperty.call(body, 'note') ? { note: body['note'] } : {}),
             });
+            if (body['done'] === true && todo.conversationId) {
+              settleNextActionForTodo(deps.db, tenant.tenant_id, todo.conversationId, todo.createdAt, (deps.now ?? (() => new Date()))());
+            }
             return json({ ok: true, todo });
           } catch (e) {
             if (e instanceof TodoError) return errorBody(e.status, e.message);
@@ -2531,25 +2566,6 @@ export function createRouter(deps: RouteDeps): Router {
       return followupActionHandler(req, tenant, rest[1]);
     }
 
-    // GET /notes?q= — search the tenant's notes across all its conversations.
-    if (rest[0] === 'notes' && rest.length === 1) {
-      if (deps.notesEngine === undefined) return errorBody(503, 'notes not available');
-      if (method !== 'GET') return errorBody(405, 'method not allowed');
-      const qParam = req.query.get('q');
-      if (typeof qParam !== 'string' || qParam.length > 200 || qParam.trim().length === 0) {
-        return errorBody(400, 'q must be 1 to 200 characters');
-      }
-      let limit = 50;
-      const limitParam = req.query.get('limit');
-      if (limitParam !== null) {
-        const n = Number(limitParam);
-        if (!Number.isInteger(n) || n < 1) return errorBody(400, 'limit must be a positive integer');
-        limit = Math.min(n, 100);
-      }
-      const q = qParam.trim();
-      return json({ ok: true, q, results: searchNotes(deps.db, tenant.tenant_id, q, { limit }) });
-    }
-
     if (rest[0] === 'conversations') {
       if (rest.length === 1) {
         if (method !== 'GET') return errorBody(405, 'method not allowed');
@@ -2601,6 +2617,11 @@ export function createRouter(deps: RouteDeps): Router {
       if (rest.length === 3 && rest[2] === 'pin') {
         if (method !== 'POST') return errorBody(405, 'method not allowed');
         return conversationPinHandler(tenant, rest[1], asObject(req.body));
+      }
+      // Deleted conversations (schema v34, 2026-12-16): POST /conversations/:id/delete.
+      if (rest.length === 3 && rest[2] === 'delete') {
+        if (method !== 'POST') return errorBody(405, 'method not allowed');
+        return conversationDeleteHandler(tenant, rest[1], asObject(req.body));
       }
       // Conversation rename (schema v30, 2026-12-07): POST /conversations/:id/title —
       // the ONLY writer of an operator-given title, authenticated and
@@ -3862,7 +3883,13 @@ export function createRouter(deps: RouteDeps): Router {
     // "Act on this instead" on an answered Ask (2026-12-16): the quick answer
     // stays and the message is sent again as WORK — a new follow-up whose brain
     // pick never includes Ask, and whose prompt says an answer was not enough.
-    if (action === 'make' && to === 'queue' && row.state === 'answered') {
+    // "Stop the work and do this" (2026-12-18, `to: redirect`) is the same
+    // clone marked `work_now`: no brain pick, the running work is redirected
+    // at once (operator-decided, so no undo window). `miss: answer` ("Not
+    // happy with the answer") marks it `redo_now` instead. Either choice is
+    // one line in logs/ask-misses.jsonl: was the answer wrong, or should the
+    // message never have been an Ask.
+    if (action === 'make' && (to === 'queue' || to === 'redirect') && row.state === 'answered') {
       const prior = findFollowupAction(deps.db, tenant.tenant_id, actionId);
       if (prior !== undefined) return json(prior.result);
       const original = getTask(deps.db, tenant.tenant_id, taskId);
@@ -3888,7 +3915,19 @@ export function createRouter(deps: RouteDeps): Router {
           return errorBody(500, 'could not copy the attachments');
         }
       }
-      const f = engine.register({ tenantId: tenant.tenant_id, taskId: clone.task_id, conversationId: clone.conversation_id, requested: 'work' });
+      const f = engine.register({ tenantId: tenant.tenant_id, taskId: clone.task_id, conversationId: clone.conversation_id, requested: to !== 'redirect' ? 'work' : body['miss'] === 'answer' ? 'redo_now' : 'work_now' });
+      if (to === 'redirect') {
+        try {
+          const logs = join(deps.filesDir, '..', 'logs');
+          mkdirSync(logs, { recursive: true });
+          appendFileSync(join(logs, 'ask-misses.jsonl'), `${JSON.stringify({
+            at: new Date().toISOString(), ask_task_id: taskId, new_task_id: clone.task_id, conversation_id: original.conversation_id,
+            miss: body['miss'] === 'answer' ? 'answer' : 'routing', ask_decided_by: row.decided_by, ask_reason: row.reason,
+            answer_by: row.answer_json ? (JSON.parse(row.answer_json) as Record<string, unknown>)['model'] ?? null : null,
+            question: original.request_text.slice(0, 500),
+          })}\n`, 'utf8');
+        } catch { /* the review log never blocks the tap */ }
+      }
       const done = { ok: true, task_id: clone.task_id, followup: publicFollowup(f) };
       recordFollowupAction(deps.db, { tenantId: tenant.tenant_id, actionId, taskId, action, result: done });
       if (conversationIsBusy(deps.db, tenant.tenant_id, original.conversation_id, clone.task_id)) {
@@ -4218,6 +4257,9 @@ export function createRouter(deps: RouteDeps): Router {
     const latestTask = getTask(deps.db, tenant.tenant_id, summary.latest_task_id);
     const liveTaskIds = await liveBackgroundTaskIds();
     const fork = forkRefOf(deps.db, tenant.tenant_id, conversationId);
+    const feedback = summary.feedback_about === null ? undefined : resolveFeedbackRef(deps.db, tenant.tenant_id, summary.feedback_about);
+    // A banner never links to a conversation that no longer shows (v34).
+    const shows = (id: string): boolean => listVisibleConversationTasks(deps.db, tenant.tenant_id, id).length > 0;
     return json({
       ok: true,
       conversation: {
@@ -4231,9 +4273,9 @@ export function createRouter(deps: RouteDeps): Router {
         // t-3 (2026-09-18): the origin banner's data — undefined (key
         // omitted) when this thread carries no feedback_about, matching
         // publicConversationSummary's list-endpoint shape.
-        feedback: summary.feedback_about === null ? undefined : resolveFeedbackRef(deps.db, tenant.tenant_id, summary.feedback_about),
+        feedback: feedback !== undefined && shows(feedback.conversationId) ? feedback : undefined,
         // Schema v30 (2026-12-07): the fork's lineage — the origin banner's data; omitted for a non-fork.
-        ...(fork !== undefined ? { fork } : {}),
+        ...(fork !== undefined && shows(fork.conversationId) ? { fork } : {}),
         // Operator model select (v24, 2026-11-13): the conversation's LIVE
         // pick (raw JSON-TEXT through pa's ONE parser, fail-open null). The
         // per-turn frozen snapshot rides each task entry via publicTask's
@@ -4293,6 +4335,8 @@ export function createRouter(deps: RouteDeps): Router {
       // Fork mark (2026-12-14): fork_of_title is ANOTHER conversation's title - never on a public share.
       forked: _dropForked,
       fork_of_title: _dropForkOfTitle,
+      // Linked to-dos: the operator's own handling, like the pin.
+      on_todo_list: _dropOnTodoList,
       ...summary
     } = fullSummary;
     const turns = tasksAsc.map((t) => {
@@ -4352,7 +4396,7 @@ export function createRouter(deps: RouteDeps): Router {
     }
     try {
       const result = setConversationViewed(deps.db, tenant.tenant_id, conversationId, { at, now });
-      return json({ ok: true, changed: result.changed, viewed_at: result.viewed_at });
+      return json({ ok: true, changed: result.changed, viewed_at: result.viewed_at, ...(result.todo ? { todo: result.todo } : {}) });
     } catch (e) {
       return ledgerErrorResponse(e);
     }
@@ -4401,6 +4445,50 @@ export function createRouter(deps: RouteDeps): Router {
         (deps.now ?? (() => new Date()))(),
       );
       return json({ ok: true, changed: result.changed, pinned_at: result.pinned_at });
+    } catch (e) {
+      return ledgerErrorResponse(e);
+    }
+  }
+
+  /** POST /conversations/:id/delete (schema v34, 2026-12-16): body
+   *  `{"deleted": true|false}`. Deleting first stops everything the
+   *  conversation still has going — live turns, queued messages, a detached
+   *  background run, scheduled checks — because nothing would show it any
+   *  more; then it hides the conversation. `false` brings the conversation
+   *  back; stopped work stays stopped. Failed turns keep their state, so an
+   *  undone delete can still be retried. The check reads the raw task list: a
+   *  deleted conversation is invisible to every other reader. */
+  async function conversationDeleteHandler(
+    tenant: { tenant_id: string },
+    conversationId: string,
+    body: Record<string, unknown> | null,
+  ): Promise<ApiResponse> {
+    const all = listConversationTasks(deps.db, tenant.tenant_id, conversationId);
+    if (all.length === 0) return errorBody(404, 'not found');
+    if (body === null) return errorBody(400, 'invalid json');
+    const deleted = body['deleted'];
+    if (typeof deleted !== 'boolean') return errorBody(400, 'deleted must be true or false');
+    if (deleted) {
+      await cancelConversationWork(tenant.tenant_id, conversationId, all.filter((t) => !TERMINAL_TASK_STATES.has(t.state)), true);
+      const liveRuns = await liveBackgroundTaskIds();
+      for (const task of all) {
+        if (task.state !== 'done' || !liveRuns.has(task.task_id)) continue;
+        try {
+          transitionTask(deps.db, tenant.tenant_id, task.task_id, 'cancelled', {
+            eventKind: 'task.cancelled',
+            eventPayload: { by: 'operator', stop_background_run: true },
+            allowDoneWithLiveRun: true,
+          });
+        } catch (e) {
+          if (!(e instanceof LedgerError)) throw e;
+        }
+      }
+    }
+    try {
+      const result = setConversationDeleted(
+        deps.db, tenant.tenant_id, conversationId, deleted, (deps.now ?? (() => new Date()))(),
+      );
+      return json({ ok: true, changed: result.changed, deleted_at: result.deleted_at });
     } catch (e) {
       return ledgerErrorResponse(e);
     }
@@ -4785,10 +4873,22 @@ export function createRouter(deps: RouteDeps): Router {
   ): Promise<ApiResponse> {
     const targets = listCancellableTasks(deps.db, tenant.tenant_id, conversationId);
     if (targets === null) return errorBody(404, 'not found');
+    return json({ ok: true, tasks: await cancelConversationWork(tenant.tenant_id, conversationId, targets) });
+  }
+
+  /** Cancel `targets` and every scheduled check of the conversation: the Stop
+   *  and Delete actions' one path. `purgeQueued` also drops the queued lane
+   *  row of a message no worker has picked up. */
+  async function cancelConversationWork(
+    tenantId: string,
+    conversationId: string,
+    targets: readonly TaskRow[],
+    purgeQueued = false,
+  ): Promise<Array<Record<string, unknown>>> {
     const tasks: Array<Record<string, unknown>> = [];
     for (const target of targets) {
       try {
-        transitionTask(deps.db, tenant.tenant_id, target.task_id, 'cancelled', {
+        transitionTask(deps.db, tenantId, target.task_id, 'cancelled', {
           eventKind: 'task.cancelled',
           eventPayload: { by: 'operator' },
         });
@@ -4798,18 +4898,19 @@ export function createRouter(deps: RouteDeps): Router {
         continue;
       }
       const stopRequested = target.state === 'running' || target.state === 'awaiting_input'
-        ? await appendCancelEntry(tenant.tenant_id, target)
+        ? await appendCancelEntry(tenantId, target)
         : false;
+      if (purgeQueued && !stopRequested) await appendPurgeEntry(tenantId, target);
       tasks.push({ task_id: target.task_id, outcome: 'cancelled', stop_requested: stopRequested });
     }
     // Scheduled-visibility: stop also cancels still-armed scheduled follow-ups
     // (condition-resume arms + unresolved `scheduled_callback` markers) so the
     // conversation drops Delayed. `tasks` shape is unchanged.
-    const armed = listArmedScheduledCallbacks(deps.db, tenant.tenant_id, conversationId);
+    const armed = listArmedScheduledCallbacks(deps.db, tenantId, conversationId);
     const crIds = [...new Set(armed.map((a) => a.crId).filter((id): id is string => id !== null))];
     for (const crId of crIds) await cancelConditionResumeArm(crId);
-    clearConversationScheduledCallbacks(deps.db, tenant.tenant_id, conversationId);
-    return json({ ok: true, tasks });
+    clearConversationScheduledCallbacks(deps.db, tenantId, conversationId);
+    return tasks;
   }
 
   async function eventsHandler(req: ApiRequest, task: TaskRow): Promise<ApiResponse> {
@@ -4986,6 +5087,31 @@ export function createRouter(deps: RouteDeps): Router {
       answer = { kind: 'value', value: storedValue };
     }
 
+    // Recordings sent without waiting for their words (voice-answer.ts).
+    const voiceDeps = {
+      db: deps.db,
+      filesDir: deps.filesDir,
+      routeQueuePath: deps.routeQueuePath,
+      answersDir: deps.answersDir,
+      inputStore: deps.screencastInputStore,
+    };
+    let held = false;
+    if (answer.kind === 'value' && ['choice', 'text', 'form'].includes(request.kind)) {
+      const { value } = answer;
+      const refs = voiceRefs(value);
+      if (refs.some((id) => !readVoiceRef(deps.filesDir, tenant.tenant_id, id))) {
+        return errorBody(400, 'unknown recording in answer');
+      }
+      if (refs.length > 0) {
+        const settled = settledVoiceValue(deps.filesDir, tenant.tenant_id, request.kind, value, false);
+        if (settled === undefined) {
+          held = true;
+          holdVoiceAnswer(voiceDeps, { tenantId: tenant.tenant_id, taskId: task.task_id, requestId, kind: request.kind, value });
+        }
+        answer = { kind: 'value', value: settled ?? fillVoiceRefs(request.kind, value, () => VOICE_PENDING_WORDS) };
+      }
+    }
+
     try {
       // C2: the ONE path that answers AND resumes a real waiting worker —
       // never call answerInputRequest directly (the AI-221 bug).
@@ -4993,10 +5119,13 @@ export function createRouter(deps: RouteDeps): Router {
         routeQueuePath: deps.routeQueuePath,
         answersDir: deps.answersDir,
         inputStore: deps.screencastInputStore,
+        ...(held ? { holdResume: true } : {}),
       });
     } catch (e) {
+      if (held) dropVoiceHold(voiceDeps, requestId);
       return ledgerErrorResponse(e);
     }
+    if (held) watchHeldVoiceAnswer(voiceDeps, requestId);
     return json({ ok: true, status: 'answered' });
   }
 

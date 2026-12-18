@@ -47,6 +47,10 @@ export function shadowConversation(input: Pick<RouteTurnInput, 'store' | 'conver
     : {};
 }
 
+/** Earlier turns read back per conversation: enough to tell how long it has grown
+ *  and which models have read it. The ratchet itself looks at the newest few. */
+const RECENT_TURNS = 12;
+
 export interface RouteTurnInput {
   topicKey: string;
   store: ContextStore;
@@ -68,6 +72,9 @@ export interface RouteTurnInput {
   /** D4 (2026-12-09): the running turn's newest work-step progress lines,
    *  oldest first. Non-empty only on answer/redirect fresh asks. */
   progressLog?: readonly string[];
+  /** The run working on this turn asked to hand it to a stronger model or more
+   *  thinking (run-level.ts `askedUp`). Set only on that fresh ask. */
+  askedUp?: boolean;
   /** Unified routing brain phase B: the union placement question (brain.ts).
    *  When present the R1 `candidates` question is not asked. */
   union?: UnionPlacementInput;
@@ -461,7 +468,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
     const kRaw = ratchetCfg?.down_after_consecutive_lows;
     const k = Math.min(10, Math.max(1, Number.isFinite(kRaw) ? Math.trunc(kRaw as number) : 2));
     const history = (input.readEffortHistory ?? readEffortHistory)(
-      shadowPath, input.topicKey, input.store, k, shadowConversation(input).conversation);
+      shadowPath, input.topicKey, input.store, Math.max(k, RECENT_TURNS), shadowConversation(input).conversation);
     const ratchet = resolveEffortMove(needs.score, history, k);
     const effectiveScore = ratchet.effective;
     const move: EffortMove = ratchet.move;
@@ -592,29 +599,56 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
     const chosenModel = resolveHopModel(chosenRow!.worker, needs, deps, effectiveScore).model ??
       (deps?.catalog?.workers[chosenRow!.worker] ? undefined : chosenRow!.model);
     const proj = projectEffort(effectiveScore, chosenRow!.worker, input.config.effort_projection, recommendedEffort(chosenModel, deps));
-    // 7b. Model and effort by judgment (2026-12-16, run-level.ts): the brain reads
-    // what each model and each of its levels is for and picks the pair, for every
-    // hop. What the operator fixed stays fixed: an `effort_projection` entry in
+    // 7b. Model and level by judgment (run-level.ts): every model the chain's
+    // assistants can run is an option with a score; the difficulty sets the lowest
+    // score allowed and the brain chooses among the cheapest that clear it. What
+    // the operator fixed stays fixed: an `effort_projection` entry in
     // config, a picked effort (or a picked id that carries one), a picked model.
     const pinned = sel !== undefined && sel.modelSource === undefined ? sel.model : undefined;
     const fixedLevel = new Set(Object.keys(input.config.effort_projection ?? {}));
     if (sel !== undefined && (sel.effort !== undefined
       || (pinned !== undefined && SUFFIX_EFFORT_WORKERS.has(sel.cli) && splitSuffixEffort(pinned).effort !== ''))) fixedLevel.add(sel.cli);
-    const { hops, judged } = await decideRunLevels({
+    const judgment = await decideRunLevels({
       hops: scoredHops,
       deps,
       text: input.text,
       contextDigest: digest,
       needs,
-      ...(history[0]?.ran !== undefined ? { runningNow: history[0].ran } : {}),
-      ...(fleet?.headroom ? { headroom: fleet.headroom } : {}),
+      difficulty: effectiveScore,
+      ...(sel !== undefined ? { home: sel.cli, homeFixed: true } : sticky && incumbentWorker !== undefined ? { home: incumbentWorker } : {}),
+      avoid: demotedAll,
+      ...(history[0]?.score !== undefined ? { lastScore: history[0].score } : {}),
+      ...(history[0]?.ran !== undefined ? { runningNow: history[0].ran, lastRun: history[0].run } : {}),
+      // A raised model or level stays for the next turns (the same window the
+      // effort ratchet uses), so a short "ok, post it" does not drop it at once.
+      hold: history.slice(0, Math.max(k, 2)).some((h) => h.raised),
+      recent: history.map((h) => ({ ...(h.worker !== undefined ? { worker: h.worker } : {}), ...h.run, ...(h.at !== undefined ? { minutes: (input.now.getTime() - h.at) / 60_000 } : {}) })),
+      effortTried: history[0]?.raised === true && history[0].run?.model === history[1]?.run?.model,
+      ...(fleet?.allowance ? { allowance: fleet.allowance } : {}),
       skip: fixedLevel,
       ...(sel !== undefined && pinned !== undefined ? { fixedModel: { worker: sel.cli, model: pinned } } : {}),
       ...(input.ask ? { ask: input.ask } : {}),
+      ...(input.askedUp ? { askedUp: true } : {}),
     });
-    const judgedHop = judged[chosenRow!.worker] ? hops.find((h) => h.worker === chosenRow!.worker) : undefined;
-    const chosen = judgedHop
-      ? { worker: judgedHop.worker, model: judgedHop.model, effort: judgedHop.effort, outcome: 'applied' }
+    const { hops, raised, lastAnswer } = judgment;
+    // The brain chooses a model, and its assistant comes with it: the chain
+    // follows the choice. An operator pick is applied to the result below, so
+    // `chosen` and the chain stay the brain's own order.
+    const pick = sel === undefined ? judgment.pick : undefined;
+    if (pick !== undefined) {
+      const at = (w: string): number => hops.findIndex((h) => h.worker === w);
+      chain = [...chain].sort((a, b) => at(a.worker) - at(b.worker));
+      if (sticky && pick.worker !== incumbentWorker) {
+        sticky = false;
+        stickBreakReason = 'needs-stronger';
+      }
+    }
+    // Under an operator pick the record still names what its assistant runs: the
+    // next turn and the correction counts read it.
+    const pickedHop = pick !== undefined ? hops[0]
+      : judgment.pick !== undefined ? hops.find((h) => h.worker === chosenRow!.worker) : undefined;
+    const chosen = pickedHop
+      ? { worker: pickedHop.worker, model: pickedHop.model, effort: pickedHop.effort, outcome: 'applied' }
       : {
           worker: chosenRow!.worker,
           model: chosenModel,
@@ -703,7 +737,10 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
       stickBreakReason,
       effortScore: effectiveScore,
       effortMove: move,
-      ...(Object.keys(judged).length > 0 ? { runLevel: judged } : {}),
+      ...(judgment.pick ? { pick: judgment.pick } : {}),
+      ...(lastAnswer ? { lastAnswer } : {}),
+      ...(raised ? { raised } : {}),
+      ...(input.askedUp ? { askedUp: true as const } : {}),
       ...shadowExtras(needs, chain),
       ...scoringExtras,
       reason,

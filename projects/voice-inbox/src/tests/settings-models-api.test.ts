@@ -448,6 +448,24 @@ describe('GET /api/v1/settings/models', () => {
     }
   });
 
+  it('what the routing brain reads: the overview answers, an unknown model is a 404, no session is a 401', async () => {
+    const home = makeHome();
+    const fx = makeFixture(home);
+    try {
+      await withHome(home, async () => {
+        const path = '/api/v1/settings/models/brain';
+        const auth = { auth: authToken(fx) };
+        const all = await fx.handle(req('GET', path, auth));
+        assert.equal(all.status, 200);
+        assert.match(JSON.stringify(all), /uses the least and will still get the turn right/);
+        assert.equal((await fx.handle(req('GET', path + '?worker=claude&model=nobody', auth))).status, 404);
+        assert.equal((await fx.handle(req('GET', path))).status, 401);
+      });
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   it('requires a session (401 without a Bearer token)', async () => {
     const home = makeHome();
     const fx = makeFixture(home);
@@ -1562,6 +1580,40 @@ describe('GET /api/v1/settings/models — devin usage, tiers and per-effort pric
       });
     } finally {
       fx.cleanup();
+    }
+  });
+});
+
+describe('prepaid credit reading', () => {
+  const credit = async (content: string | null, nowMs: number) => {
+    const home = makeHome();
+    try {
+      if (content !== null) {
+        mkdirSync(join(home, 'credit-state'), { recursive: true });
+        writeFileSync(join(home, 'credit-state', 'claude.json'), content, 'utf8');
+      }
+      const snap = await buildSettingsModelsSnapshot({ home, nowMs });
+      assert.equal(snap.workers.find((w) => w.id === 'agy')!.credit, null, 'only the worker with a reading carries one');
+      return snap.workers.find((w) => w.id === 'claude')!.credit;
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  };
+  const at = '2026-12-17T05:20:00Z';
+  const good = { schemaVersion: 1, balanceUsd: 152.27, expiresAt: '2027-01-10T07:17:00Z', at };
+
+  it('reports the amount, the expiry and whether the reading is old', async () => {
+    const t = Date.parse(at);
+    assert.deepEqual(await credit(JSON.stringify(good), t + HOUR),
+      { balance_usd: 152.27, expires_at: '2027-01-10T07:17:00Z', measured_at: at, stale: false });
+    assert.equal((await credit(JSON.stringify(good), t + 2 * DAY))!.stale, true);
+  });
+
+  it('reads a missing or malformed file as no reading', async () => {
+    const t = Date.parse(at);
+    for (const bad of [null, '{', '[]', JSON.stringify({ ...good, balanceUsd: '152' }),
+      JSON.stringify({ ...good, balanceUsd: -1 }), JSON.stringify({ ...good, at: 'soon' }), JSON.stringify({ ...good, schemaVersion: 2 })]) {
+      assert.equal(await credit(bad, t), null);
     }
   });
 });

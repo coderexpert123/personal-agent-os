@@ -11,10 +11,23 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createTempPaHome, cleanup } from './helpers.js';
 import { hopCommand } from '../src/commands/hop.js';
-import { readHopRows, ledgerPath } from '../src/lib/cli-hop-ledger.js';
+import { readHopRows, ledgerPath, runHop } from '../src/lib/cli-hop-ledger.js';
 import { readObservationFile, writerForDispatch } from '../src/lib/observations.js';
 import { flushLog } from '../src/lib/log.js';
 import { join } from 'path';
+import { spawn } from 'child_process';
+import { existsSync, readFileSync, statSync } from 'fs';
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function waitUntil(fn: () => boolean | Promise<boolean>, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (await fn()) return true;
+    await sleep(100);
+  }
+  return fn();
+}
 
 let tempDir: string;
 
@@ -134,6 +147,83 @@ describe('hop-command: run subcommand', () => {
     assert.ok(terminalRow);
     assert.equal(startRow.dispatchId, dispatchId);
     assert.equal(terminalRow.dispatchId, dispatchId);
+  });
+});
+
+describe('hop-command: --owner-pid', () => {
+  it('ends the child tree when the owner process is gone (exit 143)', async () => {
+    const beatFile = join(tempDir, 'owner-beat.txt');
+    const gcPidFile = join(tempDir, 'owner-gc.pid');
+    // The child stays alive and starts a grandchild that beats every 200 ms.
+    // Its 20 s self-exit (which also kills the grandchild) is a safety net so a
+    // missing owner check fails this test instead of hanging it.
+    const gcScript = `const fs=require('fs');fs.writeFileSync(${JSON.stringify(gcPidFile)},String(process.pid));setInterval(()=>fs.appendFileSync(${JSON.stringify(beatFile)},'x\\n'),200);`;
+    const childScript = `const {spawn}=require('child_process');const gc=spawn(process.execPath,['-e',${JSON.stringify(gcScript)}],{stdio:'ignore'});setInterval(()=>{},1000);setTimeout(()=>{try{gc.kill()}catch{};process.exit(0)},20000);`;
+    // The owner exits after 1 s.
+    const owner = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 1000)'], { stdio: 'ignore' });
+
+    const rc = await hopCommand(['--from', 'owner-test', '--owner-pid', String(owner.pid), '--', 'node', '-e', childScript]);
+    assert.equal(rc, 143, 'a gone owner must end the child with exit code 143');
+
+    if (process.platform === 'win32') {
+      assert.ok(await waitUntil(() => existsSync(gcPidFile), 5000), 'grandchild started and recorded its pid');
+      const size = () => (existsSync(beatFile) ? statSync(beatFile).size : 0);
+      assert.ok(
+        await waitUntil(async () => {
+          const before = size();
+          await sleep(600);
+          return before > 0 && size() === before;
+        }, 10_000),
+        'heartbeat file stops growing within 10 s'
+      );
+      const gcPid = Number(readFileSync(gcPidFile, 'utf8'));
+      assert.ok(
+        await waitUntil(() => {
+          try {
+            process.kill(gcPid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        }, 10_000),
+        'grandchild is gone within 10 s'
+      );
+    }
+  });
+
+  it('with a live owner the child finishes normally (exit 0)', async () => {
+    const owner = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+    try {
+      const rc = await hopCommand(['--from', 'owner-live-test', '--owner-pid', String(owner.pid), '--', 'node', '-e', 'console.log("ok")']);
+      assert.equal(rc, 0);
+    } finally {
+      owner.kill('SIGKILL');
+    }
+  });
+
+  it('polls the owner on the injected interval (HopDeps.ownerCheckIntervalMs)', async () => {
+    const owner = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300)'], { stdio: 'ignore' });
+    const t0 = Date.now();
+    // The child's 15 s self-exit is a safety net: a missing poll fails the
+    // assertion instead of hanging the suite forever.
+    const result = await runHop(
+      {
+        from: 'owner-injected-test',
+        ownerPid: owner.pid,
+        command: 'node',
+        args: ['-e', 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 15000)'],
+      },
+      { ownerCheckIntervalMs: 100 }
+    );
+    assert.equal(result.exitCode, 143);
+    assert.ok(Date.now() - t0 < 2000, 'the injected 100 ms interval fired well before the 3 s default');
+  });
+
+  it('rejects a bad --owner-pid value with exit 2', async () => {
+    for (const bad of ['abc', '0', '-5', '1.5', '']) {
+      const rc = await hopCommand(['--from', 'owner-bad-test', '--owner-pid', bad, '--', 'node', '-e', 'console.log(1)']);
+      assert.equal(rc, 2, `--owner-pid ${JSON.stringify(bad)} must be a usage error`);
+    }
   });
 });
 

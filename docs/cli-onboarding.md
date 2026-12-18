@@ -114,8 +114,8 @@ the env arrives.
 
 The command registers `pa-mcp` through `foo`'s MCP mechanism (`foo mcp add
 --scope user` or its config JSON) using the manifest `mcp.command`. Headless
-workers get bus tools through this, not hooks. Playwright registers per the
-WORKERS_GUIDE onboarding rule.
+workers get bus tools through this, not hooks. The browser tool registers per
+the WORKERS_GUIDE "Browser use" section.
 
 ## D2. Coexistence — registry-and-restore (Wave C WP-C2)
 

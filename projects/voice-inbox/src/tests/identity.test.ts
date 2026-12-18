@@ -282,9 +282,11 @@ describe('exchangePairingCode', () => {
     try {
       writePairingEntry(fx.pairingPath, 'ABCD2345', 424242);
       const require = createRequire(import.meta.url);
-      // dist/tests → <pkg>/dist/tests → repoRoot is FOUR levels up; src/tests
-      // → three. The dist layout is what npm test runs.
-      const distLayout = dirname(fileURLToPath(import.meta.url)).includes(`${join('dist', 'tests')}`);
+      // dist/tests (or dist-test/tests) → repoRoot is FOUR levels up;
+      // src/tests → three. The compiled layout is what npm test runs.
+      const here = dirname(fileURLToPath(import.meta.url));
+      const distLayout =
+        here.includes(`${join('dist', 'tests')}`) || here.includes(`${join('dist-test', 'tests')}`);
       const repoRoot = join(dirname(fileURLToPath(import.meta.url)), distLayout ? '../../../..' : '../../..');
       const paPairingLib = join(repoRoot, 'pa', 'dist', 'src', 'lib', 'pairing-codes.js');
       const lockfilePath = require.resolve('proper-lockfile');

@@ -197,13 +197,16 @@ export interface AnswerResumeDeps {
    *  has driven the live page, the steer text warns the resuming worker to
    *  re-check real page state before acting on the blocker it asked about. */
   inputStore?: { lastInputAt(taskId: string): number | null };
+  /** Record the answer but leave the resume to the caller (voice-answer.ts
+   *  queues it once a recording's words are in the answer file). */
+  holdResume?: boolean;
 }
 
 export interface AnswerResumeResult {
   request: InputRequestRow;
   task: TaskRow;
   steer_queued: boolean;
-  steer_skipped_reason?: 'no-routed-to' | 'append-failed';
+  steer_skipped_reason?: 'no-routed-to' | 'append-failed' | 'held';
 }
 
 /**
@@ -236,7 +239,19 @@ export async function answerAndResume(
 
   const { request, task } = answerInputRequest(db, tenantId, taskId, requestId, { answerPointer });
 
-  const exhaustedNote = exhaustedAnswerNote(request, answer);
+  if (deps.holdResume === true) return { request, task, steer_queued: false, steer_skipped_reason: 'held' };
+  return queueAnswerResume(request, task, answerPointer, exhaustedAnswerNote(request, answer), deps);
+}
+
+/** Queue the one steer entry that resumes the worker on a recorded answer. Never throws. */
+export async function queueAnswerResume(
+  request: InputRequestRow,
+  task: TaskRow,
+  answerPointer: string,
+  exhaustedNote: string,
+  deps: AnswerResumeDeps
+): Promise<AnswerResumeResult> {
+  const { request_id: requestId, task_id: taskId } = request;
   let steer_queued = false;
   let steer_skipped_reason: AnswerResumeResult['steer_skipped_reason'];
 

@@ -2,6 +2,9 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, normalize } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import Database from 'better-sqlite3';
 import { createTempPaHome, createTempSecrets, cleanup } from './helpers.js';
 import { resetRedactCache } from '../src/lib/redact.js';
 import {
@@ -105,6 +108,10 @@ describe('parseRecallArgs', () => {
     assert.equal(opts.query, '');
     assert.equal(opts.json, true);
     assert.equal(opts.rebuild, true);
+  });
+
+  it('accepts --serve-related with no query', () => {
+    assert.deepEqual(parseRecallArgs(['--serve-related']), { query: '', serveRelated: true });
   });
 });
 
@@ -273,5 +280,146 @@ describe('recallIndexJob', () => {
     // above: recall.sqlite as a directory makes the store throw on open.
     mkdirSync(join(dir, 'recall.sqlite'), { recursive: true });
     await assert.rejects(() => recallIndexJob.run({ now: Date.now(), everyMs: 600_000 }));
+  });
+});
+
+// --- `recall --serve-related`: one standing search process ------------------
+
+const PA_JS = join(__dirname, '..', 'bin', 'pa.js');
+
+const SERVE_IDS = {
+  aConv: 'vi-aaaa00000001',
+  bConv: 'vi-bbbb00000002',
+  follow: 'vi-bbbb00000009',
+  unrelated: 'vi-eeee00000003',
+};
+
+/** A minimal voice-inbox ledger: A is the earlier conversation, B holds the
+ *  follow-up task every request searches from. */
+function seedServeLedger(): void {
+  mkdirSync(join(dir, 'voice-inbox'), { recursive: true });
+  const db = new Database(join(dir, 'voice-inbox', 'ledger.sqlite'));
+  try {
+    db.exec(`
+      CREATE TABLE tenants (tenant_id TEXT PRIMARY KEY, role TEXT);
+      CREATE TABLE tasks (
+        task_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'text',
+        request_text TEXT NOT NULL, state TEXT NOT NULL, routed_to TEXT, result_summary TEXT,
+        result_short TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        conversation_id TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE conversation_meta (
+        conversation_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, title TEXT, recap TEXT,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    const tenant = db.prepare('INSERT INTO tenants (tenant_id, role) VALUES (?, ?)');
+    tenant.run('t-op', 'operator');
+    const meta = db.prepare(
+      'INSERT INTO conversation_meta (conversation_id, tenant_id, title, recap, updated_at) VALUES (?, ?, ?, ?, ?)'
+    );
+    const task = db.prepare(
+      `INSERT INTO tasks (task_id, tenant_id, source, request_text, state, routed_to,
+         result_summary, result_short, created_at, updated_at, conversation_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const T = '2026-12-15T09:00:00.000Z';
+    meta.run(SERVE_IDS.aConv, 't-op', 'Australia points test overhaul', 'points test overhaul summary', T);
+    task.run(SERVE_IDS.aConv, 't-op', 'text', 'Australia points test overhaul: compare the new rules',
+      'done', null, 'Compared the rules', null, T, T, SERVE_IDS.aConv);
+    meta.run(SERVE_IDS.bConv, 't-op', 'Australia PR chances', 'A possible new points test could change her chances', T);
+    task.run(SERVE_IDS.follow, 't-op', 'text', 'Australia points test follow-up: weekly news watch',
+      'done', null, 'Scheduled the news watch', null, T, T, SERVE_IDS.bConv);
+    meta.run(SERVE_IDS.unrelated, 't-op', 'Unrelated note', 'Nothing to do with the subject', T);
+    task.run(SERVE_IDS.unrelated, 't-op', 'text', 'garden drip line pressure and mulch depth',
+      'done', null, 'Handled', null, T, T, SERVE_IDS.unrelated);
+  } finally {
+    db.close();
+  }
+}
+
+/** Reads a child's stdout line by line, keeping every line seen. */
+function readLines(stream: NodeJS.ReadableStream) {
+  const rl = createInterface({ input: stream, crlfDelay: Infinity });
+  const seen: string[] = [];
+  const pending: string[] = [];
+  let ended = false;
+  let wake: (() => void) | null = null;
+  rl.on('line', (line) => { seen.push(line); pending.push(line); wake?.(); wake = null; });
+  rl.on('close', () => { ended = true; wake?.(); wake = null; });
+  return {
+    seen,
+    async next(timeoutMs = 30_000): Promise<string> {
+      const deadline = Date.now() + timeoutMs;
+      while (pending.length === 0) {
+        if (ended) throw new Error(`stdout ended; lines so far: ${JSON.stringify(seen)}`);
+        const left = deadline - Date.now();
+        if (left <= 0) throw new Error(`timed out waiting for a line; lines so far: ${JSON.stringify(seen)}`);
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+          setTimeout(resolve, left).unref();
+        });
+      }
+      return pending.shift()!;
+    },
+  };
+}
+
+describe('recall --serve-related', () => {
+  it('answers two requests and one bad line in order, writes only JSON lines, matches --related --json, and exits 0 within 2 s of stdin close', async () => {
+    seedServeLedger();
+    const env = { ...process.env, PA_HOME: dir, PA_NOTIFY_DISABLED: '1' };
+    const plain = spawnSync(process.execPath, [PA_JS, 'recall', '--related', SERVE_IDS.follow, '--json'], {
+      env,
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    assert.equal(plain.status, 0, plain.stderr);
+    const expected = (JSON.parse(plain.stdout) as { conversations: unknown[] }).conversations;
+    assert.ok(expected.length > 0, 'the fixture must produce at least one related conversation');
+
+    const child = spawn(process.execPath, [PA_JS, 'recall', '--serve-related'], {
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    child.stdin.on('error', () => { /* the child exiting first is a test failure, not a crash */ });
+    const out = readLines(child.stdout);
+    const stderr: string[] = [];
+    child.stderr.on('data', (d: Buffer) => stderr.push(d.toString('utf8')));
+
+    let code: number | null = null;
+    let elapsed = 0;
+    try {
+      assert.deepEqual(JSON.parse(await out.next()), { ready: true });
+
+      // one request, a bad line, then a second request - all written at once
+      child.stdin.write(JSON.stringify({ id: 'r1', task_id: SERVE_IDS.follow, limit: 6 }) + '\n');
+      child.stdin.write('this is not json\n');
+      child.stdin.write(JSON.stringify({ id: 'r2', task_id: SERVE_IDS.follow, limit: 1 }) + '\n');
+
+      const r1 = JSON.parse(await out.next()) as { id: string; ok: boolean; conversations: unknown[] };
+      const bad = JSON.parse(await out.next()) as { ok: boolean; error: string };
+      const r2 = JSON.parse(await out.next()) as { id: string; ok: boolean; conversations: unknown[] };
+      assert.equal(r1.id, 'r1');
+      assert.equal(r1.ok, true);
+      assert.deepEqual(r1.conversations, expected, 'the helper answers what --related --json answers');
+      assert.equal(bad.ok, false);
+      assert.equal(typeof bad.error, 'string');
+      assert.equal(r2.id, 'r2');
+      assert.equal(r2.ok, true);
+      assert.ok(r2.conversations.length <= 1);
+    } finally {
+      const t0 = Date.now();
+      child.stdin.end();
+      code = await new Promise<number | null>((resolve) => {
+        if (child.exitCode !== null) resolve(child.exitCode);
+        else child.once('exit', (c) => resolve(c));
+      });
+      elapsed = Date.now() - t0;
+    }
+
+    assert.equal(code, 0, `stderr: ${stderr.join('')}`);
+    assert.ok(elapsed < 2000, `the helper took ${elapsed} ms to exit after stdin closed`);
+    for (const line of out.seen) JSON.parse(line); // every stdout line is JSON
   });
 });

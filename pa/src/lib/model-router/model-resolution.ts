@@ -5,9 +5,10 @@
  * Pure: NO IO of its own. Callers pass in the stores (fresh-read once per
  * dispatch, matching the `loadModelPrefs`/`readModelCatalogFile` precedent);
  * `loadModelResolutionDeps` is a small convenience wrapper that does the reads
- * for a given PA_HOME — catalog, prefs, capabilities overlay and (since the
- * 2026-11-12 devin quota hotfix) the active rate-limit bench snapshot via the
- * availability store's `peekActiveBenches` (sync, fail-open). The caller (router,
+ * for a given PA_HOME — catalog, prefs, capabilities overlay and the bench
+ * snapshot: the active rate-limit benches (`peekActiveBenches`, sync,
+ * fail-open) plus a paid-pool tag for each worker whose plan allowance is spent
+ * (`spentPaidWorkers`). The caller (router,
  * buildDispatchHops, floor) owns when to re-read; within one turn the result
  * is reused by reference.
  *
@@ -30,6 +31,7 @@ import { readModelCapabilitiesFile, modelCapabilitiesPath } from '../model-capab
 import type { ModelCapabilitiesFile } from '../model-capabilities.js';
 import { modelTag } from '../model-concurrency.js';
 import { peekActiveBenches, paidModelBenchTag } from '../availability-store.js';
+import { spentPaidWorkers } from './quota-headroom.js';
 import { loadModelPrefs, isModelEnabled } from '../../model-prefs.js';
 import type { ModelPrefs } from '../../model-prefs.js';
 import { SHIPPED_PROFILES } from './profiles-shipped.js';
@@ -40,6 +42,8 @@ import type { RecommendedLevel } from './effort-projection.js';
 import { readResearchedEffort, readResearchedGuides } from './profiles.js';
 import { SHIPPED_MODEL_GUIDES } from './model-guides.js';
 import type { ModelGuide } from './model-guides.js';
+import { readScoreBook } from './model-scores.js';
+import type { ScoreBook } from './model-scores.js';
 
 export interface ModelResolutionDeps {
   catalog: ModelCatalogFile | null;
@@ -48,16 +52,19 @@ export interface ModelResolutionDeps {
   /** Active rate-limit benches (devin quota hotfix 2026-11-12). Optional and
    *  fail-open: absent/empty = no filtering (byte-identical behavior). A cli
    *  entry drops the worker's WHOLE pool; a model tag (`modelTag(cli, id)`)
-   *  drops that model only. Wired by loadModelResolutionDeps via the
+   *  drops that model only. Wired by loadModelResolutionDeps from the
    *  availability store's peekActiveBenches (the ONE sync bench reader —
-   *  WP-C1 import swap; rate-limits' re-export stays compat-only);
-   *  hand-built deps omit it. */
+   *  WP-C1 import swap; rate-limits' re-export stays compat-only) plus the
+   *  paid-pool tag of every worker with a spent plan window; hand-built deps
+   *  omit it. */
   benches?: { cli: ReadonlySet<string>; models: ReadonlySet<string> };
   /** Model id -> the provider's recommended starting effort, from the daily
    *  research layer. Optional: absent = the overlay and the shipped seed only. */
   researchedEffort?: Readonly<Record<string, string>>;
   /** Model id -> what each effort level is for, from the daily research layer. */
   researchedGuides?: Readonly<Record<string, ModelGuide>>;
+  /** Scores per model and level, and this person's own results (model-scores.ts). */
+  scores?: ScoreBook;
 }
 
 export interface ModelResolution {
@@ -70,17 +77,28 @@ export interface ModelResolution {
   allDisabled: boolean;
 }
 
+/** The active rate-limit benches plus the paid-pool tag of each worker whose
+ *  plan allowance is spent. The worker is never added to `cli`: its free
+ *  models stay usable. A copy, never the reader's own sets. */
+function loadBenches(home?: string): NonNullable<ModelResolutionDeps['benches']> {
+  const peeked = peekActiveBenches(home);
+  const models = new Set<string>(peeked.models);
+  for (const worker of spentPaidWorkers(home)) models.add(paidModelBenchTag(worker));
+  return { cli: new Set<string>(peeked.cli), models };
+}
+
 /** One fresh read of the three resolution stores for a PA_HOME, plus the
- *  active rate-limit bench snapshot (sync, fail-open — an unreadable
- *  rate-limit state yields empty sets, i.e. no filtering). */
+ *  bench snapshot (sync, fail-open — an unreadable rate-limit state or quota
+ *  dir yields no benches, i.e. no filtering). */
 export function loadModelResolutionDeps(home?: string): ModelResolutionDeps {
   return {
     catalog: readModelCatalogFile(modelCatalogPath(home)),
     prefs: loadModelPrefs(home),
     runtime: readModelCapabilitiesFile(modelCapabilitiesPath(home)),
-    benches: peekActiveBenches(home),
+    benches: loadBenches(home),
     researchedEffort: readResearchedEffort(home),
     researchedGuides: readResearchedGuides(home),
+    scores: readScoreBook(home),
   };
 }
 

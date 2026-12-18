@@ -39,6 +39,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { paHome, voiceInboxDir } from './config.js';
 import { resolvePythonCommand } from './python-command.js';
 import type { LaneSteerKind } from './channel-engine-lanes.js';
+import type { NewAsk } from './thread-notes-store.js';
 import { repoRootFromModule } from './repo-root.js';
 
 const MODULE = 'channel-engine';
@@ -71,6 +72,14 @@ export interface LaneDispatch {
    *  and its question leading the text. Set per dispatch by the adapter
    *  (`readAnswerTurn`); never stored. */
   answer?: { leadText: string };
+  /** Step-up turn (operator, 2026-12-18): the run before asked to hand this
+   *  turn to a stronger model or more thinking (step_up.py), so the routing
+   *  brain is asked afresh with `askedUp` and the hand-up note leading the
+   *  text. Set per dispatch by the adapter; never stored. */
+  stepUp?: { leadText: string };
+  /** The tasks THIS turn serves, newest last (`task_ids` holds every task the
+   *  record ever served). Set per dispatch by the adapter; never stored. */
+  turn_task_ids?: string[];
   /** Phase B (serial claims): the conversation this dispatch serves. */
   conversation_id?: string;
   /** Phase B: set when 2+ queued rows were folded into this dispatch. */
@@ -250,6 +259,12 @@ export interface LaneExecutorPa {
    *  prompt stays byte-identical to the pre-seam skeleton (the red/green
    *  contract). loadEnginePa always fills it, fail-open (any error → ''). */
   standingRulesSection?: (threadKey: string) => string;
+  /** Earlier-conversations search (brief 02, 2026-12-16): conversations that
+   *  may already cover the matter of one task, found by pa's recall
+   *  (`pa recall --related <task_id>`, run in a child process by
+   *  loadEnginePa). OPTIONAL like every seam: absent, [] or a throw leaves
+   *  every prompt byte-identical. Never called for a member lane. */
+  relatedConversations?: (taskId: string) => Promise<Array<{ conversation_id: string; title: string; recap: string; last_at: string }>>;
   /** Member-tenant leak fence (WP-5, 2026-11-18): the member-variant worker
    *  rules — PWA_WORKER_RULES with ONLY the named-entity recall bullet
    *  replaced by the Ecosystem-KB pointer + the out-of-bounds line (WP-4's
@@ -346,9 +361,205 @@ export interface LaneExecutorDeps {
    *  the cascade may use them even when "only when picked".
    *  OPTIONAL — absent, dispatch is unchanged. */
   readPriorPicks?: (taskIds: readonly string[]) => Promise<string[] | undefined>;
+  /** Asks in the next prompt (operator, 2026-12-17): the conversation's answered
+   *  quick questions no turn has carried yet, plus those an earlier prompt of
+   *  this same turn carried. OPTIONAL — absent, the prompt is unchanged. */
+  readNewAsks?: (turnTaskIds: readonly string[]) => Promise<NewAsk[]>;
+  /** Records which of them this turn's prompt carries, so no later turn repeats them. */
+  markAsksPassed?: (askIds: readonly string[], turnTaskIds: readonly string[]) => Promise<void>;
 }
 
 export type LaneLog = (level: 'info' | 'warn' | 'error', msg: string, ctx?: Record<string, unknown>) => void;
+
+// --- quick questions asked since the last turn (2026-12-17) -------------------
+
+const NEW_ASKS_TOTAL_CHARS = 8000;
+const NEW_ASK_QUESTION_CHARS = 600;
+const NEW_ASK_ANSWER_CHARS = 2000;
+
+/** The quick questions and answers this turn has not seen. Newest first within
+ *  the budget, shown oldest first; what does not fit waits for the next turn. */
+export function buildNewAsksSection(asks: readonly NewAsk[]): { section: string; ids: string[] } {
+  // Every line is indented, so text inside an answer never reads as a heading of the prompt.
+  const block = (text: string, max: number): string =>
+    (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text).trim().replace(/\r?\n/g, '\n  ');
+  const kept: Array<{ id: string; text: string }> = [];
+  let left = NEW_ASKS_TOTAL_CHARS;
+  for (const a of [...asks].reverse()) {
+    const text = `- Question (${a.answeredAt.slice(0, 16).replace('T', ' ')} UTC): ${block(a.question, NEW_ASK_QUESTION_CHARS)}\n  Quick answer: ${block(a.answer, NEW_ASK_ANSWER_CHARS)}\n`;
+    if (text.length > left) break;
+    left -= text.length;
+    kept.unshift({ id: a.id, text });
+  }
+  if (kept.length === 0) return { section: '', ids: [] };
+  return {
+    section: '## Quick questions asked since your last turn\n'
+      + 'These were asked in this conversation and answered separately by a quick model, so you have not seen them. '
+      + 'Use them to understand what the message below means. A quick answer can be wrong: check it before relying on it.\n'
+      + kept.map((k) => k.text).join('') + '\n',
+    ids: kept.map((k) => k.id),
+  };
+}
+
+// --- earlier conversations + brain excerpt (brief 02, 2026-12-16) -------------
+
+/** One earlier conversation from the pa recall seam. */
+export interface EarlierConversation {
+  conversation_id: string;
+  title: string;
+  recap: string;
+  last_at: string;
+}
+
+const EARLIER_ID_RE = /^vi-[0-9a-f]{12}$/;
+const EARLIER_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const EARLIER_RECAP_CHARS = 240;
+
+function earlierClean(s: string): string {
+  return String(s ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split('[Voice task ').join('(voice task ')
+    .split('[Voice inbox task ').join('(voice inbox task ');
+}
+
+/** "15 Dec 2026" in IST; an unparsable stamp reads "earlier". */
+function earlierDate(lastAt: string): string {
+  const ms = Date.parse(lastAt);
+  if (!Number.isFinite(ms)) return 'earlier';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata', year: 'numeric', month: 'numeric', day: 'numeric',
+  }).formatToParts(new Date(ms));
+  const get = (t: string): number => Number(parts.find((p) => p.type === t)?.value);
+  return get('day') + ' ' + EARLIER_MONTHS[get('month') - 1] + ' ' + get('year');
+}
+
+/** The "## Earlier conversations that may already cover this" prompt section
+ *  ('' for no items and a finished search), ending in one blank line. When
+ *  `incompleteTaskId` is given (a search did not finish) the section always
+ *  carries the one line telling the worker to run the search itself. */
+export function buildEarlierConversationsSection(items: readonly EarlierConversation[], ledgerPath: string, incompleteTaskId?: string): string {
+  const lines: string[] = [];
+  for (const it of items) {
+    if (typeof it?.conversation_id !== 'string' || !EARLIER_ID_RE.test(it.conversation_id)) continue;
+    const recap = earlierClean(it.recap).slice(0, EARLIER_RECAP_CHARS).trim();
+    lines.push(
+      '- ' + earlierDate(it.last_at) + ': "' + earlierClean(it.title) + '" (' + it.conversation_id + ').'
+      + (recap !== '' ? ' Where it stands: ' + recap : ''),
+    );
+  }
+  const unfinished = incompleteTaskId === undefined
+    ? ''
+    : 'The search for earlier conversations did not finish in time, so this list may be missing some. ' +
+      'Before you start, run: pa recall --related ' + incompleteTaskId + ' --json, and read any match.\n';
+  if (lines.length === 0) {
+    return unfinished === '' ? '' : '## Earlier conversations that may already cover this\n' + unfinished + '\n';
+  }
+  const db = ledgerPath.replace(/\\/g, '/');
+  return (
+    '## Earlier conversations that may already cover this\n' +
+    'Found by searching past conversations for the new message and for this conversation\'s subject; some may be unrelated. ' +
+    'If the subject changes while you work, search again. ' +
+    'Before you research anything or call it new, read the record of each one that matches, build on it, and say what is new since then.\n' +
+    lines.join('\n') + '\n' +
+    unfinished +
+    'Read one: sqlite3 "' + db + '" "SELECT created_at, request_text, result_summary FROM tasks WHERE conversation_id = \'<id>\' ORDER BY created_at ASC"\n\n'
+  );
+}
+
+const BRAIN_EXCERPT_CHARS = 2000;
+const BRAIN_LIST_CHARS = 1500;
+const BRAIN_LINE_CHARS = 90;
+const BRAIN_EMPTY_BODY = '(No topic brain existed for the absorbed topic.)';
+
+/** The operator lane's topic-brain excerpt: empty sections dropped, the first
+ *  2000 characters, then an index of what the rest of the file covers. */
+export function buildBrainExcerpt(text: string, brainPath: string): string {
+  const src = text.replace(/\r\n/g, '\n');
+  // a. drop every "## " section whose body is empty or the absorbed-topic placeholder.
+  const lines = src.split('\n');
+  const kept: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (!/^## /.test(lines[i])) { kept.push(lines[i]); i++; continue; }
+    let j = i + 1;
+    while (j < lines.length && !/^## /.test(lines[j])) j++;
+    const body = lines.slice(i + 1, j).join('\n').trim();
+    if (body !== '' && body !== BRAIN_EMPTY_BODY) kept.push(...lines.slice(i, j));
+    i = j;
+  }
+  const cleaned = kept.join('\n').replace(/\n{3,}/g, '\n\n');
+  // b. short enough: as is.
+  if (cleaned.length <= BRAIN_EXCERPT_CHARS) return cleaned.trim();
+  // c. the first 2000 characters plus what the rest of the file covers.
+  const head = cleaned.slice(0, BRAIN_EXCERPT_CHARS).trimEnd();
+  const entries: string[] = [];
+  let offset = 0;
+  for (const line of cleaned.split('\n')) {
+    const start = offset;
+    offset += line.length + 1;
+    if (start < BRAIN_EXCERPT_CHARS) continue;
+    let label: string | undefined;
+    const heading = /^#{2,3} +(.+)$/.exec(line);
+    if (heading !== null) label = heading[1].trim();
+    else if (line.startsWith('- **') || line.startsWith('* **')) {
+      const bold = /^[-*] +\*\*(.+?)\*\*/.exec(line);
+      if (bold !== null) label = bold[1].trim();
+    }
+    if (label === undefined || label === '') continue;
+    const entry = ('- ' + label).slice(0, BRAIN_LINE_CHARS);
+    if (!entries.includes(entry)) entries.push(entry);
+  }
+  const path = brainPath.replace(/\\/g, '/');
+  const out: string[] = [head, ''];
+  if (entries.length > 0) {
+    const shown: string[] = [];
+    let used = 0;
+    for (const e of entries) {
+      if (used + e.length + 1 > BRAIN_LIST_CHARS) { shown.push('- (more in the file)'); break; }
+      shown.push(e);
+      used += e.length + 1;
+    }
+    out.push('Also covered further down in these notes:', ...shown, '');
+  }
+  out.push('(Excerpt only. The full notes are at ' + path + '; read them before researching anything listed there.)');
+  return out.join('\n');
+}
+
+const EARLIER_LAST_TASKS = 3;
+const EARLIER_MAX_ITEMS = 8;
+
+/** The merged earlier-conversations list for one dispatch: the seam runs once
+ *  for each of the LAST three task ids (newest message first, in parallel);
+ *  duplicates and this conversation are dropped; at most 8 survive.
+ *  Never throws: a call that rejects sets `incomplete` (the prompt then says
+ *  the list may be missing some); an absent seam or no task ids is not
+ *  incomplete. */
+async function gatherEarlierConversations(job: LaneDispatch, deps: LaneExecutorDeps): Promise<{ items: EarlierConversation[]; incomplete: boolean }> {
+  const seam = deps.pa.relatedConversations;
+  if (seam === undefined || job.task_ids.length === 0) return { items: [], incomplete: false };
+  try {
+    const ids = job.task_ids.slice(-EARLIER_LAST_TASKS).reverse();
+    let incomplete = false;
+    const lists = await Promise.all(ids.map(async (id) => {
+      try { return await seam(id); } catch { incomplete = true; return []; }
+    }));
+    const seen = new Set<string>();
+    const merged: EarlierConversation[] = [];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const it of list) {
+        const id = it?.conversation_id;
+        if (typeof id !== 'string' || seen.has(id) || id === job.conversation_id) continue;
+        seen.add(id);
+        merged.push(it);
+      }
+    }
+    return { items: merged.slice(0, EARLIER_MAX_ITEMS), incomplete };
+  } catch {
+    return { items: [], incomplete: true };
+  }
+}
 
 // --- buildPwaPrompt (frozen §1.6 skeleton) ------------------------------------
 
@@ -396,6 +607,10 @@ export function buildPwaPrompt(input: {
   /** Follow-ups v2 (r8): buildNamedSessionsSection output, placed right
    *  before `## Your turn`. Absent/empty ⇒ byte-identical prompt. */
   namedSessionsSection?: string;
+  /** Brief 02: buildEarlierConversationsSection output, placed directly
+   *  before `## Your turn` (after the named sessions). Absent/empty ⇒
+   *  byte-identical prompt. */
+  earlierConversationsSection?: string;
   /** F2 (2026-10-19 context-block wave): the conversation this turn is bound
    *  to, when the dispatched record carries one. Renders ONE clarifying line
    *  at the end of the ## Lane section — the shared lane's brain excerpt mixes
@@ -423,7 +638,7 @@ export function buildPwaPrompt(input: {
   if (input.conversationId !== undefined && input.conversationId !== '') {
     laneLines.push(
       'The entries above are lane-wide recent history and may describe OTHER conversations. '
-      + `Your turn below is bound to conversation ${input.conversationId} — treat only its own record as this task's context.`,
+      + `Your turn below is bound to conversation ${input.conversationId} — its own record is this task's context. Use another conversation only when it covers the same matter.`,
     );
   }
   const priorSessionSection =
@@ -440,6 +655,7 @@ export function buildPwaPrompt(input: {
     `${laneLines.join('\n\n')}\n\n` +
     (input.sessionsSection ?? priorSessionSection) +
     (input.namedSessionsSection ?? '') +
+    (input.earlierConversationsSection ?? '') +
     `## Your turn\n` +
     `${input.text}\n\n` +
     (input.standingRulesSection ?? '') +
@@ -693,6 +909,8 @@ function buildPwaResumedPrompt(input: {
   text: string;
   /** buildSessionDigestSection output ('' = none). */
   digestSection?: string;
+  /** Brief 02: the earlier-conversations section ('' = none), directly before `## Your turn`. */
+  earlierConversationsSection?: string;
   rules?: string;
   now?: number;
 }): string {
@@ -709,6 +927,7 @@ function buildPwaResumedPrompt(input: {
     `otherwise find and read their history before you continue.\n` +
     (input.digestSection ? `\n${input.digestSection}` : '') +
     `Today is ${date}. Current time (IST): ${time}.\n\n` +
+    (input.earlierConversationsSection ?? '') +
     `## Your turn\n` +
     `${input.text}`
   );
@@ -785,7 +1004,10 @@ export async function prepareLaneDispatch(
   try {
     const brainPath = join(workdir, 'BRAIN.md');
     if (existsSync(brainPath)) {
-      const excerpt = readFileSync(brainPath, 'utf8').slice(0, 2000).trim();
+      const brainText = readFileSync(brainPath, 'utf8');
+      // Operator lanes show what the WHOLE brain covers (brief 02); a member
+      // lane keeps today's plain slice.
+      const excerpt = memberLane ? brainText.slice(0, 2000).trim() : buildBrainExcerpt(brainText, brainPath);
       if (excerpt !== '') brainExcerpt = excerpt;
     }
   } catch {
@@ -835,12 +1057,41 @@ export async function prepareLaneDispatch(
     namedSessionsSection = ''; // context, never a dispatch gate
   }
 
+  // Brief 02: earlier conversations that may already cover this matter. A
+  // member lane never calls the seam; absent seam / [] ⇒ '' ⇒ every prompt
+  // below stays byte-identical. A seam call that rejected adds the "did not
+  // finish" line (newest task id of the dispatch).
+  const earlierGathered = memberLane ? undefined : await gatherEarlierConversations(job, deps);
+  const earlierConversationsSection = earlierGathered === undefined
+    ? ''
+    : buildEarlierConversationsSection(
+        earlierGathered.items,
+        join(deps.voiceInboxDir ?? voiceInboxDir(), 'ledger.sqlite'),
+        earlierGathered.incomplete ? job.task_ids[job.task_ids.length - 1] : undefined,
+      );
+
+  // Quick questions answered since the last turn. A prompt whose session is not
+  // resumed, and a retry, also repeat what this turn was already given.
+  const turnTaskIds = job.turn_task_ids ?? job.task_ids;
+  let newAsks: NewAsk[] = [];
+  if (deps.readNewAsks !== undefined && turnTaskIds.length > 0) {
+    try {
+      newAsks = await deps.readNewAsks(turnTaskIds);
+    } catch (err) {
+      log('warn', `quick-question read failed for ${job.resource}: ${(err as Error).message}`, { resource: job.resource, key: job.key });
+    }
+  }
+  const allAsks = buildNewAsksSection(newAsks);
+  let carriedAsks = allAsks;
+  const contextSection = allAsks.section + earlierConversationsSection;
+
   let prompt = buildPwaPrompt({
     key: job.key,
     laneName,
     laneDescription,
     brainExcerpt,
     ...(namedSessionsSection !== '' ? { namedSessionsSection } : {}),
+    ...(contextSection !== '' ? { earlierConversationsSection: contextSection } : {}),
     // SR-WP-D: a continuation-declined record's stamped pointer rides its FIRST
     // (fresh, sessionless) dispatch's base briefing — the case the helper's doc
     // names ("a turn that is about to SPAWN").
@@ -918,7 +1169,8 @@ export async function prepareLaneDispatch(
   // through `leadText`.
   const redirected = job.redirect !== undefined;
   const answered = job.answer !== undefined;
-  const freshAsk = redirected || answered;
+  const steppedUp = job.stepUp !== undefined;
+  const freshAsk = redirected || answered || steppedUp;
   const drained = job.redirect?.drained?.trim() ?? '';
   const laneText = drained !== '' && !job.text.includes(drained) ? `${drained}\n\n${job.text}` : job.text;
   if (deps.pa.decideLaneDispatch !== undefined && deps.pa.loadDispatchConfig !== undefined) {
@@ -962,7 +1214,9 @@ export async function prepareLaneDispatch(
           // brain's call, not this file's.
           ...(tunables.worker !== undefined ? { lanePin: tunables.worker } : {}),
           topic: { name: laneName, description: laneDescription },
-          ...(fresh && job.answer !== undefined ? { leadText: job.answer.leadText } : {}),
+          ...(fresh && job.answer !== undefined ? { leadText: job.answer.leadText }
+            : fresh && job.stepUp !== undefined ? { leadText: job.stepUp.leadText } : {}),
+          ...(fresh && steppedUp ? { askedUp: true } : {}),
           ...(fresh && progressLog.length > 0 ? { progressLog } : {}),
         });
       } catch (err) {
@@ -974,7 +1228,7 @@ export async function prepareLaneDispatch(
     // The decider fails open (a floor answer, not a throw), so "no answer" is
     // read off its reason. 'no-block' = there is no brain to ask at all.
     if (freshAsk && carry && decision?.reason !== 'dispatch-live' && decision?.reason !== 'no-block') {
-      log('warn', `${redirected ? 'redirect' : 'answer'} routing ask gave no answer for ${resource} (${decision?.reason ?? 'failed'}); using the stored decision`, { resource, key: job.key });
+      log('warn', `${redirected ? 'redirect' : steppedUp ? 'step-up' : 'answer'} routing ask gave no answer for ${resource} (${decision?.reason ?? 'failed'}); using the stored decision`, { resource, key: job.key });
       decision = (await ask(carry, false)) ?? decision;
     }
   }
@@ -1209,12 +1463,15 @@ export async function prepareLaneDispatch(
       // The sessions that ran after this CLI's own last turn.
       const newer = uniqueEntries.filter((e) => e.session_id !== headOwn.session_id
         && (e.last_run_at ?? e.started_at) > ownLast);
+      if (retry === undefined) carriedAsks = buildNewAsksSection(newAsks.filter((a) => !a.passedToThisTurn));
+      const resumedContext = carriedAsks.section + earlierConversationsSection;
       prompt = buildPwaResumedPrompt({
         key: job.key,
         laneName,
         sessions: listed,
         text: resume.drainedText,
         digestSection: buildSessionDigestSection(digestOf(newer, ownLast), 'since') + namedSessionsSection,
+        ...(resumedContext !== '' ? { earlierConversationsSection: resumedContext } : {}),
         now: deps.nowFn?.(),
       });
     } else {
@@ -1230,6 +1487,7 @@ export async function prepareLaneDispatch(
         brainExcerpt,
         ...(sessionsSection !== '' ? { sessionsSection } : {}),
         ...(namedSessionsSection !== '' ? { namedSessionsSection } : {}),
+        ...(contextSection !== '' ? { earlierConversationsSection: contextSection } : {}),
         ...(job.conversation_id !== undefined ? { conversationId: job.conversation_id } : {}),
         text: `## Goal
 ${job.text}
@@ -1247,6 +1505,13 @@ ${resume.drainedText}`,
         ...(standingRulesSection !== '' ? { standingRulesSection } : {}),
         now: deps.nowFn?.(),
       });
+    }
+  }
+  if (carriedAsks.ids.length > 0 && deps.markAsksPassed !== undefined) {
+    try {
+      await deps.markAsksPassed(carriedAsks.ids, turnTaskIds);
+    } catch (err) {
+      log('warn', `quick-question mark failed for ${resource}: ${(err as Error).message}`, { resource, key: job.key });
     }
   }
   const hopSession = (name: string): LaneResume['session'] | undefined =>

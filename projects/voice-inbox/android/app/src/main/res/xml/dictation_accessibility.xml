@@ -3,6 +3,7 @@
     android:accessibilityEventTypes="typeWindowsChanged|typeViewFocused"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
     android:accessibilityFlags="flagRetrieveInteractiveWindows"
     android:description="@string/dictation_accessibility_service_description"
     android:notificationTimeout="10"

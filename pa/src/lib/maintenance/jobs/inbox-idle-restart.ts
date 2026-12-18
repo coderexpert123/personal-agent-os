@@ -56,6 +56,10 @@ interface StaleState {
 }
 
 let staleState: StaleState | null = null;
+/** Last time the unreadable-start-time warning was logged; null = never.
+ *  Module level because it must rate-limit even when no stale window (and so
+ *  no StaleState) exists yet. */
+let lastUnreadableStartWarnAt: number | null = null;
 
 /** Test-only overrides. Production defaults are the real module behaviour;
  *  the seam exists so the job's own logic (busy rule, 2-tick rule, cap,
@@ -91,6 +95,7 @@ export function setInboxIdleRestartDepsForTest(partial: InboxIdleRestartDeps): v
 
 export function resetInboxIdleRestartStateForTest(): void {
   staleState = null;
+  lastUnreadableStartWarnAt = null;
   testDeps = {};
 }
 
@@ -409,12 +414,31 @@ function getIdleRestartEnabled(): boolean {
   return false; // opt-in: off unless the config says true
 }
 
-async function performRestart(ctx: MaintenanceJobContext): Promise<{ success: boolean; newPid: number | null; detail: string }> {
+interface RestartOutcome {
+  success: boolean;
+  /** The restart was fired but cannot be confirmed in this tick (win32). */
+  triggered?: boolean;
+  newPid: number | null;
+  detail: string;
+}
+
+async function performRestart(ctx: MaintenanceJobContext): Promise<RestartOutcome> {
   const result = await resolveRestart(['restart', 'voice-inbox'], activeSvcDeps());
-  const newPid = serverPid();
-  const nowIso = new Date(ctx.now).toISOString();
   const distMtime = await resolveNewestDistMtime();
   const distBuiltIso = distMtime > 0 ? new Date(distMtime).toISOString() : 'unknown';
+
+  // win32: the restart is fire-and-forget. stop_server.ps1 leaves server.lock
+  // naming the dead pid and the launcher writes the new one 15-120 s later, so
+  // nothing can be confirmed in this tick. The "restarted by anyone" branch in
+  // run() sees the new start time on a later tick.
+  if (result === 0 && (activeSvcDeps().platform ?? process.platform) === 'win32') {
+    log('info', MODULE, 'inbox-idle-restart: restart triggered, the launcher brings the new server up', {
+      distBuilt: distBuiltIso,
+    });
+    return { success: false, triggered: true, newPid: null, detail: 'restart triggered, the launcher brings the new server up' };
+  }
+
+  const newPid = serverPid();
 
   if (result === 0 && newPid !== null) {
     const startTime = await resolveProcessStartTime(newPid);
@@ -460,6 +484,14 @@ export const inboxIdleRestartJob: MaintenanceJob = {
 
     const serverStartTime = await resolveProcessStartTime(pid);
     if (serverStartTime === null) {
+      // A known server with no readable start time is a blind tick: we cannot
+      // tell whether the app is running old code. Before 2026-12-17 this was
+      // silent on every Windows tick (the CreationDate cast read null for
+      // every process), so surface it, rate-limited.
+      if (lastUnreadableStartWarnAt === null || ctx.now - lastUnreadableStartWarnAt >= CEILING_WARN_INTERVAL_MS) {
+        lastUnreadableStartWarnAt = ctx.now;
+        log('warn', MODULE, 'inbox-idle-restart: server start time unreadable, cannot tell if the app is out of date', { pid });
+      }
       if (staleState) {
         staleState.consecutiveIdleTicks = 0;
       }
@@ -525,13 +557,13 @@ export const inboxIdleRestartJob: MaintenanceJob = {
     const capReached = staleDurationMs >= PENDING_CAP_MS;
     if (isIdle && (capReached || staleState.consecutiveIdleTicks >= IDLE_TICKS_REQUIRED)) {
       const result = await performRestart(ctx);
-      if (result.success) {
-        staleState.lastRestartAt = ctx.now;
-        staleState.consecutiveIdleTicks = 0;
-        staleState.firstStaleAt = null;
-        return { touched: 1, detail: { ...result, staleDurationMs } };
-      }
-      return { touched: 0, detail: { ...result, staleDurationMs } };
+      // Any attempt arms the cooldown: a failing stop must not retry every tick.
+      staleState.lastRestartAt = ctx.now;
+      staleState.consecutiveIdleTicks = 0;
+      // Only a confirmed success clears the pending clock (the 6 h warning
+      // still fires when restarts keep failing).
+      if (result.success) staleState.firstStaleAt = null;
+      return { touched: result.success || result.triggered ? 1 : 0, detail: { ...result, staleDurationMs } };
     }
 
     return { touched: 0, detail: { staleDurationMs, consecutiveIdleTicks: staleState.consecutiveIdleTicks, isStale, isIdle } };

@@ -120,6 +120,7 @@ describe('listConversations', () => {
 
       const convo1Root = createTask(f.db, T_A, { source: 'text', requestText: 'convo 1 root' });
       routeAndRun(f, convo1Root.task_id);
+      sleepMs(5); // same-millisecond creation would order root and follow-up by random task id
       const convo1Follow = createTask(f.db, T_A, {
         source: 'text',
         requestText: 'convo 1 follow-up',

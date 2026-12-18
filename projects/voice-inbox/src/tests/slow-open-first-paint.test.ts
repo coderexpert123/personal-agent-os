@@ -261,13 +261,13 @@ describe('client — renderSystemBody with feeds not landed yet', () => {
     const src = `${sliceFn('renderSystemBody')}\n; renderSystemBody(null, null, null);`;
     new Function('h', 'document', 'state', 'systemAttentionSection', 'systemActivitySection', 'systemSettingsSection', 'applySystemFocus',
       'fmtGeneratedAt', 'statRow', 'fmtBytes', 'fmtUptime', 'relativeTime', 'compactAge', 'updatedIcon', 'settingsChevron', 'refreshSystemStatus',
-      src)(el, doc, {}, () => { throw new Error('no attention yet'); }, () => { throw new Error('no activity yet'); },
+      src)(el, doc, { systemStatsOpen: true }, () => { throw new Error('no attention yet'); }, () => { throw new Error('no activity yet'); },
       () => ({ tag: 'settings-section', attrs: null, c: [] }), () => {},
       () => null, () => null, () => '', () => '', () => '', () => '', () => null, () => null, () => {});
     const flat = JSON.stringify(kids);
     assert.ok(flat.includes('settings-section'), 'the Settings block renders at once');
-    assert.equal((flat.match(/Loading…/g) ?? []).length, 3, 'attention, status and activity each say Loading…');
-    assert.ok(!flat.includes('Nothing needs you'));
+    assert.equal((flat.match(/Loading…/g) ?? []).length, 2, 'status and activity each say Loading…');
+    assert.ok(!flat.includes('Needs fixing'), 'no problems block before the feed lands');
   });
 });
 

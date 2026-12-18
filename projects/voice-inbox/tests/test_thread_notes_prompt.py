@@ -97,6 +97,27 @@ def test_p2_no_stored_digest_means_no_digest(tmp_path, monkeypatch):
     assert "## Conversation notes" not in entry["lean_text"]
 
 
+def test_p3_an_open_linked_todo_is_named_to_the_worker_until_it_is_done(tmp_path, monkeypatch):
+    db_path = make_conv(tmp_path, monkeypatch)
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute(
+            "INSERT INTO todos (id, tenant_id, text, done, created_at, updated_at, conversation_id)"
+            " VALUES ('td-000000000001', ?, 'Call the bank', 0, ?, ?, ?)", (TENANT_ID, iso_now(), iso_now(), CONV))
+    note = route_task.read_linked_todo_note(conn, TENANT_ID, CONV)
+    ts_src = (HERE.parent / "src" / "todos.ts").read_text(encoding="utf-8")
+    ts_note = ts_src.split("return `\\n## Linked to-do")[1].split("`;")[0]
+    assert note == "\n## Linked to-do" + ts_note.replace("${row.text}", "Call the bank").replace(
+        "${TODO_SHORT_MAX}", "50").replace("\\n", "\n")
+    assert route_task.read_linked_todo_note(conn, "t-other", CONV) == ""
+    entry = route(tmp_path)
+    assert DIGEST + note in entry["text"]
+    with conn:
+        conn.execute("UPDATE todos SET done = 1")
+    assert route_task.read_linked_todo_note(conn, TENANT_ID, CONV) == ""
+    conn.close()
+
+
 def test_p4_missing_table_still_routes_without_a_digest(tmp_path, monkeypatch):
     db_path = make_conv(tmp_path, monkeypatch)
     conn = sqlite3.connect(db_path)

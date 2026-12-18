@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   scanRunningPwaThreads,
   composeResumeGoal,
+  inFlightNote,
   resetRestartAdoptionWatcherForTests,
   watchedCountForTests,
   stripTitlePrefixes,
@@ -217,6 +218,30 @@ describe('composeResumeGoal', () => {
     assert.ok(goal.includes('ss'));
     assert.ok(goal.includes('zclaude --resume ss'));
     assert.ok(goal.endsWith('do the original task thoroughly'));
+  });
+
+  // 2026-12-18 (vi-f4dfa12b8f79): a record reused for the conversation's later
+  // messages keeps its FIRST turn as the goal; the resume named that answered
+  // message and nothing about the one in flight.
+  it('A11b a record whose goal names none of its task ids says which messages were in flight', () => {
+    const session = { session_id: 'ss', worker: 'claude', started_at: 'x' };
+    const first = 'why was it answered separately? Run first: task_telemetry.py start --task vi-000000000001.';
+    const goal = composeResumeGoal(makeRec(1, { session, goal: first, voiceTaskIds: ['vi-000000000003', 'vi-000000000002'] }));
+    const [head, ...rest] = goal.split('\n');
+    assert.ok(head.includes('voice tasks vi-000000000003, vi-000000000002'), 'the head names the in-flight ids');
+    assert.ok(head.includes('do not answer that one again'));
+    assert.equal(rest.join('\n'), first, 'the first turn stays below, as background');
+    assert.equal(stripRestartHead(goal), first, 'the head is still ONE strippable line');
+    assert.equal(inFlightNote(makeRec(1, { goal: first, voiceTaskIds: ['vi-000000000001'] }), first), undefined, 'a first-turn record gets no note');
+    assert.ok(!composeResumeGoal(makeRec(1, { session, goal: first, voiceTaskIds: ['vi-000000000001'] })).includes('voice tasks'), 'byte-identical for a first-turn record');
+    assert.ok(!composeResumeGoal(makeRec(1, { session, goal: first })).includes('voice tasks'), 'no ids, no note');
+  });
+
+  it('A11c an id cut off by the tail truncation counts as not named', () => {
+    const session = { session_id: 'ss', worker: 'claude', started_at: 'x' };
+    const goal = composeResumeGoal(makeRec(1, { session, goal: 'x'.repeat(4500) + ' --task vi-000000000001', voiceTaskIds: ['vi-000000000001'] }));
+    assert.ok(goal.length <= 4000);
+    assert.ok(goal.split('\n')[0].includes('voice tasks vi-000000000001'));
   });
 
   it('A12 a goal over budget truncates the TAIL, never the pointer', () => {

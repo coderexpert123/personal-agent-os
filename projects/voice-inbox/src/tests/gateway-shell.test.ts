@@ -193,7 +193,7 @@ function makeShowLogin(state: Record<string, unknown>, windowObj: Record<string,
  * the settings-ui slice window). */
 function makeAbout(state: Record<string, unknown>, windowObj: Record<string, unknown>) {
   const factory = new Function('h', 'state', 'window', 'location', 'SHELL_VERSION', 'renderSettingsBody',
-    `${adapterBlock()}\n${sliceFn('settingsAboutPane')}\n; return settingsAboutPane;`);
+    `${adapterBlock()}\nconst ANDROID_APP_VERSION = '9.9.9';\nfunction settingsDictationBubbleRow() { return null; }\nfunction settingsChevron() { return h('i', null); }\n${sliceFn('settingsLine')}\n${sliceFn('settingsAppVersion')}\n${sliceFn('settingsAboutPane')}\n; return settingsAboutPane;`);
   // renderSettingsBody: the adapter's async re-render callback — the pane's
   // profileCount read passes it as nativeSyncValue's onAnswer, so an absent
   // identifier would throw inside the pane's try and read as count 0.
@@ -479,8 +479,8 @@ describe('gateway shell — the pass door in the browser (WP-08)', () => {
       },
     });
     const rendered = pane();
-    assert.ok(walk(rendered).some((e) => e.tag === 'h3' && textOf(e) === 'Profiles'), 'the Profiles block renders');
-    const btn = buttonIn(rendered, 'Switch profile');
+    assert.ok(walk(rendered).some((e) => textOf(e) === 'Switch profile'), 'the profile line renders');
+    const btn = walk(rendered).find((e) => e.tag === 'button' && textOf(e).includes('Switch profile'));
     assert.ok(btn, 'the native switch button renders');
     await click(btn!);
     assert.equal(opened, 1);
@@ -492,7 +492,7 @@ describe('gateway shell — the pass door in the browser (WP-08)', () => {
       VoiceInboxNative: { openProfileSwitcher: () => {}, profileCount: () => 1 },
     });
     const rendered = pane();
-    assert.ok(!walk(rendered).some((e) => e.tag === 'h3' && textOf(e) === 'Profiles'));
+    assert.ok(!walk(rendered).some((e) => textOf(e) === 'Switch profile'));
   });
 
   it('About: bridge with one profile + gateway + operator renders NO web switch link (compound state)', () => {
@@ -509,7 +509,7 @@ describe('gateway shell — the pass door in the browser (WP-08)', () => {
       VoiceInboxNative: { openProfileSwitcher: () => {}, profileCount: () => 1 },
     });
     const rendered = pane();
-    assert.ok(!walk(rendered).some((e) => e.tag === 'h3' && textOf(e) === 'Profiles'), 'no Profiles block');
+    assert.ok(!walk(rendered).some((e) => textOf(e) === 'Switch profile'), 'no Profiles block');
     assert.ok(!walk(rendered).some((e) => textOf(e) === 'Switch profile'), 'no web Switch profile link inside the WebView');
     assert.ok(!walk(rendered).some((e) => e.tag === 'a' && String(e.attrs['href'] ?? '').startsWith('https://gw.example')), 'no gateway href anywhere');
   });
@@ -521,24 +521,24 @@ describe('gateway shell — the pass door in the browser (WP-08)', () => {
     };
     const pane = makeAbout(state, {});
     const rendered = pane();
-    assert.ok(walk(rendered).some((e) => e.tag === 'h3' && textOf(e) === 'Profiles'), 'the Profiles block renders');
-    const link = walk(rendered).find((e) => e.tag === 'a' && textOf(e) === 'Switch profile');
+    assert.ok(walk(rendered).some((e) => textOf(e) === 'Switch profile'), 'the profile line renders');
+    const link = walk(rendered).find((e) => e.tag === 'a' && textOf(e).includes('Switch profile'));
     assert.ok(link, 'the gateway link renders');
     assert.equal(link!.attrs['href'], 'https://gw.example/');
   });
 
   it('About: no bridge, no gateway, or a non-operator role renders nothing', () => {
     const noGateway = makeAbout({ authOptions: defaultAuthOptions(), meRole: 'operator' }, {})();
-    assert.ok(!walk(noGateway).some((e) => e.tag === 'h3' && textOf(e) === 'Profiles'));
+    assert.ok(!walk(noGateway).some((e) => textOf(e) === 'Switch profile'));
     const nonOperator = makeAbout(
       { authOptions: { gatewayUrl: 'https://gw.example', instanceId: 'test-pc', via: 'relay' }, meRole: 'reader' },
       {},
     )();
-    assert.ok(!walk(nonOperator).some((e) => e.tag === 'h3' && textOf(e) === 'Profiles'));
+    assert.ok(!walk(nonOperator).some((e) => textOf(e) === 'Switch profile'));
     const nullRole = makeAbout(
       { authOptions: { gatewayUrl: 'https://gw.example', instanceId: 'test-pc', via: 'relay' }, meRole: null },
       {},
     )();
-    assert.ok(!walk(nullRole).some((e) => e.tag === 'h3' && textOf(e) === 'Profiles'));
+    assert.ok(!walk(nullRole).some((e) => textOf(e) === 'Switch profile'));
   });
 });

@@ -1168,3 +1168,52 @@ def test_TS27_malformed_received_payload_landing_supersedes(tmp_path):
     proc = run_steer("land", "--task", MACHINE_TWO, pa_home=tmp_path)
     assert proc.returncode == 0, proc.stderr
     assert out_json(proc)["superseded"] == [ASKING]
+
+
+# ---------------------------------------------------------------------------
+# AS1-AS3 — a question raised after the new message was sent is withdrawn
+# with its turn like any other; task_complete.py makes the new turn raise it
+# again (vi-38a4184d8e3a, 2026-12-18; replaces the keep rule of vi-ebe5cfd58d77)
+# ---------------------------------------------------------------------------
+
+MSG_SENT = "2026-12-18T00:56:36.267Z"
+ASK_LATER = "2026-12-18T00:56:48.141Z"
+ASK_EARLIER = "2026-12-18T00:50:00.000Z"
+
+
+def _seed_late_ask(tmp_path, ask_at: str) -> Path:
+    db_path = make_ledger(tmp_path)
+    seed_task(db_path, ROOT, state="done")
+    seed_task(db_path, ASKING, state="awaiting_input", conversation_id=ROOT,
+              created_at="2026-12-18T00:52:26.658Z")
+    seed_pending_ask(db_path, ASKING, created_at=ask_at)
+    seed_task(db_path, FOLLOW_UP, state="received", conversation_id=ROOT,
+              request_text="a new thought, not a reply", created_at=MSG_SENT)
+    write_config(tmp_path, SERIAL_CONFIG)
+    return db_path
+
+
+def test_AS1_started_withdraws_an_ask_raised_after_the_message(tmp_path):
+    db_path = _seed_late_ask(tmp_path, ASK_LATER)
+    proc = run_steer("outcome", "--task", FOLLOW_UP, "--outcome", "started",
+                     pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert out_json(proc)["superseded"] == [ASKING]
+    assert task_state(db_path, ASKING) == "cancelled"
+
+
+def test_AS2_land_withdraws_an_ask_raised_after_the_message(tmp_path):
+    db_path = _seed_late_ask(tmp_path, ASK_LATER)
+    proc = run_steer("land", "--task", FOLLOW_UP, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert ASKING in out_json(proc)["superseded"]
+    assert task_state(db_path, ASKING) == "cancelled"
+
+
+def test_AS3_an_ask_seen_before_the_message_is_still_superseded(tmp_path):
+    db_path = _seed_late_ask(tmp_path, ASK_EARLIER)
+    proc = run_steer("outcome", "--task", FOLLOW_UP, "--outcome", "started",
+                     pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert out_json(proc)["superseded"] == [ASKING]
+    assert task_state(db_path, ASKING) == "cancelled"

@@ -126,6 +126,33 @@ function Read-VoiceInboxServerLock {
   }
 }
 
+# Current-build no-op decision for run_server.ps1's precheck (2026-12-16
+# double-restart defect): $true only when server.lock names exactly the
+# listening pid AND dist/.build-stamp is missing or not newer than the lock
+# (file mtimes - the same comparison run-server-hidden.vbs makes). Any read
+# error, a missing/unparseable lock, or a different pid fails towards $false,
+# so the caller takes today's stop-and-relaunch path unchanged.
+function Test-VoiceInboxListenerServingCurrentBuild {
+  param(
+    [Parameter(Mandatory)][int]$ListenerPid,
+    [Parameter(Mandatory)][string]$LockPath,
+    [Parameter(Mandatory)][string]$BuildStampPath
+  )
+
+  try {
+    if ($ListenerPid -le 0) { return $false }
+    $lock = Read-VoiceInboxServerLock -LockPath $LockPath
+    if (-not $lock -or $null -eq $lock.pid) { return $false }
+    if ([int]$lock.pid -ne $ListenerPid) { return $false }
+    if (-not (Test-Path $BuildStampPath)) { return $true }
+    $stampTime = (Get-Item $BuildStampPath).LastWriteTime
+    $lockTime = (Get-Item $LockPath).LastWriteTime
+    return -not ($stampTime -gt $lockTime)
+  } catch {
+    return $false
+  }
+}
+
 # 0 when nothing is listening (or the query itself fails - never throws).
 function Get-VoiceInboxPortListenerPid {
   param([Parameter(Mandatory)][int]$Port)
@@ -344,6 +371,7 @@ Export-ModuleMember -Function `
   Get-VoiceInboxPort, `
   Get-VoiceInboxBindConfirmSeconds, `
   Read-VoiceInboxServerLock, `
+  Test-VoiceInboxListenerServingCurrentBuild, `
   Get-VoiceInboxPortListenerPid, `
   Test-IsVoiceInboxServerProcess, `
   Stop-VoiceInboxProcessTree, `

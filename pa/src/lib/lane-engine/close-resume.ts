@@ -17,7 +17,7 @@
 
 import { logger } from '../log.js';
 import type { EffortScore } from '../../types.js';
-import { addExcludedHop, queueAutoRescueInput, queueCloseResumeInput, readThreadsSnapshot, type ThreadRecord } from './thread-store.js';
+import { addExcludedHop, queueAutoRescueInput, queueCloseResumeInput, queueStepUpInput, readThreadsSnapshot, type QueueStepUpResult, type ThreadRecord } from './thread-store.js';
 import { applyHopExclusions, type DispatchBag, type ExcludedHop, type HopExclusionResult } from '../model-router/dispatch-hops.js';
 import { loadModelResolutionDeps } from '../model-router/model-resolution.js';
 
@@ -241,3 +241,81 @@ export async function armCloseResume(a: {
   logger.info('lane-close-resume', `outcome ${outcome}`, { key: a.key, id: a.id, tasks: a.openTaskIds.length });
   return outcome;
 }
+
+
+// --- in-turn step up ---------------------------------------------------------
+// Operator, 2026-12-18 (vi-63317cb50b8e): the model working on a turn may judge
+// that the turn needs a stronger model or more thinking. It runs step_up.py
+// (voice-inbox), which leaves a request, and ends its run without an answer.
+// The adapter's done arm then queues STEP_UP_NOTE (+ the reason and notes) as
+// the record's next turn instead of the close nudge; the dispatch that drains
+// it asks the routing brain afresh with `askedUp`, so only something above the
+// run that asked is offered (run-level.ts). The note rides the turn's own text,
+// so the signal cannot outlive the turn.
+
+export const STEP_UP_NOTE =
+  'System note (not from the operator): the previous run of this turn asked to hand the work to a stronger model or more thinking, so this run continues it.';
+
+/** Step ups per record. */
+export const STEP_UP_MAX = 2;
+
+const STEP_UP_REASON_MAX = 400;
+const STEP_UP_NOTES_MAX = 2500;
+
+const clip = (s: string, n: number): string => {
+  const t = s.replace(/\s+\n/g, '\n').trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+};
+
+/** The turn text a step up queues: the note, why, what the first run did, and the instruction. */
+export function buildStepUpTurn(taskIds: readonly string[], reason: string, notes?: string, from?: string): string {
+  const label = taskIds.length > 1 ? `tasks ${taskIds.join(', ')}` : `task ${taskIds[0]}`;
+  const parts = [
+    STEP_UP_NOTE,
+    `Why${from !== undefined && from.trim() !== '' ? ` (it ran on ${clip(from, 80)})` : ''}: ${clip(reason, STEP_UP_REASON_MAX)}`,
+  ];
+  if (notes !== undefined && notes.trim() !== '') parts.push(`What it did and what is left: ${clip(notes, STEP_UP_NOTES_MAX)}`);
+  parts.push(`Pick up from there for ${label}: check its work rather than trusting it, finish the work in this run, and close with task_complete.py. Never report this note as the result.`);
+  return parts.join('\n\n');
+}
+
+/** True when the text carries the step-up note. */
+export function carriesStepUpNote(text: string | undefined): boolean {
+  return text !== undefined && text.includes(STEP_UP_NOTE);
+}
+
+export type StepUpOutcome = QueueStepUpResult;
+
+/** Queue one step up on a settled record (bounded by STEP_UP_MAX). Never throws. */
+export async function armStepUp(a: {
+  key: string;
+  id: string;
+  openTaskIds: readonly string[];
+  reason: string;
+  notes?: string;
+  from?: string;
+  postProgress: (taskId: string, step: string) => Promise<unknown>;
+}): Promise<StepUpOutcome> {
+  let outcome: StepUpOutcome = 'invalid';
+  try {
+    if (a.openTaskIds.length === 0 || a.reason.trim() === '') return 'invalid';
+    outcome = await queueStepUpInput(a.key, a.id, buildStepUpTurn(a.openTaskIds, a.reason, a.notes, a.from), STEP_UP_MAX);
+    if (outcome === 'queued') {
+      for (const taskId of a.openTaskIds) {
+        try {
+          await a.postProgress(taskId, STEP_UP_PROGRESS_NOTE);
+        } catch {
+          /* best-effort */
+        }
+      }
+    }
+  } catch (err) {
+    logger.warn('lane-close-resume', `step up failed: ${(err as Error).message}`, { key: a.key, id: a.id });
+    return outcome;
+  }
+  logger.info('lane-close-resume', `step up ${outcome}`, { key: a.key, id: a.id, tasks: a.openTaskIds.length });
+  return outcome;
+}
+
+export const STEP_UP_PROGRESS_NOTE =
+  'Handing this to a stronger model or more thinking: the routing brain is choosing it now, and the work so far carries over.';

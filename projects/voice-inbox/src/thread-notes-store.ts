@@ -240,40 +240,6 @@ export function listNotes(db: Db, tenantId: string, conversationId: string): Pub
   return activeRows(db, tenantId, conversationId).map(toNote);
 }
 
-// --- Search (2026-12-02) --------------------------------------------------------
-
-export interface NoteSearchHit {
-  conversation_id: string;
-  conversation_title: string | null;
-  note: PublicNote;
-}
-
-/** Whitespace-tokenized AND search over this tenant's ACTIVE notes, across all
- *  its conversations. Case-insensitive contains-match; `%`, `_` and the escape
- *  char `!` are literal — the archive search's own tokenizer (ledger.ts
- *  likeSearchTerms, ESCAPE '!'). Pinned first, newest next. */
-export function searchNotes(db: Db, tenantId: string, q: string, opts: { limit?: number } = {}): NoteSearchHit[] {
-  const terms = likeSearchTerms(q);
-  if (terms.length === 0) return [];
-  const raw = opts.limit === undefined ? 50 : Math.trunc(Number(opts.limit));
-  const limit = Math.min(100, Math.max(1, Number.isFinite(raw) ? raw : 50));
-  const rows = db
-    .prepare(
-      `SELECT n.*, m.title AS conversation_title FROM conversation_notes n
-       LEFT JOIN conversation_meta m ON m.conversation_id = n.conversation_id AND m.tenant_id = n.tenant_id
-       WHERE n.tenant_id = ? AND n.status = 'active'
-       ${terms.map(() => "AND n.text LIKE ? ESCAPE '!'").join('\n       ')}
-       ORDER BY n.pinned DESC, n.updated_at DESC, n.rowid DESC
-       LIMIT ?`,
-    )
-    .all(tenantId, ...terms, limit) as Array<NoteRow & { conversation_title: string | null }>;
-  return rows.map((r) => ({
-    conversation_id: r.conversation_id,
-    conversation_title: r.conversation_title ?? null,
-    note: toNote(r),
-  }));
-}
-
 function getActiveRow(db: Db, tenantId: string, conversationId: string, noteId: string): NoteRow | undefined {
   return db
     .prepare(
@@ -985,6 +951,45 @@ export function listAsks(db: Db, tenantId: string, conversationId: string): Publ
       .prepare('SELECT * FROM conversation_asks WHERE tenant_id = ? AND conversation_id = ? ORDER BY seq ASC')
       .all(tenantId, conversationId) as AskRow[]
   ).map(toAsk);
+}
+
+export interface NewAsk {
+  id: string;
+  question: string;
+  answer: string;
+  answeredAt: string;
+  /** True = an earlier prompt of THIS turn already carried it (a retry or a fresh rebuild needs it again). */
+  passedToThisTurn: boolean;
+}
+
+/** The answered questions a turn's prompt may still need, oldest first: those
+ *  no turn has carried yet, plus those passed to one of `turnTaskIds`. A
+ *  thanks-only ask says nothing, so it never counts. */
+export function newAsksForTurn(db: Db, tenantId: string, conversationId: string, turnTaskIds: readonly string[]): NewAsk[] {
+  const rows = db
+    .prepare(
+      `SELECT ask_id, question, answer, answered_at, created_at, passed_task_id FROM conversation_asks
+       WHERE tenant_id = ? AND conversation_id = ? AND state = 'answered' AND ack = 0
+         AND (passed_task_id IS NULL OR passed_task_id IN (SELECT value FROM json_each(?)))
+       ORDER BY seq ASC`,
+    )
+    .all(tenantId, conversationId, JSON.stringify(turnTaskIds)) as Array<Pick<AskRow, 'ask_id' | 'question' | 'answer' | 'answered_at' | 'created_at'> & { passed_task_id: string | null }>;
+  return rows.map((r) => ({
+    id: r.ask_id,
+    question: r.question,
+    answer: r.answer ?? '',
+    answeredAt: r.answered_at ?? r.created_at,
+    passedToThisTurn: r.passed_task_id !== null,
+  }));
+}
+
+/** Record that `turnTaskId`'s prompt carries these asks. The first turn keeps the mark. */
+export function markAsksPassed(db: Db, tenantId: string, conversationId: string, askIds: readonly string[], turnTaskId: string): void {
+  db.prepare(
+    `UPDATE conversation_asks SET passed_task_id = ?
+     WHERE tenant_id = ? AND conversation_id = ? AND passed_task_id IS NULL
+       AND ask_id IN (SELECT value FROM json_each(?))`,
+  ).run(turnTaskId, tenantId, conversationId, JSON.stringify(askIds));
 }
 
 export function nextPendingAsks(

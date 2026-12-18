@@ -296,6 +296,86 @@ Assert-True ($watchdogTextE -match 'bound port .* - server.lock written') "(e) w
 if ($newOwnerE -gt 0) { Stop-Process -Id $newOwnerE -Force -ErrorAction SilentlyContinue }
 if (-not $oldGone) { Stop-Process -Id $oldProc.Id -Force -ErrorAction SilentlyContinue }
 
+# --- (k) healthy CURRENT listener named by server.lock -> run_server.ps1 is
+# a no-op (2026-12-16 double-restart defect): a second watchdog tick that
+# read the lock while it still named the old dead pid starts run_server.ps1,
+# which takes the single-flight mutex only after the first run has bound,
+# written the lock, and exited - it must not stop the just-started server.
+$buildStampA = Join-Path $e2eWork 'fixtureA\dist\.build-stamp'
+Set-Content -Path $buildStampA -Value 'fixture-build-stamp' -Encoding utf8 -NoNewline
+(Get-Item $buildStampA).LastWriteTime = (Get-Date).AddHours(-2)
+
+$portK = Get-FreeEphemeralPort
+$paHomeK = Join-Path $e2eWork 'pa-home-k'
+New-Item -ItemType Directory -Force -Path (Join-Path $paHomeK 'voice-inbox') | Out-Null
+$eventsLogK = Join-Path $e2eWork 'events-k.log'
+$watchdogLogK = Join-Path $paHomeK 'voice-inbox\logs\watchdog.log'
+$lockPathK = Join-Path $paHomeK 'voice-inbox\server.lock'
+
+$env:VOICE_INBOX_PORT = "$portK"
+$env:FIXTURE_EVENTS_LOG = $eventsLogK
+$procK = Start-Process -FilePath 'node' -ArgumentList "`"$fixtureAServerJs`"" -WindowStyle Hidden `
+  -RedirectStandardOutput (Join-Path $e2eWork 'k-out.log') -RedirectStandardError (Join-Path $e2eWork 'k-err.log') `
+  -PassThru
+$boundK = Wait-Until -TimeoutSeconds 25 -Condition { (Get-VoiceInboxPortListenerPid -Port $portK) -eq $procK.Id }
+if (-not $boundK) { throw "(k) setup: healthy fixture never bound port $portK" }
+Set-Content -Path $lockPathK -Value "{`"pid`":$($procK.Id),`"ts`":$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())}" -Encoding utf8 -NoNewline
+(Get-Item $lockPathK).LastWriteTime = (Get-Date).AddMinutes(-1)
+
+$env:PA_HOME = $paHomeK
+$resultK = Invoke-RunServerScript -ScriptPath $realRunServer -ProjectDir (Join-Path $e2eWork 'fixtureA')
+$runExitK = $resultK.ExitCode
+
+$ownerK = Get-VoiceInboxPortListenerPid -Port $portK
+Assert-True ($runExitK -eq 0) "(k) run_server.ps1 exits 0 when the listener is already serving the current build (exit=$runExitK)"
+Assert-True ($ownerK -eq $procK.Id) "(k) the same pid still owns port $portK after run_server.ps1 (was $($procK.Id), now $ownerK)"
+Assert-True ((Get-Process -Id $procK.Id -ErrorAction SilentlyContinue) -ne $null) "(k) the healthy listener pid is still alive"
+$watchdogTextK = if (Test-Path $watchdogLogK) { Get-Content $watchdogLogK -Raw } else { '' }
+Assert-True ($watchdogTextK -match "pid $($procK.Id) is already serving the current build - nothing to do") "(k) watchdog.log records the already-serving-current-build no-op line"
+Assert-True ($watchdogTextK -notmatch 'stopping it before relaunch') "(k) watchdog.log has no stop-before-relaunch line"
+if ($ownerK -gt 0) { Stop-Process -Id $ownerK -Force -ErrorAction SilentlyContinue }
+if (Get-Process -Id $procK.Id -ErrorAction SilentlyContinue) { Stop-Process -Id $procK.Id -Force -ErrorAction SilentlyContinue }
+
+# --- (l) same healthy listener, but dist/.build-stamp is NEWER than
+# server.lock -> the build is stale, so run_server.ps1 stops it and relaunches
+# exactly as today (the no-op in (k) must not swallow a genuine stale build).
+(Get-Item $buildStampA).LastWriteTime = (Get-Date).AddHours(-1)
+
+$portL = Get-FreeEphemeralPort
+$paHomeL = Join-Path $e2eWork 'pa-home-l'
+New-Item -ItemType Directory -Force -Path (Join-Path $paHomeL 'voice-inbox') | Out-Null
+$eventsLogL = Join-Path $e2eWork 'events-l.log'
+$watchdogLogL = Join-Path $paHomeL 'voice-inbox\logs\watchdog.log'
+$lockPathL = Join-Path $paHomeL 'voice-inbox\server.lock'
+
+$env:VOICE_INBOX_PORT = "$portL"
+$env:FIXTURE_EVENTS_LOG = $eventsLogL
+$procL = Start-Process -FilePath 'node' -ArgumentList "`"$fixtureAServerJs`"" -WindowStyle Hidden `
+  -RedirectStandardOutput (Join-Path $e2eWork 'l-out.log') -RedirectStandardError (Join-Path $e2eWork 'l-err.log') `
+  -PassThru
+$boundL = Wait-Until -TimeoutSeconds 25 -Condition { (Get-VoiceInboxPortListenerPid -Port $portL) -eq $procL.Id }
+if (-not $boundL) { throw "(l) setup: stale-build fixture never bound port $portL" }
+Set-Content -Path $lockPathL -Value "{`"pid`":$($procL.Id),`"ts`":$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())}" -Encoding utf8 -NoNewline
+(Get-Item $lockPathL).LastWriteTime = (Get-Date).AddHours(-2)
+
+$env:PA_HOME = $paHomeL
+$resultL = Invoke-RunServerScript -ScriptPath $realRunServer -ProjectDir (Join-Path $e2eWork 'fixtureA')
+$runExitL = $resultL.ExitCode
+
+$oldGoneL = Wait-Until -TimeoutSeconds 25 -Condition { (Get-Process -Id $procL.Id -ErrorAction SilentlyContinue) -eq $null }
+$newBoundL = Wait-Until -TimeoutSeconds 50 -Condition { (Get-VoiceInboxPortListenerPid -Port $portL) -gt 0 -and (Get-VoiceInboxPortListenerPid -Port $portL) -ne $procL.Id }
+$newOwnerL = Get-VoiceInboxPortListenerPid -Port $portL
+Assert-True ($runExitL -eq 0) "(l) run_server.ps1 exits 0 on a stale-build relaunch (exit=$runExitL)"
+Assert-True $oldGoneL "(l) the stale-build listener pid is gone after run_server.ps1"
+Assert-True $newBoundL "(l) a NEW process now owns port $portL (was $($procL.Id), now $newOwnerL)"
+$lockL = if (Test-Path $lockPathL) { Read-VoiceInboxServerLock -LockPath $lockPathL } else { $null }
+Assert-True ($lockL -and [int]$lockL.pid -eq $newOwnerL) "(l) server.lock holds the NEW pid ($newOwnerL)"
+$watchdogTextL = if (Test-Path $watchdogLogL) { Get-Content $watchdogLogL -Raw } else { '' }
+Assert-True ($watchdogTextL -match 'stopping it before relaunch') "(l) watchdog.log records the stop-before-relaunch decision for a stale build"
+Assert-True ($watchdogTextL -notmatch 'already serving the current build') "(l) watchdog.log has no already-serving-current-build no-op line when the stamp is newer than the lock"
+if ($newOwnerL -gt 0) { Stop-Process -Id $newOwnerL -Force -ErrorAction SilentlyContinue }
+if (Get-Process -Id $procL.Id -ErrorAction SilentlyContinue) { Stop-Process -Id $procL.Id -Force -ErrorAction SilentlyContinue }
+
 # --- (f) unfreeable port (non-matching listener) -> refuse, don't relaunch -
 $portF = Get-FreeEphemeralPort
 $paHomeF = Join-Path $e2eWork 'pa-home-f'

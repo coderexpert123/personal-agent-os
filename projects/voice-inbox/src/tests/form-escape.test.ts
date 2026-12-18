@@ -220,7 +220,7 @@ function makeFetch(log: string[]) {
   return async (url: string, opts?: { method?: string }) => {
     log.push((opts?.method ?? 'GET') + ' ' + url);
     if (url.includes('/dictations') && (opts?.method ?? 'GET') === 'POST') {
-      return { ok: true, json: async () => ({ id: 'dic-000000000001' }) };
+      return { ok: true, json: async () => ({ id: 'dic-000000000001', in_answers: !log.includes('old server') }) };
     }
     if (url.includes('/dictations/dic-000000000001')) {
       return { ok: true, json: async () => ({ id: 'dic-000000000001', state: 'done', text: ' typed by voice ' }) };
@@ -228,6 +228,15 @@ function makeFetch(log: string[]) {
     return { ok: false, json: async () => ({}) };
   };
 }
+
+/** What the kept-recording pills borrow from the message box. */
+const PILL_STUBS = `
+const playIcon = () => null, crossIcon = () => null, annFmtSecs = (n) => n + 's';
+const ANN_VOICE_SLOT_PREFIX = '🎙 your ', ANN_VOICE_SLOT_SUFFIX = ' recording', annOrdinalWord = (n) => ['', 'first', 'second'][n];
+const stopTakePreview = () => {}; let takePreviewAudio = null;
+const stitchAnnotationsToWav = async (takes) => ({ blob: { stitched: takes.length } });
+`;
+const takes = (root: FakeEl) => findAll(root, 'composer-chip-voice').length;
 
 const SYNC_TIMERS = (fn: () => void) => { fn(); return 0; };
 const DOC = { createTextNode: (t: string) => ({ text: t }) };
@@ -268,7 +277,7 @@ function widgetFns(opts: {
     'showNotice', 'invalidWidgetCard', 'micMark', 'stopIcon',
     'API', 'getToken', 'state', 'navigator', 'MediaRecorder', 'fetch', 'FormData', 'Blob',
     'parseParams',
-    `${slice}\n; return { renderWidgetCard };`,
+    `${PILL_STUBS}${slice}\n; return { renderWidgetCard };`,
   );
   const state = { capture: null, choice: new Map<string, string>() };
   const api = factory(
@@ -321,7 +330,7 @@ function formsetFns(env: {
     'h', 'localStorage', 'setTimeout', 'document',
     'createTask', 'checkIcon', 'showNotice', 'refreshConversation', 'scrollFollowUpIntoView', 'micMark', 'stopIcon',
     'API', 'getToken', 'navigator', 'MediaRecorder', 'fetch', 'FormData', 'Blob',
-    `${slice}\n; return { formsetSteps, formsetPath, submitFormset, renderFormSet, readFormsetDraft };`,
+    `${PILL_STUBS}${slice}\n; return { formsetSteps, formsetPath, submitFormset, renderFormSet, readFormsetDraft };`,
   );
   return factory(
     makeEl, env.ls, SYNC_TIMERS, DOC,
@@ -375,7 +384,7 @@ describe('wizard form choice steps carry type-or-record (operator 2026-11-27)', 
     assertIdleMic(recBtns[0]);
   });
 
-  it('a typed answer is what gets submitted, and picking an option clears the typed text', () => {
+  it('a typed answer is what gets submitted, and picking an option clears the typed text', async () => {
     const env = { submitted: [] as Array<Record<string, unknown>>, notices: [] as string[], marked: [] as string[], fetchLog: [] as string[] };
     const { renderWidgetCard } = widgetFns(env);
     const card = renderWidgetCard('vi-wiztask', CHOICE_ONLY_WIZARD);
@@ -391,6 +400,7 @@ describe('wizard form choice steps carry type-or-record (operator 2026-11-27)', 
     assert.ok(submit, 'single-step form shows Submit answers');
     assert.equal(submit!.disabled, false, 'a typed answer enables Submit');
     submit!.click();
+    await flush();
     assert.deepEqual(env.submitted, [{
       taskId: 'vi-wiztask', requestId: 'req-wiz',
       answer: { kind: 'form', answers: { plan: 'Pro but billed yearly' } },
@@ -431,7 +441,7 @@ describe('wizard form choice steps carry type-or-record (operator 2026-11-27)', 
     assert.equal(stale.length, 0, 'no un-checked row keeps a selection dot');
   });
 
-  it('a finished recording becomes the step answer (dictations transcript)', async () => {
+  it('a finished recording is kept and can be sent at once, without its words', async () => {
     const env = { submitted: [] as Array<Record<string, unknown>>, notices: [] as string[], marked: [] as string[], fetchLog: [] as string[] };
     const { renderWidgetCard } = widgetFns(env);
     const card = renderWidgetCard('vi-wiztask', CHOICE_ONLY_WIZARD);
@@ -444,16 +454,49 @@ describe('wizard form choice steps carry type-or-record (operator 2026-11-27)', 
     await flush();
     assertIdleMic(rec!);
     assert.ok(env.fetchLog.some((l) => l.startsWith('POST /api/v1/dictations')), 'recording posts to the dictations pipeline');
-    assert.equal(findAll(card, 'wizard-escape')[0].value, 'typed by voice', 'the transcript lands in the escape field');
-    const checked = walk(card).filter((e) => e.attrs['aria-checked'] === 'true');
-    assert.equal(checked.length, 0, 'a transcript replaces the picked option');
+    assert.equal(takes(card), 1, 'the recording is a pill on the card');
+    assert.ok(!env.fetchLog.some((l) => l.startsWith('GET ')), 'nothing waits for a transcript');
     const submit = findBtn(card, 'Submit answers');
+    assert.equal(submit!.disabled, false, 'a recording alone is an answer');
     submit!.click();
-    assert.deepEqual(env.submitted[0]?.answer, { kind: 'form', answers: { plan: 'typed by voice' } });
+    submit!.click();
+    await flush();
+    assert.equal(env.submitted.length, 1, 'a second tap sends nothing');
+    assert.deepEqual(env.submitted[0]?.answer, { kind: 'form', answers: { plan: 'None of the options. Own answer:\n\n[[voice:dic-000000000001]]' } });
   });
 });
 
 // ------------------------------------------------------------- form-set --
+
+describe('question card layout (2026-12-17)', () => {
+  const env = () => ({ submitted: [], notices: [], marked: [], fetchLog: [] });
+  it('the record button sits inside the answer field row', () => {
+    const { renderWidgetCard } = widgetFns(env());
+    const card = renderWidgetCard('vi-wiztask', CHOICE_ONLY_WIZARD);
+    const row = findAll(card, 'answer-field')[0];
+    assert.ok(row, 'answer row exists');
+    assert.equal(findAll(row, 'wizard-escape').length, 1);
+    assert.equal(findAll(row, 'wizard-rec').length, 1);
+  });
+  it('Back, Next and Submit follow the answer, and a typed step keeps its words', () => {
+    const { renderWidgetCard } = widgetFns(env());
+    const card = renderWidgetCard('vi-wiztask', { request_id: 'ir-nav', kind: 'form', prompt: 'x', params: { steps: [
+      { id: 'a', title: 'A?', type: 'text' },
+      { id: 'b', title: 'B?', type: 'text' },
+    ] } });
+    const btn = (label: string) => walk(card).find((e) => e.tag === 'button' && e.attrs['aria-label'] === label);
+    const order = walk(card);
+    assert.ok(order.indexOf(btn('Go to next step')!) > order.indexOf(findAll(card, 'wizard-escape')[0]), 'Next comes after the field');
+    const field = findAll(card, 'wizard-escape')[0];
+    field.value = 'first words';
+    fire(field, 'input');
+    fire(btn('Go to next step')!, 'click');
+    assert.ok(btn('Submit answers'), 'last step shows Submit');
+    assert.equal(btn('Go to next step'), undefined);
+    fire(btn('Go to previous step')!, 'click');
+    assert.equal(findAll(card, 'wizard-escape')[0].value, 'first words');
+  });
+});
 
 describe('form-set choice steps carry the record button (escape already existed)', () => {
   it('a choice-only form-set shows the escape field and the record button', () => {
@@ -487,7 +530,7 @@ describe('form-set choice steps carry the record button (escape already existed)
     assert.ok(!text.includes('Savings') && !text.includes('Current'), 'the abandoned option does not');
   });
 
-  it('a finished recording becomes the submitted answer', async () => {
+  it('finished recordings are sent as they are, each with its place in the text', async () => {
     const env = { ls: makeLS(), notices: [] as string[], calls: [] as Array<Record<string, unknown>>, fetchLog: [] as string[] };
     const api = formsetFns(env);
     const root = api.renderFormSet(CHOICE_ONLY_FORMSET, { task_id: 'vi-fs1' })!;
@@ -498,17 +541,23 @@ describe('form-set choice steps carry the record button (escape already existed)
     assertLiveStop(rec!);
     rec!.click();
     await flush();
-    assert.equal(findAll(stage(root), 'form-escape')[0].value, 'typed by voice', 'the transcript lands in the escape field');
-    assert.equal(walk(stage(root)).filter((e) => e.attrs['aria-checked'] === 'true').length, 0);
+    rec!.click();
+    await flush();
+    rec!.click();
+    await flush();
+    assert.equal(takes(stage(root)), 2);
+    assert.deepEqual(env.fetchLog, [], 'nothing is uploaded or transcribed first');
     const submit = findBtn(root, 'Submit');
     submit!.click();
     await flush();
     const text = String(env.calls[0]?.['text'] ?? '');
-    assert.ok(text.includes('typed by voice'), 'the transcript is the submitted answer');
+    assert.match(text, /: none of the options, my own answer:\n🎙 your first recording\n🎙 your second recording$/);
+    assert.deepEqual(env.calls[0]?.['blob'], { stitched: 2 }, 'both recordings travel with the message');
+    assert.equal(env.calls[0]?.['audioName'], 'task.wav');
     assert.ok(!text.includes('Savings'), 'no option label rides along');
   });
 
-  it('a finished recording is draft-persisted — the spoken answer survives a reload (F1, 2026-11-27 ruling)', async () => {
+  it('a spoken answer is marked in the draft, and dropped when its recording did not survive a reload', async () => {
     const env = { ls: makeLS(), notices: [] as string[], calls: [] as Array<Record<string, unknown>>, fetchLog: [] as string[] };
     const api = formsetFns(env);
     const root = api.renderFormSet(CHOICE_ONLY_FORMSET, { task_id: 'vi-fs1' })!;
@@ -519,14 +568,14 @@ describe('form-set choice steps carry the record button (escape already existed)
     assertLiveStop(rec!);
     rec!.click();
     await flush();
-    assert.equal(findAll(stage(root), 'form-escape')[0].value, 'typed by voice', 'the transcript landed');
-    // readFormsetDraft is the reload source of truth (a restored draft seeds
-    // answers) — a spoken answer must be in it the moment it becomes the
-    // step's answer, like every other answer-changing interaction.
+    assert.equal(findAll(stage(root), 'form-escape')[0].value, '', 'the field stays free for typing');
     const draft = api.readFormsetDraft('vi-fs1');
     assert.ok(draft, 'a mid-flow draft exists after the recording');
-    assert.equal(draft!.answers['account'], 'typed by voice', 'the spoken answer is in the reload draft');
+    assert.equal(draft!.answers['account'], '🎙');
     assert.equal(draft!.done, false, 'the draft is still mid-flow');
+    const reloaded = formsetFns(env).renderFormSet(CHOICE_ONLY_FORMSET, { task_id: 'vi-fs1' })!; // new page: no recordings
+    assert.equal(findBtn(reloaded, 'Submit')!.attrs['disabled'], '', 'the step asks again');
+    assert.equal(findAll(stage(reloaded), 'form-escape')[0].value, '');
   });
 });
 
@@ -549,7 +598,7 @@ describe('the single choice widget carries type-or-record (operator 2026-11-27)'
     assert.equal(recBtns.length, 1, 'choice widget must show the record button when recording is available');
   });
 
-  it('a typed answer is what gets submitted; picking an option clears the typed text', () => {
+  it('a typed answer is what gets submitted; picking an option clears the typed text', async () => {
     const env = { submitted: [] as Array<Record<string, unknown>>, notices: [] as string[], marked: [] as string[], fetchLog: [] as string[] };
     const { renderWidgetCard } = widgetFns(env);
     const card = renderWidgetCard('vi-chtask', CHOICE_REQ);
@@ -560,6 +609,7 @@ describe('the single choice widget carries type-or-record (operator 2026-11-27)'
     const send = walk(card).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'Send answer')!;
     assert.equal(send.disabled, false, 'a typed answer enables Send');
     send.click();
+    await flush();
     assert.deepEqual(env.submitted, [{
       taskId: 'vi-chtask', requestId: 'req-ch',
       answer: { kind: 'choice', value: 'Pro but billed yearly' },
@@ -572,7 +622,23 @@ describe('the single choice widget carries type-or-record (operator 2026-11-27)'
     assert.deepEqual(env.submitted[1]?.answer, { kind: 'choice', value: 'Pro' });
   });
 
-  it('a finished recording is submitted as the value', async () => {
+  it('a server still on the version before never gets a bare marker: the card says so and keeps the recording', async () => {
+    const env = { submitted: [] as Array<Record<string, unknown>>, notices: [] as string[], marked: [] as string[], fetchLog: ['old server'] };
+    const { renderWidgetCard } = widgetFns(env);
+    const card = renderWidgetCard('vi-chtask', CHOICE_REQ);
+    const rec = findAll(card, 'wizard-rec').find((e) => e.tag === 'button');
+    rec!.click();
+    await flush();
+    rec!.click();
+    await flush();
+    walk(card).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'Send answer')!.click();
+    await flush();
+    assert.equal(env.submitted.length, 0);
+    assert.match(env.notices[0]!, /finishing an update\. Your recording is still here/);
+    assert.equal(takes(card), 1);
+  });
+
+  it('the card says what a recording is, and a picked option tapped again is unpicked', async () => {
     const env = { submitted: [] as Array<Record<string, unknown>>, notices: [] as string[], marked: [] as string[], fetchLog: [] as string[] };
     const { renderWidgetCard } = widgetFns(env);
     const card = renderWidgetCard('vi-chtask', CHOICE_REQ);
@@ -581,12 +647,37 @@ describe('the single choice widget carries type-or-record (operator 2026-11-27)'
     await flush();
     rec!.click();
     await flush();
-    assert.equal(findAll(card, 'choice-escape')[0].value, 'typed by voice', 'the transcript lands in the escape field');
+    const about = (root: FakeEl) => textOf(findAll(root, 'voice-notes-about')[0]);
+    assert.equal(about(card), 'Your own answer, no option picked');
+    fire(findOption(card, 'Pro')!, 'click');
+    assert.equal(about(card), 'Comment on the option you picked');
+    const rebuilt = renderWidgetCard('vi-chtask', CHOICE_REQ); // a list refresh
+    assert.equal(findOption(rebuilt, 'Pro')!.attrs['aria-checked'], 'true', 'the pick shows on the rebuilt card');
+    fire(findOption(rebuilt, 'Pro')!, 'click');
+    assert.equal(findOption(rebuilt, 'Pro')!.attrs['aria-checked'], 'false');
+    assert.equal(about(rebuilt), 'Your own answer, no option picked');
+    walk(rebuilt).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'Send answer')!.click();
+    await flush();
+    assert.deepEqual(env.submitted[0]?.['answer'], { kind: 'choice', value: 'None of the options. Own answer:\n\n[[voice:dic-000000000001]]' });
+  });
+
+  it('a recording adds to the picked option and is sent without its words', async () => {
+    const env = { submitted: [] as Array<Record<string, unknown>>, notices: [] as string[], marked: [] as string[], fetchLog: [] as string[] };
+    const { renderWidgetCard } = widgetFns(env);
+    const card = renderWidgetCard('vi-chtask', CHOICE_REQ);
+    fire(findOption(card, 'Pro')!, 'click');
+    const rec = findAll(card, 'wizard-rec').find((e) => e.tag === 'button');
+    rec!.click();
+    await flush();
+    rec!.click();
+    await flush();
+    assert.equal(takes(card), 1);
     const send = walk(card).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'Send answer')!;
     send.click();
+    await flush();
     assert.deepEqual(env.submitted, [{
       taskId: 'vi-chtask', requestId: 'req-ch',
-      answer: { kind: 'choice', value: 'typed by voice' },
+      answer: { kind: 'choice', value: 'Pro\n\nComment on this option:\n\n[[voice:dic-000000000001]]' },
     }]);
   });
 });

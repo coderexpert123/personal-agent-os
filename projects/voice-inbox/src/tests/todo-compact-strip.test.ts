@@ -254,9 +254,9 @@ function cardRows(card: unknown): StubNode[] {
   return stubWalk(card).filter((n) => String(n.attrs.class).split(' ').includes('todo-item'));
 }
 
-/** The text of a to-do row: the row is [tick button, text, delete button]. */
+/** The text of a to-do row: the row is [tick button, [text, conversation], delete button]. */
 function rowText(row: StubNode): string {
-  return String((row.children[1] as StubNode).children[0]);
+  return String(((row.children[1] as StubNode).children[0] as StubNode).children[0]);
 }
 
 /** What the fold row's button says ('Show all 6' / 'Show less'), null when the list has no fold row. */
@@ -430,17 +430,71 @@ describe('A1 - to-do checklist card (public/styles.css, app.js, sw.js)', () => {
     }
   });
 
-  it('T3: .todo-text is one ellipsised line and .todo-expanded unfolds it', () => {
+  it('T3: .todo-text shows two lines at most, then an ellipsis', () => {
     const b = ruleBlock(CSS_SRC, '.todo-text');
-    for (const need of ['flex: 1', 'min-width: 0', 'font-size: 15px', 'white-space: nowrap', 'overflow: hidden', 'text-overflow: ellipsis']) {
+    for (const need of ['font-size: 15px', '-webkit-line-clamp: 2', 'overflow: hidden', 'overflow-wrap: anywhere']) {
       assert.ok(b.includes(need), `.todo-text must contain "${need}"`);
     }
-    for (const banned of ['-webkit-line-clamp', 'word-break:']) {
-      assert.ok(!b.includes(banned), `.todo-text must NOT contain "${banned}"`);
-    }
-    const expanded = ruleBlock(CSS_SRC, '.todo-item.todo-expanded .todo-text');
-    assert.ok(expanded.includes('white-space: normal'), 'an expanded row wraps');
-    assert.ok(expanded.includes('overflow-wrap: anywhere'), 'a long token still breaks when expanded');
+    assert.ok(!b.includes('white-space: nowrap'), 'the row wraps onto its second line');
+  });
+
+  it('T28: a tap on a to-do opens its conversation when it has one, else its sheet', () => {
+    const went: unknown[] = [];
+    const openTodo = new Function('navigate', 'openTodoSheet', `return (${sliceFn(JS_SRC, 'openTodo')});`)(
+      (view: string, id: string) => went.push([view, id]),
+      (todo: { id: string }) => went.push(['sheet', todo.id]),
+    ) as (todo: unknown) => void;
+    openTodo({ id: 'td-1', text: 'a', conversationId: 'vi-1' });
+    openTodo({ id: 'td-2', text: 'b', note: 'more' });
+    openTodo({ id: 'temp-3', text: 'still saving' });
+    assert.deepEqual(went, [['conversation', 'vi-1'], ['sheet', 'td-2']]);
+  });
+
+  it('T29: "Make it a to-do" shows for a conversation that waits on the operator, not for one already on the list', () => {
+    const can = (conv: unknown, items: unknown[] = [], shortMax = 50) =>
+      (new Function('todoState', `return (${sliceFn(JS_SRC, 'canMakeTodo')});`)({ items, shortMax }) as (c: unknown) => boolean)(conv);
+    const linked = [{ done: false, conversationId: 'vi-1' }];
+    assert.equal(can({ conversation_id: 'vi-1', status: 'needs_you' }), true);
+    assert.equal(can({ conversation_id: 'vi-1', status: 'viewed', next_action: '' }), false);
+    assert.equal(can({ conversation_id: 'vi-1', status: 'running', next_action: 'Call the bank', pending_input_count: 1 }), false, 'only Needs You and Waiting');
+    assert.equal(can({ conversation_id: 'vi-1', status: 'waiting' }), true);
+    assert.equal(can({ conversation_id: 'vi-1', status: 'waiting' }, linked), false, 'parked on the list already');
+    assert.equal(can({ conversation_id: 'vi-1', status: 'needs_you' }, linked), true, 'a newer ask can be parked again');
+    assert.equal(can({ conversation_id: 'vi-1', status: 'needs_you' }, [], 0), false, 'a server that cannot link yet');
+  });
+
+  it('T30: the suggested words are the step, else the open question, and the title only when there is neither', () => {
+    const textFor = new Function('conversationLines', `return (${sliceFn(JS_SRC, 'todoTextFor')});`)(
+      (c: { title: string }) => ({ title: c.title }),
+    ) as (c: unknown) => string;
+    const long = 'Say whether to add the marker so the three salary-workbook mails are recognised.';
+    const tasks = [{ input_requests: [{ status: 'answered', prompt: 'Old one?' }] }, { input_requests: [{ status: 'pending', prompt: 'Which quote\nshould I accept?' }] }];
+    assert.equal(textFor({ next_action: long, title: 'Daily mail failures', tasks }), long, 'a long step is kept whole');
+    assert.equal(textFor({ next_action: null, title: 'Insurance quotes', tasks }), 'Which quote should I accept?');
+    assert.equal(textFor({ next_action: '', title: 'Insurance quotes' }), 'Insurance quotes');
+  });
+
+  it('T32: a linked to-do names its conversation small under it, once', () => {
+    const row = (todo: Partial<TodoItem> & { conversationTitle?: string }) => {
+      const sb = sandboxTodoAdd([{ id: 'td-1', text: 'Call the bank', done: false, ...todo } as TodoItem], async () => ({}));
+      return stubWalk(cardRows(sb.renderTodoSection())[0]).filter((n) => n.attrs.class === 'todo-from').map((n) => n.children[0]);
+    };
+    assert.deepEqual(row({ conversationTitle: 'Bank account' }), ['Bank account']);
+    assert.deepEqual(row({ conversationTitle: 'Call the bank' }), [], 'not the same words twice');
+    assert.deepEqual(row({}), []);
+  });
+
+  it('T31: opening a newer answer says what happened to the linked to-do and repaints the list', async () => {
+    const said: string[] = [];
+    let fetched = 0;
+    const build = (todo: unknown) => new Function('document', 'api', 'viewPosts', 'showNotice', 'fetchTodos',
+      sliceFn(JS_SRC, 'linkedTodoFollowed') + '\n' + sliceFn(JS_SRC, 'postConversationViewed') + '\nreturn postConversationViewed;',
+    )({ hidden: false }, () => Promise.resolve({ ok: true, todo }), new Set(), (t: string) => said.push(t), () => { fetched++; }) as (c: unknown) => void;
+    const conv = { conversation_id: 'vi-1', answer_landed_at: '2026-12-16T10:00:00.000Z', viewed_at: null };
+    for (const todo of [undefined, { change: 'updated', text: 'Call the bank' }, { change: 'removed', text: 'Sign it' }]) build(todo)(conv);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(said, ['To-do updated: Call the bank', 'Nothing left for you here, so this came off your to-do list: Sign it']);
+    assert.equal(fetched, 2);
   });
 
   it('T4: .todo-toggle is a 32px hit area around a 20px 2px ring, in flow', () => {

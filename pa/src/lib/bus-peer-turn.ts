@@ -6,7 +6,8 @@
  * an automatic-exchange streak, hourly caps, a repeat window and an idle check.
  *
  * No sender-controlled text enters the turn prompt or title: the turn reads the
- * message itself with `pa bus inbox <queue> --id <id>`.
+ * message itself with `pa bus inbox <queue> --id <id>`. The request bubble the
+ * operator sees does quote it (bus-peer-text.ts).
  */
 import {
   BUS_PAIRS_EVENT_TTL_MS,
@@ -26,6 +27,7 @@ import { deliverFollowUp } from './operator-follow-up.js';
 import type { deliverOperatorOutput } from './operator-output.js';
 import { notifyUser } from './notify.js';
 import { log } from './log.js';
+import { peerRequestLine } from './bus-peer-text.js';
 
 const MODULE = 'bus-peer-turn';
 
@@ -125,6 +127,7 @@ async function fireTurn(
       // Unused on the originTask run path; it only satisfies the type.
       key: '0_0',
       title: peerTurnTitle(profile),
+      triggerSummary: peerRequestLine(profile, turn.kind, typeof env.body === 'string' ? env.body : JSON.stringify(env.body)),
       prompt: peerTurnPrompt({ id: env.id, profile, machine, conversation: conversationId, ...turn }),
       createdBy: 'pa-bus',
       originTask: conversationId,

@@ -63,7 +63,7 @@ import {
   type EvidenceAnswerInputLike,
   type EvidenceAnswerLike,
 } from './ask-evidence.js';
-import { ACT_NOT_ANSWER_FRAMING, buildLeanEntryText } from './bridge-writer.js';
+import { ACT_NOT_ANSWER_FRAMING, ANSWER_NOT_GOOD_FRAMING, buildLeanEntryText } from './bridge-writer.js';
 import { isStatusChaseText } from './status-chase.js';
 import {
   conversationSearchChunks,
@@ -376,6 +376,21 @@ function followupOwnedIds(db: Database.Database, tenantId: string, conversationI
   return followupIdsIn(db, tenantId, conversationId, STATES_OWNING_TASK);
 }
 
+/** The conversation's work in progress for an Ask: the running work as `runningWorkTask`
+ *  sees it (follow-up-owned tasks and `excludeTaskId` left out); when there is
+ *  none, the newest live task whose follow-up is `redirecting` or `redirected`,
+ *  because between the redirect going out and its worker stamping it started
+ *  that message IS the work. A `redirect_waiting` or `queued` row never counts. */
+function workInProgress(db: Database.Database, tenantId: string, conversationId: string, tasks: readonly TaskRow[], excludeTaskId?: string): TaskRow | undefined {
+  const owned = followupOwnedIds(db, tenantId, conversationId);
+  if (excludeTaskId !== undefined) owned.add(excludeTaskId);
+  const running = runningWorkTask(tasks, owned);
+  if (running !== undefined) return running;
+  const onItsWay = followupIdsIn(db, tenantId, conversationId, new Set<FollowupState>(['redirecting', 'redirected']));
+  if (excludeTaskId !== undefined) onItsWay.delete(excludeTaskId);
+  return runningWorkTask(tasks.filter((t) => onItsWay.has(t.task_id)), new Set());
+}
+
 /** The conversation's work in progress: newest running, else awaiting the
  *  operator, else routed/received/transcribing — follow-up-owned tasks and
  *  `excludeTaskId` excluded. */
@@ -582,7 +597,8 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
         attachments: attachmentPaths(task.task_id),
         ...(hasDevice ? { device } : {}),
         ...(memberTask ? { role: 'member' as const } : {}),
-        ...(requested === 'work' ? { framing: ACT_NOT_ANSWER_FRAMING.trimEnd() } : {}),
+        ...(requested === 'work' || requested === 'work_now' ? { framing: ACT_NOT_ANSWER_FRAMING.trimEnd() } : {}),
+        ...(requested === 'redo_now' ? { framing: ANSWER_NOT_GOOD_FRAMING.trimEnd() } : {}),
       });
     let text = build(raw);
     if (text.length > ITEM_TEXT_MAX) {
@@ -725,9 +741,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     history?: { digest: string; source: string };
   }> {
     const tasks = listConversationTasks(db, row.tenant_id, row.conversation_id);
-    const owned = followupOwnedIds(db, row.tenant_id, row.conversation_id);
-    owned.add(task.task_id);
-    const running = runningWorkTask(tasks, owned);
+    const running = workInProgress(db, row.tenant_id, row.conversation_id, tasks, task.task_id);
     let steps: string[] = [];
     let elapsedMinutes: number | undefined;
     if (running !== undefined) {
@@ -798,8 +812,10 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       return; // otherwise not placed yet — decide once it is
     }
     if (row.requested !== 'auto' && row.requested !== 'work') {
+      // "Stop the work and do this" on a quick answer: an operator Redirect.
+      const kind: FollowupKind = row.requested === 'work_now' || row.requested === 'redo_now' ? 'redirect' : row.requested;
       transitionFollowup(db, row.tenant_id, row.task_id, ['new', 'deciding'], {
-        state: 'decided', kind: row.requested, decided_by: 'operator', reason: null, target_key: key, lease_until: null,
+        state: 'decided', kind, decided_by: 'operator', reason: null, target_key: key, lease_until: null,
       });
       return;
     }
@@ -1140,9 +1156,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     try {
       const role: AskRole = tenantRoleCached(db, input.tenantId) === 'operator' ? 'operator' : 'member';
       const tasks = listConversationTasks(db, input.tenantId, input.conversationId);
-      const owned = followupOwnedIds(db, input.tenantId, input.conversationId);
-      if (input.askTaskId !== undefined) owned.add(input.askTaskId);
-      const running = runningWorkTask(tasks, owned);
+      const running = workInProgress(db, input.tenantId, input.conversationId, tasks, input.askTaskId);
       const laneKeys = conversationLaneKeys(tasks, input.conversationId, laneKeyOpts);
       const sessions = await conversationSessionReads(input.tenantId, input.conversationId, reader.evidence.limits?.maxSessions ?? 200);
       const named = followupNamedSessions(deps.readNamedSessions, input.question, role);
@@ -1362,15 +1376,55 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
 
   // --- repair / advance -------------------------------------------------------------------
 
-  /** An item-holding follow-up: picked up once its task started (the stamp
-   *  hook flips it running when a dispatch took the item); otherwise make
-   *  sure the item still sits on a live record that will deliver it. */
+  /** A worker now holds the operator's newer message, so a question the
+   *  conversation asked BEFORE that run is stale: cancel it, or the old turn
+   *  stays open beside the new one (operator, 2026-12-16). A question asked by
+   *  the run that took the message is kept (it postdates the cut-off), and a
+   *  status chase or a machine turn never cancels one. A question raised
+   *  between the message being sent and a run taking it is closed too: the
+   *  old turn must not stay open above the new one, and task_complete.py
+   *  makes the new turn raise it again as its own (vi-38a4184d8e3a,
+   *  2026-12-18). */
+  function retireStaleQuestions(row: FollowupRow, task: TaskRow): void {
+    if (isStatusChaseText(task.request_text)) return;
+    const received = db.prepare(
+      "SELECT payload_json FROM events WHERE tenant_id = ? AND task_id = ? AND kind = 'task.received' ORDER BY event_id DESC LIMIT 1",
+    ).get(row.tenant_id, task.task_id) as { payload_json: string } | undefined;
+    if (received?.payload_json.includes('"origin":"system"') || received?.payload_json.includes('"origin": "system"')) return;
+    const started = db.prepare(
+      `SELECT MIN(ts) AS ts FROM events WHERE tenant_id = ? AND task_id = ? AND kind = 'task.progress' AND payload_json LIKE '%"started"%'`,
+    ).get(row.tenant_id, task.task_id) as { ts: string | null } | undefined;
+    const cutoff = Date.parse(started?.ts ?? task.created_at);
+    for (const t of listConversationTasks(db, row.tenant_id, row.conversation_id)) {
+      if (t.task_id === task.task_id || t.state !== 'awaiting_input') continue;
+      const pending = listInputRequests(db, row.tenant_id, t.task_id).filter((r) => r.status === 'pending');
+      if (pending.length === 0 || pending.some((r) => Date.parse(r.created_at) >= cutoff)) continue;
+      try {
+        transitionTask(db, row.tenant_id, t.task_id, 'cancelled', {
+          eventKind: 'task.cancelled',
+          eventSummary: 'Superseded by a newer request in this conversation.',
+          eventPayload: { superseded_by: task.task_id },
+        });
+        log('info', 'closed a question the conversation moved past', { task_id: t.task_id, by: task.task_id });
+      } catch (err) {
+        log('warn', `stale question not closed: ${(err as Error).message}`, { task_id: t.task_id });
+      }
+    }
+  }
+
+  /** An item-holding follow-up: once its task started (the stamp hook flips
+   *  it running when a dispatch took the item) the older question is closed;
+   *  a message already ON ITS WAY closes it too, before any stamp: the row is
+   *  `redirected` (the undo window is over and the redirect was applied) or
+   *  the record's live run took the item. Otherwise make sure the item still
+   *  sits on a live record that will deliver it. */
   async function advanceItem(row: FollowupRow): Promise<void> {
     const task = getTask(db, row.tenant_id, row.task_id);
     if (task === undefined) return;
     if (['running', 'awaiting_input', 'done', 'failed'].includes(task.state)) {
       const cont = row.continued_on ? (JSON.parse(row.continued_on) as { from?: string }) : {};
       const to = task.worker_cli ?? undefined;
+      if (task.state !== 'failed') retireStaleQuestions(row, task);
       transitionFollowup(db, row.tenant_id, row.task_id, [...ITEM_STATES], {
         state: 'picked_up',
         continued_on: cont.from && to && cont.from !== to ? JSON.stringify({ from: cont.from, to }) : null,
@@ -1393,12 +1447,24 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       return;
     }
     const where = await locateItem(row);
+    // Already on its way, though the task has not shown as started: the redirect
+    // was applied (the undo window is over) or the record's live run took the
+    // item. The older question is stale now, exactly as in the started branch
+    // (same cut-off and guards inside retireStaleQuestions: a question asked
+    // after the message is kept, a status chase or machine turn closes none).
+    // Never while the redirect only WAITS (undo is still possible) and never
+    // for a queued item no run has taken. The row itself is not touched.
+    if (row.state !== 'redirect_waiting' && where?.item !== undefined
+      && (row.state === 'redirected' || (where.item.takenRunSeq === where.rec.runSeq && where.rec.status === 'running'))) {
+      retireStaleQuestions(row, task);
+    }
     // Delivered even though the task never showed as started (its running
     // stamp failed): the item left the record through a take — the only way
     // its id joins voiceTaskIds — or the record was minted for it, and that
     // record has run. It is with the worker; never re-home (deliver twice).
     if (where !== undefined && where.item === undefined && where.rec.status !== 'cancelled' && where.rec.status !== 'queued'
       && (where.rec.voiceTaskIds ?? []).includes(row.task_id) && row.state !== 'redirect_waiting') {
+      retireStaleQuestions(row, task);
       transitionFollowup(db, row.tenant_id, row.task_id, ['queued', 'redirected'], { state: 'picked_up' });
       return;
     }

@@ -878,6 +878,22 @@ describe('runQuotaPoll', () => {
     );
   }
 
+  it('a refused poll waits its interval before it asks again (2026-12-17)', async () => {
+    const failedAt = new Map<string, number>();
+    await writeQuotaState(goodFile('wa', NOW - 16 * MIN_MS));
+    let calls = 0;
+    const pass = (now: number): Promise<unknown> => runQuotaPoll({ now, everyMs: 5 * MIN_MS }, {
+      loadConfigFn: async () => config([worker('wa', zaiQ)] as unknown as PaConfig['workers']),
+      pollZaiFn: async (w) => { calls++; return errFile(w, 'http-429', now); },
+      failedAt,
+    });
+    await pass(NOW);
+    await pass(NOW + 5 * MIN_MS);
+    assert.equal(calls, 1);
+    await pass(NOW + 61 * MIN_MS);
+    assert.equal(calls, 2);
+  });
+
   it('a failed poll NEVER overwrites a last-good file: the write is skipped and marked kept-last-good', async () => {
     const lastGoodAt = NOW - 16 * MIN_MS; // stale → due
     await writeQuotaState(goodFile('wa', lastGoodAt));

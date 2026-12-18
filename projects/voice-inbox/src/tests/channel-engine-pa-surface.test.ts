@@ -36,6 +36,11 @@ describe('loadEnginePa — the production whitelist carries the steer-resume sea
     return surface;
   }
 
+  it('carries relatedConversations (the earlier-conversations search seam, brief 02)', async () => {
+    const s = await pa();
+    assert.equal(typeof s.relatedConversations, 'function', 'loadEnginePa must fill relatedConversations (a dead seam leaves every prompt without the section)');
+  });
+
   it('carries readSteerResumeCached (the steer-resume flag reader)', async () => {
     const s = await pa();
     assert.equal(typeof s.readSteerResumeCached, 'function', 'loadEnginePa must expose pa readSteerResumeCached');

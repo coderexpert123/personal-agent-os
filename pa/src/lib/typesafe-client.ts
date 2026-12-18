@@ -25,7 +25,9 @@ const MODULE = 'typesafe';
 
 export const TYPESAFE_DEFAULT_BASE_URL = 'https://api.typesafe.ai';
 export const TYPESAFE_ENDPOINT_PATH = '/v1/systemone';
-export const TYPESAFE_MODEL = 'jev-latest';
+/** Pinned (operator, 18 Dec 2026): the `jev-latest` alias moves without notice
+ *  and still pointed at 1.14. Keep phone_steps.py on the same version. */
+export const TYPESAFE_MODEL = 'jev-1.16.0';
 export const DEFAULT_TYPESAFE_TIMEOUT_MS = 4_000;
 export const TYPESAFE_MAX_ATTEMPTS = 2;
 export const TYPESAFE_RETRY_DELAY_MS = 250;

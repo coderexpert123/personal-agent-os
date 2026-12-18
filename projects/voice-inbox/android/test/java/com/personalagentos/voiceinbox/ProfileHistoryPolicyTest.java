@@ -25,6 +25,13 @@ public final class ProfileHistoryPolicyTest {
         !ProfileHistoryPolicy.backStaysInProfile(true, 0, direct, cur));
     check("null prev host does not",
         !ProfileHistoryPolicy.backStaysInProfile(true, 1, null, cur));
+    check("page on the direct or relay origin belongs to the profile",
+        ProfileHistoryPolicy.pageBelongsTo("https://a.example/#c=1", "https://a.example", "https://r.example")
+            && ProfileHistoryPolicy.pageBelongsTo("https://r.example/", "https://a.example", "https://r.example"));
+    check("another profile's page, a blank page and empty origins do not",
+        !ProfileHistoryPolicy.pageBelongsTo("https://b.example/", "https://a.example", "")
+            && !ProfileHistoryPolicy.pageBelongsTo("about:blank", "https://a.example", "")
+            && !ProfileHistoryPolicy.pageBelongsTo("", "", ""));
     check("null url -> null host", ProfileHistoryPolicy.hostOf(null) == null);
     check("garbage url -> null host", ProfileHistoryPolicy.hostOf("ht tp://bad host/ x") == null);
     check("garbage url does not go back",

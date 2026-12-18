@@ -1,12 +1,13 @@
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import { platform } from 'os';
-import { lstat, readFile, readdir } from 'fs/promises';
+import { lstat, readFile, readdir, statfs } from 'fs/promises';
 import { join } from 'path';
 import { paHome } from '../../../paths.js';
 import { notifyUser } from '../../notify.js';
 import { log } from '../../log.js';
 import { writeJsonAtomic } from '../../atomic-write.js';
+import { PAGE_FILE_CMD, parsePageFileBytes } from '../../page-file.js';
 import type { MaintenanceJob, MaintenanceJobContext, MaintenanceJobResult } from '../types.js';
 
 const MINUTE = 60_000;
@@ -73,6 +74,14 @@ function defaultExec(cmd: string): Promise<{ stdout: string; stderr: string }> {
     killSignal: 'SIGKILL' as NodeJS.Signals,
   });
 }
+
+/** The Windows page-file reading, in bytes; null when it cannot be read. */
+export type PageFileFn = () => Promise<number | null>;
+
+/** Off Windows there is no PowerShell and no C: drive: ask the filesystem that
+ *  holds PA's own data directly (2026-12-16: the Mac had failed this job on
+ *  every attempt since 2026-11-13 with "powershell: command not found"). */
+export type StatfsFn = (path: string) => Promise<{ bavail: number | bigint; bsize: number | bigint }>;
 
 export function parseFreeBytes(stdout: string): number {
   // Strict digits only: Number('') is 0, so a bare Number() call maps an EMPTY
@@ -156,7 +165,12 @@ function gb(bytes: number): string {
 /** Injectable dependencies (the DI pattern the maintenance jobs use — ESM
  *  module namespaces are read-only, so tests override via deps, not mocks). */
 export interface CDiskFloorDeps {
+  /** Windows reading. Injecting it selects the Windows path on any host. */
   execFn?: ExecFn;
+  /** Non-Windows reading. Injecting it selects the non-Windows path on any host. */
+  statfsFn?: StatfsFn;
+  /** The Windows page-file reading (bytes), shown in the alert body. */
+  pageFileFn?: PageFileFn;
   notifyFn?: typeof notifyUser;
   readStateFn?: () => Promise<FloorState | null>;
   writeStateFn?: (state: FloorState) => Promise<void>;
@@ -170,15 +184,22 @@ export async function runCDiskFloorWatchdog(
   ctx: MaintenanceJobContext,
   deps: CDiskFloorDeps = {},
 ): Promise<MaintenanceJobResult> {
+  const windows = deps.execFn ? true : deps.statfsFn ? false : platform() === 'win32';
   const execFn = deps.execFn ?? defaultExec;
+  // An injected execFn is a test double: never let the page-file read spawn a real
+  // PowerShell behind its back. Without one (the real Windows path) it runs through
+  // the same exec conventions as FREE_SPACE_CMD.
+  const pageFileFn: PageFileFn | null =
+    deps.pageFileFn ?? (deps.execFn ? null : async () => parsePageFileBytes((await defaultExec(PAGE_FILE_CMD)).stdout));
+  const statfsFn: StatfsFn = deps.statfsFn ?? statfs;
   const notifyFn = deps.notifyFn ?? notifyUser;
   const readStateFn = deps.readStateFn ?? defaultReadState;
   const writeStateFn =
     deps.writeStateFn ?? ((state: FloorState) => writeJsonAtomic(cDiskFloorStatePath(), state));
+  // No default scratch root off Windows: without one the alert omits the
+  // consumer list rather than telling the reader to sweep a made-up path.
   const scanRoot =
-    deps.scanRoot ??
-    (process.env.PA_CDISK_SCAN_ROOT ||
-      (platform() === 'win32' ? SCAN_ROOT_WIN32 : '/nonexistent-pa-wt-scan'));
+    deps.scanRoot ?? (process.env.PA_CDISK_SCAN_ROOT || (windows ? SCAN_ROOT_WIN32 : null));
   const scanBudgetMs =
     deps.scanBudgetMs ?? (Number(process.env.PA_CDISK_SCAN_BUDGET_MS) || SCAN_BUDGET_MS);
   const floorBytes = Number(process.env.PA_CDISK_FLOOR_BYTES) || FLOOR_BYTES;
@@ -186,9 +207,14 @@ export async function runCDiskFloorWatchdog(
   let freeBytes: number;
   let rawOutput = '';
   try {
-    const { stdout } = await execFn(FREE_SPACE_CMD);
-    rawOutput = stdout;
-    freeBytes = parseFreeBytes(stdout);
+    if (windows) {
+      const { stdout } = await execFn(FREE_SPACE_CMD);
+      rawOutput = stdout;
+    } else {
+      const s = await statfsFn(paHome());
+      rawOutput = String(Number(s.bavail) * Number(s.bsize));
+    }
+    freeBytes = parseFreeBytes(rawOutput);
   } catch (err: any) {
     // Throw, don't swallow: an observation this job cannot make is a job
     // failure — the runner records it and the AI-098 backoff ladder paces the
@@ -220,24 +246,41 @@ export async function runCDiskFloorWatchdog(
   // state write failed must not re-page within the flat window).
   let alerted = false;
   if (below && !wasBelow) {
-    const scan = await scanWtConsumers(scanRoot, scanBudgetMs);
-    const consumers = scan.top.length
-      ? scan.top.map((c) => `${c.path} ${gb(c.bytes)} GB`).join('\n')
-      : '';
+    const diskName = windows ? `${DRIVE}:` : 'Disk';
+    const scan: WtScan = scanRoot
+      ? await scanWtConsumers(scanRoot, scanBudgetMs)
+      : { top: [], incomplete: false };
+    // A 0.0 GB entry is noise in a list meant to name what to delete; when none
+    // is left the heading goes too.
+    const consumers = scan.top
+      .filter((c) => gb(c.bytes) !== '0.0')
+      .map((c) => `${c.path} ${gb(c.bytes)} GB`)
+      .join('\n');
+    // The page file is read only when an alert is actually going out; any
+    // failure leaves its line out and never fails the job.
+    let pageFileLine = '';
+    if (windows && pageFileFn) {
+      let bytes: number | null = null;
+      try { bytes = await pageFileFn(); } catch { bytes = null; }
+      if (bytes !== null && Number.isFinite(bytes)) {
+        pageFileLine = `Windows memory file: ${gb(bytes)} GB (it grows when many programs run)\n`;
+      }
+    }
     const body =
       `Free: ${gb(freeBytes)} GB (floor ${gb(floorBytes)} GB)\n` +
+      pageFileLine +
       (consumers ? `Top ${scanRoot} consumers:\n${consumers}\n` : '') +
       (scan.incomplete
         ? `Consumer scan hit its ${Math.round(scanBudgetMs / 100) / 10}s budget — sweep ${scanRoot} manually.\n`
         : '') +
       'Push gates and test runs are unreliable below this floor (AI-198, 2026-09-03).';
 
-    log('warn', 'maintenance', 'c-disk-floor-watchdog: C: free space below floor', {
+    log('warn', 'maintenance', `c-disk-floor-watchdog: ${diskName} free space below floor`, {
       job: cDiskFloorWatchdogJob.name,
       freeBytes,
       floorBytes,
     });
-    await notifyFn(`C: free space below ${gb(floorBytes)} GB floor`, body, {
+    await notifyFn(`${diskName} free space below ${gb(floorBytes)} GB floor`, body, {
       dedupKey: 'c-disk-floor',
       severity: 'warn',
       escalate: false,
@@ -267,7 +310,7 @@ export const cDiskFloorWatchdogJob: MaintenanceJob = {
   host: 'pa',
   everyMs: 30 * MINUTE,
   description:
-    'OBSERVE-ONLY machine guard: every 30 min reads C: free bytes; when it crosses BELOW the configured ' +
+    'OBSERVE-ONLY machine guard: every 30 min reads free bytes (C: on Windows, the disk holding PA data elsewhere); when it crosses BELOW the configured ' +
     'floor (default 5 GiB, a deployment convention overridable via env knobs), ' +
     'pages pa-alerts once per crossing (transition state in ~/.pa/c-disk-floor-watchdog.json, notify dedup ' +
     "key 'c-disk-floor', escalate:false) naming the top scan-root consumers, best-effort within the " +

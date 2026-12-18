@@ -19,15 +19,18 @@
  *      status file has gained a line is 'healthy' — no ping. A pending record
  *      still sitting at (or below) its launch-time line count 10+ min after
  *      `launchedAt` is SILENT: the recorded pid is killed and the lane is
- *      relaunched (up to MAX_RELAUNCH_COUNT attempts, one System-surface
- *      attention record each); after the third attempt the record becomes
- *      'exhausted_retries' and its record says so. A relaunch that THROWS
- *      leaves the record pending (the next pass retries) — it never escapes
- *      the job. A record whose bound `laneTaskId` is a vi- task in a TERMINAL
- *      ledger state is marked 'done' and never relaunched — the operator
- *      ended the task (2026-11-11 operator ruling, second recurrence of the
- *      infra junk-thread class); tt- ids are not in the vi ledger and keep
- *      the current relaunch behavior.
+ *      relaunched (up to MAX_RELAUNCH_COUNT attempts, each one LOGGED — a
+ *      restart is not a problem, 2026-12-17); after the third attempt the
+ *      record becomes 'exhausted_retries' and ONE attention row says so.
+ *      A relaunch that THROWS leaves the record pending (the next pass
+ *      retries) — it never escapes the job; and the record is re-read from
+ *      disk directly before the exhausted/relaunch judgment, so a lane
+ *      cancelled mid-pass is neither marked exhausted nor resurrected. A
+ *      record whose bound `laneTaskId` is a vi- task in
+ *      a TERMINAL ledger state is marked 'done' and never relaunched — the
+ *      operator ended the task (2026-11-11 operator ruling, second recurrence
+ *      of the infra junk-thread class); tt- ids are not in the vi ledger and
+ *      keep the current relaunch behavior.
  *
  *  (b) INCOMPLETE WAVE (`incomplete-wave-silent`): for every status file (the
  *      two known lane-log locations plus every non-exhausted launch record's
@@ -51,11 +54,14 @@
  * real process and no real send. `run()` always uses `ctx.now` (never
  * `Date.now()`); nothing here ever throws to the maintenance runner.
  *
- * Relaunch/exhaustion/stopped notices go to the System surface
- * (`~/.pa/infra-alerts.json`, the attention feed) — never to a minted inbox
- * thread (2026-11-11 operator ruling: the watchdog minted four separate inbox
- * conversations for one lane death; infra visibility lives on the System
- * surface only).
+ * Notices (2026-12-17, operator directive vi-b0cef5174361): a successful
+ * restart and a deliberately stopped lane are NOT problems — relaunch and
+ * stopped events are log lines (`d.log('info', …)`), and each pass sweeps the
+ * retired `lane-watchdog:*:relaunch:*` / `*:stopped` rows out of
+ * `~/.pa/infra-alerts.json`. Only 'exhausted' still writes an attention row
+ * (a job that could not be restarted IS an open problem), itself swept once
+ * the lane reaches done/cancelled. The 2026-11-11 ruling stands underneath:
+ * no watchdog event ever mints an inbox thread.
  *
  * `touched` counts what the pass ACTED on: pending records marked healthy,
  * relaunches, exhaustion markings, lanes stopped by an ended task, wave alerts
@@ -569,6 +575,42 @@ function writeLaneAlert(
   }
 }
 
+/** 2026-12-17 (operator directive, intent vi-b0cef5174361): sweep this family's
+ *  retired rows out of the attention store every pass — `lane-watchdog:*:relaunch:*`
+ *  and `lane-watchdog:*:stopped` rows are leftovers from the days those events
+ *  paged (both are log lines now), and a `lane-watchdog:<label>:exhausted` row
+ *  whose lane has since reached done/cancelled is no longer an open problem.
+ *  Only THIS family's keys are touched. Returns the removed keys. */
+function sweepLaneAlerts(d: ResolvedDeps, now: number, launches: Record<string, LaneLaunchRecord>): string[] {
+  const removed: string[] = [];
+  try {
+    const path = infraAlertsPath();
+    const entries = pruneInfraAlerts(readInfraAlerts(path), now).entries;
+    let dirty = false;
+    for (const key of Object.keys(entries)) {
+      if (!key.startsWith('lane-watchdog:')) continue;
+      const parts = key.split(':');
+      // `lane-watchdog:<label>:<kind>[:<extra>]`
+      const label = parts[1] ?? '';
+      const kind = parts[2] ?? '';
+      const drop =
+        kind === 'stopped' ||
+        kind === 'relaunch' ||
+        (kind === 'exhausted' &&
+          (launches[label]?.state === 'done' || launches[label]?.state === 'cancelled'));
+      if (drop) {
+        delete entries[key];
+        dirty = true;
+        removed.push(key);
+      }
+    }
+    if (dirty) writeInfraAlerts(path, entries);
+  } catch (err) {
+    d.log('warn', 'infra-alert sweep failed', { error: errorText(err) });
+  }
+  return removed;
+}
+
 async function safeNotifyUser(
   d: ResolvedDeps,
   subject: string,
@@ -652,14 +694,13 @@ export async function runLaneSilenceWatchdog(
           rec.state = 'done';
           changed.add(key);
           stoppedByTask += 1;
-          writeLaneAlert(
-            d,
-            now,
-            `lane-watchdog:${stopLabel}:stopped`,
-            'Background lane stopped: its task was ended by the operator',
-            'The lane for task ' + rec.laneTaskId + ' was not relaunched — the task it served is finished. No action needed.',
-            rec
-          );
+          // 2026-12-17: a stopped lane is not a problem — a log line, never an
+          // attention row (the old `lane-watchdog:*:stopped` rows are swept
+          // by sweepLaneAlerts each pass).
+          d.log('info', 'lane not relaunched: its task was ended by the operator', {
+            label: stopLabel,
+            laneTaskId: rec.laneTaskId,
+          });
           continue;
         }
       }
@@ -725,6 +766,32 @@ export async function runLaneSilenceWatchdog(
           d.log('warn', 'could not kill the silent lane pid; relaunching anyway', { label, pid: oldPid });
         }
       }
+      // 2026-12-17: before the exhausted/relaunch judgment, re-read the record
+      // from disk — the runner (or stop-lane.sh) may have marked it done/
+      // cancelled/exhausted_retries between the pass-start read and now. A
+      // terminal record on disk is never marked exhausted, relaunched or
+      // overwritten: skip WITHOUT adding `key` to `changed`, so the merge-write
+      // below cannot clobber it.
+      try {
+        const freshRec = readLaunches(launchesPath, d).records[key];
+        if (
+          freshRec &&
+          typeof freshRec === 'object' &&
+          freshRec.state !== 'pending' &&
+          freshRec.state !== 'healthy'
+        ) {
+          d.log('info', 'launch record reached a terminal state on disk; not relaunching', {
+            label,
+            state: freshRec.state,
+          });
+          continue;
+        }
+      } catch (err) {
+        d.log('warn', 'pre-relaunch re-read failed; relaunching anyway (fail open)', {
+          label,
+          error: errorText(err),
+        });
+      }
       const relaunchCount =
         typeof rec.relaunchCount === 'number' && Number.isFinite(rec.relaunchCount) ? rec.relaunchCount : 0;
       if (relaunchCount >= MAX_RELAUNCH_COUNT) {
@@ -732,14 +799,13 @@ export async function runLaneSilenceWatchdog(
         changed.add(key);
         exhausted += 1;
         // Fires once: the record is terminal and never re-enters the loop.
+        // Plain text (2026-12-17): the only watchdog row still written.
         writeLaneAlert(
           d,
           now,
           `lane-watchdog:${label}:exhausted`,
-          'Lane launch failed · ' + label,
-          mode === 'died'
-            ? 'Lane process died and stayed down after 3 relaunch attempts.'
-            : 'Lane launch failed to gain a line after 3 relaunch attempts.',
+          'Background job could not be restarted: ' + label,
+          'It stopped three times and was not started again.',
           rec
         );
         continue;
@@ -766,29 +832,17 @@ export async function runLaneSilenceWatchdog(
         }
         changed.add(key);
         relaunched += 1;
-        // The body names the KILLED pid (the record's pre-relaunch pid) and
-        // the attempt number just made (post-increment): "attempt 0/3" would
-        // be nonsense, and so would the pid we just replaced. The key embeds
-        // the just re-stamped launchedAt — unique per attempt, so each
-        // relaunch alerts once and a re-run of the same pass is idempotent.
-        writeLaneAlert(
-          d,
-          now,
-          `lane-watchdog:${label}:relaunch:${rec.launchedAt}`,
-          (mode === 'died' ? 'Lane died · relaunching ' : 'Lane launch silent · relaunching ') + label,
-          mode === 'died'
-            ? 'Lane process PID ' +
-                oldPid +
-                ' is gone before QUEUE DONE (reboot or crash). Relaunched (attempt ' +
-                rec.relaunchCount +
-                '/3), same operator turn.'
-            : 'lane.status gained no lines within 10 min of launch. Killed PID ' +
-                oldPid +
-                ' and relaunched (attempt ' +
-                rec.relaunchCount +
-                '/3).',
-          rec
-        );
+        // 2026-12-17: a successful restart is not a problem — a log line, never
+        // an attention row (the old `lane-watchdog:*:relaunch:*` rows are swept
+        // by sweepLaneAlerts each pass).
+        d.log('info', 'lane relaunched', {
+          label,
+          mode,
+          killedPid: oldPid,
+          newPid: rec.pid,
+          attempt: rec.relaunchCount,
+          maxAttempts: MAX_RELAUNCH_COUNT,
+        });
       } catch (err) {
         // Leave it as is: the next pass re-enters this branch (still silent/dead,
         // still under the relaunch cap) and tries again.
@@ -824,7 +878,10 @@ export async function runLaneSilenceWatchdog(
   } catch (err) {
     d.log('warn', `${CHECK_LAUNCH} check failed`, { error: errorText(err) });
   }
-  touched += healthy + relaunched + exhausted + finished + stoppedByTask;
+  // Retired-row sweep (2026-12-17): relaunch/stopped rows of the old behaviour
+  // and exhausted rows of lanes that later finished are removed every pass.
+  const alertsSwept = sweepLaneAlerts(d, now, launches);
+  touched += healthy + relaunched + exhausted + finished + stoppedByTask + alertsSwept.length;
   detail[CHECK_LAUNCH] = {
     pending,
     healthy,
@@ -833,6 +890,7 @@ export async function runLaneSilenceWatchdog(
     died,
     finished,
     stoppedByTask,
+    alertsSwept,
     launchesFile: launchesPath,
     launchesCorrupt,
     launchesWritten,
@@ -1023,12 +1081,13 @@ export const laneSilenceWatchdogJob: MaintenanceJob = {
     'zero log bytes and went unnoticed ~18 h; quota files went stale when the scheduler died). Every 2 min, three ' +
     'independent checks: (a) launch-silent — a pending lane-launches.json record (written by launch-lane.ps1 with ' +
     'the status file, its line count at launch time, the bash pid and launchedAt) whose status file has gained no ' +
-    'line 10 min after launch has its pid killed and the lane relaunched (max 3 attempts; every relaunch/exhaustion ' +
-    'notice is a System-surface attention record in ~/.pa/infra-alerts.json, never a minted inbox thread — 2026-11-11 ' +
-    'operator ruling after the watchdog minted four separate conversations for one lane death; after that the record ' +
-    'becomes exhausted_retries and its alert says so). A registered (healthy) record whose pid died before ' +
+    'line 10 min after launch has its pid killed and the lane relaunched (max 3 attempts; a relaunch and a ' +
+    'task-stopped lane are log lines only — 2026-12-17: a restart is not a problem, and each pass sweeps the ' +
+    'retired relaunch/stopped rows out of ~/.pa/infra-alerts.json; only exhausted_retries still writes a ' +
+    'System-surface attention row, itself swept once the lane reaches done/cancelled — never a minted inbox ' +
+    'thread, the 2026-11-11 ruling underneath all of it). A registered (healthy) record whose pid died before ' +
     'QUEUE DONE (reboot, crash) is relaunched the same way with its recorded task id — unless that task is a vi- id in a ' +
-    'terminal ledger state: an ended task is never resurrected, the record is marked done and ONE System-surface alert ' +
+    'terminal ledger state: an ended task is never resurrected, the record is marked done and a log line ' +
     'says so (fail-open on ledger errors); runners self-register and mark ' +
     'their record done at QUEUE DONE. (b) incomplete-wave-silent — a lane.status ' +
     'file (the two known lane-log locations plus every live launch record s statusFile) whose LAST non-empty line ' +

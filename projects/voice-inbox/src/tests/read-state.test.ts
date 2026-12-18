@@ -285,7 +285,7 @@ describe('thread list: the server status token, no client derivation (app.js)', 
     assert.equal(rendered, 1);
     appState.selected?.add('vi-b');
     const selecting = bulkBar(['vi-a', 'vi-b']) as Node;
-    assert.deepEqual(labels(selecting), ['1 selected', 'Mark as read', 'Retry selected', 'Cancel selected', 'Done']);
+    assert.deepEqual(labels(selecting), ['1 selected', 'Mark as read', 'Retry selected', 'Cancel selected', 'Delete selected', 'Done']);
     selecting.children[1].attrs.onclick();
     assert.deepEqual(marked, [['vi-b']]);
     selecting.children[2].attrs.onclick();

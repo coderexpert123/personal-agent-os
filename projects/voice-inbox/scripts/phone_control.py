@@ -8,25 +8,41 @@ it down at the end.
   1. ask    --task T --purpose "approve the GitHub sign-in"
             One yes/no question in the app. END YOUR TURN; the answer resumes it.
   2. begin  --task T --request ir-...      checks the yes, raises the banner
-  3. screen --task T                       screenshot path + what is on screen
+  3. screen --task T                       what is on screen as text; a picture only where
+                                         there is no usable text (--only both for both)
+     (tap, type, swipe, key, open and launch take --then auto to
+     return the new screen in the same trip: use it, it halves the waiting)
      open   --task T --url URL [--package com.android.chrome]
      launch --task T --package NAME
      tap    --task T (--text "Authorize" | --x N --y N)
      type   --task T --text "..."          plain ASCII text
      swipe  --task T --from X,Y --to X,Y
      key    --task T --name back|home|enter|tab|delete|recents
+     do     --task T --goal "..." --step "open the search box" \
+            --step "type the value named city into the search box" --value "city:where to go=Pune"
+            (--plain-value instead of --value for a search word: it may be sent out,
+            and results that repeat it stay readable)
+            Use this first whenever you know the next two or more steps, in any
+            app: Jev finds each item and acts, all in one call. Name controls as
+            the app shows them, one action to a step. "needs_you" is a press that
+            may be final (send, pay, delete): make it yourself only if the yes
+            covers it. "handed_back" means it was not there or not clear: look
+            with screen, do that step yourself, then hand over the rest.
   4. end    --task T                       always, also after a failure
 
 Every step re-checks the session on the phone in the same shell call as the
 action, so nothing is touched once the operator pressed Stop, or on a screen
-where the banner cannot be seen. Settings and other protected screens give a
-picture but no text: tap there by position. A yes covers one
+where the banner cannot be seen. The phone app reads the screen's text through
+its dictation service; where that gives none (games, the service switched off)
+there is a picture: tap there by position. A yes covers one
 session of 15 minutes for the stated purpose. If a step exits non-zero, read
 the error: "stopped" is final - do not ask again, tell the operator.
 
-Never for payments, banking apps, password managers, PINs or passwords, and
-never to approve anything the purpose did not name. A locked phone cannot be
-opened from here: ask the operator to unlock it.
+Every app may be used, banks, payment and password apps included (operator,
+2026-12-17). A payment or transfer needs a yes whose purpose names the amount
+and who gets it. PINs and passwords are typed by the operator: text typed here
+ends up in the assistant's logs. Never approve anything the purpose did not
+name. A locked phone cannot be opened from here: ask the operator to unlock it.
 
 This machine's way to the phone is PA_HOME/voice-inbox/phone-control.json:
   {"ssh": "<host, omit when adb is local>", "adb": "<path to adb>",
@@ -37,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import json
 import os
 import re
@@ -66,14 +83,11 @@ VISIBLE = ("pa_vis() { dumpsys window windows | awk '/Window #/ { w = $NF } "
 SESSION_SECONDS = 15 * 60
 ANSWER_FRESH_SECONDS = 30 * 60
 LEASE_SECONDS = 120
-PURPOSE_MAX = 160
+PURPOSE_MAX = 110  # what the banner can show in two lines
 PROMPT_HEAD = "May I use your phone for a few minutes to "
 PROMPT_TAIL = ("? A red banner with a Stop button shows while I do, and goes away when I finish. "
                "Please keep the phone unlocked and don't touch it until then.")
 KEYS = {"back": 4, "home": 3, "enter": 66, "tab": 61, "delete": 67, "recents": 187}
-DENYLIST_JAVA = os.path.join(
-    SCRIPT_DIR, "..", "android", "app", "src", "main", "java", "com",
-    "personalagentos", "voiceinbox", "BubbleDenylist.java")
 
 
 def pa_home() -> str:
@@ -84,8 +98,11 @@ def emit(result: dict) -> None:
     print(json.dumps({"ok": True, **result}))
 
 
+PROGRESS: dict = {}  # what `do` had finished when something stopped it
+
+
 def fail(message: str, code: int = 1) -> NoReturn:
-    print(json.dumps({"ok": False, "error": message}))
+    print(json.dumps({"ok": False, "error": message, **PROGRESS}))
     raise SystemExit(code)
 
 
@@ -106,13 +123,25 @@ def load_config() -> dict:
     return config
 
 
+def ssh_reuse() -> list[str]:
+    """Keep one login open between steps: a fresh one costs about 0.4 s every time."""
+    if os.name == "nt":  # Windows ssh has no connection sharing
+        return []
+    folder = os.path.join(os.path.expanduser("~"), ".ssh")
+    if not os.path.isdir(folder):
+        return []
+    return ["-o", "ControlMaster=auto", "-o", "ControlPersist=120",
+            "-o", "ControlPath=" + os.path.join(folder, "pa-phone-%C")]
+
+
 def run_adb(config: dict, args: list[str], timeout: int = 45) -> str:
     adb = config.get("adb") or "adb"
     if config.get("ssh"):
         # The far shell is cmd.exe or sh: every argument here is plain
         # (serials, "shell", a base64 line), so double quotes are enough.
         line = " ".join([adb] + [f'"{a}"' if re.search(r"[\s|&]", a) else a for a in args])
-        command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", config["ssh"], line]
+        command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *ssh_reuse(),
+                   config["ssh"], line]
     else:
         command = [adb] + args
     try:
@@ -144,14 +173,114 @@ def find_phone(config: dict) -> str:
     # Same phone under its Wi-Fi name; never guess between several phones.
     if len(online) == 1 and online[0].startswith("adb-"):
         return online[0]
+    reconnected = reported_port(config, wanted)
+    if reconnected:
+        return reconnected
     fail("the phone is not reachable. Wireless debugging needs to be on, with the phone on "
          "home Wi-Fi or Tailscale.")
+
+
+def reported_port(config: dict, wanted: list[str]) -> str | None:
+    """After a restart or a Wi-Fi change Wireless debugging is on a new port the
+    computer cannot find off the home network; the phone app reports it to the
+    server (adb-port.json, phone-remote-route.ts). Connect to it over Tailscale
+    and pin the fixed port again."""
+    try:
+        with open(os.path.join(state_dir(), "adb-port.json"), "r", encoding="utf-8") as handle:
+            port = int(json.load(handle)["port"])
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return None
+    hosts = [s.rsplit(":", 1)[0] for s in wanted if re.fullmatch(r"\d+\.\d+\.\d+\.\d+:\d+", s)]
+    for host in hosts:
+        run_adb(config, ["connect", f"{host}:{port}"])
+        if f"{host}:{port}" not in connected(config):
+            continue
+        run_adb(config, ["-s", f"{host}:{port}", "tcpip", "5555"])
+        time.sleep(2)
+        run_adb(config, ["connect", f"{host}:5555"])
+        online = connected(config)
+        for serial in (f"{host}:5555", f"{host}:{port}"):
+            if serial in online:
+                return serial
+    return None
+
+
+def reach(config: dict) -> str | None:
+    """The phone's adb serial, or None when adb cannot reach it (then the app's own link is the backup)."""
+    import contextlib
+    import io
+    if os.environ.get("PA_PHONE_VIA") == "app":  # try the backup on purpose
+        return None
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):  # find_phone's own failure line is not the answer
+            return find_phone(config)
+    except SystemExit:
+        return None
+
+
+# --- The backup: the app's own link to this machine's server --------------------
+# When adb cannot reach the phone (its debugging port closes on every restart),
+# each step is queued for the phone app, which takes it over the same link it
+# uses for the inbox: direct, or the Cloudflare gateway (phone-remote-route.ts,
+# PhoneRemote.java). Operator, 18 Dec 2026: "keep it as backup".
+
+
+def remote_dir() -> str:
+    path = os.path.join(state_dir(), "remote")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def remote_call(op: str, sid: str = "", wait: float = 25, **extras: str) -> str | None:
+    """One step through the app; its answer, or None when the app did not answer in time."""
+    rid = secrets.token_hex(8)
+    base = os.path.join(remote_dir(), rid)
+    with open(base + ".tmp", "w", encoding="utf-8") as handle:
+        json.dump({"id": rid, "op": op, "sid": sid, **extras}, handle)
+    os.replace(base + ".tmp", base + ".op.json")
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        time.sleep(0.15)
+        try:
+            with open(base + ".result.json", "r", encoding="utf-8") as handle:
+                answer = json.load(handle).get("result")
+        except (OSError, json.JSONDecodeError):
+            continue
+        os.remove(base + ".result.json")
+        return str(answer)
+    for leftover in (".op.json", ".taken.json"):
+        try:
+            os.remove(base + leftover)
+        except OSError:
+            pass
+    return None
+
+
+def via_app(state: dict) -> bool:
+    return state.get("via") == "app"
+
+
+def remote_step(state: dict, op: str, wait: float = 25, **extras: str) -> str:
+    """A step in a session held through the app: Stop and a lock end it as over adb."""
+    answer = remote_call(op, state["sid"], wait, **extras)
+    if answer is None:
+        fail("the phone did not answer through the app; it may be offline or the app closed")
+    if answer == "stopped":
+        close(load_config(), state, "stopped")
+        fail("stopped: the operator pressed Stop. The session is closed; do not continue.", 3)
+    if answer == "locked":
+        fail("the phone is locked; ask the operator to unlock it")
+    return answer
+
+
+APP_ONLY = ("the phone is reached through the app right now (adb is down): use do, screen, launch, open or end; "
+            "taps by position, typing, swipes and keys need adb")
 
 
 def phone_sh(config: dict, serial: str, script: str) -> str:
     """Run a script in the phone's shell. Base64 keeps two shells' quoting out of it."""
     # The braces make sh read the whole script before running it: it arrives on
-    # stdin, which am and uiautomator would otherwise swallow.
+    # stdin, which am would otherwise swallow.
     script = "{\n" + script + "\n} </dev/null"
     blob = base64.b64encode(script.encode("utf-8")).decode("ascii")
     return run_adb(config, ["-s", serial, "shell", f"echo {blob} | base64 -d | sh"])
@@ -166,9 +295,9 @@ def banner_call(op: str, sid: str, purpose: str = "", edge: str = "top") -> str:
     return " ".join(shlex.quote(w) for w in words)
 
 
-def banner_state(output: str) -> str:
-    match = re.search(r'Broadcast completed: result=-?\d+, data="([a-z-]+)"', output)
-    return match.group(1) if match else "missing"
+def banner_state(output: str, last: bool = False) -> str:
+    found = re.findall(r'Broadcast completed: result=-?\d+, data="([a-z-]+)"', output)
+    return found[-1 if last else 0] if found else "missing"
 
 
 # --- Permission ----------------------------------------------------------------
@@ -268,58 +397,73 @@ def close(config: dict, state: dict, why: str) -> bool:
     state["closed"] = why
     save_state(state)
     drop_screens()
+    if via_app(state):
+        return remote_call("end", state["sid"], wait=15) == "none"
     out = phone_sh(config, state["serial"], "\n".join([
         banner_call("end", state["sid"]),
-        "rm -f /data/local/tmp/pa_ui.xml",
         f"dumpsys window windows | grep -c {BANNER_TITLE}"]))
     return banner_state(out) == "none" and re.search(r"^0$", out, re.M) is not None
 
 
-def denied_packages() -> list[str]:
-    """Banks, payment apps and password managers: the app's own list, one source."""
-    try:
-        with open(DENYLIST_JAVA, "r", encoding="utf-8") as handle:
-            found = re.findall(r'^\s+"([a-z][\w.]+)",', handle.read(), re.M)
-    except OSError:
-        found = []
-    if not found:
-        fail("the list of apps that must not be touched is missing")
-    return [p for p in found if p not in (APP, "com.android.systemui")]
+def act(task_id: str, action: str, y: int | None = None, check_front: bool = True,
+        then: str = "") -> str:
+    """Renew the banner and, only while it is active, run one action.
 
-
-def act(task_id: str, action: str, edge: str = "top", check_front: bool = True) -> str:
-    """Renew the banner and, only while it is active, run one action."""
+    `y` is the height about to be touched: the banner moves to the other half.
+    `then` reads the screen in the same trip, after checking everything again.
+    """
     config = load_config()
     state = live_session(task_id)
+    if via_app(state):
+        fail(APP_ONLY)
     front = ""
-    if check_front:
+    if check_front or then:
         # Between two screens no app is in front; wait until the phone names one.
-        cases = "|".join(f"*\" {p}/\"*" for p in denied_packages())
         # dumpsys prints "mCurrentFocus=Window{hash u0 package/activity}".
         front = ("focus() { dumpsys window | grep mCurrentFocus; }\n"
                  "f=$(focus); for n in 1 2 3 4; do case \"$f\" in *Window\\{*) break;; esac; "
                  "sleep 0.5; f=$(focus); done\n"
                  "case \"$f\" in *Window\\{*) ;; *) echo PA_NO_FRONT; exit 0;; esac\n"
-                 f"case \"$f\" in {cases}) echo PA_DENIED; exit 0;; esac\n")
-    start = banner_call("start", state["sid"], state["purpose"], edge)
-    beat = banner_call("beat", state["sid"], edge=edge)
-    out = phone_sh(config, state["serial"], "\n".join([
+                 "echo \"PA_FRONT $f\"\n")
+    # The size is read on the phone: sideways swaps width and height, and a
+    # separate question about it would cost a whole trip.
+    edge = "top"
+    place = ""
+    if y is not None:
+        edge = "PA_EDGE"
+        place = ("h=$(dumpsys window displays | sed -n 's/.* cur=[0-9]*x\\([0-9]*\\).*/\\1/p' | head -n 1)\n"
+                 "[ -n \"$h\" ] || { echo PA_NO_SIZE; exit 0; }\n"
+                 f"if [ {y} -lt $((h / 2)) ]; then edge=bottom; else edge=top; fi")
+    start = banner_call("start", state["sid"], state["purpose"], edge).replace("PA_EDGE", '"$edge"')
+    beat = banner_call("beat", state["sid"], edge=edge).replace("PA_EDGE", '"$edge"')
+    guard = "\n".join([
         f"r=$({beat})",
         # A slow step can outlast the lease; only Stop is final.
         f"case \"$r\" in *'data=\"none\"'*) r=$({start});; esac",
         "echo \"$r\"",
         "case \"$r\" in *'data=\"active\"'*) ;; *) exit 0;; esac",
         LOCKED,
-        # The top layer needs a moment to return after a screen read.
+        # A layer needs a moment to appear when the banner comes back or moves.
         VISIBLE,
-        "seen=$(pa_vis); for n in 1 2 3 4; do [ -n \"$seen\" ] && break; sleep 0.5; seen=$(pa_vis); done",
+        "seen=$(pa_vis); for n in 1 2 3 4 5 6 7 8; do [ -n \"$seen\" ] && break; sleep 0.25; seen=$(pa_vis); done",
         "[ -n \"$seen\" ] || { echo PA_HIDDEN; exit 0; }",
-        front + action,
-        "echo PA_DONE"]))
-    status = banner_state(out)
+    ])
+    steps = [place, guard, (front if check_front else "") + action]
+    if then:
+        steps += ["echo PA_ACTED", guard, front + then]
+    script = "\n".join([*steps, "echo PA_DONE"]).replace("PA_SID", state["sid"])
+    out = phone_sh(config, state["serial"], script)
+    if "PA_NO_SIZE" in out:
+        fail("the phone did not report its screen size")
+    # The last answer counts: Stop may land between the action and the read.
+    status = banner_state(out, last=True)
     if status == "stopped":
         close(config, state, "stopped")
         fail("stopped: the operator pressed Stop. The session is closed; do not continue.", 3)
+    if "PA_ACTED" in out and "PA_DONE" not in out:
+        return out  # the action happened; only the read was refused
+    if status == "not-moved":
+        fail("the banner did not move out of the way, so nothing was touched; try again")
     if status != "active":
         fail(f"the banner is not up ({status}), so nothing was touched")
     if "PA_LOCKED" in out:
@@ -329,8 +473,6 @@ def act(task_id: str, action: str, edge: str = "top", check_front: bool = True) 
              "service is off in the phone's accessibility settings, protected screens stay out of reach", 5)
     if "PA_NO_FRONT" in out:
         fail("the phone did not say which app is in front, so nothing was touched; try again")
-    if "PA_DENIED" in out:
-        fail("a bank, payment or password app is in front; that stays with the operator", 4)
     if "PA_DONE" not in out:
         fail("the phone did not finish that step")
     return out
@@ -339,28 +481,120 @@ def act(task_id: str, action: str, edge: str = "top", check_front: bool = True) 
 # --- Reading the screen --------------------------------------------------------
 
 
-# Reading the text drops the top layer for a moment, so where that is the only
-# visible one the text is not read and the picture has to do.
-UI_DUMP = (f"case \"$seen\" in *'{BANNER_TITLE}}}'*) ;; *) echo PA_NO_TEXT; echo PA_DONE; exit 0;; esac\n"
-           "rm -f /data/local/tmp/pa_ui.xml\n"
-           "uiautomator dump /data/local/tmp/pa_ui.xml >/dev/null 2>&1\n"
-           "echo PA_UI_BEGIN; cat /data/local/tmp/pa_ui.xml 2>/dev/null; echo; echo PA_UI_END\n"
-           "rm -f /data/local/tmp/pa_ui.xml")
+# The app on the phone reads the screen itself, waits until it stops moving and
+# answers only while the banner is up. See PhoneScreenReader.java for the shape.
+TEXT = 'u=$(' + banner_call("read", "PA_SID") + '); echo "$u"'
+PICTURE = "echo PA_PNG_BEGIN; screencap -p | base64; echo PA_PNG_END"
+# Text goes first: reading it waits for the screen to stop moving, so the
+# picture that follows is of the settled screen.
+# "auto" works like a browser snapshot: text, and a picture only where the
+# text is missing or next to nothing (games, the service switched off).
+AUTO = (TEXT + "\nn=$(echo \"$u\" | sed -n 's/.*data=\"tree:\\([0-9]*\\):.*/\\1/p')\n"
+        + f"if [ \"${{n:-0}}\" -lt 3 ]; then\n{PICTURE}\nfi")
+READS = {"auto": AUTO, "text": TEXT, "image": PICTURE, "both": TEXT + "\n" + PICTURE}
+# The screen's raw pixels, packed on the phone: shrinking them here is quick,
+# where a PNG would first have to be unpacked pixel by pixel.
+RAW = ("echo PA_RAW_BEGIN; if command -v gzip >/dev/null 2>&1; then echo gz; screencap | gzip -1 | base64; "
+       "else echo raw; screencap | base64; fi; echo PA_RAW_END")
+
+
+def png(width: int, height: int, rows: list[bytes]) -> bytes:
+    """An RGB PNG from rows of RGB bytes."""
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    packed = zlib.compress(b"".join(b"\0" + row for row in rows), 6)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", packed) + chunk(b"IEND", b""))
+
+
+def small_png(raw: bytes, longest: int = 1200) -> bytes | None:
+    """A screencap's raw RGBA pixels as a PNG at a half or less, longest side at most longest.
+
+    Jev takes pictures whose sides are 280 to 1568 pixels (measured 18 Dec 2026):
+    a full 1080x2400 screen is refused, half of it is read well.
+    """
+    import struct
+    if len(raw) < 12:
+        return None
+    width, height, kind = struct.unpack("<III", raw[:12])
+    head = len(raw) - width * height * 4
+    if kind != 1 or head not in (12, 16) or not width or not height:  # 1 = RGBA_8888
+        return None
+    every = max(2, -(-max(width, height) // longest))
+    small_w, small_h = len(range(0, width, every)), len(range(0, height, every))
+    if min(small_w, small_h) < 280:
+        return None
+    rows = []
+    for y in range(0, height, every):
+        start = head + y * width * 4
+        line = memoryview(raw)[start:start + width * 4].cast("I")[::every].tobytes()
+        rgb = bytearray(small_w * 3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = line[0::4], line[1::4], line[2::4]
+        rows.append(bytes(rgb))
+    return png(small_w, small_h, rows)
+
+
+# What floats over the app and catches a touch meant for it: the keyboard and
+# other apps' floating buttons. The screen text shows neither. On 18 Dec 2026 a
+# scroll across the open keyboard typed words into a field, and a floating
+# dictation button took the taps meant for the day under it.
+COVERS = ("echo PA_COVERS; dumpsys window displays | grep ' cur='; dumpsys window windows | grep -E "
+          "'Window #|appop=|^ *fl=|touchable region=|Frames: |isVisible='")
+
+
+def covers(output: str) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """(name, area) of everything above the app that would take a touch, as last read."""
+    found = []
+    for window in re.split(r"Window #\d+ ", output.rpartition("PA_COVERS")[2])[1:]:
+        name = window.split("\n", 1)[0]
+        if "isVisible=true" not in window or BANNER_TITLE in name:
+            continue  # the banner moves out of the way by itself
+        if " InputMethod}" in name:
+            line = re.search(r"touchable region=(.*)", window)
+            areas = re.findall(r"\((-?\d+),(-?\d+),(-?\d+),(-?\d+)\)", line.group(1)) if line else []
+            name = "the keyboard"
+        elif re.search(r"appop=(SYSTEM_ALERT_WINDOW|CREATE_ACCESSIBILITY_OVERLAY)", window) \
+                and not re.search(r"\bNOT_TOUCHABLE\b", window):
+            areas = re.findall(r" frame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", window)
+            name = "a floating button of " + name.split(" ")[-1].rstrip("}:")
+        else:
+            continue
+        found += [(name, tuple(int(v) for v in area)) for area in areas]
+    return found
+
+
+def free_spot(box: tuple[int, int, int, int], over: list) -> tuple[int, int] | None:
+    """The point of the box nearest its middle that nothing covers."""
+    x1, y1, x2, y2 = box
+    mid = (x1 + (x2 - x1) // 2, y1 + (y2 - y1) // 2)
+    spots = [(x1 + (x2 - x1) * a // 20, y1 + (y2 - y1) * b // 20) for a in range(1, 20) for b in range(1, 20)]
+    free = [(x, y) for x, y in spots
+            if not any(left <= x < right and top <= y < bottom for _, (left, top, right, bottom) in over)]
+    return min(free, key=lambda s: (s[0] - mid[0]) ** 2 + (s[1] - mid[1]) ** 2) if free else None
+
+
+def screen_xml(output: str) -> str:
+    """The last screen the phone app sent, or "" when it sent none."""
+    found = re.findall(r'data="tree:\d+:([A-Za-z0-9+/=]+)"', output)
+    try:
+        return gzip.decompress(base64.b64decode(found[-1])).decode("utf-8") if found else ""
+    except (OSError, EOFError, ValueError):
+        return ""
 
 
 def parse_ui(output: str) -> list[dict]:
-    match = re.search(r"PA_UI_BEGIN\n(.*?)\nPA_UI_END", output, re.S)
-    if not match or "<hierarchy" not in match.group(1):
-        return []
     try:
-        root = ET.fromstring(match.group(1).strip())
+        root = ET.fromstring(screen_xml(output))
     except ET.ParseError:
         return []
     items = []
     for node in root.iter("node"):
         if node.get("package") == APP and "Assistant is using your phone" in (node.get("text") or ""):
             continue
-        text = (node.get("text") or node.get("content-desc") or "").strip()
+        text = (node.get("text") or node.get("content-desc") or node.get("hint") or "").strip()
         bounds = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.get("bounds") or "")
         if not bounds or not (text or node.get("clickable") == "true"):
             continue
@@ -399,13 +633,6 @@ def screen_size(output: str) -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
-def banner_edge(task_id: str, y: int) -> str:
-    """Keep the banner, and its Stop button, away from the spot being touched."""
-    state = live_session(task_id)
-    height = screen_size(phone_sh(load_config(), state["serial"], SCREEN_SIZE))[1]
-    return "bottom" if y < height / 2 else "top"
-
-
 # --- Commands ------------------------------------------------------------------
 
 
@@ -413,7 +640,9 @@ def cmd_ask(args: argparse.Namespace) -> None:
     purpose = " ".join(args.purpose.split()).rstrip(".?!")
     if not purpose or len(purpose) > PURPOSE_MAX or not purpose.isascii():
         fail(f"--purpose must be 1..{PURPOSE_MAX} plain characters, worded to follow 'to'")
-    find_phone(load_config())  # never ask for a phone that cannot be reached
+    # Never ask for a phone that cannot be reached, by adb or through the app.
+    if reach(load_config()) is None and remote_call("ping", wait=20) != "pong":
+        fail("the phone is not reachable: adb cannot reach it and the app did not answer")
     command = [sys.executable, os.path.join(SCRIPT_DIR, "task_input.py"), "create",
                "--task", args.task, "--kind", "confirm",
                "--prompt", PROMPT_HEAD + purpose + PROMPT_TAIL]
@@ -432,9 +661,23 @@ def cmd_begin(args: argparse.Namespace) -> None:
             and old.get("task") != args.task:
         fail("another task is using the phone right now")
     config = load_config()
-    serial = find_phone(config)
+    serial = reach(config)
     state = {"task": args.task, "request": args.request, "sid": secrets.token_hex(8),
              "serial": serial, "purpose": "To " + purpose, "began": time.time()}
+    if serial is None:
+        state["via"] = "app"
+        answer = remote_call("start", state["sid"], purpose=state["purpose"])
+        if answer is None:
+            fail("the phone is not reachable: adb cannot reach it and the app did not answer")
+        if answer == "locked":
+            fail("the phone is locked; ask the operator to unlock it, then run begin again with the same yes")
+        if answer != "active":
+            remote_call("end", state["sid"], wait=10)
+            fail(f"the banner did not come up ({answer}), so the phone was not touched")
+        save_state(state)
+        emit({"session": "open", "purpose": state["purpose"], "seconds": SESSION_SECONDS, "via": "app",
+              "note": APP_ONLY})
+        return
     out = phone_sh(config, serial, "\n".join([
         # Checked before the banner goes up, so a locked phone does not use up the yes.
         LOCKED, VISIBLE, banner_call("start", state["sid"], state["purpose"]), "sleep 1",
@@ -452,12 +695,15 @@ def cmd_begin(args: argparse.Namespace) -> None:
           "width": width, "height": height})
 
 
-def cmd_screen(args: argparse.Namespace) -> None:
-    # Image first: reading the screen's text can take a second or two.
-    out = act(args.task, "echo PA_PNG_BEGIN; screencap -p | base64; echo PA_PNG_END\n" + UI_DUMP,
-              check_front=True)
+def seen_screen(out: str, what: str) -> dict:
+    """What a read brought back: the items, the picture's path, or both."""
+    result: dict = {}
+    drop_screens()  # an old picture must never pass for this screen
+    if what != "image":
+        result["items"] = parse_ui(out)
+        if not result["items"]:
+            result["note"] = "the screen text could not be read; look at the image and tap by position"
     match = re.search(r"PA_PNG_BEGIN\n(.*?)\nPA_PNG_END", out, re.S)
-    result: dict = {"items": parse_ui(out)}
     if match:
         image = base64.b64decode("".join(match.group(1).split()))
         if image.startswith(b"\x89PNG"):
@@ -466,24 +712,222 @@ def cmd_screen(args: argparse.Namespace) -> None:
             with os.fdopen(descriptor, "wb") as handle:
                 handle.write(image)
             result["image"] = path
-    if not result["items"]:
-        result["note"] = "the screen text could not be read; look at the image and tap by position"
-    emit(result)
+    return result
+
+
+def step(args: argparse.Namespace, done: dict, action: str, **how) -> None:
+    """Run one action and, with --then, hand back the screen it left."""
+    what = args.then
+    out = act(args.task, action, then=READS[what] if what else "", **how)
+    if what:
+        if "PA_DONE" in out:
+            done = {**done, **seen_screen(out, what)}
+        else:
+            done = {**done, "note": "done, but the new screen was not read; run screen"}
+    emit(done)
+
+
+def cmd_screen(args: argparse.Namespace) -> None:
+    state = live_session(args.task)
+    if via_app(state):
+        if args.only == "image":
+            fail("a picture of the screen needs adb; through the app the screen is read as text")
+        tree = remote_step(state, "read")
+        emit(seen_screen(f'data="{tree}"', "text"))
+        return
+    emit(seen_screen(act(args.task, READS[args.only]), args.only))
+
+
+def mac_steps(args: argparse.Namespace, steps: list[str], values: dict, notes: dict, plain: set) -> dict:
+    """The steps driven from here over adb, with a picture as a second try (phone_steps.py).
+
+    Only for what the phone app handed back because a picture might help: the
+    app may not take screenshots itself (A11yManifestPinTest), adb can.
+    """
+    import phone_steps
+
+    read = TEXT + "\n" + COVERS
+    last = {"out": ""}
+    PROGRESS.setdefault("phone_seconds", 0.0)
+    PROGRESS.setdefault("phone_trips", 0)
+
+    def timed(action: str, **how) -> str:
+        began = time.time()
+        try:
+            return act(args.task, action, **how)
+        finally:
+            PROGRESS["phone_trips"] += 1
+            PROGRESS["phone_seconds"] = round(PROGRESS["phone_seconds"] + time.time() - began, 2)
+
+    def seen(out: str) -> tuple[str | None, str]:
+        last["out"] = out
+        if "PA_ACTED" in out and "PA_DONE" not in out:
+            fail("the last action was done, but the screen could not be read after it")
+        fronts = re.findall(r"^PA_FRONT .*? ([\w.]+)/", out, re.M)
+        if not fronts:
+            fail("the phone did not say which app is in front; nothing was sent out")
+        return (screen_xml(out) or None), fronts[-1]
+
+    def look() -> tuple[str | None, str]:
+        return seen(timed(read))
+
+    def snap() -> bytes | None:
+        out = timed(RAW)
+        found = re.search(r"PA_RAW_BEGIN\n(gz|raw)\n(.*?)PA_RAW_END", out, re.S)
+        if not found:
+            return None
+        try:
+            raw = base64.b64decode("".join(found.group(2).split()))
+            return small_png(gzip.decompress(raw) if found.group(1) == "gz" else raw)
+        except (OSError, EOFError, ValueError):
+            return None
+
+    def move(kind: str, item: dict | None, text: str | None) -> tuple[str | None, str]:
+        if kind in ("back", "enter"):
+            return seen(timed(f"input keyevent {KEYS[kind]}; sleep 0.4", then=read))
+        over = covers(last["out"])
+        if kind in ("scroll_down", "scroll_up"):
+            # The middle of what the keyboard leaves free: a swipe over the keys types.
+            width, height = screen_size(last["out"].rpartition("PA_COVERS")[2])
+            # A docked keyboard ends the room above it; a floating one (sideways) is
+            # only something to swipe beside.
+            height = min([height, *(area[1] for name, area in over
+                                    if name == "the keyboard" and area[3] >= height - 200 and area[2] - area[0] >= width * 0.9)])
+            start, stop = (7, 3) if kind == "scroll_down" else (3, 7)
+            start, stop = height * start // 10, height * stop // 10
+            x = (free_spot((width // 4, start, width * 3 // 4, start), over) or (width // 2, start))[0]
+            return seen(timed(f"input swipe {x} {start} {x} {stop} 300; sleep 0.4", then=read))
+        spot = free_spot(item["box"], over)
+        if spot is None:
+            x, y = item["x"], item["y"]
+            raise phone_steps.Covered(next(
+                (name for name, (left, top, right, bottom) in over if left <= x < right and top <= y < bottom),
+                "something else") + " covers it")
+        press = f"sleep 0.2; input tap {spot[0]} {spot[1]}; sleep 0.4"
+        if kind == "type":
+            # Select what is there first, so the value replaces it.
+            press += ("; sleep 0.3; input keycombination 113 29; input text "
+                      + shlex.quote(text.replace(" ", "%s")) + "; sleep 0.2")
+        return seen(timed(press, y=spot[1], then=read))
+
+    return phone_steps.run_steps(pa_home(), args.goal, steps, values, look, move, PROGRESS, notes, snap,
+                                 frozenset(plain))
+
+
+def job_call(op: str, sid: str, **extras: str) -> str:
+    """A job broadcast whose answer is renamed job=..., so it never reads as the banner's state."""
+    words = ["am", "broadcast", "--user", "0", "--include-stopped-packages",
+             "-n", f"{APP}/.PhoneControlReceiver", "--es", "op", op, "--es", "sid", sid]
+    for name, value in extras.items():
+        words += ["--es", name, value]
+    return "r=$(" + " ".join(shlex.quote(w) for w in words) + "); echo \"$r\" | sed 's/data=/job=/'"
+
+
+def job_answer(out: str) -> str:
+    found = re.findall(r'job="([^"]*)"', out)
+    return found[-1] if found else "missing"
+
+
+def cmd_jev_key(args: argparse.Namespace) -> None:
+    """Gives the phone app the TypeSafe key once; it keeps it encrypted (PhoneJobRunner)."""
+    import phone_steps
+    try:
+        key = phone_steps.api_key(pa_home())
+    except phone_steps.Unavailable as exc:
+        fail(str(exc))
+    state = live_session(args.task)
+    if via_app(state):
+        fail("the key goes to the phone over adb only")
+    answer = job_answer(act(args.task, job_call("jev-key", state["sid"], key=key)))
+    if answer != "stored":
+        fail(f"the phone app did not keep the key ({answer}); it needs version 2.1.22 or later")
+    emit({"key": "stored on the phone"})
+
+
+def cmd_do(args: argparse.Namespace) -> None:
+    """Hand a goal and its steps to the phone app, which runs them itself (PhoneJobRunner, 18 Dec 2026).
+
+    Each step is read, asked and acted on inside the app, about four times faster
+    than driving it from here. Only a step the app hands back because a picture
+    might help goes on from here, where adb can take one (mac_steps).
+    """
+    import phone_steps
+    values, notes, plain = {}, {}, set()
+    for pair in (args.value or []) + (args.plain_value or []):
+        if pair in (args.plain_value or []):
+            plain.add(pair.partition("=")[0].partition(":")[0])
+        name, sep, text = pair.partition("=")
+        name, _, notes_text = name.partition(":")
+        notes[name] = notes_text.strip() or name.replace("_", " ")
+        if not sep or not re.fullmatch(r"[a-z][a-z0-9_]*", name) or not text.isascii() \
+                or not text.isprintable() or not text or "%s" in text:
+            fail("--value must be name=text or name:what it is=text, one line of plain ASCII")
+        values[name] = text
+    if not 1 <= len(args.step) <= phone_steps.MAX_STEPS:
+        fail(f"give 1 to {phone_steps.MAX_STEPS} steps")
+
+    state = live_session(args.task)
+    job = base64.b64encode(json.dumps({"goal": args.goal, "steps": args.step, "values": values, "notes": notes,
+                                       "plain": sorted(plain)}).encode("utf-8")).decode("ascii")
+    began = time.time()
+    if via_app(state):
+        answer = remote_step(state, "do", phone_steps.MAX_SECONDS + 60, job=job)
+        if not answer.startswith("job:"):
+            if answer == "no-key":
+                fail("the phone app has no TypeSafe key yet; that needs adb once")
+            fail(f"the phone app did not take the job ({answer})")
+        result = json.loads(base64.b64decode(answer[4:]).decode("utf-8"))
+        if not result.pop("finished", False):
+            fail("the phone app did not finish in time")
+        result["seconds"] = round(time.time() - began, 1)
+        result["via"] = "app"
+        if result.pop("picture_may_help", False):
+            result["note"] = "a picture from here needs adb; look with screen and finish the step with do"
+        emit(result)
+        return
+    answer = job_answer(act(args.task, job_call("do", state["sid"], job=job)))
+    if answer == "no-key":
+        fail("the phone app has no TypeSafe key yet; run jev-key once in this session, then do again")
+    if answer == "no-service":
+        fail("the phone's dictation service is off, so the app cannot read or press anything")
+    if answer != "started":
+        fail(f"the phone app did not take the job ({answer}); it needs version 2.1.22 or later")
+    result: dict = {}
+    while time.time() - began < phone_steps.MAX_SECONDS + 30:
+        time.sleep(0.5)
+        raw = job_answer(act(args.task, job_call("do-status", state["sid"])))
+        if not raw.startswith("job:"):
+            fail(f"the phone app lost the job ({raw})")
+        result = json.loads(base64.b64decode(raw[4:]).decode("utf-8"))
+        PROGRESS.update({k: v for k, v in result.items() if k in ("done", "did", "odds", "jev_calls", "steps_total")})
+        if result.get("finished"):
+            break
+    else:
+        fail("the phone app did not finish in time")
+    result.pop("finished", None)
+    result["seconds"] = round(time.time() - began, 1)
+    if result.get("status") == "handed_back" and result.pop("picture_may_help", False):
+        # Go on from here with a picture, from the step the app stopped at.
+        rest = args.step[len(result.get("done", [])):]
+        here = mac_steps(args, rest, values, notes, plain)
+        PROGRESS["done"] = result.get("done", []) + PROGRESS.get("done", [])
+        PROGRESS["did"] = result.get("did", []) + PROGRESS.get("did", [])
+        result = {**result, **here, "on_phone": {k: result[k] for k in ("why", "jev_calls", "phone_ms") if k in result}}
+    emit({**result, **{k: v for k, v in PROGRESS.items() if k not in result or k in ("done", "did")}})
 
 
 def cmd_tap(args: argparse.Namespace) -> None:
     if args.text is not None:
-        out = act(args.task, UI_DUMP)
-        if "PA_NO_TEXT" in out:
-            fail("this protected screen can only be read as a picture; run screen and tap by position")
-        spot = pick(parse_ui(out), args.text)
+        items = parse_ui(act(args.task, TEXT))
+        if not items:
+            fail("this screen can only be read as a picture; run screen and tap by position")
+        spot = pick(items, args.text)
         x, y = spot["x"], spot["y"]
     elif args.x is not None and args.y is not None:
         x, y = args.x, args.y
     else:
         fail("tap needs --text, or --x and --y")
-    act(args.task, f"sleep 0.3; input tap {x} {y}; sleep 1", banner_edge(args.task, y))
-    emit({"tapped": [x, y]})
+    step(args, {"tapped": [x, y]}, f"sleep 0.2; input tap {x} {y}; sleep 0.4", y=y)
 
 
 def cmd_type(args: argparse.Namespace) -> None:
@@ -492,8 +936,8 @@ def cmd_type(args: argparse.Namespace) -> None:
     # "input text" reads %s as a space.
     if "%s" in args.text:
         fail("--text cannot hold the pair %s")
-    act(args.task, "input text " + shlex.quote(args.text.replace(" ", "%s")) + "; sleep 0.5")
-    emit({"typed": len(args.text)})
+    step(args, {"typed": len(args.text)},
+         "input text " + shlex.quote(args.text.replace(" ", "%s")) + "; sleep 0.2")
 
 
 def point(raw: str) -> tuple[int, int]:
@@ -505,39 +949,49 @@ def point(raw: str) -> tuple[int, int]:
 
 def cmd_swipe(args: argparse.Namespace) -> None:
     (x1, y1), (x2, y2) = args.start, args.to
-    act(args.task, f"sleep 0.3; input swipe {x1} {y1} {x2} {y2} 400; sleep 1",
-        banner_edge(args.task, y1))
-    emit({"swiped": [x1, y1, x2, y2]})
+    step(args, {"swiped": [x1, y1, x2, y2]},
+         f"sleep 0.2; input swipe {x1} {y1} {x2} {y2} 300; sleep 0.4", y=y1)
 
 
 def cmd_key(args: argparse.Namespace) -> None:
-    act(args.task, f"input keyevent {KEYS[args.name]}; sleep 1")
-    emit({"key": args.name})
+    step(args, {"key": args.name}, f"input keyevent {KEYS[args.name]}; sleep 0.4")
 
 
 def check_package(name: str) -> str:
     if not re.fullmatch(r"[A-Za-z][\w]*(\.[A-Za-z][\w]*)+", name):
         fail("--package is not an app name")
-    if name in denied_packages():
-        fail("bank, payment and password apps stay with the operator", 4)
     return name
 
 
 def cmd_open(args: argparse.Namespace) -> None:
     if not re.match(r"https?://", args.url):
         fail("--url must be a web address")
+    state = live_session(args.task)
+    if via_app(state):
+        extras = {"url": args.url, **({"package": check_package(args.package)} if args.package else {})}
+        answer = remote_step(state, "open", **extras)
+        if answer != "done":
+            fail(f"the phone did not open it ({answer})")
+        emit({"opened": True, "via": "app"})
+        return
     action = "am start -a android.intent.action.VIEW -d " + shlex.quote(args.url)
     if args.package:
         action += " -p " + check_package(args.package)
-    act(args.task, action + "; sleep 3", check_front=False)
-    emit({"opened": True})
+    step(args, {"opened": True}, action + "; sleep 2", check_front=False)
 
 
 def cmd_launch(args: argparse.Namespace) -> None:
     name = check_package(args.package)
-    act(args.task, f"monkey -p {name} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 2",
-        check_front=False)
-    emit({"launched": name})
+    state = live_session(args.task)
+    if via_app(state):
+        answer = remote_step(state, "launch", package=name)
+        if answer != "done":
+            fail(f"the phone did not open {name} ({answer})")
+        emit({"launched": name, "via": "app"})
+        return
+    step(args, {"launched": name},
+         f"monkey -p {name} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 1.5",
+         check_front=False)
 
 
 def cmd_end(args: argparse.Namespace) -> None:
@@ -566,7 +1020,9 @@ def main(argv: list[str] | None = None) -> None:
         ask.add_argument(flag, help="passed on to the question")
     begin = command("begin", cmd_begin, "check the yes and raise the banner")
     begin.add_argument("--request", required=True, help="the answered question (ir-...)")
-    command("screen", cmd_screen, "screenshot and readable items with their positions")
+    screen = command("screen", cmd_screen, "screenshot and readable items with their positions")
+    screen.add_argument("--only", choices=sorted(READS), default="auto",
+                        help="auto (default): text, and a picture only where there is no usable text")
     tap = command("tap", cmd_tap, "tap a label or a position")
     tap.add_argument("--text")
     tap.add_argument("--x", type=int)
@@ -583,7 +1039,20 @@ def main(argv: list[str] | None = None) -> None:
     opened.add_argument("--package", help="the app that should open it")
     launch = command("launch", cmd_launch, "open an app")
     launch.add_argument("--package", required=True)
+    steps = command("do", cmd_do, "hand over a goal and its steps; Jev picks each element")
+    steps.add_argument("--goal", required=True)
+    steps.add_argument("--step", action="append", required=True, help="one action, naming the control as shown; repeat")
+    steps.add_argument("--value", action="append",
+                       help="text to type, as name:what it is=text; only name and description are sent out; repeat")
+    steps.add_argument("--plain-value", action="append",
+                       help="the same for text that may be sent out as it is, such as a search word, so results "
+                            "that repeat it stay readable; repeat")
+    command("jev-key", cmd_jev_key, "give the phone app the TypeSafe key once (kept encrypted there)")
     command("end", cmd_end, "take the banner down and close the session")
+
+    for sub in (tap, typed, swipe, key, opened, launch):
+        sub.add_argument("--then", choices=sorted(READS),
+                         help="also return the new screen, in the same trip")
 
     args = parser.parse_args(argv)
     if _member_tenant_guard.is_member():

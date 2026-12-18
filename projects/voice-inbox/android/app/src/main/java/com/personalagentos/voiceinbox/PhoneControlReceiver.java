@@ -5,13 +5,17 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.text.StaticLayout;
+import android.text.TextPaint;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -31,8 +35,9 @@ import android.widget.TextView;
  * an application overlay, and an accessibility overlay on top of it whenever
  * the dictation service is connected. Each covers the other's gap. Android
  * hides application overlays on Settings and other protected screens (seen on
- * the phone 2026-12-16), and uiautomator suspends accessibility services while
- * it reads the screen. State lives in this process (kept alive by
+ * the phone 2026-12-16), and the accessibility layer is gone whenever the
+ * dictation service is off. The same session can ask for the screen as text
+ * ("read", see PhoneScreenReader). State lives in this process (kept alive by
  * NotificationService) and only on the main thread.
  */
 public class PhoneControlReceiver extends BroadcastReceiver {
@@ -48,6 +53,8 @@ public class PhoneControlReceiver extends BroadcastReceiver {
   private static Layer top;
   private static String purposeText = "";
   private static int edge = Gravity.TOP;
+  /** How long to wait for the banner to arrive where it was sent. */
+  private static final long MOVE_LIMIT_MS = 1000;
 
   /** One window of the banner and the context it was added through. */
   private static final class Layer {
@@ -58,7 +65,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
 
     Layer(Context host, int type, String title) {
       this.host = host;
-      purpose = new TextView(host);
+      purpose = new FitText(host);
       view = build(host, purpose);
       params = new WindowManager.LayoutParams(
           WindowManager.LayoutParams.MATCH_PARENT,
@@ -115,6 +122,24 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     String op = intent.getStringExtra("op");
     String sid = intent.getStringExtra("sid");
     long now = SystemClock.elapsedRealtime();
+    if ("read".equals(op)) {
+      read(sid);
+      return;
+    }
+    if ("jev-key".equals(op)) {
+      reply(PhoneJobRunner.storeKey(context.getApplicationContext(), intent.getStringExtra("key")));
+      return;
+    }
+    if ("do".equals(op)) {
+      String status = SESSION.status(sid, now);
+      reply(PhoneControlSession.ACTIVE.equals(status)
+          ? PhoneJobRunner.start(context.getApplicationContext(), sid, intent.getStringExtra("job")) : status);
+      return;
+    }
+    if ("do-status".equals(op)) {
+      reply(PhoneJobRunner.status(sid));
+      return;
+    }
     String result;
     if ("start".equals(op)) {
       if (!Settings.canDrawOverlays(context)) {
@@ -139,7 +164,159 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     } else {
       hide();
     }
+    if (isOrderedBroadcast() && PhoneControlSession.ACTIVE.equals(result) && !arrived()) {
+      replyOnArrival(goAsync(), sid, now + MOVE_LIMIT_MS);
+      return;
+    }
     reply(result);
+  }
+
+  /**
+   * "active" is the script's go-ahead to tap, so it must not come while the
+   * banner still covers the button it was told to clear (or its own Stop would
+   * take the tap). Without an arrival the answer is "not-moved": nothing is tapped.
+   */
+  private static void replyOnArrival(PendingResult pending, String sid, long limit) {
+    MAIN.postDelayed(new Runnable() {
+      @Override
+      public void run() {
+        long now = SystemClock.elapsedRealtime();
+        String status = SESSION.status(sid, now);
+        boolean active = PhoneControlSession.ACTIVE.equals(status);
+        if (active && !arrived()) {
+          if (now < limit) {
+            MAIN.postDelayed(this, 16);
+            return;
+          }
+          status = "not-moved";
+        }
+        pending.setResultData(status);
+        pending.finish();
+      }
+    }, 16);
+  }
+
+  /**
+   * The banner side of a phone step that came over the app's own link instead
+   * of adb (PhoneRemote, 18 Dec 2026): the same session rules as onReceive.
+   * A beat that finds the lease lapsed starts it again, as the script's own
+   * guard does over adb; only Stop is final. Main thread only.
+   */
+  static String remoteBanner(Context context, String op, String sid, String purpose, boolean bottom) {
+    long now = SystemClock.elapsedRealtime();
+    String result;
+    if ("start".equals(op)) {
+      if (!Settings.canDrawOverlays(context)) return "no-overlay";
+      result = SESSION.start(sid, now);
+    } else if ("beat".equals(op)) {
+      result = SESSION.beat(sid, now);
+      if (PhoneControlSession.NONE.equals(result)) result = SESSION.start(sid, now);
+    } else if ("end".equals(op)) {
+      SESSION.end(sid);
+      result = PhoneControlSession.NONE;
+    } else {
+      result = SESSION.status(sid, now);
+    }
+    if (SESSION.bannerDue(now)) {
+      if (!show(context.getApplicationContext(), purpose, bottom)) {
+        SESSION.end(sid);
+        result = "no-overlay";
+      }
+    } else {
+      hide();
+    }
+    return result;
+  }
+
+  /** The banner is laid out in the half of the screen it was last sent to. */
+  private static boolean arrived() {
+    Layer layer = top != null ? top : base;
+    if (layer == null) return false;
+    Rect spot = bannerSpot();
+    if (spot.isEmpty() || layer.view.isLayoutRequested()) return false;
+    Rect screen = new Rect();
+    layer.view.getWindowVisibleDisplayFrame(screen);
+    return (spot.centerY() > screen.centerY()) == (edge == Gravity.BOTTOM);
+  }
+
+  /** The screen as text, off the main thread. Stop pressed meanwhile wins over the text. */
+  private void read(String sid) {
+    if (!isOrderedBroadcast()) return;
+    String status = SESSION.status(sid, SystemClock.elapsedRealtime());
+    if (!PhoneControlSession.ACTIVE.equals(status)) {
+      reply(status);
+      return;
+    }
+    DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
+    final Rect banner = bannerSpot();
+    PendingResult pending = goAsync();
+    // Named classes, not lambdas: build.ps1 compiles against android.jar alone.
+    new Thread("phone-screen-read") {
+      @Override
+      public void run() {
+        final String tree = PhoneScreenReader.read(service, banner);
+        MAIN.post(new Runnable() {
+          @Override
+          public void run() {
+            String after = SESSION.status(sid, SystemClock.elapsedRealtime());
+            pending.setResultData(PhoneControlSession.ACTIVE.equals(after) ? tree : after);
+            pending.finish();
+          }
+        });
+      }
+    }.start();
+  }
+
+  /**
+   * For a job running on the phone (PhoneJobRunner, off the main thread): renews
+   * the session as a beat from the script would, and says whether it may go on.
+   */
+  static String renewForJob(final String sid) {
+    final String[] status = {PhoneControlSession.NONE};
+    final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+    MAIN.post(new Runnable() {
+      @Override
+      public void run() {
+        status[0] = SESSION.beat(sid, SystemClock.elapsedRealtime());
+        done.countDown();
+      }
+    });
+    try {
+      if (!done.await(2, java.util.concurrent.TimeUnit.SECONDS)) return PhoneControlSession.NONE;
+    } catch (InterruptedException e) {
+      return PhoneControlSession.NONE;
+    }
+    return status[0];
+  }
+
+  /** bannerSpot() for a job off the main thread. */
+  static Rect bannerArea() {
+    final Rect[] spot = {new Rect()};
+    final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+    MAIN.post(new Runnable() {
+      @Override
+      public void run() {
+        spot[0] = bannerSpot();
+        done.countDown();
+      }
+    });
+    try {
+      done.await(2, java.util.concurrent.TimeUnit.SECONDS);
+    } catch (InterruptedException e) {
+      // an empty spot only means nothing under the banner counts as visible
+    }
+    return spot[0];
+  }
+
+  /** Where the banner is on the screen right now; empty when it is not up. */
+  private static Rect bannerSpot() {
+    Rect spot = new Rect();
+    Layer layer = top != null ? top : base;
+    if (layer == null) return spot;
+    int[] at = new int[2];
+    layer.view.getLocationOnScreen(at);
+    spot.set(at[0], at[1], at[0] + layer.view.getWidth(), at[1] + layer.view.getHeight());
+    return spot;
   }
 
   private void reply(String data) {
@@ -209,6 +386,37 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     if (gone != null) gone.remove();
   }
 
+  /** Shows all of its text: smaller letters first, then more lines; never cut off. */
+  private static final class FitText extends TextView {
+    private static final int[] SIZES_SP = {13, 12, 11, 10};
+    private static final int LINES = 2;
+
+    FitText(Context host) {
+      super(host);
+      setTextSize(SIZES_SP[0]);
+    }
+
+    @Override
+    protected void onMeasure(int widthSpec, int heightSpec) {
+      int width = MeasureSpec.getSize(widthSpec) - getPaddingLeft() - getPaddingRight();
+      if (MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED && width > 0) {
+        float fits = 0;
+        for (int sp : SIZES_SP) {
+          fits = TypedValue.applyDimension(
+              TypedValue.COMPLEX_UNIT_SP, sp, getResources().getDisplayMetrics());
+          TextPaint paint = new TextPaint(getPaint());
+          paint.setTextSize(fits);
+          CharSequence words = getText();
+          if (StaticLayout.Builder.obtain(words, 0, words.length(), paint, width)
+              .setBreakStrategy(getBreakStrategy()).build().getLineCount() <= LINES) break;
+        }
+        // Only on a real change: setting it always would ask for another layout forever.
+        if (getTextSize() != fits) setTextSize(TypedValue.COMPLEX_UNIT_PX, fits);
+      }
+      super.onMeasure(widthSpec, heightSpec);
+    }
+  }
+
   private static View build(Context app, TextView purposeView) {
     float d = app.getResources().getDisplayMetrics().density;
     int pad = Math.round(12 * d);
@@ -229,8 +437,6 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     title.setTypeface(null, android.graphics.Typeface.BOLD);
     words.addView(title);
     purposeView.setTextColor(Color.WHITE);
-    purposeView.setTextSize(13);
-    purposeView.setMaxLines(2);
     words.addView(purposeView);
     row.addView(words, new LinearLayout.LayoutParams(
         0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));

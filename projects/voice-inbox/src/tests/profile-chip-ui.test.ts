@@ -89,7 +89,7 @@ const GATEWAY = { gatewayUrl: 'https://gw.example', instanceId: 'pc', via: 'dire
 /** topNavActions + profileChip over a window stub; every other helper is a no-op stub. */
 function makeTopNav(state: Record<string, unknown>, win: Record<string, unknown>) {
   const stubs = ['loadKb', 'navigate', 'refreshSystemStatus', 'openCommandsSheet', 'confirmSignOut',
-    'gaugeIcon', 'bookIcon', 'commandIcon', 'exitIcon'];
+    'settingsIcon', 'bookIcon', 'commandIcon', 'exitIcon'];
   const body = `${adapterBlock()}\n${sliceFn('profileChip')}\n${sliceFn('topNavActions')}\n; return { topNavActions, profileChip };`;
   const factory = new Function('h', 'state', 'window', ...stubs, body);
   const noop = () => makeEl('i', null);
@@ -250,21 +250,20 @@ describe('profile chip — tap', () => {
 describe('About — Add a profile', () => {
   function about(state: Record<string, unknown>, win: Record<string, unknown>): FakeEl {
     const factory = new Function('h', 'state', 'window', 'location', 'SHELL_VERSION', 'renderSettingsBody',
-      `${adapterBlock()}\n${sliceFn('settingsAboutPane')}\n; return settingsAboutPane;`);
+      `${adapterBlock()}\nconst ANDROID_APP_VERSION = '9.9.9';\nfunction settingsDictationBubbleRow() { return null; }\nfunction settingsChevron() { return h('i', null); }\n${sliceFn('settingsLine')}\n${sliceFn('settingsAppVersion')}\n${sliceFn('settingsAboutPane')}\n; return settingsAboutPane;`);
     // renderSettingsBody: the adapter's async re-render callback — the pane's
     // profileCount read passes it as nativeSyncValue's onAnswer, so an absent
     // identifier would throw inside the pane's try and read as count 0.
     return (factory(makeEl, state, win, { origin: 'http://127.0.0.1:8995' }, 'v247', () => {}) as () => FakeEl)();
   }
   const opts = { authOptions: { gatewayUrl: null, instanceId: null, via: null }, meRole: null };
-  const buttonIn = (root: FakeEl, label: string) => walk(root).find((e) => e.tag === 'button' && textOf(e) === label);
+  const buttonIn = (root: FakeEl, label: string) => walk(root).find((e) => e.tag === 'button' && textOf(e).includes(label));
 
   const gw = { authOptions: GATEWAY, meRole: null };
 
   it('one adopted profile + signIn + gateway => an Add a profile button that calls signIn()', () => {
     const { bridge, calls } = spyBridge({ profileCount: () => 1 });
     const pane = about(gw, { VoiceInboxNative: bridge });
-    assert.ok(walk(pane).some((e) => e.tag === 'h3' && textOf(e) === 'Profiles'));
     const btn = buttonIn(pane, 'Add a profile');
     assert.ok(btn, 'the Add a profile button renders');
     click(btn!);
@@ -325,7 +324,7 @@ describe('profile chip — settings right slot', () => {
   function slot(state: Record<string, unknown>) {
     const noop = () => makeEl('i', null);
     const stubs = ['loadKb', 'navigate', 'refreshSystemStatus', 'openCommandsSheet', 'confirmSignOut',
-      'gaugeIcon', 'bookIcon', 'commandIcon', 'exitIcon', 'settingsAnyOff', 'settingsResetAll', 'loadSettings', 'reloadIcon'];
+      'settingsIcon', 'bookIcon', 'commandIcon', 'exitIcon', 'settingsResetAll', 'loadSettings', 'reloadIcon'];
     const body = `${adapterBlock()}
 ${sliceFn('profileChip')}
 ${sliceFn('topNavActions')}
@@ -333,7 +332,7 @@ ${sliceFn('settingsRightSlot')}
 ; return settingsRightSlot;`;
     const factory = new Function('h', 'state', 'window', ...stubs, body);
     return (factory(makeEl, state, { VoiceInboxNative: spyBridge().bridge },
-      () => {}, () => {}, () => {}, () => {}, () => {}, noop, noop, noop, noop, () => false, () => {}, () => {}, noop) as () => FakeEl)();
+      () => {}, () => {}, () => {}, () => {}, () => {}, noop, noop, noop, noop, () => {}, () => {}, noop) as () => FakeEl)();
   }
   it('chip present in every settings view, both before and after the models are cached', () => {
     for (const subview of ['index', 'models', 'about', 'health']) {

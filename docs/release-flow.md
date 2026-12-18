@@ -43,12 +43,13 @@ Three files on the Mac hold the state of the flow.
 | `handover --message-file <f> [--task <id>]` | pushes the machine branch to `private` and creates the approval tag | `FLOW HANDOVER OK approval=<tag> candidate=<sha40> base=<sha40> uncommitted=<n>` |
 | `handover --fix --commit <F> --branch fix/<d>-<n> --message-file <f>` | pushes a nightly fix commit and creates its approval | the same lines |
 | `publish --approval <tag> [--wait-min <n>]` | checks the approval, takes the lock, pushes `merge` and records the outcome; no privacy read | `FLOW PUBLISH PUBLISHED approval=<tag> merge=<old12>..<new12> commit=<sha40>` |
+| `share [--task <id>]` | puts the machine branch's finished commits on `merge` without a person asking: privacy read of that commit first, then handover and publication under one lock | `FLOW SHARE PUBLISHED approval=<tag> merge=<old12>..<new12> commit=<sha40>`, `NOTHING-NEW`, `HIT locations=<n>`, `STALE-BASE` or `FAILED reason=<key>` |
 | `publish --pending [--wait-min <n>]` | publishes every approval that has no outcome, oldest first | one line per approval, then `FLOW PUBLISH PENDING done=<n> queued=<n> refused=<n>` |
 | `promote --to <M> --expect <R>` | opens or reuses the pull request from `merge` to `main`, then pushes the release tip to `main` through the publisher clone, which closes that pull request as merged | `FLOW PROMOTE PROMOTED release=<R12>..<M12> pr=<open\|opened\|none>` |
 | `lock acquire\|release\|status` | takes, drops or reads the public-write lock | `FLOW LOCK ACQUIRED holder=<h>` |
 | `recover` | closes dangling ledger rows | `FLOW RECOVER done=<n> void=<n> unexplained=<n>` |
 | `status set --phase <p>` / `status get <machine>` | writes or reads the machine's status ref | `FLOW STATUS SET machine=<m> phase=<p>` |
-| `privacy-check --commit <M> --since <R>` | the one privacy read: every commit since `R` must be explained, then the full read judges `M`'s tree and every commit message since `R` | `FLOW PRIVACY CLEAN commits=<n>` |
+| `privacy-check --commit <M> --since <R>` | the privacy read before `main`: every commit since `R` must be explained, then the full read judges `M`'s tree and every commit message since `R` | `FLOW PRIVACY CLEAN commits=<n>` |
 | `ruleset-check` | compares the live rulesets with the expected set | `FLOW RULESETS EQUAL` |
 | `probe write-path` | proves a hand write to `main` and `merge` is refused | `FLOW PROBE write-path REFUSED main=refused merge=refused create=refused` |
 | `detect <name> [--as-of <ISO>] [--input <json>]` | evaluates one detector once, without recovering or paging | `FLOW DETECT <name> OK`, or `FLOW DETECT <name> ALARM <reason>` |
@@ -57,7 +58,7 @@ Three files on the Mac hold the state of the flow.
 
 `publish` refuses with a reason key when anything about the approval is wrong. The keys cover a malformed tag, a stale base, a candidate off its machine branch, a dirty verdict, a content id that differs, and a rejected push. A candidate may hold the other machine's commits, because the machines exchange their work directly (see below).
 
-Publication runs no privacy read. The merge branch is the operator's internal integration branch; the one privacy read runs on the Mac before `merge` moves to `main` (the nightly release's privacy step). No other machine starts a read.
+A publication a person asked for (`handover`, then `publish`) runs no privacy read of its own; the nightly release reads before `merge` moves to `main`. Nobody looks at what `share` sends, so it reads first. A read that finds something, or does not finish, publishes nothing. Unchanged pieces are not read twice. Only the publisher starts a read.
 
 ## Sync-in and `pa update --from`
 
@@ -73,16 +74,17 @@ A conflict leaves the scratch worktree in place and prints `SYNC-IN CONFLICT wor
 
 A conflict is never left behind. The scratch merge is aborted, the trunk stays as it was, and one page names the files; each later exchange tries again. Every run writes its outcome to `<PA_HOME>/flow/exchange-state.json` and its output to `<PA_HOME>/flow/exchange-log.txt`.
 
-Publication to the public repository is not part of the exchange. It stays with the publisher machine's own flow and the operator's approval.
+The exchange never publishes. Only the publisher's nightly `share` step or a requested push does.
 
 On a merge that lands commits, `pa update --from` rebuilds `pa` and, where it is installed, the voice-inbox server, and runs `verify-install`, exactly as the plain `pa update` path does. Without `--from`, `pa update` behaves as it always has.
 
 ## The nightly release
 
-The nightly release moves `main` to the current tip of `merge`. It runs between `flow.nightly.start` and `flow.nightly.deadline`, one dispatch per night, and every job checks the disk floor first.
+The nightly release puts the publisher's finished changes on `merge`, then moves `main` to the tip of `merge`. The publisher's branch holds the other machines' work through the exchange, so one share covers them all. Uncommitted work is never shared. It runs between `flow.nightly.start` and `flow.nightly.deadline`, one dispatch per night, and every job checks the disk floor first.
 
 | Step | What it does |
 |---|---|
+| share | skipped when nothing is new; otherwise checks power and disk and runs `pa flow share`. Outside commits on `merge` are released first, and the machine's changes follow the next night. A privacy hit stops the night with nothing published |
 | precheck | single flight; pins `merge` and `main` from the public repo; probes node, git, npm, the flow Python, `gh` and the publisher key |
 | env | rebuilds the child environment from the env pin file |
 | power | on macOS, requires AC power and starts a detached `caffeinate` |
@@ -92,13 +94,13 @@ The nightly release moves `main` to the current tip of `merge`. It runs between 
 | worktree | makes a clean detached worktree of `merge` under `<PA_HOME>/flow/wt/release` |
 | install | runs `npm ci` in `pa` and `projects/voice-inbox` of that worktree |
 | gate | runs the full push gate on the pinned sha; a red gate is re-run once on the same sha |
-| privacy | the one privacy read: the full read of `merge`'s tree and every commit message since `main` |
+| privacy | the privacy read before `main`: the full read of `merge`'s tree and every commit message since `main` |
 | ci | requires every workflow run for the sha to end `success` or `skipped` |
 | promote | opens or reuses the pull request from `merge` to `main` and fast-forwards `main` to `merge`'s tip, which closes it as merged |
 | pullback | runs `pa update --from release` on the trunk and records `pullback=<done\|overlap\|conflict>` |
 | report | writes the `terminal` night row, sends any page and releases the lock |
 
-A red gate or red CI starts the fix loop, at most two attempts. Each attempt runs only while its own caps fit before the deadline minus ten minutes, and an attempt edits inside its own worktree under the `release-fix` skill. A fix never touches a protected path and never weakens a test. A repaired commit gets its own privacy read (`fixprivacy`) before promotion, so the one read gates every move to `main`. An attempt is admitted only when its caps plus that read's cap fit, so a worst-case night may have no room for a repair.
+A red gate or red CI starts the fix loop, at most two attempts. Each attempt runs only while its own caps fit before the deadline minus ten minutes, and an attempt edits inside its own worktree under the `release-fix` skill. A fix never touches a protected path and never weakens a test. A repaired commit gets its own privacy read (`fixprivacy`) before promotion, so a read gates every move to `main`. An attempt is admitted only when its caps plus that read's cap fit, so a worst-case night may have no room for a repair.
 
 The run ends with one terminal line: `RELEASE QUIET`, `RELEASE PROMOTED`, `RELEASE FIXED-PROMOTED`, `RELEASE STOPPED reason=<key>` or `RELEASE DEFERRED reason=<key>`. The backup flow, which pushes a machine branch to the private repository with no build and no tests, ends with `BACKUP LANDED repo=<id> ref=<b> tip=<sha40>`.
 
@@ -119,7 +121,7 @@ The rulesets check runs on `flow.owner_checks_machine` (default: the publisher).
 
 ## Supervision
 
-Eight detectors cover the unattended runs. Each one prints `FLOW DETECT <name> OK` when it has nothing to report.
+Eight detectors cover the unattended runs.
 
 | Detector | Asserts | Alarm |
 |---|---|---|
@@ -144,12 +146,8 @@ Every alarm gets one safe recovery first. If the alarm still stands at the next 
 | `Public repo rules changed: <what>` | `ruleset-check` or the write-path probe |
 | `Release flow morning note: <n> item(s)` | the morning check, when last night had minor items |
 
-Each page body names the check, the night, the reason key, the locations only and the log path. No matched private text is ever quoted.
+Each page body names the check, night, reason key, locations only and log path (disk page: just sizes). Matched private text is never quoted.
 
 ## Single-remote installs
 
-A single-remote install keeps one remote and one branch. It is **degenerate** when `public_remote` equals `private_remote`, `merge_branch` equals `machine_branch`, and `release_branch` equals `merge_branch`; a config with no `git_workflow.refs` block is degenerate by default.
-
-In that mode `pa flow config --json` prints `"degenerate": true`, and both `pa update --from merge` and `pa update --from release` mean `origin/main`, merged by the plain update engine. The nightly push arm runs the release flow directly: the existing gated push of `origin/main` without the publication judge, and the night is classified from the landing check.
-
-No flow job acts until `git_workflow.flow.role` is set, so a single-remote install runs no watch, peer, pull-back or dispatch jobs. The public-write lock, the publisher clone and the records still exist for the day an install grows a second repository.
+A config whose refs all name one remote and one branch is **degenerate**: see [`DEPLOYMENT.md`](DEPLOYMENT.md#single-remote-release-flow).

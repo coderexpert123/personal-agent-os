@@ -22,6 +22,7 @@
 import type Database from 'better-sqlite3';
 import { getConversationMeta, listConversationTasks, tenantRoleCached } from './ledger.js';
 import { promptDigestFor } from './thread-notes-store.js';
+import { linkedTodoPromptNote } from './todos.js';
 import { buildTargetInjectionText, isFeedbackShapedText, FEEDBACK_TURN_CONTRACT, FORK_TURN_CONTRACT, WORK_CONTRACT, type DeviceMetaInput, type FeedbackRef, type ForkRef } from './bridge-writer.js';
 
 // --- Constants (§3.1) --------------------------------------------------------
@@ -477,7 +478,9 @@ export function buildTargetInjectionTextWithBriefing(
         })
       : '';
   const plain = render(requestText, briefing);
-  const notesDigest = promptDigestFor(db, tenantId, input.conversationId);
+  // A fork is briefed from its parent, whose to-do is not the fork's.
+  const notesDigest = promptDigestFor(db, tenantId, input.conversationId)
+    + (input.fork === undefined ? linkedTodoPromptNote(db, tenantId, input.conversationId) : '');
   if (notesDigest === '') return plain;
   // Whole or nothing: the digest never squeezes the briefing or the request.
   const withNotes = buildTargetInjectionText({

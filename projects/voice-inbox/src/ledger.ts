@@ -54,6 +54,12 @@
  *  conversation_notes_state, created by the schema text.
  *  Schema v29 (pinned conversations, 2026-11-30) repeats v3's additive-column
  *  pattern: conversation_meta.pinned_at (migrateAddV29PinnedAt).
+ *  Schema v33 (linked to-dos, 2026-12-16) repeats v3's additive-column
+ *  pattern: todos.note and todos.conversation_id (migrateAddV33TodoLinks).
+ *  Schema v34 (deleted conversations, 2026-12-16) repeats it once more:
+ *  conversation_meta.deleted_at (migrateAddV34DeletedAt).
+ *  Schema v35 (asks in the next prompt, 2026-12-17) repeats it too:
+ *  conversation_asks.passed_task_id (migrateAddV35AskPassed).
  *  Schema v32 (conversation forks + title rename, 2026-12-07; built on Windows as v30) repeats v3's additive-column pattern: conversation_meta.forked_from and conversation_meta.recap_refresh_at (migrateAddV32ForkColumns).
  *
  * Two invariants this module owns:
@@ -98,8 +104,9 @@ import {
 } from './thread-status.js';
 import { readScheduledArms } from './scheduled-arms.js';
 import { FOLLOWUP_TERMINAL_STATES } from './followups.js';
+import { followLinkedTodo, openTodoTimes, type LinkedTodoChange } from './todos.js';
 
-export const LEDGER_SCHEMA_VERSION = 32;
+export const LEDGER_SCHEMA_VERSION = 35;
 
 // --- Device metadata validation patterns (schema v19, 2026-09-30) ------------
 // Live in ONE place: routes.ts imports them for its validate-and-degrade path
@@ -236,7 +243,8 @@ CREATE TABLE IF NOT EXISTS conversation_meta (
   manual_select   TEXT,                        -- v24 (operator model select, 2026-11-13): the operator's model pick for the conversation — raw JSON-TEXT as validated by the PUT endpoint; NULL = Auto
   pinned_at       TEXT,                        -- v29 (pinned conversations, 2026-11-30): ISO Z time the operator pinned the conversation; NULL = not pinned. Written only by POST /conversations/:id/pin
   forked_from     TEXT,                        -- v32 (conversation forks, 2026-12-07): 'vi-<12 hex>' id of the conversation this one was forked from; NULL = not a fork. Written once, at fork creation
-  recap_refresh_at TEXT                        -- v32 (title rename, 2026-12-07): ISO Z time the recap became due for a refresh to match the current title; NULL = none. Set by a rename or a fork; cleared by the summary-refresh job
+  recap_refresh_at TEXT,                       -- v32 (title rename, 2026-12-07): ISO Z time the recap became due for a refresh to match the current title; NULL = none. Set by a rename or a fork; cleared by the summary-refresh job
+  deleted_at      TEXT                         -- v34 (deleted conversations, 2026-12-16): ISO Z time the operator deleted the conversation; NULL = not deleted. Every row is kept; hiddenTurnSql hides them
 );
 CREATE INDEX IF NOT EXISTS conversation_meta_tenant ON conversation_meta(tenant_id);
 CREATE TABLE IF NOT EXISTS conversation_shares (
@@ -271,7 +279,7 @@ CREATE TABLE IF NOT EXISTS followups (
   tenant_id       TEXT NOT NULL,
   conversation_id TEXT NOT NULL,
   seq             INTEGER NOT NULL,        -- send order within the conversation
-  requested       TEXT NOT NULL,           -- auto | queue | redirect | ask | answer (the operator's pick)
+  requested       TEXT NOT NULL,           -- auto | queue | redirect | ask | answer | work | work_now | redo_now (the operator's pick)
   kind            TEXT,                    -- queue | redirect | ask | answer (decided)
   decided_by      TEXT,                    -- operator | brain | fallback
   rung            TEXT,                    -- typesafe | model | groq (which model answered)
@@ -310,7 +318,9 @@ CREATE TABLE IF NOT EXISTS todos (
   text        TEXT NOT NULL,                -- v27: trimmed, 1..500 chars
   done        INTEGER NOT NULL DEFAULT 0,   -- v27: 0 = active, 1 = done
   created_at  TEXT NOT NULL,                -- v27: ISO-8601 Z, server-stamped
-  updated_at  TEXT NOT NULL                 -- v27: ISO-8601 Z, server-stamped
+  updated_at  TEXT NOT NULL,                -- v27: ISO-8601 Z, server-stamped
+  note        TEXT,                         -- v33: longer detail, <=2000 chars; NULL = none
+  conversation_id TEXT                      -- v33: the conversation a tap opens; NULL = none (never set together with note)
 );
 CREATE INDEX IF NOT EXISTS todos_tenant ON todos(tenant_id, created_at);
 CREATE TABLE IF NOT EXISTS conversation_notes (
@@ -350,7 +360,8 @@ CREATE TABLE IF NOT EXISTS conversation_asks (
   usage_json        TEXT,                       -- v28: token counts incl. cache reads/writes, latency
   client_request_id TEXT,                       -- v28: the client's idempotency key for one send
   created_at        TEXT NOT NULL,
-  answered_at       TEXT
+  answered_at       TEXT,
+  passed_task_id    TEXT                        -- v35 (asks in the next prompt, 2026-12-17): the turn whose prompt carried this question and answer; NULL = not passed on yet
 );
 CREATE UNIQUE INDEX IF NOT EXISTS conversation_asks_conv ON conversation_asks(tenant_id, conversation_id, seq);
 CREATE UNIQUE INDEX IF NOT EXISTS conversation_asks_client ON conversation_asks(tenant_id, client_request_id) WHERE client_request_id IS NOT NULL;
@@ -383,7 +394,7 @@ function likeTerm(term: string): string {
   return '%' + escapeLike(term) + '%';
 }
 
-/** The ONE search tokenizer (archive search and notes search, 2026-12-02):
+/** The archive search tokenizer:
  *  whitespace-split terms, each an escaped `%term%` contains-pattern for
  *  `LIKE ? ESCAPE '!'`. Callers AND the terms; [] means no search. */
 export function likeSearchTerms(q: string | null | undefined): string[] {
@@ -1173,6 +1184,42 @@ function migrateAddV32ForkColumns(db: Database.Database): void {
 }
 
 /**
+ * v33 → v34 (deleted conversations, 2026-12-16): one additive, nullable column,
+ * `conversation_meta.deleted_at` — the v29 ALTER-guard pattern. Runs after
+ * migrateAddV32ForkColumns so a migrated table's tail matches a fresh one's.
+ */
+function migrateAddV34DeletedAt(db: Database.Database): void {
+  const metaColumns = new Set(
+    (db.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!metaColumns.has('deleted_at')) db.exec('ALTER TABLE conversation_meta ADD COLUMN deleted_at TEXT');
+}
+
+/**
+ * v34 → v35 (asks in the next prompt, 2026-12-17): one additive, nullable
+ * column, `conversation_asks.passed_task_id` — the v29 ALTER-guard pattern. No
+ * backfill: no earlier ask was ever passed to a turn, so NULL is the truth.
+ */
+function migrateAddV35AskPassed(db: Database.Database): void {
+  const columns = new Set(
+    (db.pragma('table_info(conversation_asks)') as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!columns.has('passed_task_id')) db.exec('ALTER TABLE conversation_asks ADD COLUMN passed_task_id TEXT');
+}
+
+/**
+ * v32 → v33 (linked to-dos, 2026-12-16): two additive, nullable columns on
+ * `todos` — `note` and `conversation_id` — the v3/v29 ALTER-guard pattern.
+ */
+function migrateAddV33TodoLinks(db: Database.Database): void {
+  const columns = new Set(
+    (db.pragma('table_info(todos)') as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!columns.has('note')) db.exec('ALTER TABLE todos ADD COLUMN note TEXT');
+  if (!columns.has('conversation_id')) db.exec('ALTER TABLE todos ADD COLUMN conversation_id TEXT');
+}
+
+/**
  * v24 → v25 (SSO login, 2026-11-14): three additive columns on `tenants` —
  * nullable `google_sub` (the bound Google account's subject id, backstopped
  * by the partial UNIQUE index `tenants_google_sub`), nullable `google_email`,
@@ -1424,6 +1471,9 @@ export function openLedger(dbPath: string): Database.Database {
   migrateAddNotesLocked(db);
   migrateAddV29PinnedAt(db);
   migrateAddV32ForkColumns(db);
+  migrateAddV33TodoLinks(db);
+  migrateAddV34DeletedAt(db);
+  migrateAddV35AskPassed(db);
   migrateV9InputChecks(db);
   migrateAddV30LastHeartbeat(db);
   migrateAddV31ModelSource(db);
@@ -2032,12 +2082,30 @@ export function glanceAnsweredSql(alias = 'tasks'): string {
       AND (CASE WHEN json_valid(gl_ev.payload_json) THEN json_type(gl_ev.payload_json, '$.glance') ELSE NULL END) = 'true'))`;
 }
 
-/** Rows no render/summarize reader shows as a turn: housekeeping cards and
- *  Glance-answered tasks. RECENT_CANDIDATES_SQL keeps housekeepingCardSql on
+/** SQL predicate (trusted constants, no params) true for any row aliased `alias`
+ *  (it needs tenant_id and conversation_id) of a conversation the operator
+ *  deleted (v34). Nothing is removed: the rows stay and only stop being shown.
+ *  A message the operator sends into it afterwards brings the whole
+ *  conversation back, so no request is ever worked on out of sight; a system
+ *  turn or a skill card does not. */
+export function deletedConversationSql(alias = 'tasks'): string {
+  return `EXISTS (SELECT 1 FROM conversation_meta dc_m
+    WHERE dc_m.conversation_id = ${alias}.conversation_id AND dc_m.tenant_id = ${alias}.tenant_id
+      AND dc_m.deleted_at IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM tasks dc_t
+        WHERE dc_t.tenant_id = dc_m.tenant_id AND dc_t.conversation_id = dc_m.conversation_id
+          AND dc_t.created_at > dc_m.deleted_at AND dc_t.source <> 'skill'
+          AND NOT EXISTS (SELECT 1 FROM events dc_ev
+            WHERE dc_ev.task_id = dc_t.task_id AND dc_ev.tenant_id = dc_t.tenant_id AND dc_ev.kind = 'task.received'
+              AND (CASE WHEN json_valid(dc_ev.payload_json) THEN json_extract(dc_ev.payload_json, '$.origin') END) = 'system')))`;
+}
+
+/** Rows no render/summarize reader shows as a turn: housekeeping cards,
+ *  Glance-answered tasks and every row of a deleted conversation (v34). RECENT_CANDIDATES_SQL keeps housekeepingCardSql on
  *  purpose (a candidate superset, summarized from the filtered list). */
 // Cost weighed (2026-11-10): the count query goes ~6 ms -> ~28 ms on a 2,800-task ledger; list/detail unchanged.
 export function hiddenTurnSql(alias = 'tasks'): string {
-  return `(${housekeepingCardSql(alias)} OR ${glanceAnsweredSql(alias)})`;
+  return `(${housekeepingCardSql(alias)} OR ${glanceAnsweredSql(alias)} OR ${deletedConversationSql(alias)})`;
 }
 
 export interface ListTasksOptions {
@@ -2143,6 +2211,11 @@ export interface ConversationSummaryRow {
   /** v30 fork mark: the parent conversation's current title; null when not a fork
    *  or when the parent has no title. */
   fork_of_title: string | null;
+  /** v337 (2026-12-16): true while the conversation's open linked to-do stands
+   *  for it and nothing newer happened. The PWA's Recent list leaves such a row
+   *  out; the row itself stays in the payload because the phone's alerts read
+   *  the same list and must see the next question arrive. */
+  on_todo_list: boolean;
 }
 
 // --- Conversation summary lines (AI-222) ------------------------------------
@@ -2236,6 +2309,8 @@ export interface ConversationMetaRow {
   /** v30 (title rename, 2026-12-07): non-NULL = the recap is due for a
    *  refresh to match the current title. */
   recap_refresh_at: string | null;
+  /** v34 (2026-12-16): ISO Z delete time; NULL = not deleted. */
+  deleted_at: string | null;
 }
 
 export interface ConversationMetaPatch {
@@ -2538,7 +2613,9 @@ export function summarizeConversation(
   // text back on the wire (see `latestNonSystem` below).
   taskOrigins: ReadonlyMap<string, string>,
   // The parent's current title when this conversation is a fork (callers look it up); null otherwise.
-  forkOfTitle: string | null = null
+  forkOfTitle: string | null = null,
+  // Epoch-ms of this conversation's OPEN linked to-do (openTodoTimes); null = none.
+  openTodoMs: number | null = null
 ): ConversationSummaryRow {
   const newest = rows[0];
   const oldest = rows[rows.length - 1];
@@ -2606,6 +2683,21 @@ export function summarizeConversation(
   const fsArms = readScheduledArms(conversationId);
   const survivorArms = fsArms.filter((arm) => arm.crId === null || !memberCrIds.has(arm.crId));
   const scheduledArmsForDerive = survivorArms.map((arm) => ({ armed: true, next_check_ms: arm.nextCheckMs }));
+  // Linked to-dos (v33): an ask the operator moved onto the to-do list reads
+  // Waiting, not Needs You, while that to-do is open. Only an ask OLDER than
+  // the to-do is held — a newer question, or a newer answer that still leaves
+  // a step, asks again. The ask itself stays answerable in the conversation.
+  // A next_action has no write time of its own (meta.updated_at is
+  // insert-only), so the answer that left it dates it.
+  const askTimes: number[] = [];
+  if (pending.count > 0) askTimes.push(pending.newestMs ?? Number.POSITIVE_INFINITY);
+  for (const row of rows) {
+    if (pending.count === 0 && row.state === 'awaiting_input') askTimes.push(Date.parse(row.updated_at));
+    if (nextAction !== null && row.state === 'done') {
+      askTimes.push(Date.parse(statusInputs.get(row.task_id)?.completed_at ?? row.updated_at));
+    }
+  }
+  const heldByTodo = openTodoMs !== null && askTimes.length > 0 && askTimes.every((ms) => ms <= openTodoMs);
   const derived = deriveThreadStatus(
     rows.map((row) => {
       const input = statusInputs.get(row.task_id);
@@ -2630,9 +2722,19 @@ export function summarizeConversation(
       nextActionPending: nextAction !== null,
       newestPendingAskMs: pending.newestMs,
       nextActionWrittenMs: meta === undefined ? null : Date.parse(meta.updated_at),
-      staleMs: needsYouStaleMs,
+      // Held = past any window: the same Waiting token an old ask decays to.
+      staleMs: heldByTodo ? Number.NEGATIVE_INFINITY : needsYouStaleMs,
     },
     scheduledArmsForDerive
+  );
+  // Converted means off the list: the to-do is where the conversation lives
+  // until work runs in it again, or an answer or a question newer than the
+  // to-do lands. A read answer goes back behind its to-do.
+  const onTodoList = openTodoMs !== null && (
+    (derived.status === 'waiting' && heldByTodo) ||
+    (derived.status === 'ready' && Date.parse(derived.answer_landed_at ?? '') <= openTodoMs) ||
+    derived.status === 'viewed' || derived.status === 'scheduled' || derived.status === 'concluded' ||
+    derived.status === 'cancelled' || derived.status === 'done'
   );
   // D4: a system handoff turn has no user origination IN the conversation, so
   // `latest_request_text` skips it — a run of them, not just the head (rows
@@ -2673,6 +2775,7 @@ export function summarizeConversation(
     pinned_at: meta?.pinned_at ?? null,
     forked,
     fork_of_title: forked ? forkOfTitle : null,
+    on_todo_list: onTodoList,
   };
 }
 
@@ -2868,6 +2971,7 @@ export function listConversations(
   const metas = listConversationMeta(db, tenantId);
   const statusInputs = taskStatusInputsFor(db, tenantId, rows.map((row) => row.task_id));
   const taskOrigins = turnOriginsByTaskId(db, tenantId, rows.map((row) => row.task_id));
+  const todoTimes = openTodoTimes(db, tenantId);
   const summaries = [...groups.entries()].map(([conversationId, groupRows]) => {
     const meta = metas.get(conversationId);
     const summary = summarizeConversation(
@@ -2879,7 +2983,8 @@ export function listConversations(
       now,
       staleMs,
       taskOrigins,
-      forkParentTitle(metas, meta)
+      forkParentTitle(metas, meta),
+      todoTimes.get(conversationId) ?? null
     );
     return summary;
   });
@@ -2899,7 +3004,7 @@ export function listConversations(
 /** Search-term filter shared by countConversations and listConversationsPage:
  * whitespace-tokenized terms, AND across terms, each term a LIKE-OR across
  * tasks.request_text, tasks.transcript, tasks.result_summary, conversation_meta.title and
- * conversation_meta.recap — all contains-match (likeTerm's `%` wrap) under
+ * conversation_meta.recap, plus the text of the conversation's active notes — all contains-match (likeTerm's `%` wrap) under
  * ESCAPE '!' so literal `%`/`_`/`!` never widen a search. Returns the AND-
  * clauses and their params, or null when q is absent/whitespace-only
  * (unfiltered). Callers add the LEFT JOIN on conversation_meta — a
@@ -2915,10 +3020,13 @@ function conversationSearchFilter(q: string | null | undefined): {
      OR tasks.transcript LIKE ? ESCAPE '!'
      OR tasks.result_summary LIKE ? ESCAPE '!'
      OR conversation_meta.title LIKE ? ESCAPE '!'
-     OR conversation_meta.recap LIKE ? ESCAPE '!')`;
+     OR conversation_meta.recap LIKE ? ESCAPE '!'
+     OR EXISTS (SELECT 1 FROM conversation_notes n
+                WHERE n.tenant_id = tasks.tenant_id AND n.conversation_id = tasks.conversation_id
+                  AND n.status = 'active' AND n.text LIKE ? ESCAPE '!'))`;
   return {
     andClauses: terms.map(() => `AND ${orClause}`).join('\n  '),
-    params: terms.flatMap((t) => [t, t, t, t, t]),
+    params: terms.flatMap((t) => [t, t, t, t, t, t]),
   };
 }
 
@@ -3047,6 +3155,7 @@ export function listConversationsPage(
     tenantId,
     [...tasksByConversation.values()].flat().map((task) => task.task_id)
   );
+  const todoTimes = openTodoTimes(db, tenantId);
   const summaries = pageIds.map((conversationId) => {
     const meta = metas.get(conversationId);
     const tasksAsc = tasksByConversation.get(conversationId) ?? [];
@@ -3059,7 +3168,8 @@ export function listConversationsPage(
       now,
       staleMs,
       taskOrigins,
-      forkParentTitle(metas, meta)
+      forkParentTitle(metas, meta),
+      todoTimes.get(conversationId) ?? null
     );
     return summary;
   });
@@ -3294,7 +3404,8 @@ export function summarizeConversationById(
     (() => {
       const from = getConversationMeta(db, tenantId, conversationId)?.forked_from;
       return from ? forkTitleOrNull(getConversationMeta(db, tenantId, from)?.title) : null;
-    })()
+    })(),
+    openTodoTimes(db, tenantId).get(conversationId) ?? null
   );
 }
 
@@ -3390,6 +3501,7 @@ export function listRecentConversations(
   const metas = listConversationMeta(db, tenantId);
   const statusInputs = taskStatusInputsFor(db, tenantId, [...conversationByTask.keys()]);
   const taskOrigins = turnOriginsByTaskId(db, tenantId, [...conversationByTask.keys()]);
+  const todoTimes = openTodoTimes(db, tenantId);
   const summaries: ConversationSummaryRow[] = [];
   for (const [conversationId, tasksAsc] of tasksByConversation) {
     if (tasksAsc.length === 0) continue;
@@ -3402,7 +3514,8 @@ export function listRecentConversations(
       now,
       staleMs,
       taskOrigins,
-      forkParentTitle(metas, metas.get(conversationId))
+      forkParentTitle(metas, metas.get(conversationId)),
+      todoTimes.get(conversationId) ?? null
     );
     if (summary.band === 'live' || summary.band === 'history' || summary.pinned_at !== null) summaries.push(summary);
   }
@@ -3463,6 +3576,8 @@ export interface SetConversationViewedInput {
 export interface ConversationViewedResult {
   changed: boolean;
   viewed_at: string | null;
+  /** What reading this answer did to the conversation's open to-do, if anything. */
+  todo?: LinkedTodoChange;
 }
 
 /**
@@ -3474,6 +3589,10 @@ export interface ConversationViewedResult {
  * write uses `now`. A thread with no done task has nothing to view and writes
  * nothing. Throws task-not-found when the conversation has no task under this
  * tenant. conversation_meta.updated_at is written only on the row's INSERT.
+ *
+ * Reading the answer also brings the conversation's open linked to-do up to
+ * date (followLinkedTodo), once the thread is settled: not while other work in
+ * it is running or an open question waits, since their answer decides.
  */
 export function setConversationViewed(
   db: Database.Database,
@@ -3506,6 +3625,18 @@ export function setConversationViewed(
       'UPDATE conversation_meta SET viewed_at = ? WHERE conversation_id = ? AND tenant_id = ?'
     ).run(value, conversationId, tenantId);
     result = { changed: true, viewed_at: value };
+    if (tasksAsc[tasksAsc.length - 1] !== done || tasksAsc.some((t) => LIVE_MEMBER_STATES.has(t.state))) return;
+    const asking = db
+      .prepare(
+        `SELECT 1 FROM input_requests WHERE tenant_id = ? AND status = 'pending'
+           AND task_id IN (SELECT task_id FROM tasks WHERE tenant_id = ? AND conversation_id = ?) LIMIT 1`
+      )
+      .get(tenantId, tenantId, conversationId);
+    if (asking !== undefined) return;
+    const stored = getConversationMeta(db, tenantId, conversationId)?.next_action ?? null;
+    const step = stored === null || isNextActionSuppressed(stored) ? null : stored;
+    const todo = followLinkedTodo(db, tenantId, conversationId, done.created_at, step, input.now);
+    if (todo !== null) result.todo = todo;
   });
   tx.immediate();
   return result;
@@ -3556,6 +3687,28 @@ export function acknowledgeConversation(
   });
   tx.immediate();
   return result;
+}
+
+/**
+ * The operator ticked a to-do that links to `conversationId`: the step it was
+ * made from is handled, so a stored `next_action` is closed the way
+ * Acknowledge closes it. An answer that landed after the to-do was made may
+ * have left a NEW step, so that one is kept. An open question is untouched —
+ * only answering it closes it. Python twin: scripts/todos.py.
+ */
+export function settleNextActionForTodo(
+  db: Database.Database,
+  tenantId: string,
+  conversationId: string,
+  todoCreatedAt: string,
+  now: Date
+): void {
+  if (!getConversationMeta(db, tenantId, conversationId)?.next_action) return;
+  const madeMs = Date.parse(todoCreatedAt);
+  const newer = listConversationTasks(db, tenantId, conversationId).some(
+    (t) => t.state === 'done' && Date.parse(t.updated_at) > madeMs
+  );
+  if (!newer) acknowledgeConversation(db, tenantId, conversationId, now);
 }
 
 export interface ConversationPinnedResult {
@@ -3611,6 +3764,50 @@ export function setConversationPinned(
       'UPDATE conversation_meta SET pinned_at = NULL WHERE conversation_id = ? AND tenant_id = ?'
     ).run(conversationId, tenantId);
     result = { changed: true, pinned_at: null };
+  });
+  tx.immediate();
+  return result;
+}
+
+export interface ConversationDeletedResult {
+  changed: boolean;
+  deleted_at: string | null;
+}
+
+/**
+ * Delete a conversation, or bring it back (schema v34, 2026-12-16). A soft
+ * delete: it stamps conversation_meta.deleted_at and hiddenTurnSql does the
+ * hiding; tasks, files, notes and the linked to-do are all kept. Reads the raw
+ * task list, so a hidden conversation can be restored. Like a pin, it never
+ * moves an existing row's updated_at. Python twin of the restore:
+ * scripts/deleted_conversations.py. Throws task-not-found for an unknown or
+ * another tenant's conversation.
+ */
+export function setConversationDeleted(
+  db: Database.Database,
+  tenantId: string,
+  conversationId: string,
+  deleted: boolean,
+  now: Date
+): ConversationDeletedResult {
+  const nowIso = now.toISOString();
+  let result: ConversationDeletedResult = { changed: false, deleted_at: null };
+  const tx = db.transaction(() => {
+    if (listConversationTasks(db, tenantId, conversationId).length === 0) {
+      throw new LedgerError('task-not-found', 'conversation not found');
+    }
+    const current = getConversationMeta(db, tenantId, conversationId)?.deleted_at ?? null;
+    if (!deleted && current === null) return;
+    // A repeat delete re-stamps: the conversation may have come back since.
+    db.prepare(
+      `INSERT OR IGNORE INTO conversation_meta (conversation_id, tenant_id, updated_at)
+       VALUES (?, ?, ?)`
+    ).run(conversationId, tenantId, nowIso);
+    const value = deleted ? nowIso : null;
+    db.prepare(
+      'UPDATE conversation_meta SET deleted_at = ? WHERE conversation_id = ? AND tenant_id = ?'
+    ).run(value, conversationId, tenantId);
+    result = { changed: true, deleted_at: value };
   });
   tx.immediate();
   return result;

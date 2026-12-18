@@ -17,9 +17,9 @@
 //   Gemini  ai.google.dev/gemini-api/docs/thinking
 //   SWE     docs.devin.ai (names the levels and the medium default, no advice
 //           per level, so those texts only state the order)
-// `benchmarks`: artificialanalysis.ai Intelligence Index v5.0.2 at the model's
-// top level, and benchlm.ai's overall score (both 2026-12-15/16), one scale
-// for all of them; SWE-2.1 is on neither, so its line is the maker's own figure.
+// How good a model is, is a number and not text: model-scores.ts (tests and user
+// votes per level, from a private file). `benchmarks` here is only for what that
+// number cannot say.
 // `reviews`: CodeRabbit (Opus 5.5, Sonnet 5.5, GPT-5.6), Every's Vibe Check and
 // a newsletter's reaction round-up (Opus 5.5), The New Stack (Fable 5.2,
 // GPT-5.6 Sol, SWE-2.1), layer3labs and deeplearning.ai (Haiku 5.5). A model
@@ -28,7 +28,7 @@
 export interface ModelGuide {
   /** What the model is for and what it costs against its siblings. */
   about?: string;
-  /** Published test results, on scales the siblings share. */
+  /** A test fact the score cannot say, such as "only the maker tested it". */
   benchmarks?: string;
   /** What independent users and reviewers report. */
   reviews?: string;
@@ -38,6 +38,15 @@ export interface ModelGuide {
   /** Effort level -> what that level is for on THIS model. */
   efforts: Record<string, string>;
 }
+
+/** What a thinking level is for on a model nobody wrote notes for yet. */
+export const GENERAL_LEVELS: Readonly<Record<string, string>> = {
+  low: 'Quick, clear work: a short answer, a lookup, a small edit.',
+  medium: 'Ordinary work that needs some judgment.',
+  high: 'Hard work: difficult debugging, careful review, planning with many parts.',
+  xhigh: 'Only where high falls short. Much slower.',
+  max: 'Rare: the hardest problems, where time does not matter.',
+};
 
 const GPT_EFFORTS: Readonly<Record<string, string>> = {
   low: 'Data analysis, drafting, straightforward coding, chat and support work, with a small wait.',
@@ -50,7 +59,6 @@ const GPT_EFFORTS: Readonly<Record<string, string>> = {
 export const SHIPPED_MODEL_GUIDES: Readonly<Record<string, ModelGuide>> = {
   'claude-haiku-5-5': {
     price: 0.5,
-    benchmarks: 'Intelligence index 37 (Sonnet 55, Opus 59, Fable 65). Overall score 63 of 100. Widest gap to Sonnet is in command-line coding tasks, 39% against 71%.',
     reviews: 'Liked for high-volume small jobs and as a helper for simple lookups. Behind Sonnet on every published test. Few independent user reviews yet.',
     about: 'Fastest and by far the cheapest (about 1/20 the price of Sonnet). For very simple turns: a greeting, thanks, one quick question or lookup. Not for work that needs judgment, writing that will be shared, or changing, fixing, deleting or setting up anything.',
     efforts: {
@@ -63,7 +71,6 @@ export const SHIPPED_MODEL_GUIDES: Readonly<Record<string, ModelGuide>> = {
   },
   'claude-sonnet-5-5': {
     price: 10,
-    benchmarks: 'Intelligence index 55 (Haiku 37, Opus 59, Fable 65). Overall score 77 of 100, fifth of all models in coding.',
     reviews: 'Good and fast on routine coding and code review. Reviewers say it does not replace Opus.',
     about: 'Fast and capable, half the price of Opus. For light everyday work with a clear path: routine questions, short drafts, sorting or pulling out facts, a small well-defined change.',
     efforts: {
@@ -76,7 +83,6 @@ export const SHIPPED_MODEL_GUIDES: Readonly<Record<string, ModelGuide>> = {
   },
   'claude-opus-5-5': {
     price: 20,
-    benchmarks: 'Intelligence index 59 (Sonnet 55, Fable 65). Overall score 82 of 100, fourth of all models in coding.',
     reviews: 'Praised for writing, project work and catching bugs other models miss. Can get absorbed in extras or be confidently wrong. Users report that more effort does not reliably find more, and that the top level overthinks.',
     about: 'Strong at reasoning and judgment, twice the price of Sonnet and half the price of Fable. For real work that needs thought: investigating, planning, debugging, multi-step changes, advice, careful writing.',
     efforts: {
@@ -89,7 +95,6 @@ export const SHIPPED_MODEL_GUIDES: Readonly<Record<string, ModelGuide>> = {
   },
   'claude-fable-5-2': {
     price: 40,
-    benchmarks: 'Intelligence index 65 (Opus 59, Sonnet 55), the highest of these. Overall score 93 of 100, first of all models in coding.',
     reviews: 'Testers see little difference from Opus on everyday coding and a clear one on the hardest work. Slow, and uses many tokens.',
     about: 'The most capable model, twice the price of Opus, and it uses up the allowance much faster. For the most demanding reasoning and long unattended projects that Opus would struggle with.',
     efforts: {
@@ -100,13 +105,51 @@ export const SHIPPED_MODEL_GUIDES: Readonly<Record<string, ModelGuide>> = {
       max: 'The rare open-ended problem, such as scientific discovery or mathematics, where time and tokens do not matter.',
     },
   },
-  'gpt-5.6-sol': { about: 'The strongest GPT-5.6 model.', benchmarks: 'Overall score 74 of 100.', reviews: 'Praised for coding, maths and using a computer. Sometimes goes beyond what was asked.', price: 30, efforts: GPT_EFFORTS },
-  'gpt-5.6-terra': { about: 'The middle GPT-5.6 model.', benchmarks: 'Overall score 66 of 100.', reviews: 'Few independent reviews; some users saw it repeat itself or lose track of details.', price: 12, efforts: GPT_EFFORTS },
-  'gpt-5.6-luna': { about: 'The efficient GPT-5.6 model, for high-volume work.', benchmarks: 'Overall score 61 of 100; near the bottom of its group in head-to-head coding votes.', reviews: 'Few independent reviews.', price: 1.2, efforts: GPT_EFFORTS },
+  'gpt-5.6-sol': { about: 'The strongest GPT-5.6 model.', reviews: 'Praised for coding, maths and using a computer. Sometimes goes beyond what was asked.', price: 30, efforts: GPT_EFFORTS },
+  'gpt-5.6-terra': { about: 'The middle GPT-5.6 model.', reviews: 'Few independent reviews; some users saw it repeat itself or lose track of details.', price: 12, efforts: GPT_EFFORTS },
+  'gpt-5.6-luna': { about: 'The efficient GPT-5.6 model, for high-volume work.', reviews: 'Few independent reviews.', price: 1.2, efforts: GPT_EFFORTS },
+  'gpt-6-3-astra': {
+    price: 40,
+    about: 'OpenAI\'s strongest model, for the toughest work: hard coding, research and long multi-step jobs. Uses few tokens for its strength.',
+    reviews: 'Called quick, token-efficient and a more diligent coder than the version before it. Some testers report wrong facts stated with confidence.',
+    efforts: GPT_EFFORTS,
+  },
+  'gpt-6-2-sol': {
+    price: 10,
+    about: 'OpenAI\'s everyday model, at a quarter of the price of Astra.',
+    reviews: 'Liked for its price. Users complain that it over-builds code and adds things nobody asked for; they rate it well below its test results.',
+    efforts: GPT_EFFORTS,
+  },
+  'gpt-6-1-terra': {
+    price: 5,
+    about: 'OpenAI\'s cheaper model, pitched for reading images, precise computer use and clear, natural writing.',
+    reviews: 'Few independent reviews.',
+    efforts: GPT_EFFORTS,
+  },
+  'gemini-4-neon': {
+    price: 15,
+    about: 'Google\'s strong and fairly fast model for coding, tool work and reasoning.',
+    reviews: 'Reviewers like it for getting through a lot of checkable work, and prefer Carbon for planning and hard debugging.',
+    efforts: {
+      low: 'Fast chat and quick, simple work.',
+      medium: 'Interactive coding and everyday tool work.',
+      high: 'The maker\'s default, right for most complex work.',
+      xhigh: 'Only hard, multi-step problems where high falls short. Uses far more tokens and time.',
+    },
+  },
+  'gemini-4-carbon': {
+    price: 10,
+    about: 'Google\'s deep-thinking model. Slow: it thinks for minutes even on ordinary work.',
+    reviews: 'Reviewers like it for planning, hard debugging and multi-step work where mistakes are costly.',
+    efforts: {
+      low: 'The shortest thinking it offers; still slow.',
+      medium: 'Work that needs planning or several steps.',
+      high: 'The hardest planning and debugging.',
+    },
+  },
   'gemini-4-hydrogen': {
     price: 7.5,
     about: 'Google\'s fast, lower-cost model for everyday coding and agentic work.',
-    benchmarks: 'Intelligence index 54 at its top level. Overall score 79 of 100.',
     reviews: 'No substantial independent user reviews yet. Reviewers note weaker command-line and desktop work.',
     efforts: {
       low: 'Fast chat and quick, simple work. Fewest tokens, still capable on agentic tasks.',
@@ -117,7 +160,7 @@ export const SHIPPED_MODEL_GUIDES: Readonly<Record<string, ModelGuide>> = {
   },
   'swe-2-1': {
     about: 'Cognition\'s coding model.',
-    benchmarks: 'Only the maker\'s own figures so far: 50% on a command-line coding test, behind Opus.',
+    benchmarks: 'Only the maker has tested it.',
     reviews: 'Almost no independent user reviews yet.',
     efforts: {
       low: 'Least thinking: simple, clear tasks.',

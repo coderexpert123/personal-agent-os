@@ -254,6 +254,34 @@ describe('follow-ups v2 — routes', () => {
     assert.equal((await handle(request('POST', '/api/v1/tasks', { text: 'x', continues: busy, intent: 'work' }))).status, 400);
   });
 
+  it('R10 "Stop the work and do this" while work runs: ONE new follow-up marked work_now; with nothing running an ordinary next turn', async () => {
+    const R = running('Build the third report');
+    const A = answeredAsk(R, 'why is the sum wrong?');
+    const tap = () => handle(request('POST', `/api/v1/followups/${A}/actions`, { action_id: 'act-now-00001', action: 'make', to: 'redirect' }));
+    const first = await tap();
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const N = (first.body as { task_id: string }).task_id;
+    assert.notEqual(N, A);
+    assert.equal(getFollowup(db, TENANT, N)!.requested, 'work_now');
+    assert.notEqual(getFollowup(db, TENANT, N)!.state, 'released');
+    assert.equal(getFollowup(db, TENANT, A)!.state, 'answered', 'the quick answer stays');
+    assert.equal(((await tap()).body as { task_id: string }).task_id, N, 'a retried tap sends nothing twice');
+    const A3 = answeredAsk(R, 'why is the median wrong?');
+    const redo = await handle(request('POST', `/api/v1/followups/${A3}/actions`, { action_id: 'act-now-00003', action: 'make', to: 'redirect', miss: 'answer' }));
+    const N3 = (redo.body as { task_id: string }).task_id;
+    assert.equal(getFollowup(db, TENANT, N3)!.requested, 'redo_now', '"Not happy with the answer" is its own mark');
+    const misses = readFileSync(join(HOME, 'logs', 'ask-misses.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.deepEqual(misses.filter((m) => m.ask_task_id === A || m.ask_task_id === A3).map((m) => [m.ask_task_id, m.miss, m.new_task_id]), [[A, 'routing', N], [A3, 'answer', N3]], 'one review line per choice, a retried tap adds none');
+    const R2 = running('Build the fourth report');
+    const A2 = answeredAsk(R2, 'why is the mean wrong?');
+    transitionTask(db, TENANT, R2, 'done', { eventKind: 'task.completed', resultSummary: 'ok' });
+    const res = await handle(request('POST', `/api/v1/followups/${A2}/actions`, { action_id: 'act-now-00002', action: 'make', to: 'redirect' }));
+    const N2 = (res.body as { task_id: string }).task_id;
+    assert.equal(getFollowup(db, TENANT, N2)!.state, 'released');
+    assert.equal(getFollowup(db, TENANT, N2)!.requested, 'work_now');
+    assert.equal(queueLinesFor(N2).length, 1);
+  });
+
   it('R6 a conversation that is not busy, or a Telegram-lane conversation, takes the ordinary path', async () => {
     const idle = createTask(db, TENANT, { source: 'text', requestText: 'Old question' }).task_id;
     transitionTask(db, TENANT, idle, 'routed', { eventKind: 'task.routed', routedTo: '0_5' });

@@ -931,6 +931,74 @@ class AddSplitMergeTests(TaxonomyTestBase):
                          [d['action'] for d in result2['decisions']])
         self.assertIn('20', self.load_registry()[CHAT])
 
+    # ── T2 (2026-12-17): the catch-all is never a structural candidate ──────
+
+    def _structural(self, registry, convos, census=None, observed=None):
+        return tc._structural_candidates(
+            self.paths, registry, self.cfg(), NOW, census or {}, [],
+            observed or {},
+            lambda key, days: list(convos.get(key, [])))
+
+    def _catch_all_registry(self, extra):
+        rows = {'0': {'name': 'Inbox', 'kind': 'ops', 'channel': 'pwa'},
+                '2': {'name': 'Old Catch-All', 'channel': 'pwa',
+                      'area_id': '-1000000000000_0'}}
+        rows.update(extra)
+        return {'0': rows}
+
+    def test_t2_catch_all_is_never_structural(self):
+        old_chat = '-1000000000000'
+
+        # split parent: 0_2 has the catch-all shape (no kind, area_id of a
+        # NON-zero chat's thread 0); 0_5 is ordinary (area_id ..._20).
+        registry = self._catch_all_registry({
+            '5': {'name': 'Alpha Area', 'channel': 'pwa',
+                  'area_id': f'{old_chat}_20'}})
+        self.write_brain('0_2', '# Old Catch-All\n\n' + '- note\n' * 4200)
+        self.write_brain('0_5', '# Alpha Area\n\n' + '- note\n' * 4200)
+        convos = {key: [('k', 'vet pets dog health')] * 6
+                       + [('m', 'travel flight booking trip')] * 6
+                  for key in ('0_2', '0_5')}
+        _, observed = self._structural(registry, convos)
+        candidates, _ = self._structural(registry, convos, observed=observed)
+        split_parents = [c['apply']['parent'] for c in candidates
+                         if c['kind'] == 'split']
+        self.assertIn('0_5', split_parents)
+        self.assertNotIn('0_2', split_parents)
+
+        # merge source/target: every pair overlaps; 0_2 must never be in one.
+        registry = self._catch_all_registry({
+            '5': {'name': 'Alpha Area', 'channel': 'pwa'},
+            '6': {'name': 'Beta Area', 'channel': 'pwa'}})
+        convos = {key: [('c', 'shared common topic alpha')]
+                  for key in ('0_2', '0_5', '0_6')}
+        census = {2: 1, 5: 1, 6: 1}
+        _, observed = self._structural(registry, convos, census=census)
+        candidates, _ = self._structural(registry, convos, census=census,
+                                         observed=observed)
+        merge_pairs = [set(c['touched']) for c in candidates
+                       if c['kind'] == 'merge']
+        self.assertTrue(any(pair == {'0_5', '0_6'} for pair in merge_pairs),
+                        merge_pairs)
+        self.assertFalse(any('0_2' in pair for pair in merge_pairs),
+                         merge_pairs)
+
+        # retire: both quiet with an old brain; only 0_5 is proposed.
+        registry = self._catch_all_registry({
+            '5': {'name': 'Alpha Area', 'channel': 'pwa'}})
+        self.write_brain('0_2', '# Old Catch-All\n\n- note\n')
+        self.write_brain('0_5', '# Alpha Area\n\n- note\n')
+        old = (NOW - timedelta(days=200)).timestamp()
+        for key in ('0_2', '0_5'):
+            os.utime(os.path.join(self.paths['topic_brains_dir'], key,
+                                  'BRAIN.md'), (old, old))
+        _, observed = self._structural(registry, {})
+        candidates, _ = self._structural(registry, {}, observed=observed)
+        retire_keys = [c['apply']['key'] for c in candidates
+                       if c['kind'] == 'retire']
+        self.assertIn('0_5', retire_keys)
+        self.assertNotIn('0_2', retire_keys)
+
     def test_rename_fails_validator_gets_mechanical_fix(self):
         registry = {'0': {'name': 'General'},
                     '70': {'name': 'lower Start'}}
@@ -1053,6 +1121,26 @@ class AddSplitMergeTests(TaxonomyTestBase):
         self.assertEqual(entry['description'], 'alpha desc')
         self.assertNotIn('seed_id', entry)  # restored standing, no seed stamps
         self.assertIn('undo-of', [r['action'] for r in self.read_audit_rows()])
+
+    def test_t7_taxonomy_undo_chat0_merge_reregisters_pwa(self):
+        # 2026-12-17: a chat-'0' un-merge restores a PWA row, never a
+        # telegram-stamped one (the chat-0 scope IS the pwa scope).
+        self.write_registry({'0': {'0': {'name': 'Inbox', 'channel': 'pwa',
+                                        'kind': 'ops'}}})
+        self.write_audit_row({
+            'ts': iso(days_ago(1)), 'kind': 'taxonomy',
+            'action': 'areas-merged', 'decision': 'merge',
+            'from': '0_10', 'to': '0_11',
+            'lineage': None, 'tokens': ['garden'], 'evidence': {},
+            'refId': 's-undo0000002', 'immuneUntil': None,
+            'undoableUntil': iso(days_ago(-7)), 'reason': 'fixture',
+            'names': {'from': 'Shopping', 'description': 'shopping desc',
+                      'to': 'Money'}})
+        rc = tc.taxonomy_undo(self.paths, 's-undo0000002')
+        self.assertEqual(rc, 0)
+        entry = self.load_registry()['0']['10']
+        self.assertEqual(entry['name'], 'Shopping')
+        self.assertEqual(entry['channel'], 'pwa')
 
     def test_taxonomy_undo_unadd_retires(self):
         registry = {'0': {'name': 'General'},

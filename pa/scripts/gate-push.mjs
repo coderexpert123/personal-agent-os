@@ -52,7 +52,9 @@
 // over-matches by design; anything else (or ANY uncertainty: no base ref,
 // git failure, an empty diff, a changed test-dir helper, a test outside the
 // gate test roots, a plan that would run zero tests) -> the FULL stack,
-// byte-identical to pre-lane behavior. PA_GATE_FULL=1 forces full. A journal
+// byte-identical to pre-lane behavior. PA_GATE_FULL=1 forces full;
+// PA_GATE_FULL=code (the release flow, 2026-12-16) keeps the docs, docs-read and
+// tests lanes but runs the full stack for ANY code change, small ones included. A journal
 // green is honored only under the SAME command (journalEntryHonored).
 //
 // BASE OVERRIDE (2026-11-26): `PA_GATE_BASE=<ref>` points the lane at any
@@ -160,6 +162,7 @@ export function isDocPath(p) {
 }
 
 /** Docs NO gate test ever reads: plans/**, backlog/**, root README.md/LICENSE,
+ *  the README's pictures (docs/images, raster files only),
  *  and markdown under scratch/. Only a diff made entirely of these may skip
  *  all three suites -- docs-lint/docs-crossref tests read docs/, CLAUDE.md
  *  budgets, SKILL.md and inventory/. */
@@ -167,6 +170,7 @@ export function isNeverReadDocPath(p) {
   const n = String(p).replace(/\\/g, '/');
   return n.startsWith('plans/') || n.startsWith('backlog/')
     || n === 'README.md' || n === 'LICENSE'
+    || /^docs\/images\/[^/]+\.(png|jpe?g|gif|webp)$/i.test(n)
     || (n.startsWith('scratch/') && isDocPath(n));
 }
 
@@ -616,12 +620,25 @@ function resolveLane(git, worktree, log) {
   return plan;
 }
 
+/** The environment of a gate phase child: `base` plus `extra`, with the
+ *  free-stack lane marker removed. A push check must never run in lane mode:
+ *  under PA_FREE_STACK_LANE=1 a build writes only dist-test and exits 0, so
+ *  the gate would report the code live while live dist is unchanged. The name
+ *  is matched case-insensitively (Windows env names are). Exported for tests. */
+export function phaseChildEnv(base = process.env, extra = {}) {
+  const env = { ...base, ...extra };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'PA_FREE_STACK_LANE') delete env[key];
+  }
+  return env;
+}
+
 /** Spawn `command` in `cwd` (shell — phases are npm/shell one-liners, output
  *  streams to the gate log via inherit) and enforce the wall-clock cap by
  *  killing the process TREE. Windows: `taskkill /T /F` (no detached process
  *  groups there). POSIX: kill the negative pid (the phase runs detached in
  *  its own process group). `extraEnv` is merged over process.env for the
- *  child (undefined = inherit untouched). Resolves {status, code,
+ *  child (undefined = no extras). Resolves {status, code,
  *  durationMs, timedOut}. */
 function runPhaseCapped(command, cwd, capMs, extraEnv) {
   return new Promise((resolvePhase) => {
@@ -632,7 +649,7 @@ function runPhaseCapped(command, cwd, capMs, extraEnv) {
       stdio: 'inherit',
       detached: process.platform !== 'win32',
       windowsHide: true,
-      env: extraEnv ? { ...process.env, ...extraEnv } : undefined,
+      env: phaseChildEnv(process.env, extraEnv),
     });
     let settled = false;
     let killedByCap = false;
@@ -747,7 +764,11 @@ async function runGate(args) {
   const fullForced = process.env.PA_GATE_FULL === '1';
   if (fullForced) console.log('cheap-lane: PA_GATE_FULL=1 — full gate forced');
   const baseRef = process.env.PA_GATE_BASE;
-  const lane = fullForced ? null : resolveLane(git, worktree, (m) => console.log(m));
+  let lane = fullForced ? null : resolveLane(git, worktree, (m) => console.log(m));
+  if (lane && lane.lane === 'code-small' && process.env.PA_GATE_FULL === 'code') {
+    console.log('cheap-lane: PA_GATE_FULL=code — code changed, full gate');
+    lane = null;
+  }
   const laneInfo = { lane: lane ? lane.lane : 'full' };
   // The lane's resolved base ref rides the journal (see resolveLane): set
   // and non-empty PA_GATE_BASE is recorded even when the lane fell back to

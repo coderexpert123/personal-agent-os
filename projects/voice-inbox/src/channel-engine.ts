@@ -48,10 +48,12 @@ import { buildTargetInjectionText, type DeviceMetaInput } from './bridge-writer.
 import { dropRunningPwaThreads, isAdoptionWatched, listAdoptionWatched, scanRunningPwaThreads, type RestartAdoptionDeps } from './restart-adoption.js';
 import { reconcilePwaLanes, type LaneReconcileDeps } from './lane-reconcile.js';
 import { createFollowupEngine, type FollowupEngine } from './followup-engine.js';
+import { markAsksPassed, newAsksForTurn, type NewAsk } from './thread-notes-store.js';
 import { createThreadNotesEngine, type ThreadNotesEngine } from './thread-notes-engine.js';
 import { evidenceAnswerLike, followupEngineDeps, followupStoreHooks, releaseUndecidedFollowups } from './followup-wiring.js';
 import type Database from 'better-sqlite3';
 import { repoRootFromModule } from './repo-root.js';
+import { createRelatedHelper, type RelatedHelper } from './related-helper.js';
 
 type ThreadRecord = import('../../../pa/dist/src/lib/lane-engine/thread-store.js').ThreadRecord;
 
@@ -277,6 +279,11 @@ export interface PaSurface {
    *  it, fail-open (any error → ''). Absent ⇒ the PWA prompt is byte-identical
    *  to the pre-seam skeleton. */
   standingRulesSection?: (threadKey: string) => string;
+  /** Earlier-conversations search (brief 02, 2026-12-16): runs `pa recall --related <task_id>`
+   *  in a child process (the search takes 0.4 to 4 s and must not block the
+   *  server). Optional like the seams above; loadEnginePa always fills it
+   *  (pin: channel-engine-pa-surface). Any failure resolves to []. */
+  relatedConversations?: (taskId: string) => Promise<Array<{ conversation_id: string; title: string; recap: string; last_at: string }>>;
 }
 
 export interface ChannelEngineDeps {
@@ -325,6 +332,32 @@ function consoleLog(level: 'info' | 'warn' | 'error', msg: string, ctx?: Record<
   if (level === 'error') console.error(line);
   else if (level === 'warn') console.warn(line);
   else console.log(line);
+}
+
+/** Brief 21: ONE standing "pa recall --serve-related" helper for the whole
+ *  engine (the pa dist bin is resolved the same way the pa/dist modules above
+ *  are: <repo>/pa/dist, from this module's own location). Created on first use;
+ *  `stopRelatedHelper` ends it, and the next use makes a fresh one. A failed
+ *  search rejects (never []), so the prompt can say the list may be incomplete. */
+let relatedHelper: RelatedHelper | undefined;
+
+function getRelatedHelper(): RelatedHelper {
+  if (relatedHelper === undefined) {
+    const paBin = join(repoRootFromModule(import.meta.url), 'pa', 'dist', 'bin', 'pa.js');
+    relatedHelper = createRelatedHelper({
+      command: process.execPath,
+      args: [paBin, 'recall', '--serve-related'],
+      log: consoleLog,
+    });
+  }
+  return relatedHelper;
+}
+
+/** Stop the standing helper (engine stop, tests). A no-op when none was started. */
+export function stopRelatedHelper(): void {
+  const h = relatedHelper;
+  relatedHelper = undefined;
+  h?.stop();
 }
 
 /** The ONE lazy-import site: every pa/dist module the engine needs, resolved
@@ -583,6 +616,8 @@ export async function loadEnginePa(): Promise<PaSurface> {
     // lane key is `<chatId>_<threadId>`; the scope's numeric thread id
     // (`topic:${n}`) is what scopes a topic-scoped rule — global rules flow
     // for every key.
+    // Earlier conversations (brief 02): a child process, never in-process.
+    relatedConversations: (taskId) => getRelatedHelper().search(taskId),
     ...(feedbackRulesMod !== undefined
       ? {
           standingRulesSection: (key: string) => {
@@ -746,6 +781,42 @@ export async function readPriorPicksFromLedger(
   }
 }
 
+/** One turn's conversation, read off its newest known task row. */
+function turnConversation(db: ReturnType<typeof openLedger>, turnTaskIds: readonly string[]): { tenant_id: string; conversation_id: string } | undefined {
+  for (const id of [...turnTaskIds].reverse()) {
+    const row = db.prepare('SELECT tenant_id, conversation_id FROM tasks WHERE task_id = ?').get(id) as
+      | { tenant_id: string; conversation_id: string }
+      | undefined;
+    if (row !== undefined && row.conversation_id !== '') return row;
+  }
+  return undefined;
+}
+
+/** The production body of `LaneExecutorDeps.readNewAsks`. Fail-open: [] on any fault. */
+export async function readNewAsksFromLedger(viDir: string, turnTaskIds: readonly string[]): Promise<NewAsk[]> {
+  let db: ReturnType<typeof openLedger> | undefined;
+  try {
+    db = openLedger(join(viDir, 'ledger.sqlite'));
+    const c = turnConversation(db, turnTaskIds);
+    return c === undefined ? [] : newAsksForTurn(db, c.tenant_id, c.conversation_id, turnTaskIds);
+  } catch {
+    return [];
+  } finally {
+    try { db?.close(); } catch { /* already closed */ }
+  }
+}
+
+/** The production body of `LaneExecutorDeps.markAsksPassed`. A fault throws: the caller logs it. */
+export async function markAsksPassedInLedger(viDir: string, askIds: readonly string[], turnTaskIds: readonly string[]): Promise<void> {
+  const db = openLedger(join(viDir, 'ledger.sqlite'));
+  try {
+    const c = turnConversation(db, turnTaskIds);
+    if (c !== undefined) markAsksPassed(db, c.tenant_id, c.conversation_id, askIds, turnTaskIds[turnTaskIds.length - 1]!);
+  } finally {
+    db.close();
+  }
+}
+
 /** N-D1 / N-D2: the pwa thread store's caps (phase-D spec D-D4). */
 export const PWA_MAX_GOAL_CHARS = 1_000_000;
 export const PWA_MAX_VOICE_TASK_IDS = 200;
@@ -785,6 +856,11 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
     log('info', 'pwa channel engine disabled — channels.pwa.enabled is not set');
     return disabledEngine();
   }
+
+  // Brief 21: start the standing related-conversations helper now (not
+  // awaited), so the first message does not pay the cold start. Only the real
+  // pa surface warms it: a test that injects loadPa starts no child.
+  if (deps.loadPa === undefined) getRelatedHelper().warm();
 
   // D-typeface (frozen): the typed-route drain needs TYPESAFE_API_KEY and the
   // server process may not carry it — merge from the secrets bag, mirroring
@@ -882,6 +958,8 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
     // this line the WP1 fix is dead code on steer-folded paths).
     readTaskCreatedAt: (taskIds) => readTaskCreatedAtFromLedger(viDir, taskIds),
     readPriorPicks: (taskIds) => readPriorPicksFromLedger(viDir, taskIds),
+    readNewAsks: (turnTaskIds) => readNewAsksFromLedger(viDir, turnTaskIds),
+    markAsksPassed: (askIds, turnTaskIds) => markAsksPassedInLedger(viDir, askIds, turnTaskIds),
   };
   const threadDeps: PwaThreadDeps = {
     laneDeps: execDeps,
@@ -1335,6 +1413,7 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
       clearInterval(sweep);
       liveness.stop();
       notesEngine?.stop();
+      stopRelatedHelper();
       if (tickInFlight !== null) await tickInFlight.catch(() => {});
       for (const owned of ownedLedgerDbs.splice(0)) { try { owned.close(); } catch { /* already closed */ } }
       // In-flight dispatches are LEFT RUNNING (v1: no mid-run cancel) — they

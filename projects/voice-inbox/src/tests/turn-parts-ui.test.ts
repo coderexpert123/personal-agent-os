@@ -447,6 +447,21 @@ describe('turn parts, client (SPEC-A WP-A2)', () => {
     assert.ok(textOf(qs[0]).includes('word63') && !textOf(qs[0]).includes('\u2026'), textOf(qs[0]));
   });
 
+  it('TPU13 (2026-12-18) every quick answer has ONE "Not happy with this?" link and a long press, also in a joined turn and after the work is done', () => {
+    const app = loadApp();
+    const task = runTask({ glance_lines: [PART_LINE], answer_parts: [ASK_PART] });
+    const card = findByClass(app.renderTurnContent(task, conv(task), null, {}), 'ask-card')[0];
+    const acts = findByClass(card, 'ask-card-act');
+    assert.equal(acts.length, 1, 'one link under the quick answer');
+    assert.equal(textOf(acts[0]), 'Not happy with this?');
+    assert.ok((card.listeners.pointerdown || []).length > 0 && (card.listeners.contextmenu || []).length > 0, 'a long press on the card is wired');
+    const joined = runTask({ glance_lines: [], answer_parts: [ASK_PART] });
+    const jCard = findByClass(app.renderTurnContent(joined, conv(joined), null, {}), 'ask-card')[0];
+    assert.equal(findByClass(jCard, 'ask-card-act').length, 1, 'a joined turn whose question line sits on another message still has it');
+    const done = { ...task, state: 'done' };
+    assert.equal(findByClass(app.renderTurnContent(done, conv(done), null, {}), 'ask-card-act').length, 1, 'still there once the work is done');
+  });
+
   it('TPU10 a non-ask part renders WITHOUT the ask-card frame', () => {
     const app = loadApp();
     const worker: Row = { id: 'part-w1', origin: 'worker', order: 3, at: '2026-10-31T12:02:00Z', rev: 1, title: 'Plan', text: 'Step one then two.', folded: false, after_final: false };
@@ -485,20 +500,88 @@ describe('turn parts, client (SPEC-A WP-A2)', () => {
       assert.ok(text.includes('into the turn') || text.includes('after the answer'), text);
       assert.ok(!text.includes('NaN') && !text.includes('Invalid'), text);
     }
-    // A worker part: the line sits directly under its title heading.
+    // A worker part (2026-12-18): a card that folds - the bar is the title as
+    // text under a quiet "Shared <time>" tag, and the arrival line is the dim
+    // foot of the body, after the part's text (never the headline).
     const workerCard = parts.find((p) => findByClass(p, 'ask-card').length === 0)!;
     const kids = workerCard.children as MockEl[];
-    const headingAt = kids.findIndex((k) => classesOf(k).includes('answer-heading'));
-    const timingAt = kids.findIndex((k) => classesOf(k).includes('part-timing'));
-    assert.ok(headingAt >= 0 && timingAt === headingAt + 1, 'arrival line directly under the part title: ' + kids.map((k) => classesOf(k).join('.') || textOf(k)).join(' | '));
+    assert.ok(classesOf(kids[0]).includes('part-bar'), 'the bar comes first: ' + kids.map((k) => classesOf(k).join('.')).join(' | '));
+    assert.ok(textOf(findByClass(kids[0], 'part-bar-title')[0]) === 'Plan', textOf(kids[0]));
+    assert.ok(/^Shared /.test(textOf(findByClass(kids[0], 'label')[0])), textOf(kids[0]));
+    assert.equal(findByClass(kids[0], 'part-timing').length, 0, 'no arrival line on the bar');
+    const body = findByClass(workerCard, 'part-card-body')[0];
+    const bodyKids = body.children as MockEl[];
+    assert.ok(classesOf(bodyKids[bodyKids.length - 1]).includes('part-timing'), 'arrival line is the body foot');
     // An Ask part keeps its foot line, and the arrival line renders before it.
     const askCard = parts.find((p) => classesOf(p).includes('ask-card'))!;
     const foot = findByClass(askCard, 'ask-card-foot');
     assert.equal(foot.length, 1, 'the Ask foot line survives');
-    const askKids = askCard.children as MockEl[];
+    const askKids = findByClass(askCard, 'part-card-body')[0].children as MockEl[];
     const askTimingAt = askKids.findIndex((k) => classesOf(k).includes('part-timing'));
     const footAt = askKids.indexOf(foot[0]);
     assert.ok(askTimingAt >= 0 && footAt > askTimingAt, 'the arrival line renders before the foot line, not instead of it');
+  });
+
+  it('TPU14 (2026-12-18) a worker part and a quick answer are open by default and the bar folds and reopens them', () => {
+    const app = loadApp();
+    const workerPart: Row = {
+      id: 'w-vi-run0000001-plan', origin: 'worker', order: 5, at: '2026-10-31T12:01:30Z', rev: 1,
+      text: 'Plan: invoices first, then payments.', title: 'Plan', folded: false, after_final: false,
+    };
+    const task = runTask({ answer_parts: [workerPart] });
+    const nodes = app.renderTurnContent(task, conv(task), null, {});
+    const bar = findByClass(nodes, 'part-bar')[0];
+    const body = findByClass(nodes, 'part-card-body')[0];
+    assert.ok(bar && body, 'bar and body render');
+    assert.equal(bar.attrs['aria-expanded'], 'true');
+    assert.equal(body.hidden, false, 'open by default');
+    assert.ok(textOf(body).includes('Plan: invoices first, then payments.'));
+    bar.listeners.click[0]();
+    assert.equal(bar.attrs['aria-expanded'], 'false');
+    assert.equal(body.hidden, true, 'a tap folds it');
+    const again = app.renderTurnContent(task, conv(task), null, {});
+    assert.equal(findByClass(again, 'part-card-body')[0].hidden, true, 'the folded state survives a re-render');
+    findByClass(again, 'part-bar')[0].listeners.click[0]();
+    assert.equal(findByClass(again, 'part-card-body')[0].hidden, false, 'a second tap reopens it');
+    // The quick answer is the same card: same bar, open by default, folds on a tap.
+    const askTask = runTask({ glance_lines: [PART_LINE], answer_parts: [ASK_PART] });
+    const askCard = findByClass(app.renderTurnContent(askTask, conv(askTask), null, {}), 'ask-card')[0];
+    assert.ok(classesOf(askCard).includes('part-card'), 'a quick answer is a part card');
+    const askBar = findByClass(askCard, 'part-bar')[0];
+    const askBody = findByClass(askCard, 'part-card-body')[0];
+    assert.equal(findByClass(askBar, 'ask-card-q').length, 1, 'the question row is the bar');
+    assert.equal(askBody.hidden, false, 'a quick answer is open by default');
+    askBar.listeners.click[0]();
+    assert.equal(askBody.hidden, true, 'and folds on a tap');
+    assert.equal(askBar.attrs['aria-expanded'], 'false');
+  });
+
+  it('TPU15 (2026-12-18) a card already read before this open starts folded, like older answers; a newer one stays open', () => {
+    const app = loadApp();
+    const older: Row = {
+      id: 'w-vi-run0000001-plan', origin: 'worker', order: 5, at: '2026-10-31T12:01:30Z', rev: 1,
+      text: 'Plan: invoices first, then payments.', title: 'Plan', folded: false, after_final: false,
+    };
+    const newer: Row = Object.assign({}, older, { id: 'w-vi-run0000001-notes', order: 6, at: '2026-10-31T12:04:00Z', title: 'Notes', text: 'Notes so far.' });
+    const task = runTask({ answer_parts: [older, newer] });
+    const c = Object.assign(conv(task), { fold_viewed_at: '2026-10-31T12:02:00Z' });
+    const nodes = app.renderTurnContent(task, c, null, {});
+    const bodies = findByClass(nodes, 'part-card-body');
+    const bars = findByClass(nodes, 'part-bar');
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0].hidden, true, 'the card read before this open starts folded');
+    assert.equal(bars[0].attrs['aria-expanded'], 'false');
+    assert.equal(bodies[1].hidden, false, 'the card that arrived after the last look stays open');
+    bars[0].listeners.click[0]();
+    assert.equal(bodies[0].hidden, false, 'a tap opens a read card');
+    const again = app.renderTurnContent(task, c, null, {});
+    assert.equal(findByClass(again, 'part-card-body')[0].hidden, false, 'and it stays open across a re-render');
+    findByClass(again, 'part-bar')[0].listeners.click[0]();
+    assert.equal(findByClass(app.renderTurnContent(task, c, null, {}), 'part-card-body')[0].hidden, true, 'a second tap folds it again');
+    // Never viewed: nothing is read, every card is open.
+    const app2 = loadApp();
+    const fresh = app2.renderTurnContent(task, Object.assign(conv(task), { fold_viewed_at: null }), null, {});
+    assert.ok(findByClass(fresh, 'part-card-body').every((b) => b.hidden === false), 'never viewed = all open');
   });
 
   it('TPU12 (2026-12-06 turn-timing) without parsable stamps a part renders no arrival line, never NaN', () => {

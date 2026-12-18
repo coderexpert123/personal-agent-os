@@ -65,6 +65,8 @@ export interface QuotaPollDeps {
   pollAgyUsageFn?: typeof pollAgyUsage;
   pollDevinUsageFn?: typeof pollDevinUsage;
   estimateQuotaFn?: typeof estimateQuota;
+  /** Worker -> when its poll last failed; the caller keeps it between passes. */
+  failedAt?: Map<string, number>;
   /** Measured-retirement consult (D2), run after each successful real write.
    *  Default: the availability module's consult with the loaded config. */
   consultMeasuredFn?: (worker: string) => Promise<RetireResult>;
@@ -110,6 +112,11 @@ function notImplementedFile(worker: string, source: QuotaStateFile['source'], no
   };
 }
 
+/** When each worker's poll last failed in THIS process. A failed poll keeps the
+ *  last good file and so its old stamp; without this a refused read was tried
+ *  again every tick, which kept the provider refusing (429) for good. */
+const lastFailure = new Map<string, number>();
+
 export async function runQuotaPoll(ctx: MaintenanceJobContext, deps: QuotaPollDeps = {}): Promise<MaintenanceJobResult> {
   const load = deps.loadConfigFn ?? loadConfig;
   const readStates = deps.readQuotaStatesFn ?? (() => readQuotaStates());
@@ -120,6 +127,8 @@ export async function runQuotaPoll(ctx: MaintenanceJobContext, deps: QuotaPollDe
   const doAgy = deps.pollAgyUsageFn ?? pollAgyUsage;
   const doDevin = deps.pollDevinUsageFn ?? pollDevinUsage;
   const doEstimate = deps.estimateQuotaFn ?? estimateQuota;
+
+  const failedAt = deps.failedAt ?? new Map<string, number>();
 
   let config: PaConfig;
   try {
@@ -156,7 +165,8 @@ export async function runQuotaPoll(ctx: MaintenanceJobContext, deps: QuotaPollDe
     const previousAt = previous ? Date.parse(typeof previous.at === 'string' ? previous.at : '') : Number.NaN;
     const intervalMs = effectivePollEveryMinutes(quota) * 60_000;
     const due = previous === undefined || Number.isNaN(previousAt) || ctx.now - previousAt >= intervalMs;
-    if (!due) continue;
+    const failed = failedAt.get(name);
+    if (!due || (failed !== undefined && ctx.now >= failed && ctx.now - failed < intervalMs)) continue;
 
     let file: QuotaStateFile | undefined;
     try {
@@ -191,6 +201,8 @@ export async function runQuotaPoll(ctx: MaintenanceJobContext, deps: QuotaPollDe
     // error. The failure still lands in `detail.errors`, and `polled` marks
     // the skip so a reader can see the state was kept, not refreshed.
     const fileError = typeof file.error === 'string' && file.error !== '' ? file.error : undefined;
+    if (fileError === undefined) failedAt.delete(name);
+    else failedAt.set(name, ctx.now);
     const previousIsGood =
       previous !== undefined &&
       !(typeof previous.error === 'string' && previous.error !== '') &&
@@ -234,6 +246,6 @@ export const quotaPollJob: MaintenanceJob = {
   shedWhenDegraded: true,
   targets: [],
   async run(ctx: MaintenanceJobContext): Promise<MaintenanceJobResult> {
-    return runQuotaPoll(ctx);
+    return runQuotaPoll(ctx, { failedAt: lastFailure });
   },
 };

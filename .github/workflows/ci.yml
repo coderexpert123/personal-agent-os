@@ -34,11 +34,16 @@ jobs:
   changes:
     name: Detect affected paths
     runs-on: ubuntu-24.04  # pinned 2026-10-10: ubuntu-latest migrates to Ubuntu 26 (runner-images#14748) - the Detect job died at runner startup, no steps, 4s
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    # 'false' for every area once steps.tested finds the pushed commits already green on merge.
     outputs:
-      pa: ${{ steps.filter.outputs.pa }}
-      python: ${{ steps.filter.outputs.python }}
-      workflow: ${{ steps.filter.outputs.workflow }}
-      vi: ${{ steps.filter.outputs.vi }}
+      pa: ${{ steps.tested.outputs.done != 'true' && steps.filter.outputs.pa }}
+      python: ${{ steps.tested.outputs.done != 'true' && steps.filter.outputs.python }}
+      workflow: ${{ steps.tested.outputs.done != 'true' && steps.filter.outputs.workflow }}
+      vi: ${{ steps.tested.outputs.done != 'true' && steps.filter.outputs.vi }}
     steps:
       # fetch-depth 0: dorny computes the diff LOCALLY from full history. In
       # default shallow mode it compares via the GitHub API, which fails on
@@ -59,6 +64,27 @@ jobs:
               - '.github/workflows/ci.yml'
             vi:
               - 'projects/voice-inbox/**'
+
+      # A release moves main to commits that merge already tested (2026-12-16):
+      # when EVERY pushed commit has a green run of this workflow on merge, the
+      # same tests are not run a second time. Any doubt (a new branch, a commit
+      # without a green run, a failed lookup) leaves done=false: everything runs.
+      - name: Skip what the merge branch already tested
+        id: tested
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          done=false
+          if shas=$(git rev-list "$BEFORE..$GITHUB_SHA" 2>/dev/null) && [ -n "$shas" ]; then
+            done=true
+            for sha in $shas; do
+              n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=merge&event=push&status=success&head_sha=$sha" --jq .total_count) || n=0
+              if [ "${n:-0}" -lt 1 ]; then echo "not tested on merge: $sha"; done=false; break; fi
+            done
+          fi
+          echo "done=$done" >> "$GITHUB_OUTPUT"
 
   test:
     name: Build + test (${{ matrix.os }})

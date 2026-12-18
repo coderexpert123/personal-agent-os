@@ -189,3 +189,15 @@ def test_repair_flag_refuses_a_row_that_is_not_done(tmp_path, monkeypatch):
 
     tws.expect_fail(refused, "done")
     assert _state(db_path)["state"] == "running"
+
+
+def test_escaped_line_breaks_are_restored():
+    cleaned, removed = tc.strip_answer_envelope(r"### Yes\n\nBody:\n- one\n- two")
+    assert cleaned == "### Yes\n\nBody:\n- one\n- two"
+    assert removed == [tc.ESCAPED_REMOVED_MARKER]
+
+
+def test_escaped_line_breaks_left_alone_when_not_layout():
+    for text in ("Saved to D" + r":\new\notes.txt", "Type \\n for a break.\n\n- done",
+                 "real\n" + r"code prints a\n\nb"):
+        assert tc.strip_answer_envelope(text) == (text, [])

@@ -43,6 +43,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from route_task import (  # noqa: E402
     open_ledger, now_iso, make_ref_id,
+    remap_dead_destination, is_dead_or_unregistered, has_live_inbox_row,
+    topic_area_name,
 )
 
 CONVERSATION_ID_RE = re.compile(r"^vi-[0-9a-f]{12}$")
@@ -175,8 +177,22 @@ def create_conversation_task(conversation_id: str, text: str | None, origin: str
         conn.close()
 
     if routed_to and TOPIC_KEY_RE.match(routed_to):
-        reason = ("Continued here from a message you sent elsewhere" if origin == "operator"
-                  else "Resumed by a reminder into the conversation it was created from")
+        # Retired-area forwarding (2026-12-17): the stored destination may name
+        # an area the nightly consolidation has since merged away. Forward it
+        # first; when it is still dead (or has no row at all) fall back to a
+        # live inbox row. A missing/empty registry changes nothing (the remap
+        # fails open and no 0_0 row exists to fall back to).
+        old_routed_to = routed_to
+        routed_to = remap_dead_destination(routed_to)
+        if is_dead_or_unregistered(routed_to) and has_live_inbox_row():
+            routed_to = "0_0"
+        if origin == "operator":
+            reason = "Continued here from a message you sent elsewhere"
+        elif routed_to != old_routed_to:
+            reason = ("Resumed by a reminder; its old area was removed, "
+                      f"so it runs in {topic_area_name(routed_to)}")
+        else:
+            reason = "Resumed by a reminder into the conversation it was created from"
         result = subprocess.run(
             [sys.executable, str(Path(__file__).resolve().parent / "route_task.py"),
              "--task", task_id, "--topic", routed_to, "--reason", reason,

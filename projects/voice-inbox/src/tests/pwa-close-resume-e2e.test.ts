@@ -67,6 +67,8 @@ const LANE = '0_5';
 const SESSION = 'sess-close-resume-e2e';
 const NONCE = 'ZEBRA-42';
 const HOLD_TEXT = 'Waiting on the background checks now; I will continue as soon as they report back.';
+const STEP_REASON = 'the proof needs a careful check across three files';
+const STEP_NOTES = 'read the spec and found the two call sites; the fix is left';
 
 // ---------------------------------------------------------------------------
 // Fixture + env helpers (copied from pwa-unified-engine-e2e.test.ts)
@@ -208,7 +210,7 @@ interface FakeHarness {
   /** Hold invocation n until released (invocation numbering from 1). */
   holdInvocation: (n: number) => void;
   releaseInvocation: (n: number) => void;
-  setMode: (mode: 'hold' | 'answer') => void;
+  setMode: (mode: 'hold' | 'answer' | 'stepup') => void;
   setTaskId: (id: string) => void;
   runWithFailover: PaSurface['runWithFailover'];
 }
@@ -253,6 +255,13 @@ function makeFake(fx: Fixture): FakeHarness {
       PA_WORKER_RESOURCE: 'pwa-0_5-th1',
       PA_WORKER_DISPATCH_ID: 'disp-pwa-0_5-th1',
     });
+    // stepup (2026-12-18): the run hands the turn up with the real script, then stops.
+    if (mode === 'stepup') {
+      await expectPyOk('step_up.py', ['--task', taskId, '--reason', STEP_REASON, '--notes', STEP_NOTES], fx.dir, {
+        PA_WORKER_MODEL: 'claude-sonnet-5-5',
+        PA_WORKER_EFFORT: 'low',
+      });
+    }
     return {
       worker: 'claude',
       result: { success: true, output: HOLD_TEXT, exitCode: 0, sessionId: SESSION },
@@ -520,6 +529,60 @@ describe('WP-D PWA resume-on-close E2E (unified lane engine)', () => {
       };
       assert.notEqual(row.result_summary, HOLD_TEXT);
       assert.notEqual(row.result_short, HOLD_TEXT);
+    } finally {
+      await teardown(engine, fake, restore, fx);
+    }
+  });
+});
+
+describe('in-turn step up on the PWA lane (operator, 2026-12-18, vi-63317cb50b8e)', () => {
+  it('S1: the run hands up, the hand-up is the next turn instead of the close nudge, it asks the routing brain afresh, and the answer closes', async () => {
+    const fx = makeFixture();
+    const restore = pinEnv(fx.dir);
+    const fake = makeFake(fx);
+    const h = await makeSurface(fx, fake);
+    const logs: string[] = [];
+    const decided: Array<{ askedUp?: boolean; leadText?: string }> = [];
+    const realDecide = h.pa.decideLaneDispatch!;
+    h.pa.decideLaneDispatch = (async (i: Parameters<typeof realDecide>[0]) => { decided.push({ ...(i.askedUp !== undefined ? { askedUp: i.askedUp } : {}), ...(i.leadText !== undefined ? { leadText: i.leadText } : {}) }); return realDecide(i); }) as typeof realDecide;
+    fake.holdInvocation(2);
+    fake.setMode('stepup');
+    await bootWithLane(fx);
+    const engine = await startChannelEngine(engineDeps(fx, h, { logFn: ((...a: unknown[]) => { logs.push(a.map(String).join(' ')); }) as never }));
+    try {
+      const t1 = createTask(fx.db, TENANT_ID, { source: 'text', requestText: 'e2e: find the code word' });
+      fake.setTaskId(t1.task_id);
+      await appendRouteEntry(fx.tgQueue, {
+        taskId: t1.task_id, tenantId: TENANT_ID, chatId: 0, threadId: 5,
+        text: `[Voice inbox task ${t1.task_id}] awaiting placement`,
+      });
+      await waitFor(() => { engine.kick(); return fake.calls.length === 2; }, 'the stepped-up second dispatch to enter the fake');
+
+      const p2 = fake.calls[1]!.prompt;
+      assert.ok(p2.includes(closeResume.STEP_UP_NOTE), 'turn 2 carries the step-up note');
+      assert.ok(p2.includes(STEP_REASON), 'turn 2 carries the reason');
+      assert.ok(p2.includes(STEP_NOTES), 'turn 2 carries the notes');
+      assert.ok(p2.includes('claude-sonnet-5-5 at low'), 'turn 2 names what the first run ran on');
+      assert.equal(p2.includes(closeResume.buildCloseResumeNudge([t1.task_id])), false, 'the close nudge is not queued');
+      assert.deepEqual(fake.calls[1]!.resumeArgs, ['--resume', SESSION], 'the same session goes on');
+      const rec = records(fx, LANE)['t-1'] as { stepUps?: number; closeResumes?: number };
+      assert.equal(rec.stepUps, 1);
+      assert.equal(rec.closeResumes ?? 0, 0, 'the close nudge stays unspent');
+      assert.equal(existsSync(join(fx.viDir, 'step-up', `${t1.task_id}.json`)), false, 'the request was taken');
+      assert.ok(logs.some((l) => l.includes('step-up turn asks the routing brain afresh')), 'the stepped-up turn asks afresh');
+      assert.equal(decided[0]?.askedUp, undefined, 'turn 1 is an ordinary ask');
+      assert.equal(decided[decided.length - 1]?.askedUp, true, 'turn 2 asks for something stronger');
+      assert.ok(decided[decided.length - 1]?.leadText?.includes(STEP_REASON), 'the reason leads the routing ask');
+
+      fake.setMode('answer');
+      fake.releaseInvocation(2);
+      await waitFor(() => taskState(fx, t1.task_id) === 'done', 'the task to end done via the stepped-up turn');
+      const row = fx.db.prepare('SELECT result_short FROM tasks WHERE task_id = ?').get(t1.task_id) as { result_short: string };
+      assert.equal(row.result_short, NONCE);
+      const steps = (fx.db.prepare("SELECT payload_json FROM events WHERE task_id = ? AND kind = 'task.progress'").all(t1.task_id) as Array<{ payload_json: string }>)
+        .map((e) => { try { return (JSON.parse(e.payload_json) as { step?: string }).step ?? ''; } catch { return ''; } });
+      assert.ok(steps.some((s) => s.includes(STEP_REASON)), 'the script posted the reason');
+      assert.ok(steps.includes(closeResume.STEP_UP_PROGRESS_NOTE), 'the hand-up was posted when queued');
     } finally {
       await teardown(engine, fake, restore, fx);
     }

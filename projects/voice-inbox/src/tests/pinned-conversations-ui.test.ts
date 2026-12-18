@@ -126,6 +126,39 @@ const PINNED_FIXTURE = [
 ];
 
 describe('pinned conversations — Recent list (renderListBody, real slice)', () => {
+  it('PU0: a conversation parked on the to-do list leaves the list; a pinned one keeps its row', async () => {
+    const parked = (ids: string[]) => PINNED_FIXTURE.map((c) => ({ ...c, on_todo_list: ids.includes(c.conversation_id) }));
+    assert.deepEqual(flatSequence(await listHarness(parked(['a', 'h', 'e']), null)), ['c', 'e', 'b', 'd']);
+    const only = [{ conversation_id: 'a', status: 'waiting', band: 'live', pinned_at: null, on_todo_list: true }];
+    assert.equal(textOf((await listHarness(only, null))[1] as FakeEl), 'empty', 'nothing left shows the empty note');
+  });
+
+  it('PU0b: lifting the finger after a hold presses nothing in the menu that opened under it', async () => {
+    const on: Record<string, Array<(e: unknown) => void>> = {};
+    const doc = {
+      addEventListener: (t: string, f: (e: unknown) => void) => { (on[t] ??= []).push(f); },
+      removeEventListener: (t: string, f: (e: unknown) => void) => { on[t] = (on[t] ?? []).filter((x) => x !== f); },
+    };
+    const row: Record<string, (e: unknown) => void> = {};
+    const start = src.indexOf('function wireFeedbackGestures(');
+    const slice = src.slice(start, src.indexOf('\n}\n', start) + 3);
+    let opened = 0;
+    new Function('document', 'setTimeout', 'clearTimeout', 'el', 'onOpen', `let suppressClickOnce = false;\n${slice}\nwireFeedbackGestures(el, onOpen);`)(
+      doc, (f: () => void) => { f(); return 1; }, () => {}, { addEventListener: (t: string, f: (e: unknown) => void) => { row[t] = f; } }, () => { opened += 1; });
+    const click = () => {
+      let stopped = false;
+      for (const f of [...(on.click ?? [])]) f({ preventDefault: () => {}, stopImmediatePropagation: () => { stopped = true; } });
+      return stopped;
+    };
+    row.pointerdown({ pointerType: 'touch', clientX: 1, clientY: 1 });
+    assert.equal(opened, 1);
+    assert.equal(click(), true, 'the release click is dropped');
+    assert.equal(click(), false, 'the next tap works');
+    row.pointerdown({ pointerType: 'touch', clientX: 1, clientY: 1 });
+    for (const f of [...on.pointerdown]) f({});
+    assert.equal(click(), false, 'a new press always works, even when no release click came');
+  });
+
   it('PU1: the Pinned group heads the list, newest pin first (ties by id, descending), rows lifted out of their band, an older-band pin kept', async () => {
     const placed = await listHarness(PINNED_FIXTURE, null);
     assert.deepEqual(flatSequence(placed), ['c', 'e', 'b', 'd', 'a', 'h']);

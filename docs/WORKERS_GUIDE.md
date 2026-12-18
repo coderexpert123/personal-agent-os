@@ -383,19 +383,23 @@ Returns:
 
 ### Browser use
 
-AI tools can use a real Chrome browser through [Playwright MCP](https://github.com/microsoft/playwright-mcp). Register it once in each tool with that tool's own MCP settings, using this command:
+AI tools use a real Chrome browser through [browser wingman](pa-jev-browser-wingman.md), which clicks, types, reads pages, and handles tabs and pop-ups. It needs a TypeSafe key. Install Wingman, then register it in each tool with that tool's own MCP settings:
 
 ```text
-npx -y @playwright/mcp@0.0.80 --browser chrome --user-data-dir <folder for the browser profile>
+npm install -g jev-browser-wingman
+
+jev-browser-wingman mcp
 ```
+
+Check `jev-browser-wingman --version`. Version 0.4 only acts, so it also needs a page reader beside it: register `jev-browser-wingman with-browser -- npx -y @playwright/mcp@0.0.80 --browser chrome` too.
+
+Without a TypeSafe key, register [Playwright MCP](https://github.com/microsoft/playwright-mcp) alone: `npx -y @playwright/mcp@0.0.80 --browser chrome --user-data-dir <folder for the browser profile>`.
 
 - **Sign in yourself, once.** The profile starts empty. Sign-ins are kept for later runs.
 - **One browser at a time.** Two runs cannot share a profile. Add `exclusive_resource: browser-session` to a skill that uses the browser, and runs wait for each other.
 - **Tell the tool to wait.** Browser tools can appear a moment after a run starts. Ask the model to wait for them.
 - **Watch or take over.** The app can show the live page, and you can control it in full screen.
 - **Captchas stop the run.** The assistant asks you to solve them.
-
-Optional helper for single steps on a page: [browser wingman](pa-jev-browser-wingman.md).
 
 ## Related docs
 

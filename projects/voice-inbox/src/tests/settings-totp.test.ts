@@ -385,7 +385,7 @@ describe('Settings → TOTP UI', () => {
       const cards = byClass(ui.pane, 'totp-card');
       assert.equal(cards.length, 1, 'only the totp_secret entry renders a card');
       const text = textOf(cards[0]);
-      assert.match(text, /acme-portal/);
+      assert.match(text, /Acme portal/);
       assert.match(text, /op@example\.test/);
       const codeBtn = walk(cards[0]).find((e) => e.tag === 'button' && /^\d{3} \d{3}$/.test(textOf(e)));
       assert.ok(codeBtn, 'the 6-digit code renders grouped as "123 456"');
@@ -440,7 +440,7 @@ describe('Settings → TOTP UI', () => {
     process.env.VOICE_INBOX_VAULT_CMD = JSON.stringify([process.execPath, emptyStub]);
     try {
       ui = loadUi(fx, notices);
-      await waitFor(() => textOf(ui!.pane).includes('No TOTP entries'));
+      await waitFor(() => textOf(ui!.pane).includes('None saved.'));
       assert.match(textOf(ui.pane), /No saved passwords/, 'the passwords empty state is unchanged');
     } finally {
       process.env.VOICE_INBOX_VAULT_CMD = prev;

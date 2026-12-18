@@ -645,6 +645,53 @@ describe('rebuild', () => {
     assert.deepEqual(after, before);
     assert.ok(before.length >= 3);
   });
+
+  it('rebuildRecall keeps trace docs whose lines are gone from the trace file, and a live trace appears once', async () => {
+    const tracesLive = join(dir, 'turn-traces.jsonl');
+    const goneRun = '44444444-4444-4444-4444-444444444444';
+    const liveRun = '55555555-5555-5555-5555-555555555555';
+    const traceLine = (runId: string, err: string): string =>
+      JSON.stringify({
+        v: 1,
+        run_id: runId,
+        ts_start: '2026-08-24T00:00:00.000Z',
+        worker: 'agy',
+        origin: 'skill',
+        outcome: 'ok',
+        exit_code: 0,
+        tool_calls: [{ n: 1, name: 'run_command', arg: 'npm test', ok: true }],
+        commands: ['npm test'],
+        errors: [err],
+      }) + '\n';
+
+    const sources: RecallSources = {
+      ...emptySources(),
+      traces: { live: tracesLive, archiveDir: join(dir, 'archive') },
+    };
+    const dbPath = join(dir, 'recall.sqlite');
+
+    writeFileSync(tracesLive, traceLine(goneRun, 'gonefish error one') + traceLine(liveRun, 'livefish error two'), 'utf8');
+    await indexRecall(dbPath, sources);
+    assert.equal((await queryRecall(dbPath, sources, { q: 'gonefish' })).total, 1, 'setup: the gone trace is indexed');
+    assert.equal((await queryRecall(dbPath, sources, { q: 'livefish' })).total, 1, 'setup: the live trace is indexed');
+
+    // The line is removed from the trace file (rotation trimmed it), then the
+    // index is rebuilt: the row cannot be re-read, so the rebuild must carry
+    // it over instead of dropping it.
+    writeFileSync(tracesLive, traceLine(liveRun, 'livefish error two'), 'utf8');
+    await rebuildRecall(dbPath, sources);
+
+    const gone = await queryRecall(dbPath, sources, { q: 'gonefish' });
+    assert.equal(gone.total, 1, `the removed trace must survive the rebuild, got ${JSON.stringify(gone.hits.map((h) => h.doc_id))}`);
+    assert.equal(gone.hits[0].doc_id, `trace:${goneRun}`);
+
+    const live = await queryRecall(dbPath, sources, { q: 'livefish' });
+    assert.equal(live.total, 1, `the trace still in the file must appear exactly once, got ${JSON.stringify(live.hits.map((h) => h.doc_id))}`);
+    assert.equal(live.hits[0].doc_id, `trace:${liveRun}`);
+
+    const ids = dbIntrospect(dbPath).filter((d) => d.source === 'trace').map((d) => d.doc_id);
+    assert.deepEqual(ids.sort(), [`trace:${goneRun}`, `trace:${liveRun}`]);
+  });
 });
 
 // ---------------------------------------------------------------------------

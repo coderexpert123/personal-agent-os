@@ -34,6 +34,8 @@ import test_worker_scripts as tws
 
 route_task = tws.route_task
 
+import topic_consolidation as tc  # noqa: E402  (pa/scripts is on sys.path via route_task)
+
 # The incident shape: the dead telegram-stamped row and its live pwa
 # successor, in the exact §1 successor-row shape pinned by the wave SPEC
 # (WP-A's writer test copies the same literal; the integration verifier
@@ -435,3 +437,99 @@ def test_e2e_incident_row_without_successor_is_untouched(tmp_path, monkeypatch):
         if line.strip()]
     assert not (vi / "route-queue-pwa.jsonl").exists()
     assert "re-placed to successor" not in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# T3/T4/T5 (2026-12-17): the merge leaves forwarding addresses, a splitAt tie
+# is ambiguous, and malformed lineage_chain shapes never raise.
+# ---------------------------------------------------------------------------
+
+
+def test_t3_merge_forwarding_covers_deleted_and_inherited_keys(tmp_path, monkeypatch):
+    """A chat-0 merge of 0_5 (area_id K) into 0_7 (another lineage) forwards
+    BOTH the deleted key 0_5 and the inherited address K to 0_7."""
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    old_chat = "-1000000000000"
+    old_key = f"{old_chat}_20670"
+    seed_registry(tmp_path, {
+        old_chat: {"20670": {"name": "Architects", "channel": "telegram"}},
+        "0": {
+            "0": {"name": "Inbox", "channel": "pwa", "kind": "ops"},
+            "5": {"name": "Architects", "channel": "pwa", "area_id": old_key},
+            "7": {"name": "Shopping", "channel": "pwa",
+                  "lineage": {"parent": "0_3",
+                              "splitAt": "2026-12-01T10:00:00+00:00"}},
+        },
+    })
+    paths = tc.resolve_paths(str(tmp_path))
+    for key in ("0_5", "0_7"):
+        brain_dir = tmp_path / "topic-brains" / key
+        brain_dir.mkdir(parents=True)
+        (brain_dir / "BRAIN.md").write_text(f"# {key}\n\n- note\n",
+                                           encoding="utf-8")
+    registry = json.loads(
+        (tmp_path / "telegram-topic-names.json").read_text(encoding="utf-8"))
+    result = tc.merge_topic(
+        {"source": "0_5", "target": "0_7", "source_name": "Architects",
+         "source_turns": 1, "target_name": "Shopping"},
+        registry, paths["topic_names"], paths, "2026-12-17",
+        datetime.now(timezone.utc))
+    assert result["ok"], result.get("error")
+    merged = json.loads(
+        (tmp_path / "telegram-topic-names.json").read_text(encoding="utf-8"))
+    assert route_task.remap_dead_destination(old_key) == "0_7"
+    assert route_task.remap_dead_destination("0_5") == "0_7"
+    assert tc.successor_for_dead_topic(merged, old_key)[0] == "0_7"
+    assert tc.successor_for_dead_topic(merged, "0_5")[0] == "0_7"
+
+
+def test_t4_lineage_split_tie_is_ambiguous(tmp_path, monkeypatch):
+    """Two DIFFERENT rows tying on the newest splitAt give arm (b) no match."""
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    tie = "2026-12-17T09:00:00Z"
+    registry = {
+        "0": {
+            "0": {"name": "Inbox", "channel": "pwa", "kind": "ops"},
+            "5": {"name": "Shopping", "channel": "pwa",
+                  "lineage": {"parent": "0_2", "splitAt": tie}},
+            "7": {"name": "Money", "channel": "pwa",
+                  "lineage_chain": [{"parent": "0_2", "splitAt": tie}]},
+        },
+    }
+    seed_registry(tmp_path, registry)
+    assert route_task.remap_dead_destination("0_2") == "0_2"
+    assert tc.successor_for_dead_topic(registry, "0_2") is None
+    # A strictly newer splitAt breaks the tie.
+    registry["0"]["7"]["lineage_chain"][0]["splitAt"] = "2026-12-17T10:00:00Z"
+    seed_registry(tmp_path, registry)
+    assert route_task.remap_dead_destination("0_2") == "0_7"
+    assert tc.successor_for_dead_topic(registry, "0_2")[0] == "0_7"
+
+
+def test_t5_malformed_lineage_chain_never_raises(tmp_path, monkeypatch):
+    """Not-a-list, non-dict items, non-string parent/splitAt: no raise, and a
+    matching parent with a non-string splitAt still matches with splitAt ''."""
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    cases = [
+        ("not-a-list", "0_2"),
+        ([42, None, "x"], "0_2"),
+        ([{"parent": 5}], "0_2"),
+        ({"parent": "0_2"}, "0_2"),
+        ([{"parent": "0_2", "splitAt": 7}], "0_5"),
+        ([{"parent": "0_2", "splitAt": None}], "0_5"),
+    ]
+    for chain, expected in cases:
+        registry = {"0": {"0": {"name": "Inbox", "channel": "pwa"},
+                          "5": {"name": "Shopping", "channel": "pwa",
+                                "lineage_chain": chain}}}
+        seed_registry(tmp_path, registry)
+        assert route_task.remap_dead_destination("0_2") == expected
+        successor = tc.successor_for_dead_topic(registry, "0_2")
+        assert (successor[0] if successor else "0_2") == expected
+    # A malformed lineage value is ignored the same way.
+    registry = {"0": {"5": {"name": "Shopping", "channel": "pwa",
+                            "lineage": "junk", "lineage_chain": [None]}}}
+    seed_registry(tmp_path, registry)
+    assert route_task.remap_dead_destination("0_2") == "0_2"
+    assert tc.successor_for_dead_topic(registry, "0_2") is None
+

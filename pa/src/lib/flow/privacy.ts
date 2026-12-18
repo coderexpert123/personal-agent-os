@@ -1,8 +1,9 @@
-/** `pa flow privacy-check` (build-spec 2.5.2; operator decision 2026-12-10): the ONE privacy read of the flow. It runs
- *  on the publisher, before the merge branch moves to the release branch. Every first-parent commit of R..M must be
- *  explained (a ledger `done` row written by this flow, or a merged pull request); then the full read (the regex
- *  tools plus the strict read, carrying over unchanged pieces) judges M's tree together with the messages of
- *  every commit in R..M. Publication into the merge branch runs no read of its own, and no other machine reads. */
+/** `pa flow privacy-check` (build-spec 2.5.2; operator decision 2026-12-10): the privacy read before the merge branch
+ *  moves to the release branch. It runs on the publisher. Every first-parent commit of R..M must be explained (a ledger
+ *  `done` row written by this flow, or a merged pull request); then the full read (the regex tools plus the strict
+ *  read, carrying over unchanged pieces) judges M's tree together with the messages of every commit in R..M.
+ *  `fullRead` is that read; `pa flow share` runs it too, BEFORE the nightly run puts anything on the merge branch
+ *  (operator decision 2026-12-17). No other machine reads. */
 import { spawnSync } from 'child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -26,6 +27,31 @@ export function mergedPullRequest(ctx: FlowContext, x: string): boolean {
   } catch { return false; }
 }
 
+export type ReadResult = { kind: 'clean' } | { kind: 'hit'; locations: string } | { kind: 'failed'; reason: string };
+
+/** The full read of `commit`'s tree together with `message` (every public commit message that goes with it), in the
+ *  repository at `repo`. A read that did not finish is 'failed', never 'clean'. */
+export function fullRead(ctx: FlowContext, repo: string, commit: string, message: string): ReadResult {
+  const dir = mkdtempSync(join(tmpdir(), 'flow-privacy-'));
+  try {
+    const mf = join(dir, 'message.txt');
+    writeFileSync(mf, message);
+    const args = [join(scriptsDir(), 'scan_verdict.py'), '--repo', repo, '--commit', commit, '--message-file', mf, '--scanner', ctx.refs.machine,
+      '--engine', 'auto', '--engine-cmd', readPieceCommand(), '--jobs', String(ctx.flow.scan.jobs)];
+    const r = spawnSync(ctx.flow.python_bin, args,
+      { encoding: 'utf8', windowsHide: true, env: { ...process.env, PA_HOME: ctx.paHome }, timeout: 3 * 3_600_000, maxBuffer: 64 * 1024 * 1024 });
+    const dirty = /^SCAN RESULT DIRTY locations=(\d+)$/m.exec(r.stdout ?? '');
+    if (r.status === 1 && dirty) return { kind: 'hit', locations: dirty[1] };
+    if (r.status === 0 && /^SCAN RESULT CLEAN /m.test(r.stdout ?? '')) return { kind: 'clean' };
+    // Why the read stopped (scan_verdict composes it from counts and a class name, never from judged text), so the
+    // nightly alert says more than "incomplete".
+    const why = /^SCAN RESULT INCOMPLETE reason=([\w ,./=-]+)$/m.exec(r.stdout ?? '');
+    return { kind: 'failed', reason: `scan-incomplete${why ? ` detail=${why[1].slice(0, 120)}` : ''}` };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export function privacyCheck(ctx: FlowContext, o: { commit: string; since: string }): PrivacyResult {
   const gd = publisherGitDir(ctx);
   const repo = gd ? { gitDir: gd } : { cwd: ctx.trunk };
@@ -46,27 +72,12 @@ export function privacyCheck(ctx: FlowContext, o: { commit: string; since: strin
     if (!explained) explained = mergedPullRequest(ctx, x);
     if (!explained) return { line: `FLOW PRIVACY UNEXPLAINED commit=${sha12(x)}`, code: 7 };
   }
-  // The full read of M. The message file holds every public commit message of R..M, so a private string in a
-  // publication message is judged as well as one in the tree.
-  const dir = mkdtempSync(join(tmpdir(), 'flow-privacy-'));
-  try {
-    const mf = join(dir, 'message.txt');
-    const msgs = runGit(['log', '--first-parent', '--format=%B', `${R}..${M}`], repo);
-    if (msgs.code !== 0) return { line: 'FLOW PRIVACY FAILED reason=cannot-walk', code: 1 };
-    writeFileSync(mf, msgs.stdout);
-    const gitRepoArg = gd ?? ctx.trunk;
-    const args = [join(scriptsDir(), 'scan_verdict.py'), '--repo', gitRepoArg, '--commit', M, '--message-file', mf, '--scanner', ctx.refs.machine,
-      '--engine', 'auto', '--engine-cmd', readPieceCommand(), '--jobs', String(ctx.flow.scan.jobs)];
-    const r = spawnSync(ctx.flow.python_bin, args,
-      { encoding: 'utf8', windowsHide: true, env: { ...process.env, PA_HOME: ctx.paHome }, timeout: 3 * 3_600_000, maxBuffer: 64 * 1024 * 1024 });
-    const dirty = /^SCAN RESULT DIRTY locations=(\d+)$/m.exec(r.stdout ?? '');
-    if (r.status === 1 && dirty) return { line: `FLOW PRIVACY HIT locations=${dirty[1]}`, code: 6 };
-    if (r.status === 0 && /^SCAN RESULT CLEAN /m.test(r.stdout ?? '')) return { line: `FLOW PRIVACY CLEAN commits=${xs.length}`, code: 0 };
-    // Why the read stopped (scan_verdict composes it from counts and a class name, never from judged text), so the
-    // nightly alert says more than "incomplete".
-    const why = /^SCAN RESULT INCOMPLETE reason=([\w ,./=-]+)$/m.exec(r.stdout ?? '');
-    return { line: `FLOW PRIVACY FAILED reason=scan-incomplete${why ? ` detail=${why[1].slice(0, 120)}` : ''}`, code: 1 };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  // The message text holds every public commit message of R..M, so a private string in a publication message is
+  // judged as well as one in the tree.
+  const msgs = runGit(['log', '--first-parent', '--format=%B', `${R}..${M}`], repo);
+  if (msgs.code !== 0) return { line: 'FLOW PRIVACY FAILED reason=cannot-walk', code: 1 };
+  const r = fullRead(ctx, gd ?? ctx.trunk, M, msgs.stdout);
+  if (r.kind === 'hit') return { line: `FLOW PRIVACY HIT locations=${r.locations}`, code: 6 };
+  if (r.kind === 'failed') return { line: `FLOW PRIVACY FAILED reason=${r.reason}`, code: 1 };
+  return { line: `FLOW PRIVACY CLEAN commits=${xs.length}`, code: 0 };
 }

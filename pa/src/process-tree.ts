@@ -191,7 +191,7 @@ async function buildSnapshotFromQuery(execFn: ExecFn): Promise<Map<number, Proce
 
     if (platform() === 'win32') {
       const { stdout } = await execFn(
-        `powershell -NoProfile -Command "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine,@{n='CreatedMs';e={if ($_.CreationDate) {[DateTimeOffset]$_.CreationDate.ToUnixTimeMilliseconds()} else {$null}}} | ConvertTo-Json -Compress"`
+        `powershell -NoProfile -Command "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine,@{n='CreatedMs';e={if ($_.CreationDate) {([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()} else {$null}}} | ConvertTo-Json -Compress"`
       );
       const raw = stdout.trim();
       if (!raw) return new Map();

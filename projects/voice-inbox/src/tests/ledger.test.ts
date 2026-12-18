@@ -905,7 +905,7 @@ CREATE TABLE IF NOT EXISTS events (
       ).map((c) => c.name);
       assert.deepEqual(columns, [
         'conversation_id', 'tenant_id', 'title', 'recap', 'next_action', 'updated_at', 'viewed_at',
-        'title_updated_at', 'recap_updated_at', 'manual_select', 'pinned_at', 'forked_from', 'recap_refresh_at',
+        'title_updated_at', 'recap_updated_at', 'manual_select', 'pinned_at', 'forked_from', 'recap_refresh_at', 'deleted_at',
       ]);
       const task = getTask(db, 't-444', 'vi-000000000004');
       assert.ok(task);
@@ -2652,7 +2652,7 @@ CREATE TABLE IF NOT EXISTS conversation_meta (
       const taskColumns = (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       const metaColumns = (db.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
       assert.equal(taskColumns[taskColumns.length - 1], 'router_model_source');
-      assert.equal(metaColumns[metaColumns.length - 1], 'recap_refresh_at');
+      assert.equal(metaColumns[metaColumns.length - 1], 'deleted_at');
       assert.equal(getTask(db, 't-eee', 'vi-000000000014')?.retried_by, null);
       db.close();
       const reopened = openLedger(dbPath);
@@ -3531,6 +3531,7 @@ describe('schema v24 — manual_select', () => {
       v23.exec('ALTER TABLE conversation_meta DROP COLUMN pinned_at');
       v23.exec('ALTER TABLE conversation_meta DROP COLUMN forked_from');
       v23.exec('ALTER TABLE conversation_meta DROP COLUMN recap_refresh_at');
+      v23.exec('ALTER TABLE conversation_meta DROP COLUMN deleted_at');
       v23.pragma('user_version = 23');
       const taskCols = (v23.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       const metaCols = (v23.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map(
@@ -3571,8 +3572,8 @@ describe('schema v24 — manual_select', () => {
         ['router_resume', 'router_operator_select', 'manual_select', 'last_heartbeat_at', 'router_model_source']
       );
       assert.deepEqual(
-        metaColumns.slice(-5),
-        ['recap_updated_at', 'manual_select', 'pinned_at', 'forked_from', 'recap_refresh_at']
+        metaColumns.slice(-6),
+        ['recap_updated_at', 'manual_select', 'pinned_at', 'forked_from', 'recap_refresh_at', 'deleted_at']
       );
       // Pre-v24 rows read NULL — no backfill.
       const raw = db
@@ -3597,7 +3598,7 @@ describe('schema v24 — manual_select', () => {
       assert.equal(reopenedTasks.length, taskColumnCount);
       assert.equal(reopenedMeta.length, metaColumnCount);
       assert.equal(reopenedTasks[reopenedTasks.length - 1], 'router_model_source');
-      assert.equal(reopenedMeta[reopenedMeta.length - 1], 'recap_refresh_at');
+      assert.equal(reopenedMeta[reopenedMeta.length - 1], 'deleted_at');
     } finally {
       reopened.close();
       rmSync(dir, { recursive: true, force: true });
@@ -3612,7 +3613,7 @@ describe('schema v24 — manual_select', () => {
         f.db.pragma('table_info(conversation_meta)') as Array<{ name: string }>
       ).map((c) => c.name);
       assert.equal(taskColumns[taskColumns.length - 1], 'router_model_source');
-      assert.equal(metaColumns[metaColumns.length - 1], 'recap_refresh_at');
+      assert.equal(metaColumns[metaColumns.length - 1], 'deleted_at');
       // The declared schema agrees with both migrated tables: a fresh file is
       // born from LEDGER_SCHEMA_SQL, so a drift between the two is a real bug.
       const tasksBody = LEDGER_SCHEMA_SQL.slice(
@@ -3627,7 +3628,7 @@ describe('schema v24 — manual_select', () => {
         LEDGER_SCHEMA_SQL.indexOf('CREATE INDEX IF NOT EXISTS conversation_meta_tenant')
       );
       const declaredMeta = Array.from(metaBody.matchAll(/^ {2}(\w+)\s+(?:TEXT|INTEGER)\b/gm)).map((m) => m[1]);
-      assert.equal(declaredMeta[declaredMeta.length - 1], 'recap_refresh_at');
+      assert.equal(declaredMeta[declaredMeta.length - 1], 'deleted_at');
       assert.deepEqual(declaredMeta, metaColumns);
     } finally {
       f.cleanup();
@@ -3877,6 +3878,7 @@ describe('schema v29 — pinned_at', () => {
       v28.exec('ALTER TABLE conversation_meta DROP COLUMN pinned_at');
       v28.exec('ALTER TABLE conversation_meta DROP COLUMN forked_from');
       v28.exec('ALTER TABLE conversation_meta DROP COLUMN recap_refresh_at');
+      v28.exec('ALTER TABLE conversation_meta DROP COLUMN deleted_at');
       v28.pragma('user_version = 28');
       const metaCols = (v28.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
       // KNOWN-BAD CONTROL: the column must NOT exist on the rewound file.
@@ -3903,7 +3905,7 @@ describe('schema v29 — pinned_at', () => {
       assert.ok(LEDGER_SCHEMA_VERSION >= 29);
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const metaColumns = (db.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
-      assert.deepEqual(metaColumns.slice(-4), ['manual_select', 'pinned_at', 'forked_from', 'recap_refresh_at']);
+      assert.deepEqual(metaColumns.slice(-5), ['manual_select', 'pinned_at', 'forked_from', 'recap_refresh_at', 'deleted_at']);
       const meta = getConversationMeta(db, 't-v29', 'vi-000000000029');
       assert.equal(meta?.pinned_at, null);
       assert.equal(meta?.title, 'Old title');
@@ -3916,7 +3918,7 @@ describe('schema v29 — pinned_at', () => {
       assert.equal(reopened.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const cols = (reopened.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
       assert.equal(cols.length, metaColumnCount);
-      assert.equal(cols[cols.length - 1], 'recap_refresh_at');
+      assert.equal(cols[cols.length - 1], 'deleted_at');
     } finally {
       reopened.close();
       rmSync(dir, { recursive: true, force: true });
@@ -4105,6 +4107,7 @@ describe('schema v30 — fork lineage + summary refresh', () => {
       v29.exec(LEDGER_SCHEMA_SQL);
       v29.exec('ALTER TABLE conversation_meta DROP COLUMN forked_from');
       v29.exec('ALTER TABLE conversation_meta DROP COLUMN recap_refresh_at');
+      v29.exec('ALTER TABLE conversation_meta DROP COLUMN deleted_at');
       v29.pragma('user_version = 29');
       const metaCols = (v29.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
       // KNOWN-BAD CONTROL: the columns must NOT exist on the rewound file, so
@@ -4125,7 +4128,7 @@ describe('schema v30 — fork lineage + summary refresh', () => {
     try {
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const metaColumns = (db.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
-      assert.deepEqual(metaColumns.slice(-4), ['manual_select', 'pinned_at', 'forked_from', 'recap_refresh_at']);
+      assert.deepEqual(metaColumns.slice(-5), ['manual_select', 'pinned_at', 'forked_from', 'recap_refresh_at', 'deleted_at']);
       // Pre-v30 rows read NULL — no backfill.
       const meta = getConversationMeta(db, 't-v30', 'vi-000000000030');
       assert.equal(meta?.forked_from, null);
@@ -4141,7 +4144,7 @@ describe('schema v30 — fork lineage + summary refresh', () => {
       assert.equal(reopened.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const cols = (reopened.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
       assert.equal(cols.length, metaColumnCount);
-      assert.equal(cols[cols.length - 1], 'recap_refresh_at');
+      assert.equal(cols[cols.length - 1], 'deleted_at');
     } finally {
       reopened.close();
       rmSync(dir, { recursive: true, force: true });

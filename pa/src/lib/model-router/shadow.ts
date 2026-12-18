@@ -19,9 +19,19 @@ export interface ShadowRecord {
   score?: EffortScore;
   confidence?: number;
   chosen?: { worker: string; model?: string; effort?: string; outcome?: string };
-  /** Workers whose model and effort the run-level judgment picked (run-level.ts),
-   *  with its confidence. Absent = the score rules decided. */
-  runLevel?: Record<string, { model?: number; effort?: number }>;
+  /** How `chosen` was picked (run-level.ts): the option, its score, the lowest
+   *  score the difficulty allowed, the brain's probability. Absent = the fixed
+   *  rules decided. */
+  pick?: { option: string; worker: string; by: 'brain' | 'rule'; score?: number; bar?: number; p?: number; offered: number };
+  /** The judged verdict on the answer before this message: what gave it, the
+   *  probability that it missed, and how hard that turn was. The nightly
+   *  model-scores-refresh job adds these up into this person's own results. */
+  lastAnswer?: { model: string; effort?: string; missed: number; score?: number };
+  /** The person's message showed the last answer missed, so this turn was moved
+   *  above the model or level that gave it (run-level.ts). */
+  raised?: true;
+  /** The run working on this turn asked to hand it up (voice-inbox step_up.py). */
+  askedUp?: true;
   baseline: { worker: string };
   pinPresent: boolean;
   disagreement: boolean;
@@ -33,10 +43,11 @@ export interface ShadowRecord {
    *  worker displaced inside the peak window ('peak-zai-last'), or it was
    *  displaced by an operator model-select pick ('manual-select', 2026-11-13
    *  wave — stamped ONLY on a displaced stick; a pick of the incumbent itself
-   *  keeps sticky true with no word). Present only on routed records where an
+   *  keeps sticky true with no word), or nothing it could run was good enough
+   *  ('needs-stronger', run-level.ts). Present only on routed records where an
    *  incumbent existed. */
   sticky?: boolean;
-  stickBreakReason?: 'unsatisfiable' | 'unavailable' | 'peak-zai-last' | 'manual-select';
+  stickBreakReason?: 'unsatisfiable' | 'unavailable' | 'peak-zai-last' | 'manual-select' | 'needs-stronger';
   /** Decision 20 (§9.2): the probability-ordered candidate chain as RESOLVED
    *  (availability-filtered at resolve time, sticky keep reorders to
    *  incumbent-first). Bounded by fleet size; ids/probabilities only. */

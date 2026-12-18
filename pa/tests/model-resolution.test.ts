@@ -4,11 +4,12 @@
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveHopModel, loadModelResolutionDeps } from '../src/lib/model-router/model-resolution.js';
 import { modelTag } from '../src/lib/model-concurrency.js';
+import { paidModelBenchTag } from '../src/lib/availability-store.js';
 import type { ModelResolutionDeps } from '../src/lib/model-router/model-resolution.js';
 import type { ModelCatalogFile } from '../src/lib/model-catalog.js';
 import type { ModelCapabilitiesFile } from '../src/lib/model-capabilities.js';
@@ -408,6 +409,113 @@ describe('loadModelResolutionDeps — wires the bench seam (end-to-end)', () => 
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe('loadModelResolutionDeps — a spent paid plan window rests the paid models (end-to-end)', () => {
+  const HOUR = 60 * 60 * 1000;
+  const iso = (offsetMs: number): string => new Date(Date.now() + offsetMs).toISOString();
+  const paidWeekly = (over: Record<string, unknown> = {}) => ({
+    minutes: 10080, label: 'Pro weekly', usedPct: 100, resetsAt: iso(3 * 24 * HOUR), scope: 'paid', ...over,
+  });
+  const quotaFile = (windows: unknown[], over: Record<string, unknown> = {}) => ({
+    schemaVersion: 1, worker: 'devin', at: iso(-5 * 60 * 1000), source: 'provider-api',
+    windows, headroom: 'unknown', confidence: 'measured', ...over,
+  });
+  const withHome = (setup: (home: string) => void, check: (home: string) => void): void => {
+    const home = mkdtempSync(join(tmpdir(), 'mr-res-spent-'));
+    try {
+      writeFileSync(join(home, 'model-catalog.json'), JSON.stringify(devinBenchCatalog()));
+      mkdirSync(join(home, 'quota-state'), { recursive: true });
+      setup(home);
+      check(home);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  };
+  const put = (home: string, name: string, body: unknown): void =>
+    writeFileSync(join(home, 'quota-state', name), typeof body === 'string' ? body : JSON.stringify(body));
+  const resolveDeep = (home: string) => {
+    const deps = loadModelResolutionDeps(home);
+    return { deps, r: resolveHopModel('devin', { tier: 'deep_reasoning', score: 5 }, deps) };
+  };
+
+  it('a fresh spent paid weekly window drops the paid models but leaves a free one', () => {
+    withHome(
+      (home) => put(home, 'devin.json', quotaFile([paidWeekly(), { minutes: 0, label: 'Daily', usedPct: 0, resetsAt: iso(5 * HOUR) }])),
+      (home) => {
+        const { deps, r } = resolveDeep(home);
+        assert.ok(deps.benches!.models.has(paidModelBenchTag('devin')), 'the paid-pool tag is benched');
+        assert.equal(deps.benches!.cli.has('devin'), false, 'the worker itself is not benched');
+        assert.deepEqual(r.candidates, ['swe-2-flash-medium']);
+        assert.equal(r.model, 'swe-2-flash-medium');
+      },
+    );
+  });
+
+  it('adds the paid tag next to a live rate-limit bench and keeps that bench', () => {
+    withHome(
+      (home) => {
+        put(home, 'devin.json', quotaFile([paidWeekly()]));
+        const until = iso(4 * HOUR);
+        writeFileSync(join(home, 'rate-limit-state.json'), JSON.stringify({
+          'devin::swe-2-flash-medium': { cooldown_until: until, last_event: until, reason: 'x', classification: 'account-exhausted' },
+        }));
+      },
+      (home) => {
+        const { deps, r } = resolveDeep(home);
+        assert.ok(deps.benches!.models.has(paidModelBenchTag('devin')));
+        assert.ok(deps.benches!.models.has(modelTag('devin', 'swe-2-flash-medium')), 'the live bench survives');
+        assert.deepEqual(r.candidates, []);
+      },
+    );
+  });
+
+  it('adds nothing for a stale file, 99 percent, a null or past reset, or a spent window that is not paid', () => {
+    const cases: Array<[string, unknown]> = [
+      ['stale', quotaFile([paidWeekly()], { at: iso(-61 * 60 * 1000 - 1000) })],
+      ['99 percent', quotaFile([paidWeekly({ usedPct: 99 })])],
+      ['null reset', quotaFile([paidWeekly({ resetsAt: null })])],
+      ['past reset', quotaFile([paidWeekly({ resetsAt: iso(-HOUR) })])],
+      ['unparseable reset', quotaFile([paidWeekly({ resetsAt: 'soon' })])],
+      ['not paid scope', quotaFile([paidWeekly({ scope: undefined })])],
+      ['wrong schema', quotaFile([paidWeekly()], { schemaVersion: 2 })],
+      ['bad source', quotaFile([paidWeekly()], { source: 'guess' })],
+    ];
+    for (const [label, body] of cases) {
+      withHome(
+        (home) => put(home, 'devin.json', body),
+        (home) => {
+          const { deps, r } = resolveDeep(home);
+          assert.equal(deps.benches!.models.has(paidModelBenchTag('devin')), false, label);
+          assert.deepEqual(r.candidates, ['swe-2-flash-medium', 'claude-fable-5-2-high'], label);
+        },
+      );
+    }
+  });
+
+  it('a corrupt quota file beside a live rate-limit bench keeps that bench; a missing rate-limit file keeps the quota part', () => {
+    withHome(
+      (home) => {
+        put(home, 'broken.json', '{not json');
+        const until = iso(4 * HOUR);
+        writeFileSync(join(home, 'rate-limit-state.json'), JSON.stringify({
+          'devin::claude-fable-5-2-high': { cooldown_until: until, last_event: until, reason: 'x', classification: 'account-exhausted' },
+        }));
+      },
+      (home) => {
+        const { deps } = resolveDeep(home);
+        assert.ok(deps.benches!.models.has(modelTag('devin', 'claude-fable-5-2-high')));
+        assert.equal(deps.benches!.models.has(paidModelBenchTag('devin')), false);
+      },
+    );
+    withHome(
+      (home) => put(home, 'devin.json', quotaFile([paidWeekly()])),
+      (home) => {
+        const { deps } = resolveDeep(home);
+        assert.ok(deps.benches!.models.has(paidModelBenchTag('devin')), 'no rate-limit-state.json');
+      },
+    );
   });
 });
 

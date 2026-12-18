@@ -34,9 +34,18 @@ CREATE TABLE IF NOT EXISTS todos (
   text        TEXT NOT NULL,
   done        INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL,
-  updated_at  TEXT NOT NULL
+  updated_at  TEXT NOT NULL,
+  note        TEXT,
+  conversation_id TEXT
 );
 CREATE INDEX IF NOT EXISTS todos_tenant ON todos(tenant_id, created_at);
+CREATE TABLE IF NOT EXISTS tasks (
+  task_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+  state TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS conversation_meta (
+  conversation_id TEXT NOT NULL, tenant_id TEXT NOT NULL, next_action TEXT, viewed_at TEXT
+);
 """
 
 
@@ -179,6 +188,40 @@ def test_cap_200_evicts_oldest(tmp_path: Path) -> None:
     assert lines[-1].endswith("  item-202")
 
 
+def test_add_refuses_more_than_two_lines_and_says_where_the_detail_goes(tmp_path: Path) -> None:
+    seed_ledger(tmp_path)
+    assert run_cli(tmp_path, "add", "--text", "a" * 50).returncode == 0
+    res = run_cli(tmp_path, "add", "--text", "a" * 51)
+    assert res.returncode == 2
+    assert "--note" in res.stderr
+
+
+def test_note_and_conversation_links(tmp_path: Path) -> None:
+    db_path = seed_ledger(tmp_path)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    with conn:
+        for conv, updated in (("vi-a", "2020-01-01T00:00:00.000Z"), ("vi-b", "2999-01-01T00:00:00.000000+00:00")):
+            conn.execute("INSERT INTO tasks VALUES (?, 't-111', ?, 'done', ?)", (conv, conv, updated))
+            conn.execute("INSERT INTO conversation_meta VALUES (?, 't-111', 'Call the bank', NULL)", (conv,))
+
+    assert run_cli(tmp_path, "add", "--text", "Book flights", "--note", " Aisle seat ").returncode == 0
+    assert run_cli(tmp_path, "add", "--text", "x", "--note", "n", "--conversation", "vi-a").returncode == 2
+    assert run_cli(tmp_path, "add", "--text", "x", "--conversation", "vi-none").returncode == 2
+    for text in ("First words", "Better words"):
+        assert run_cli(tmp_path, "add", "--text", text, "--conversation", "vi-a").returncode == 0
+    assert run_cli(tmp_path, "add", "--text", "Other", "--conversation", "vi-b").returncode == 0
+    rows = [tuple(r) for r in conn.execute("SELECT text, note, conversation_id FROM todos ORDER BY rowid")]
+    assert rows == [("Book flights", "Aisle seat", None), ("Better words", None, "vi-a"), ("Other", None, "vi-b")]
+
+    # Ticking closes the step the to-do was made from; a later answer's step stays.
+    assert run_cli(tmp_path, "done", "--text", "Better words").returncode == 0
+    assert run_cli(tmp_path, "done", "--text", "Other").returncode == 0
+    steps = {r["conversation_id"]: r["next_action"] for r in conn.execute("SELECT * FROM conversation_meta")}
+    conn.close()
+    assert steps == {"vi-a": None, "vi-b": "Call the bank"}
+
+
 def test_constants_twin_with_ts_store() -> None:
     py_src = SCRIPT.read_text(encoding="utf-8")
     ts_src = TS_TODOS.read_text(encoding="utf-8")
@@ -190,3 +233,7 @@ def test_constants_twin_with_ts_store() -> None:
 
     assert py_text_max and ts_text_max and int(py_text_max.group(1)) == int(ts_text_max.group(1)) == 500
     assert py_max and ts_max and int(py_max.group(1)) == int(ts_max.group(1)) == 200
+    for name in ("TODO_SHORT_MAX", "TODO_NOTE_MAX"):
+        py_v = re.search(rf"^{name}\s*=\s*(\d+)", py_src, re.M)
+        ts_v = re.search(rf"^export const {name}\s*=\s*(\d+);", ts_src, re.M)
+        assert py_v and ts_v and py_v.group(1) == ts_v.group(1), name

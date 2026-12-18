@@ -1,7 +1,7 @@
 /** The only page function of the flow (build-spec 2.12): `pa notify --subject <S> --body-file <f> --severity
  *  <v> --dedup-key <k>`. `PA_FLOW_NOTIFY_CMD` (a shell command string; tests) replaces `pa notify`; the same
  *  arguments are appended. The body names the check, the night, the reason key, locations only (never matched
- *  text) and the log path: callers must not pass anything else. */
+ *  text) and the log path: callers must not pass anything else. The disk page is the exception: diskPageBody (watch.ts) sends plain words with sizes only. */
 import { spawnSync } from 'child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';

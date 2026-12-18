@@ -354,6 +354,9 @@ export const ALLOW_STALE_DIST_ENV = 'PA_ALLOW_STALE_DIST';
 export interface DistFreshOptions {
   /** Which package's compiled output to verify. */
   pkg: 'pa' | 'voice-inbox';
+  /** Which compiled folder to judge for 'voice-inbox' (default 'dist');
+   * honoured for that package only — 'pa' always judges its own dist. */
+  distDirName?: 'dist' | 'dist-test';
   /** The REPO root the runner already computed for its loadBuildLock — the
    * stamp, the src roots and the `git rev-parse` all resolve under it. */
   repoRoot: string;
@@ -397,7 +400,8 @@ async function defaultRevParseShortHead(repoRoot: string): Promise<string | null
  * pkg arm died with projects/telegram-bot at WP-12.) */
 function distLayout(
   pkg: 'pa' | 'voice-inbox',
-  repoRoot: string
+  repoRoot: string,
+  distDirName: 'dist' | 'dist-test' = 'dist'
 ): { distDir: string; srcRoots: string[] } {
   if (pkg === 'voice-inbox') {
     // Same shape as the bot: a projects/<name> package with a single src root
@@ -406,7 +410,7 @@ function distLayout(
     // passing its own label was judged against PA's dist stamp and spuriously
     // refused — which is why this package's runner had to skip the guard.
     return {
-      distDir: join(repoRoot, 'projects', 'voice-inbox', 'dist'),
+      distDir: join(repoRoot, 'projects', 'voice-inbox', distDirName),
       srcRoots: [join(repoRoot, 'projects', 'voice-inbox', 'src')],
     };
   }
@@ -461,11 +465,15 @@ function newerFilesUnder(roots: string[], cutoffMs: number, limit: number): stri
  * wait-exhaustion takeover only).
  */
 export async function assertDistFresh(opts: DistFreshOptions): Promise<void> {
-  const { distDir, srcRoots } = distLayout(opts.pkg, opts.repoRoot);
+  const { distDir, srcRoots } = distLayout(opts.pkg, opts.repoRoot, opts.distDirName ?? 'dist');
   const allowStale = process.env[ALLOW_STALE_DIST_ENV] === '1';
+  const rebuildCmd =
+    opts.pkg === 'voice-inbox' && opts.distDirName === 'dist-test'
+      ? 'npm run build -- --test-copy'
+      : 'npm run build';
 
   const refuse = (reason: DistStaleReason, detail: string): void => {
-    const message = `DIST STALE (${opts.pkg}): ${detail} — rebuild (npm run build) or set ${ALLOW_STALE_DIST_ENV}=1 to proceed anyway.`;
+    const message = `DIST STALE (${opts.pkg}): ${detail} — rebuild (${rebuildCmd}) or set ${ALLOW_STALE_DIST_ENV}=1 to proceed anyway.`;
     if (allowStale) {
       console.error(`[build-lock] WARNING: ${message}`);
       return;

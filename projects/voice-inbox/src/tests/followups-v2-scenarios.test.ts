@@ -55,6 +55,8 @@ import { followupEngineDeps, followupStoreHooks, releaseUndecidedFollowups, runL
 import { _setPwaThreadAdapterLiveTrackedForTest, firePwaRecords, pumpPwaThreads, type PwaThreadDeps } from '../pwa-thread-adapter.js';
 import { getFollowup, listConversationFollowups, type FollowupRequested } from '../followups.js';
 import type { LaneExecutorPa } from '../lane-executor.js';
+import { markAsksPassedInLedger, readNewAsksFromLedger } from '../channel-engine.js';
+import { recordBusyAsk } from '../thread-notes-store.js';
 
 const store = await import('../../../../pa/dist/src/lib/lane-engine/thread-store.js');
 const engine = await import('../../../../pa/dist/src/lib/lane-engine/executor.js');
@@ -156,7 +158,7 @@ interface FakeRun {
   prompt: string;
   hops: Hop[];
   voiceTaskIds: string[];
-  outcome: Deferred<'ok' | 'killed'>;
+  outcome: Deferred<'ok' | 'killed' | 'fail'>;
   settled: boolean;
   killed: boolean;
 }
@@ -220,6 +222,7 @@ class World {
         run.killed = true;
         return { worker, result: { success: false, output: '', error: 'stopped', exitCode: null } };
       }
+      if (outcome === 'fail') continue; // this hop failed: the next candidate in the chain takes over
       if (!this.skipClose) this.closeTasks(run);
       return { worker, result: { success: true, output: `answer from ${worker}`, exitCode: 0, ...(this.suppressSessionIds ? {} : { sessionId }) } };
     }
@@ -294,6 +297,11 @@ class World {
 
   finish(run: FakeRun): void {
     run.outcome.resolve('ok');
+  }
+
+  /** The live hop's CLI fails: the next candidate in the chain takes over. */
+  fail(run: FakeRun): void {
+    run.outcome.resolve('fail');
   }
 
   /** How long a killed fake CLI takes to exit (widens the stop→exit window). */
@@ -566,6 +574,8 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
         repoRoot: REPO_ROOT,
         logFn: () => {},
         isActiveFn: () => true,
+        readNewAsks: (ids: readonly string[]) => readNewAsksFromLedger(join(PA_HOME_DIR, 'voice-inbox'), ids),
+        markAsksPassed: (askIds: readonly string[], ids: readonly string[]) => markAsksPassedInLedger(join(PA_HOME_DIR, 'voice-inbox'), askIds, ids),
       },
       store,
       engine,
@@ -767,6 +777,85 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     assert.equal(run.settled, false, 'the run keeps going');
     const answer = JSON.parse(getFollowup(db, tenantId, f.task_id)!.answer_json!) as { ack: boolean };
     assert.equal(answer.ack, false);
+  });
+
+  /** The Ask side thread, as the notes engine records it in production. */
+  const recordAsks = (): void => {
+    askThreadOverride = {
+      context: () => undefined,
+      record: (i) => { recordBusyAsk(db, i.tenantId, i.conversationId, i); },
+    };
+    fu = createFollowupEngine(makeFollowupDeps());
+  };
+  const ASKS_HEAD = '## Quick questions asked since your last turn';
+
+  it('S80 quick questions reach the NEXT turn once, oldest first; the turn after gets only the newer one', async () => {
+    recordAsks();
+    const { conv, run } = await startWork('Compare the two phone helpers');
+    assert.ok(!run.prompt.includes(ASKS_HEAD), 'nothing asked yet');
+    send(conv, 'why was the first helper slower?', 'ask');
+    await settle();
+    send(conv, 'is the second one free?', 'ask');
+    await settle();
+    brainSays('fix that', 'queue');
+    const f = send(conv, 'ok then fix that');
+    await settle();
+    world.finish(run);
+    await waitFor(() => world.runs.length === 2, 'the next turn');
+    const run2 = world.runs[1];
+    const p2 = run2.prompt;
+    assert.equal(run2.resumedFrom, run.sessionId, 'a resumed session, which never saw the quick answers');
+    const at = p2.indexOf(ASKS_HEAD);
+    const q1 = p2.indexOf('why was the first helper slower?');
+    const q2 = p2.indexOf('is the second one free?');
+    assert.ok(at > 0 && at < q1 && q1 < q2 && q2 < p2.indexOf('## Your turn'), p2);
+    assert.equal(p2.split('Quick answer: It is still working.').length - 1, 2, 'each with its answer');
+
+    send(conv, 'and who makes it?', 'ask');
+    await settle();
+    brainSays('carry on', 'queue');
+    send(conv, 'carry on with the rest');
+    await settle();
+    world.finish(run2);
+    await waitFor(() => world.runs.length === 3, 'the turn after');
+    const p3 = world.runs[2].prompt;
+    assert.ok(p3.includes('and who makes it?'), 'the new question');
+    assert.ok(!p3.includes('why was the first helper slower?') && !p3.includes('is the second one free?'), 'never the earlier ones again');
+    assert.equal(taskState(f.task_id), 'done');
+
+    brainSays('last thing', 'queue');
+    send(conv, 'one last thing');
+    await settle();
+    world.finish(world.runs[2]);
+    await waitFor(() => world.runs.length === 4, 'a turn with nothing new');
+    assert.ok(!world.runs[3].prompt.includes(ASKS_HEAD), 'no empty section');
+  });
+
+  it('S81 a message that interrupts the running turn carries the quick questions too', async () => {
+    recordAsks();
+    const { conv, run } = await startWork('Compare the two phone helpers');
+    send(conv, 'why was the first helper slower?', 'ask');
+    await settle();
+    send(conv, 'do it the way you just said', 'redirect');
+    await settle();
+    await waitFor(() => world.runs.length === 2, 'the redirected turn');
+    assert.ok(run.killed, 'the running turn was stopped');
+    assert.ok(world.runs[1].prompt.includes('why was the first helper slower?'), world.runs[1].prompt);
+  });
+
+  it('S82 a turn that moves to a CLI without this conversation (a fresh prompt) carries them', async () => {
+    recordAsks();
+    const { conv, run } = await startWork('Compare the two phone helpers');
+    send(conv, 'why was the first helper slower?', 'ask');
+    await settle();
+    brainSays('fix that', 'queue');
+    send(conv, 'ok then fix that');
+    await settle();
+    world.chain = ['codex'];
+    world.finish(run);
+    await waitFor(() => world.runs.length === 2, 'the next turn on codex');
+    assert.equal(world.runs[1].resumedFrom, undefined);
+    assert.equal(world.runs[1].prompt.split('why was the first helper slower?').length - 1, 1, 'once');
   });
 
   it('S9 Ask on an agy run: answered from the run-output log (its native store is binary)', async () => {
@@ -1002,6 +1091,232 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     await waitFor(() => state(f.task_id) === 'answered', 'the quick answer');
     assert.equal(taskState(conv), 'awaiting_input');
     assert.equal(listInputRequests(db, tenantId, conv).find((r) => r.request_id === ask.request.request_id)!.status, 'pending');
+  });
+
+  for (const [name, text, expected] of [
+    ['S22b a newer message a run picks up closes the older question', 'Do it from the other account', 'cancelled'],
+    ['S22c a status chase a run picks up leaves the question open', 'any update', 'awaiting_input'],
+  ] as const) {
+    it(name, async () => {
+      const { conv, run } = await startWork('Top up the credits');
+      const older = createTask(db, tenantId, { source: 'text', requestText: 'add twenty credits', conversationId: conv, supersedeAtJoin: false });
+      transitionTask(db, tenantId, older.task_id, 'routed', { eventKind: 'task.routed', routedTo: KEY });
+      transitionTask(db, tenantId, older.task_id, 'running', { eventKind: 'task.progress', eventPayload: { step: 'working' } });
+      const ask = createInputRequest(db, tenantId, older.task_id, { kind: 'choice', prompt: 'Signed in?', params: { options: ['Done', 'Cannot'] } });
+      brainSays(text, 'queue');
+      await new Promise((r) => setTimeout(r, 5));
+      const f = send(conv, text);
+      await settle();
+      assert.equal(taskState(older.task_id), 'awaiting_input', 'nothing is closed while the message only waits');
+      world.finish(run);
+      await waitFor(() => world.runs.length === 2 && taskState(f.task_id) !== 'routed' && taskState(f.task_id) !== 'received', 'a run takes the message');
+      await settle();
+      assert.equal(state(f.task_id), 'picked_up');
+      assert.equal(taskState(older.task_id), expected);
+      const status = listInputRequests(db, tenantId, older.task_id).find((r) => r.request_id === ask.request.request_id)!.status;
+      assert.equal(status, expected === 'cancelled' ? 'cancelled' : 'pending');
+    });
+  }
+
+  it('S22i a question raised after the newer message was sent closes with its turn once a run has started the message', async () => {
+    const { conv, run } = await startWork('Top up the credits');
+    const older = createTask(db, tenantId, { source: 'text', requestText: 'add twenty credits', conversationId: conv, supersedeAtJoin: false });
+    transitionTask(db, tenantId, older.task_id, 'routed', { eventKind: 'task.routed', routedTo: KEY });
+    transitionTask(db, tenantId, older.task_id, 'running', { eventKind: 'task.progress', eventPayload: { step: 'working' } });
+    brainSays('Do it from the other account', 'queue');
+    const f = send(conv, 'Do it from the other account');
+    await new Promise((r) => setTimeout(r, 5));
+    // The older run asks only after the message was sent: the operator never saw it.
+    const ask = createInputRequest(db, tenantId, older.task_id, { kind: 'confirm', prompt: 'May I use your phone?', params: {} });
+    await settle();
+    world.finish(run);
+    await waitFor(() => world.runs.length === 2 && taskState(f.task_id) !== 'routed' && taskState(f.task_id) !== 'received', 'a run takes the message');
+    await settle();
+    assert.equal(state(f.task_id), 'picked_up');
+    assert.equal(taskState(older.task_id), 'cancelled');
+    assert.notEqual(listInputRequests(db, tenantId, older.task_id).find((r) => r.request_id === ask.request.request_id)!.status, 'pending');
+  });
+
+  it('S22d a redirect closes the older question once it is on its way, even before the worker stamps the task started', async () => {
+    const { conv } = await startWork('Set up the deploy');
+    const ask = createInputRequest(db, tenantId, conv, { kind: 'choice', prompt: 'Which AWS account?', params: { options: ['prod', 'staging'] } });
+    assert.equal(taskState(conv), 'awaiting_input');
+    brainSays('use the staging account', 'redirect');
+    await new Promise((r) => setTimeout(r, 5));
+    const f = send(conv, 'actually use the staging account');
+    await settle();
+    assert.equal(state(f.task_id), 'redirect_waiting');
+    assert.equal(taskState(conv), 'awaiting_input', 'nothing is closed while the redirect only waits');
+    const requestStatus = (): string =>
+      listInputRequests(db, tenantId, conv).find((r) => r.request_id === ask.request.request_id)!.status;
+    assert.equal(requestStatus(), 'pending');
+    // The undo window passes: the redirect is applied and the record refired.
+    // The first hop stays live but never stamps the task running.
+    clockOffsetMs += 11_000;
+    world.chain = ['claude', 'codex'];
+    world.skipStamp = true;
+    try {
+      await fu.tick();
+      await waitFor(() => world.runs.length === 2, 'the continued run');
+      await fu.tick();
+      assert.equal(taskState(conv), 'cancelled', 'the older question is closed although the new task never showed as started');
+      assert.equal(requestStatus(), 'cancelled');
+      assert.equal(taskState(f.task_id), 'received', 'the new task is NOT running');
+      assert.equal(state(f.task_id), 'redirected', 'the follow-up row is untouched');
+      const cancelledEvents = (): number =>
+        (db.prepare("SELECT COUNT(*) AS n FROM events WHERE task_id = ? AND kind = 'task.cancelled'").get(conv) as { n: number }).n;
+      assert.equal(cancelledEvents(), 1);
+      await fu.tick();
+      assert.equal(cancelledEvents(), 1, 'the second call is a no-op: no event');
+      // That hop fails on its quota; the next worker takes over and answers.
+      world.skipStamp = false;
+      world.fail(world.runs[1]);
+      await waitFor(() => world.runs.length === 3, 'the next worker');
+      assert.equal(world.runs[2].worker, 'codex');
+      await fu.tick();
+      assert.equal(state(f.task_id), 'picked_up', 'the running stamp is seen');
+      world.finish(world.runs[2]);
+      await waitFor(() => taskState(f.task_id) === 'done', 'the new task answered');
+      const completions = (db.prepare("SELECT COUNT(*) AS n FROM events WHERE task_id = ? AND kind = 'task.completed'").get(f.task_id) as { n: number }).n;
+      assert.equal(completions, 1, 'exactly one completion');
+      assert.equal((await store.listThreads(KEY)).length, 1, 'exactly one record');
+    } finally {
+      world.skipStamp = false;
+    }
+  });
+
+  it('S22e undo inside the window: the older question stays pending and nothing is closed', async () => {
+    const { conv } = await startWork('Set up the deploy');
+    const ask = createInputRequest(db, tenantId, conv, { kind: 'choice', prompt: 'Which AWS account?', params: { options: ['prod', 'staging'] } });
+    brainSays('prefer staging', 'redirect');
+    await new Promise((r) => setTimeout(r, 5));
+    const f = send(conv, 'prefer staging');
+    await settle();
+    assert.equal(state(f.task_id), 'redirect_waiting');
+    const requestStatus = (): string =>
+      listInputRequests(db, tenantId, conv).find((r) => r.request_id === ask.request.request_id)!.status;
+    await fu.tick();
+    assert.equal(taskState(conv), 'awaiting_input');
+    assert.equal(requestStatus(), 'pending');
+    const out = await fu.act(tenantId, f.task_id, { actionId: 'act-undo-22e', action: 'undo' });
+    assert.equal(out.ok, true);
+    assert.equal(state(f.task_id), 'queued');
+    assert.equal(taskState(conv), 'awaiting_input', 'the question is still pending after undo');
+    assert.equal(requestStatus(), 'pending');
+    clockOffsetMs += 5_000; // still inside the original undo window
+    await fu.tick();
+    assert.equal(taskState(conv), 'awaiting_input', 'nothing is closed before the undo window ends');
+    assert.equal(requestStatus(), 'pending');
+  });
+
+  it('S22f a status chase decided redirect leaves the question open', async () => {
+    const { conv } = await startWork('Top up the credits');
+    const ask = createInputRequest(db, tenantId, conv, { kind: 'choice', prompt: 'Signed in?', params: { options: ['Done', 'Cannot'] } });
+    brainSays('any update', 'redirect');
+    await new Promise((r) => setTimeout(r, 5));
+    const f = send(conv, 'any update');
+    await settle();
+    assert.equal(state(f.task_id), 'redirect_waiting');
+    clockOffsetMs += 11_000;
+    world.skipStamp = true;
+    try {
+      await fu.tick();
+      await waitFor(() => world.runs.length === 2, 'the continued run');
+      await fu.tick();
+      assert.equal(taskState(conv), 'awaiting_input', 'a status chase never closes a question');
+      assert.equal(listInputRequests(db, tenantId, conv).find((r) => r.request_id === ask.request.request_id)!.status, 'pending');
+    } finally {
+      world.skipStamp = false;
+    }
+  });
+
+  it('S22g a queued message a run took without stamping it closes the older question once the record\'s run has taken it', async () => {
+    const { conv, run } = await startWork('Top up the credits');
+    const ask = createInputRequest(db, tenantId, conv, { kind: 'choice', prompt: 'Signed in?', params: { options: ['Done', 'Cannot'] } });
+    assert.equal(taskState(conv), 'awaiting_input');
+    brainSays('also email the receipt', 'queue');
+    await new Promise((r) => setTimeout(r, 5));
+    const f = send(conv, 'also email the receipt');
+    await settle();
+    assert.equal(state(f.task_id), 'queued');
+    assert.equal(taskState(conv), 'awaiting_input', 'nothing is closed while the message only waits');
+    const requestStatus = (): string =>
+      listInputRequests(db, tenantId, conv).find((r) => r.request_id === ask.request.request_id)!.status;
+    world.skipClose = true;
+    world.skipStamp = true;
+    try {
+      world.finish(run);
+      await waitFor(() => world.runs.length === 2, 'the next run takes the queued item');
+      await fu.tick();
+      await fu.tick();
+      assert.equal(taskState(conv), 'cancelled', 'the older question is closed although the new task never showed as started');
+      assert.equal(requestStatus(), 'cancelled');
+      assert.equal(taskState(f.task_id), 'received', 'the new task is NOT running');
+      assert.equal(state(f.task_id), 'queued', 'the follow-up row is untouched');
+    } finally {
+      world.skipClose = false;
+      world.skipStamp = false;
+    }
+  });
+
+  it('S22h a third message in the gap before a redirect shows as started: the redirect is the work in progress', async () => {
+    const { conv } = await startWork('Set up the deploy');
+    createInputRequest(db, tenantId, conv, { kind: 'choice', prompt: 'Which AWS account?', params: { options: ['prod', 'staging'] } });
+    brainSays('use the staging account', 'redirect');
+    await new Promise((r) => setTimeout(r, 5));
+    const f = send(conv, 'actually use the staging account');
+    await settle();
+    assert.equal(state(f.task_id), 'redirect_waiting');
+    clockOffsetMs += 11_000;
+    world.chain = ['claude', 'codex'];
+    world.skipStamp = true;
+    try {
+      await fu.tick();
+      await waitFor(() => world.runs.length === 2, 'the continued run');
+      await fu.tick();
+      assert.equal(taskState(conv), 'cancelled');
+      assert.equal(taskState(f.task_id), 'received', 'the new task is NOT running');
+      assert.equal(state(f.task_id), 'redirected');
+      // The gap: a third message asks where things stand.
+      brainSays('where are we', 'ask');
+      const g = send(conv, 'where are we on this?');
+      await settle();
+      await waitFor(() => state(g.task_id) === 'answered', 'the quick answer');
+      const seen = brainCalls.find((c) => c.message.includes('where are we'));
+      assert.equal(seen?.running?.request, 'actually use the staging account', 'the classifier sees the redirect as the running work');
+      const asked = answerCalls.find((c) => c.question.includes('where are we'));
+      assert.equal(asked?.running?.request, 'actually use the staging account', 'the answerer sees the redirect as the running work');
+      assert.equal(glanceCalls.find((c) => c.taskId === g.task_id)?.glanceFor, f.task_id, 'the answer describes the redirect');
+      // The redirect still finishes normally.
+      world.skipStamp = false;
+      world.fail(world.runs[1]);
+      await waitFor(() => world.runs.length === 3, 'the next worker');
+      await fu.tick();
+      world.finish(world.runs[2]);
+      await waitFor(() => taskState(f.task_id) === 'done', 'the redirect answered');
+      assert.equal(state(g.task_id), 'answered');
+      assert.equal((await store.listThreads(KEY)).length, 1, 'exactly one record');
+    } finally {
+      world.skipStamp = false;
+    }
+  });
+
+  it('S22i while the redirect only waits (undo possible), a third message still sees the older parked task as the work in progress', async () => {
+    const { conv } = await startWork('Set up the deploy');
+    createInputRequest(db, tenantId, conv, { kind: 'choice', prompt: 'Which AWS account?', params: { options: ['prod', 'staging'] } });
+    brainSays('use the staging account', 'redirect');
+    await new Promise((r) => setTimeout(r, 5));
+    const f = send(conv, 'actually use the staging account');
+    await settle();
+    assert.equal(state(f.task_id), 'redirect_waiting');
+    brainSays('where are we', 'ask');
+    const g = send(conv, 'where are we on this?');
+    await settle();
+    await waitFor(() => state(g.task_id) === 'answered', 'the quick answer');
+    assert.equal(brainCalls.find((c) => c.message.includes('where are we'))?.running?.request, 'Set up the deploy');
+    assert.equal(answerCalls.find((c) => c.question.includes('where are we'))?.running?.request, 'Set up the deploy');
+    assert.equal(glanceCalls.find((c) => c.taskId === g.task_id)?.glanceFor, conv);
+    assert.equal(taskState(conv), 'awaiting_input', 'nothing is closed while the redirect only waits');
   });
 
   it('S23 worker waiting + "use the staging account": an Answer — the pending question is answered', async () => {
@@ -1534,6 +1849,35 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     world.finish(run);
     await waitFor(() => world.runs.length === 2, 'the next turn');
     assert.match(world.runs[1].prompt, /already got a quick answer to this message and it was not what they wanted/);
+  });
+
+  it('S74 "Stop the work and do this": no brain call, the run is stopped at once, and the prompt says an answer was not enough', async () => {
+    const { conv, run } = await startWork('Build the report');
+    brainSays('total wrong', 'ask');
+    const before = brainCalls.length;
+    const t = createTask(db, tenantId, { source: 'text', requestText: 'why is the total wrong?', conversationId: conv, supersedeAtJoin: false });
+    fu.register({ tenantId, taskId: t.task_id, conversationId: conv, requested: 'work_now' });
+    await settle();
+    await waitFor(() => world.runs.length === 2, 'the redirected run');
+    assert.equal(brainCalls.length, before, 'the operator decided: no brain pick');
+    assert.deepEqual(world.stops.map((s) => s.dispatchId), [run.dispatchId], 'one stop of the running work');
+    const row = getFollowup(db, tenantId, t.task_id)!;
+    assert.equal(row.kind, 'redirect');
+    assert.equal(row.decided_by, 'operator');
+    assert.equal(row.undo_until, null, 'no undo window');
+    assert.match(world.runs[1].prompt, /already got a quick answer to this message and it was not what they wanted/);
+    assert.ok(world.runs[1].prompt.includes('why is the total wrong?'));
+  });
+
+  it('S75 "Not happy with the answer": redirected at once, and the prompt asks for a proper answer, not just action', async () => {
+    const { conv, run } = await startWork('Build the report');
+    const t = createTask(db, tenantId, { source: 'text', requestText: 'which regions does it cover?', conversationId: conv, supersedeAtJoin: false });
+    fu.register({ tenantId, taskId: t.task_id, conversationId: conv, requested: 'redo_now' });
+    await settle();
+    await waitFor(() => world.runs.length === 2, 'the redirected run');
+    assert.deepEqual(world.stops.map((s) => s.dispatchId), [run.dispatchId]);
+    assert.match(world.runs[1].prompt, /was not happy with it: it was wrong, thin or missed the point/);
+    assert.ok(!world.runs[1].prompt.includes('they want it acted on'));
   });
 
   it('S72 no model could write the answer: a status check keeps the progress line, any other question goes to the worker', async () => {

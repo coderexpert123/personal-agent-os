@@ -1046,7 +1046,7 @@ a third of it and 10 s, a cheap-model call at least 5 s, Groq 6 s kept back). No
 reason `assistant unavailable`; a fallback decision is never re-decided. `answer` is only
 offered while the worker waits on a free-text `input_requests` question. A voice follow-up
 is decided only once its transcript exists. With the reading agent on, the engine sends `widened: true`: ask covers any question this conversation or the work so far answers (no confidence gate), and redirect also covers additions that belong in the running work's result; otherwise the earlier criteria and the 0.75 ask gate apply.
-**An Ask that falls short becomes work (2026-12-16).** Whoever picked the Ask, when the quick answer says it needs new work, finds nothing, or no model could write it (the progress-log line, except for a status check), nothing is posted as the answer: the brain reads the operator's own words again with `actOnly: true` (Ask is not on offer) and the message goes out as Redirect (usual undo window) or After this, `decided_by: brain`, `reason: needs work | no quick answer`. No model, or no work running any more, means After this. The same `actOnly` pick serves a tap on "Act on this instead" (`requested: work`, below); that message also carries `ACT_NOT_ANSWER_FRAMING` in its prompt and the Glance pre-check skips it. The Notes panel's Ask tab is separate: it never becomes part of the conversation.
+**An Ask that falls short becomes work (2026-12-16).** Whoever picked the Ask, when the quick answer says it needs new work, finds nothing, or no model could write it (the progress-log line, except for a status check), nothing is posted as the answer: the brain reads the operator's own words again with `actOnly: true` (Ask is not on offer) and the message goes out as Redirect (usual undo window) or After this, `decided_by: brain`, `reason: needs work | no quick answer`. No model, or no work running any more, means After this. The same `actOnly` pick serves a tap on "Act on this instead" (`requested: work`, below); that message also carries `ACT_NOT_ANSWER_FRAMING` in its prompt and the Glance pre-check skips it. **"Stop the work and do this" (2026-12-18)**: shown under a quick answer (and in its options) while the conversation's work runs; `make to:redirect` on the answered Ask clones it as `requested: work_now` — no brain pick, an operator Redirect at once (no undo window; the usual 10-minute confirm in the app), same framing; with nothing running it is an ordinary next turn. The Notes panel's Ask tab is separate: it never becomes part of the conversation.
 
 **Delivery (pa thread store, additive).** After this / Redirect become `PendingItem`s on the
 conversation's lane record (`pendingItems`, idempotent by the follow-up's task id, 50 max).
@@ -1123,11 +1123,18 @@ place of Send after (`waitingOnTypedAnswer`), and the brain's question includes 
 option only then (`waitingQuestion.answerable`). Choice/form/sign-in cards are answered on
 the card. If the question closed before the follow-up is handled, it becomes `queue`.
 
+**A message on its way closes older questions (2026-12-16; redirects 2026-12-17).** Nothing is cancelled when the
+message is sent, nor while an automatic redirect still waits for undo. Once a run holds it (`picked_up`), or the
+item is already on its way (the follow-up `redirected` after the undo window, or the record's live run took it),
+every `awaiting_input` task of the conversation whose pending question predates that run is cancelled
+(`superseded_by`), so the old turn does not stay open beside the new one. A status chase or a machine-origin
+message cancels nothing, and an Ask never runs, so it never cancels.
+
 **HTTP.**
 
 | endpoint | body | notes |
 |---|---|---|
-| `POST /api/v1/followups/:taskId/actions` | `{action_id, action, to?, text?}` | `action`: `undo \| redirect_now \| remove \| make \| edit \| retry`; `make` needs `to: queue \| redirect \| ask`; `edit` needs `text` (1..3000). 200 `{ok, followup}`; refusals 409 `{ok:false, error, followup}`; a repeated `action_id` returns the stored result. `make to:queue` on an `answered` Ask ("Act on this instead") sends the message again as work: a new follow-up with `requested: work` (`task_id` in the reply, attachments copied, one per `action_id`); with nothing running it is an ordinary next turn (row `released`). 404 when v2 is off. |
+| `POST /api/v1/followups/:taskId/actions` | `{action_id, action, to?, text?}` | `action`: `undo \| redirect_now \| remove \| make \| edit \| retry`; `make` needs `to: queue \| redirect \| ask`; `edit` needs `text` (1..3000). 200 `{ok, followup}`; refusals 409 `{ok:false, error, followup}`; a repeated `action_id` returns the stored result. `make to:queue` (or `to:redirect`, "Stop the work and do this": `requested: work_now`, redirected at once) on an `answered` Ask ("Act on this instead") sends the message again as work: a new follow-up with `requested: work` (`task_id` in the reply, attachments copied, one per `action_id`); with nothing running it is an ordinary next turn (row `released`). 404 when v2 is off. |
 | `POST /api/v1/tasks/:id/cancel` | — | on a waiting follow-up: its `remove` action (only its own item goes; the run it waits behind is untouched). |
 | `GET /api/v1/conversations/:id` | — | each follow-up task carries `followup` (`state, requested, kind, decided_by, reason, version, undo_until, target_task, continued_on, answer{ack,source,channel}, last_error`); a turn a redirect stopped carries `redirect_marks`; glance lines of a follow-up carry `followup` + `source`; `followups_v2: true` when the engine runs; every turn carries `answer_parts` (Turn parts below). |
 
@@ -2441,7 +2448,7 @@ stdout: `voice-inbox: gateway descriptor published (<instance_id>)` or
 `no-enrol-token | invalid-descriptor:<code> | http-<status> | network`.
 `startDescriptorPublish` never throws.
 
-## To-dos (v27)
+## To-dos (v27; note and conversation link v33)
 
 Tenant-scoped personal to-do list stored in the ledger `todos` table (`id` =
 `'td-<12 hex>'`, `tenant_id`, `text` trimmed `1..500`, `done` integer `0|1`,
@@ -2450,22 +2457,54 @@ ISO-8601 Z `created_at` / `updated_at`), capped per tenant at `TODO_MAX = 200`
 `src/todos.ts` and `scripts/todos.py` (`TODO_MAX = 200` also in
 `public/todos-import.js`).
 
+v33 (2026-12-16) adds two nullable columns, never both set on one row: `note`
+(trimmed, up to `TODO_NOTE_MAX = 2000`) and `conversation_id` (an existing
+conversation of the same tenant). `TODO_SHORT_MAX = 50` is what fits two lines
+of a phone row: required for every `scripts/todos.py add`, guidance in
+the app (the row shows two lines, then dots). One OPEN linked to-do per
+conversation: making another replaces it.
+
+While a linked to-do is open, its conversation reads `waiting` instead of
+`needs_you` as long as every ask in it is older than the to-do. A newer
+question or a newer answer that leaves a step asks again. Ticking the to-do
+clears the stored `next_action` it was made from (kept when a later answer
+landed); an open question closes only by being answered.
+
+Opening a newer answer brings the open linked to-do up to date
+(`followLinkedTodo`, inside `POST /conversations/:id/viewed`): its text becomes
+the answer's `next_action` and its
+`created_at` becomes now, so the conversation goes back behind it; with no
+`next_action` the to-do is deleted. Only an answer to a turn sent after the
+to-do was made counts, and nothing changes while other work in the conversation
+is live or a question is open. The reply then carries
+`"todo":{"change":"updated"|"removed","text":"…"}`. Workers are told about the
+open to-do after the notes digest (`linkedTodoPromptNote`, python twin
+`read_linked_todo_note`), so a step that still stands is passed again.
+
+Every `ConversationSummaryRow` carries `on_todo_list: boolean`: true while the
+open linked to-do stands for the conversation (held asks, an answer older than
+the to-do, or an answer already read). Running work, a newer unread answer, a
+newer question or a failure makes it false. The PWA's Recent list leaves such
+rows out unless pinned; `view=recent` still sends them, because the Android
+alerts read that list and treat a first appearance as nothing new. Older
+conversations and search still show them. The public share drops the field.
+
 Authenticated below `authenticateSession` (NOT role-gated — member tenants see
 and mutate only their own rows; foreign/unknown ids answer `404`):
 
 | Method + path | Body | Success | Errors |
 |---|---|---|---|
-| `GET /api/v1/todos` | — | `{"ok":true,"todos":[…]}` (oldest first) | — |
-| `POST /api/v1/todos` | `{"text":"…"}` | `{"ok":true,"todo":{…}}` | `400` empty after trim / `>500` / non-string |
+| `GET /api/v1/todos` | — | `{"ok":true,"todos":[…],"short_max":50}` (oldest first) | — |
+| `POST /api/v1/todos` | `{"text":"…"}`, optional `note` or `conversation_id` | `{"ok":true,"todo":{…}}` | `400` empty after trim / `>500` / non-string / both extras; `404` unknown conversation |
 | `POST /api/v1/todos/clear-done` | — | `{"ok":true,"removed":N}` | — |
-| `PATCH /api/v1/todos/:id` | `{"done":bool}` and/or `{"text":"…"}` | `{"ok":true,"todo":{…}}` | `400` invalid; `404` unknown/foreign id |
+| `PATCH /api/v1/todos/:id` | any of `{"done":bool}`, `{"text":"…"}`, `{"note":"…"\|null}` | `{"ok":true,"todo":{…}}` | `400` invalid; `404` unknown/foreign id |
 | `DELETE /api/v1/todos/:id` | — | `{"ok":true}` | `404` unknown/foreign id |
 
 Wrong method on a `/api/v1/todos*` path answers `405 {"ok":false,"error":"method not allowed"}`; deeper unknown subpaths answer `404`.
-Response item shape: `{ id, text, done: boolean, createdAt, updatedAt }`.
+Response item shape: `{ id, text, done: boolean, createdAt, updatedAt, note, conversationId, conversationTitle }`; `conversationTitle` is the linked conversation's current title, shown small under the to-do (null when it has none).
 Writes bump SQLite `data_version`, triggering the server's existing WS `changed` nudge for cross-device sync without extra events or ref-ids.
 
-Assistant-side CLI: `scripts/todos.py` resolves the operator-role tenant (`PA_VOICE_INBOX_TENANT` → `PA_OPERATOR_USER_ID` → single `role = 'operator'` row, never a member; missing ledger prints `ledger missing: start the server first` exit 2) with subcommands `add --text`, `list`, `done (--id|--text)`, `reopen (--id|--text)`, `delete (--id|--text)`, `clear-done`.
+Assistant-side CLI: `scripts/todos.py` resolves the operator-role tenant (`PA_VOICE_INBOX_TENANT` → `PA_OPERATOR_USER_ID` → single `role = 'operator'` row, never a member; missing ledger prints `ledger missing: start the server first` exit 2) with subcommands `add --text [--note | --conversation]` (text over 50 characters is refused), `list`, `done (--id|--text)`, `reopen (--id|--text)`, `delete (--id|--text)`, `clear-done`.
 
 ## Conversation notes and Ask side thread (schema v28, 2026-11-30)
 
@@ -2473,7 +2512,7 @@ Always on; the `thread_notes_*` keys below only tune it. Spec and rulings: `plan
 
 **Tables (ledger v28, created by the schema text; no migration function).** `conversation_notes` (`note_id` `cn-<12 hex>`, `source` auto/you/ask, `edited`, `pinned`, `status` active/dismissed, `version`), `conversation_asks` (`ask_id` `ca-<12 hex>`, `origin` thread/busy, `state` answering/answered/failed, per-conversation `seq`, `client_request_id` unique per tenant) and `conversation_notes_state` (one row per conversation: refresh state, lease, attempts, event cursor, `digest_text`). `src/thread-notes-store.ts` is the only TypeScript reader/writer; every statement filters on `tenant_id` AND `conversation_id`. Byte twins: `tests/test_worker_scripts.py` `SCHEMA_SQL`; structural copy in `pa/tests/voice-inbox-fallback.test.ts` (AI-405).
 
-**Note ownership and the Ask thread.** A note with `locked = 1` is read-only context to the automatic refresh: it never appears among the notes the refresh may change, and its predicates all require `locked = 0` (the store enforces this in its SQL). Among unlocked notes the refresh may update any active one, but it removes only untouched automatic notes (source `auto`, not edited, not pinned). Its adds are deduplicated against every stored note, dismissed rows included, so a dismissed note's text is not added again while that row is kept (newest 100). An Ask is a side thread: it never becomes a turn and never reaches a lane worker, and its history is replayed with the stable prefix first so the provider cache hits.
+**Note ownership and the Ask thread.** A note with `locked = 1` is read-only context to the automatic refresh: it never appears among the notes the refresh may change, and its predicates all require `locked = 0` (the store enforces this in its SQL). Among unlocked notes the refresh may update any active one, but it removes only untouched automatic notes (source `auto`, not edited, not pinned). Its adds are deduplicated against every stored note, dismissed rows included, so a dismissed note's text is not added again while that row is kept (newest 100). An Ask is a side thread: it never becomes a turn, but its question and answer reach the next turn's prompt once (see "Quick questions in the next prompt"), and its history is replayed with the stable prefix first so the provider cache hits.
 
 **Engine bounds (`src/thread-notes-engine.ts`).** After a finished, non-hidden turn the conversation is due after a quiet period (default 45 s; a later turn pushes it out). At most 2 model calls in flight server-wide and one per conversation; asks start before refreshes. A refresh fails after 3 attempts; 5 refresh failures in a row pause updates for 15 minutes and write one infra alert (`thread-notes-paused`); asks keep working while paused. Daily refresh-call cap `thread_notes_daily_calls`. At most 20 asks per tenant per 10 minutes (429 after). Limits per conversation: 60 active notes, 40 automatic. The digest the worker sees is at most 1,500 characters. Asks read the full history up to `thread_notes_history_max_chars` and replay the side thread from ledger rows (no resumed CLI session).
 
@@ -2502,7 +2541,7 @@ Always on; the `thread_notes_*` keys below only tune it. Spec and rulings: `plan
 | `GET /asks/:askId` | — | `200 {ok, ask}` |
 | `POST /asks/:askId/retry` | — | `202 {ok, ask}` |
 
-**Search (2026-12-02):** `GET /api/v1/notes?q=<text>[&limit=n]` (not under a conversation; session-authenticated, tenant from the session only) searches the tenant's ACTIVE notes across all its conversations. `q` is split on whitespace, every term must appear (AND, case-insensitive contains; `%` and `_` are literal). `200 {ok, q, results: [{conversation_id, conversation_title|null, note}]}`, pinned first then newest; `limit` default 50, clamped to 100. `400` for a missing/blank/over-200-character `q` or a non-positive-integer `limit`; `405` for any non-GET method; `503 notes not available` when the engine is not running. Another tenant's notes never appear.
+**Search:** notes have no search endpoint of their own. The conversation search (`GET /api/v1/conversations?q=`) also matches the text of a conversation's ACTIVE notes and returns the conversation.
 
 The conversation detail payload gains `conversation.notes = {count, state, updated_at}` only while the engine runs; the public share payload never carries it.
 
@@ -2525,6 +2564,24 @@ The write never touches `conversation_meta.updated_at` on an existing row, becau
 **Recent list.** `?view=recent` returns every pinned thread whatever its band — `older`, or a hidden thread with no status — besides the live and history threads. The server order is unchanged (a null rank sorts last). The PWA owns the grouping: pinned rows leave their band and head the list under "Pinned", sorted `pinned_at DESC, conversation_id DESC`, and unpinned rows keep their bands.
 
 **Sync.** A pin is a ledger write, so it rides the existing `changed` push and the list ETag; nothing new is added. The list re-render key `listSignature` carries `pinned_at`.
+
+## Quick questions in the next prompt (schema v35, 2026-12-17)
+
+`conversation_asks.passed_task_id` (TEXT) is the turn whose prompt carried the question and its answer; NULL means no turn has. The migration backfills nothing.
+
+**What is passed.** `prepareLaneDispatch` adds a "Quick questions asked since your last turn" section before `## Your turn` on every prompt shape: first, resumed, moved to another CLI, redirected. It holds the conversation's answered asks with a NULL mark, then marks them with the turn's newest task. Thanks-only, failed and still-running asks are left out; one answered later goes to the next turn. A retry, and a prompt that cannot resume its session, repeat what the same turn was already given.
+
+**Limits.** 8,000 characters in all, 600 per question, 2,000 per answer. The newest are kept; what does not fit stays unmarked for the next turn. Reading or marking never blocks a dispatch.
+
+## Deleted conversations (schema v34, 2026-12-16)
+
+`conversation_meta.deleted_at` (TEXT, ISO-8601 Z) is the time the operator deleted a conversation; NULL means not deleted. Nothing is removed: tasks, files, notes, the share token and a linked to-do all stay.
+
+**Writers.** `POST /api/v1/conversations/:id/delete` with body `{"deleted": true|false}` (`setConversationDeleted`), and `scripts/deleted_conversations.py restore`. A delete first stops what is still going: live and queued turns, a detached background run, scheduled checks. Failed turns keep their state. Restoring does not restart stopped work. The reply is `{ok: true, changed, deleted_at}`. Refusals: 404 `not found` (unknown or another tenant's), 400 `invalid json` / `deleted must be true or false`, 405. Neither writer moves an existing row's `updated_at`.
+
+**Readers.** `deletedConversationSql` is the one predicate; `hiddenTurnSql` carries it, so every list, search, count, detail and share reader hides the conversation (detail and share answer 404). `listTodos` applies it to linked to-dos, and the fork and feedback banners drop a link to a hidden conversation. pa's `voiceInboxPlacementCandidates` never offers one as a place to continue. Raw readers (`GET /tasks`, worker scripts, recall) are unchanged.
+
+**Coming back.** A message the operator sends into a deleted conversation shows the whole conversation again, so no request is worked on out of sight. A system turn or a skill card does not.
 
 ## Conversation forks (schema v30, 2026-12-07)
 
@@ -2554,4 +2611,4 @@ Schema: `conversation_meta.forked_from TEXT` — v30, additive and nullable (`mi
 
 **Rename.** `POST /api/v1/conversations/:id/title`, body `{"title"}` — the ONLY writer of an operator-given title (ledger.ts `renameConversation`). Tenant gate first: an unknown or another tenant's conversation answers `404 {"ok":false,"error":"not found"}` before any body work (the pin endpoint's order). Body: null or unparseable → `400 {"ok":false,"error":"invalid json"}`; title not text of 1–60 chars after trim → `400 {"ok":false,"error":"title must be text of 1 to 60 characters"}`; other methods → `405`. Success: `200 {ok, changed, title, summary_refresh: 'queued' | 'not-needed'}`. The title is written unconditionally and stamped `title_updated_at` = now — an explicit operator act, never worker churn to be damped; an unchanged title writes nothing; `summary_refresh: 'queued'` only when the conversation has a finished, visible turn (nothing finished = nothing to re-summarize), `'not-needed'` otherwise. `conversation_meta.updated_at` never moves on an existing row.
 
-**Summary-line refresh.** The notes engine's THIRD job (src/thread-notes-engine.ts; the model call is pa `notes-refresher.ts` `refreshConversationSummary`): it picks `recap_refresh_at` markers (`listPendingRecapRefreshes`, oldest first), makes ONE cheap tool-less call carrying the title, the current recap, the notes and the finished turns (a fresh fork: the PARENT's turns), and writes the new recap with `writeRefreshedRecap` — which bypasses the sticky gates on purpose (the rename is what made the old recap stale) — or keeps the current recap when the model answers `{"keep": true}`. A failed attempt defers the marker (`deferRecapRefresh`: `SUMMARY_RETRY_BASE_MS` = 60 s × attempt) and the job gives up after `SUMMARY_MAX_ATTEMPTS` = 3, leaving the old recap in place. It shares the notes jobs' in-flight bound and daily cap. A SECOND writer arms the same marker: a completion whose `--recap` the sticky gate refused as a genuine change (containment below `RECAP_STICKY_MIN_OVERLAP` against the stored recap) sets `recap_refresh_at` = the close time in the same transaction (task_complete.py `arm_recap_refresh_if_dropped`), so a stale line is rewritten from the finished turns instead of staying wrong; a paraphrase, an accepted recap, a glance close, or a ledger without the column sets nothing.
+**Summary-line refresh.** The notes engine's THIRD job (src/thread-notes-engine.ts; the model call is pa `notes-refresher.ts` `refreshConversationSummary`): it picks `recap_refresh_at` markers (`listPendingRecapRefreshes`, oldest first), makes ONE cheap tool-less call carrying the title, the current recap, the notes and the finished turns (a fresh fork: the PARENT's turns), and writes the new recap with `writeRefreshedRecap` — which bypasses the sticky gates on purpose (the rename is what made the old recap stale) — or keeps the current recap when the model answers `{"keep": true}`. A failed attempt defers the marker (`deferRecapRefresh`: `SUMMARY_RETRY_BASE_MS` = 60 s × attempt) and the job gives up after `SUMMARY_MAX_ATTEMPTS` = 3, leaving the old recap in place. It shares the notes jobs' in-flight bound and daily cap. A SECOND writer settles a refused `--recap` (task_complete.py `settle_dropped_recap`): a GENUINE change (containment below `RECAP_STICKY_MIN_OVERLAP`, or a negation word (not, no, never, cannot, yet, n't) present in one line and not the other) from the newest turn of a conversation under the flip guard is STORED (recap and `recap_updated_at`, `recap_refresh_at` cleared) because the worker's own line is the best one available; a genuine change from an older turn, or a flip (6+ tasks, containment below `RECAP_FLIP_MAX_OVERLAP`), keeps the recap and sets `recap_refresh_at` = the close time in the same transaction so the job above rewrites it; a paraphrase, a glance close, or an empty recap changes nothing, and a ledger without the column is never armed.

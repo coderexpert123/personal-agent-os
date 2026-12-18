@@ -132,6 +132,16 @@ public class MainActivity extends Activity {
   private boolean floorPending = false;
   // Profile selection precedes applyPath's floor arm by a network probe.
   private boolean probingSwitch;
+  /** 2.1.18: only the LATEST openCurrent may load a page. A superseded probe
+   *  answer is dropped, so quick switches never load a profile left behind. */
+  private int openSeq = 0;
+  /** The profile and conversation of the probe in flight ("" / null = none). */
+  private String openingKey = "";
+  private String openingConv = null;
+  /** The conversation the pending floor load opens, kept until it commits. */
+  private String floorConv = null;
+  /** Reloads spent on a page that is not the current profile's (max 2). */
+  private int healTries = 0;
   /** The exact origin the pending floor load is for; the first committed entry
    *  must match it (a stale same-host callback must not fix the floor). */
   private String floorOrigin = "";
@@ -140,6 +150,8 @@ public class MainActivity extends Activity {
   // One outstanding press. Navigation revokes its authority to leave the app.
   private ValueCallback<String> pendingBack;
   private volatile long lastProfileSwitchMs;
+  /** When the one-tap switch last really started one (UI thread only). */
+  private long switchStartedMs = -8000;
   /** The current profile's chosen path: PathChooser DIRECT/RELAY, or ""
    *  while unknown (resume re-probes it, correction C-5). */
   private String currentPath = "";
@@ -513,8 +525,14 @@ public class MainActivity extends Activity {
     if (p == null) return;
     probingSwitch = !p.key().equals(floorProfileKey);
     setUnreachable(false);
-    final String convId = pendingConversationId;
+    String wanted = pendingConversationId;
     pendingConversationId = null;
+    // Superseding a probe for the same profile must not lose its conversation.
+    if (wanted == null && p.key().equals(openingKey)) wanted = openingConv;
+    final String convId = wanted;
+    openingKey = p.key();
+    openingConv = convId;
+    final int seq = ++openSeq;
     io.execute(new Runnable() {
       @Override
       public void run() {
@@ -522,6 +540,9 @@ public class MainActivity extends Activity {
         runOnUiThread(new Runnable() {
           @Override
           public void run() {
+            if (seq != openSeq) return; // a newer choice owns the screen
+            openingKey = "";
+            openingConv = null;
             probingSwitch = false;
             applyPath(p, path, convId);
           }
@@ -565,8 +586,15 @@ public class MainActivity extends Activity {
     }
     // The pending load (re)targets this origin; a direct<->relay switch while
     // still pending supersedes the earlier one.
-    if (floorPending) floorOrigin = originOf(p.originFor(path));
+    if (floorPending) {
+      floorOrigin = originOf(p.originFor(path));
+      floorConv = convId;
+    }
     pendingBack = null;
+    // Already on this very page: a #c= load would be a same-document move that
+    // never re-runs the page's boot code, so the conversation would not open.
+    boolean sameDocument = convId != null && !convId.isEmpty() && !floorPending
+        && ProfileHistoryPolicy.floorEntryMatches(p.originFor(path), loadedOrigin);
     // A profile switch loads a DIFFERENT app into the one shared WebView, so the
     // previous profile's back/forward entries are dead weight that inflates the
     // history toward Android's ~50-entry cap. Drop them BEFORE the new load.
@@ -578,7 +606,12 @@ public class MainActivity extends Activity {
       web.stopLoading();
       web.clearHistory();
     }
-    web.loadUrl(deepLinkUrl(convId, p.originFor(path)));
+    if (sameDocument) {
+      web.evaluateJavascript("location.hash='#c='+encodeURIComponent("
+          + JSONObject.quote(convId) + ");location.reload()", null);
+    } else {
+      web.loadUrl(deepLinkUrl(convId, p.originFor(path)));
+    }
     boolean relay = PathChooser.RELAY.equals(path);
     backupStrip.setVisibility(relay ? View.VISIBLE : View.GONE);
     if (relay && !PathChooser.RELAY.equals(lastShownPath)) {
@@ -698,6 +731,10 @@ public class MainActivity extends Activity {
       // tickets so a stale reply is never delivered into the new page.
       pendingSessionTickets.clear();
       super.onPageStarted(view, url, favicon);
+      // The page being left can reload itself after the switch load was issued,
+      // which cancels that load: check once things settle.
+      if (pageIsCurrentProfile()) healTries = 0;
+      else scheduleProfileCheck();
     }
 
     @Override
@@ -707,6 +744,7 @@ public class MainActivity extends Activity {
       if (floorPending && ProfileHistoryPolicy.floorEntryMatches(floorOrigin, originOf(url))) {
         historyFloor = view.copyBackForwardList().getCurrentIndex();
         floorPending = false;
+        floorConv = null;
         pendingFloorCrumb = ProfileHistoryPolicy.floorBreadcrumb(profileLabelForLog(), historyFloor);
       }
     }
@@ -752,6 +790,52 @@ public class MainActivity extends Activity {
       }
       return true; // handled — never let the default (crash the app) run
     }
+  }
+
+  /** Whether the page on screen belongs to the current profile. */
+  private boolean pageIsCurrentProfile() {
+    return pageBelongsTo(currentProfile());
+  }
+
+  private boolean pageBelongsTo(Profile p) {
+    return p != null && ProfileHistoryPolicy.pageBelongsTo(
+        loadedOrigin, p.directOrigin, p.relayOrigin);
+  }
+
+  /** The stored profile whose page is on screen, or null. */
+  private Profile profileOnScreen() {
+    if (pageIsCurrentProfile()) return currentProfile();
+    for (Profile p : new ArrayList<Profile>(profiles)) {
+      if (pageBelongsTo(p)) return p;
+    }
+    return null;
+  }
+
+  private final Runnable profileCheck = new Runnable() {
+    @Override
+    public void run() {
+      healProfileMismatch();
+    }
+  };
+
+  private void scheduleProfileCheck() {
+    returnHandler.removeCallbacks(profileCheck);
+    returnHandler.postDelayed(profileCheck, 400);
+  }
+
+  /**
+   * 2.1.18: the screen must show the profile that is current. When another
+   * stored profile's page is up and no choice is in flight, load the current
+   * profile again (at most twice in a row). UI thread only.
+   */
+  private void healProfileMismatch() {
+    if (web == null || isFinishing() || isDestroyed()) return;
+    if (probingSwitch || !openingKey.isEmpty() || currentPath.isEmpty()) return;
+    if (pageIsCurrentProfile() || profileOnScreen() == null || healTries >= 2) return;
+    healTries++;
+    if (pendingConversationId == null) pendingConversationId = floorConv;
+    floorProfileKey = ""; // load it as a switch: clear history, fix a new floor
+    openCurrent();
   }
 
   /** Whether <host> is the CURRENT profile's direct or relay host — the only
@@ -1244,9 +1328,13 @@ public class MainActivity extends Activity {
     return profiles.size();
   }
 
-  /** The current profile's directory label, "" when unknown (contract 13.7
-   *  extension). Runs from the JS-bridge thread, same read pattern as profileCount. */
+  /** The directory label of the profile whose page is ON SCREEN (2.1.18: during
+   *  a switch the old page still shows, and it must keep its own name), else the
+   *  current profile's; "" when unknown (contract 13.7 extension). Runs from the
+   *  JS-bridge thread, same read pattern as profileCount. */
   String currentProfileLabel() {
+    Profile shown = profileOnScreen();
+    if (shown != null && shown.label != null && !shown.label.isEmpty()) return shown.label;
     return ProfileStore.labelOf(profiles, currentKey);
   }
 
@@ -1260,7 +1348,7 @@ public class MainActivity extends Activity {
    * current unknown, nothing done.
    */
   boolean switchToNextProfile() {
-    long now = android.os.SystemClock.elapsedRealtime();
+    final long now = android.os.SystemClock.elapsedRealtime();
     if (now - lastProfileSwitchMs < 1500) return true;
     final String next = ProfileStore.otherProfileKey(new ArrayList<Profile>(profiles), currentKey);
     if (next == null) return false;
@@ -1270,9 +1358,14 @@ public class MainActivity extends Activity {
     runOnUiThread(new Runnable() {
       @Override public void run() {
         try {
+          // A second tap while the first switch still loads must not undo it.
+          if ((probingSwitch || floorPending) && now - switchStartedMs < 8000) return;
           String again = ProfileStore.otherProfileKey(profiles, currentKey);
           Profile p = ProfileStore.find(profiles, again);
-          if (again != null && again.equals(next) && p != null) chooseProfile(p);
+          if (again != null && again.equals(next) && p != null) {
+            switchStartedMs = now;
+            chooseProfile(p);
+          }
         } catch (Exception e) {
           Log.w(TAG, "switchToNextProfile failed", e);
         }
@@ -1832,6 +1925,7 @@ public class MainActivity extends Activity {
     // exception is the auto-return below (contract 13.5, 2026-12-01).
     if (!currentPath.isEmpty()) {
       maybeRechooseOnResume();
+      if (!pageIsCurrentProfile()) scheduleProfileCheck();
     }
     // Auto-return: coming back to the app is the natural moment to try the
     // direct path again; the policy's cadence still holds.
@@ -1859,6 +1953,10 @@ public class MainActivity extends Activity {
         runOnUiThread(new Runnable() {
           @Override
           public void run() {
+            // A switch since then already chose its own path; choosing again
+            // would reload over the conversation it opened.
+            if (!p.key().equals(currentKey) || !path.equals(currentPath)
+                || !openingKey.isEmpty()) return;
             openCurrent();
           }
         });
@@ -2031,6 +2129,15 @@ public class MainActivity extends Activity {
       openCurrent();
       return;
     }
+    // The tapped profile is current but its page is not up yet (a switch is
+    // still loading): the page on screen is the other profile's and does not
+    // know this conversation. Open it with the load instead.
+    if (probingSwitch || floorPending || !openingKey.isEmpty() || currentPath.isEmpty()
+        || !pageIsCurrentProfile()) {
+      pendingConversationId = id;
+      openCurrent();
+      return;
+    }
     openConversationLive(id);
   }
 
@@ -2062,7 +2169,7 @@ public class MainActivity extends Activity {
     final String[] raw = {""};
     a.runOnUiThread(new Runnable() {
       @Override public void run() {
-        if (a.web == null || !profileKey.equals(a.currentKey)
+        if (a.web == null || !profileKey.equals(a.currentKey) || !a.pageIsCurrentProfile()
             || (a.unreachableView != null && a.unreachableView.getVisibility() == View.VISIBLE)) {
           done.countDown();
           return;

@@ -561,6 +561,10 @@ describe('sync twins: hand-duplicated shared text stays byte-equal', () => {
     const pyAct = /ACT_NOT_ANSWER_FRAMING = \(\s*"([^"]*)"\)/.exec(pySource)?.[1];
     assert.ok(tsAct && pyAct, 'ACT_NOT_ANSWER_FRAMING not found on both sides');
     assert.equal(pyAct, tsAct, 'the act-on-this wording drifted between TS and python');
+    const tsRedo = /export const ANSWER_NOT_GOOD_FRAMING =\s*'([^']*)';/.exec(tsSource)?.[1];
+    const pyRedo = /ANSWER_NOT_GOOD_FRAMING = \(\s*"([^"]*)"\)/.exec(pySource)?.[1];
+    assert.ok(tsRedo && pyRedo, 'ANSWER_NOT_GOOD_FRAMING not found on both sides');
+    assert.equal(pyRedo, tsRedo, 'the not-happy wording drifted between TS and python');
 
     // Both builders must actually render the suffix — a twin that dropped it
     // would still pass the literal comparison above.

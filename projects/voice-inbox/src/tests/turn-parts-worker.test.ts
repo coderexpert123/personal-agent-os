@@ -209,6 +209,35 @@ describe('turn parts — worker writer', () => {
     assert.equal(turn.answer_parts![0].for_task, F);
   });
 
+  it('TW4 stable answer cards (2026-12-18): a --for part closes the message of the same turn at once, and never folds when the turn closes', async () => {
+    const R = running('Build the three phone changes');
+    const F = createTask(db, TENANT, { source: 'text', requestText: 'why does the picture go back to the Mac?', conversationId: R, supersedeAtJoin: false }).task_id;
+    transitionTask(db, TENANT, F, 'routed', { eventKind: 'task.routed', routedTo: '0_5' });
+    transitionTask(db, TENANT, F, 'running', { eventKind: 'task.progress' });
+    const marker = JSON.stringify({ turn_group: 'g-tw4', turn_tasks: [R, F] });
+    for (const id of [R, F]) {
+      db.prepare("INSERT INTO events (tenant_id, task_id, ref_id, kind, summary, payload_json, ts) VALUES (?, ?, ?, 'task.progress', NULL, ?, ?)")
+        .run(TENANT, id, `mk-${id}`, marker, new Date().toISOString());
+    }
+    db.prepare('UPDATE tasks SET worker_dispatch_id = ? WHERE task_id = ?').run('dsp-tw4', R);
+    const mine = { PA_WORKER_DISPATCH_ID: 'dsp-tw4' };
+    const answer = '**The phone could send the picture itself.** Today it goes through the Mac because the question is built there.';
+
+    const shared = py(['--task', R, '--part', 'picture', '--title', 'Picture straight from the phone', '--for', F, '--long', answer], mine);
+    assert.equal(shared.status, 0, `${shared.stdout}${shared.stderr}`);
+    assert.equal(JSON.parse(shared.stdout.trim().split('\n').pop()!).for_task_closed, F);
+    const member = db.prepare('SELECT state, result_summary FROM tasks WHERE task_id = ?').get(F) as { state: string; result_summary: string };
+    assert.equal(member.state, 'done', 'the answered message is closed, so nothing is left for the safety net');
+    assert.equal(member.result_summary, answer);
+    assert.equal((db.prepare('SELECT state FROM tasks WHERE task_id = ?').get(R) as { state: string }).state, 'running');
+
+    const close = py(['--task', R, '--summary', 'All three changes are built and tested.', '--short', 'Done.'], mine);
+    assert.equal(close.status, 0, `${close.stdout}${close.stderr}`);
+    const t = await detailTurn(R);
+    assert.equal(t.state, 'done');
+    assert.deepEqual(t.answer_parts!.map((p) => [p.for_task, p.folded, p.after_final]), [[F, false, false]], 'an answer keeps its place');
+  });
+
   it('TW3 the python key pattern twins TURN_PART_KEY_RE', () => {
     const src = readFileSync(join(repoRoot, 'projects/voice-inbox/scripts/task_complete.py'), 'utf8');
     const m = /TURN_PART_KEY_RE = re\.compile\(r"([^"]+)"\)/.exec(src);

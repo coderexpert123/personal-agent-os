@@ -133,3 +133,15 @@ treated as stale, so a fresh checkout with no build yet cannot block the ordinar
 liveness path. Check `watchdog.log` first when investigating anything that looks like
 stale-code behavior — it will show whether the watchdog already self-healed before you
 started looking.
+
+## Test copy
+
+A test build writes `dist-test/` instead of `dist/`: `npm run build -- --test-copy` in `projects/voice-inbox`, and automatically in a `PA_FREE_STACK_LANE=1` lane. It leaves `dist/.build-stamp` unchanged, so the watchdog does not restart the live app. `npm test -- --test-copy <names>` runs from `dist-test/`. Only a live build (`npm run build`, or `-- --live` from a lane) updates `dist/` and restarts the app once.
+
+When `run_server.ps1` takes the single-flight mutex and finds its own server already listening, it checks
+`server.lock` first: if the lock names exactly that listener pid and `dist/.build-stamp` is missing or not
+newer than the lock, it logs "pid <n> is already serving the current build - nothing to do" and exits 0
+without stopping or launching anything. This closes the 2026-12-16 double-restart race where a slow
+PowerShell start took the mutex only after a peer run had just bound the port and mistook the healthy new
+server for a stale one; every other case (no lock, unreadable lock, a different pid, or a stamp newer than
+the lock) keeps the stop-and-relaunch behaviour unchanged.

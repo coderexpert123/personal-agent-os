@@ -1,13 +1,13 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, symlink, writeFile } from 'fs/promises';
+import { mkdir, readFile, symlink, truncate, writeFile } from 'fs/promises';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { parsePageFileBytes } from '../src/lib/page-file.js';
 
 const GB = 1024 * 1024 * 1024;
 const MB = 1024 * 1024;
-const KB = 1024;
 
 describe('c-disk-floor-watchdog job', () => {
   let mod: typeof import('../src/lib/maintenance/jobs/c-disk-floor-watchdog.js');
@@ -41,6 +41,7 @@ describe('c-disk-floor-watchdog job', () => {
     readState?: FloorState | null;
     scanRoot?: string;
     scanBudgetMs?: number;
+    pageFileFn?: () => Promise<number | null>;
   }): { d: any; notifyCalls: { subject: string; body: string; opts: any }[]; saved: { current: FloorState | null } } {
     const notifyCalls: { subject: string; body: string; opts: any }[] = [];
     const saved: { current: FloorState | null } = { current: null };
@@ -56,8 +57,15 @@ describe('c-disk-floor-watchdog job', () => {
       },
       ...(overrides.scanRoot !== undefined ? { scanRoot: overrides.scanRoot } : {}),
       ...(overrides.scanBudgetMs !== undefined ? { scanBudgetMs: overrides.scanBudgetMs } : {}),
+      ...(overrides.pageFileFn !== undefined ? { pageFileFn: overrides.pageFileFn } : {}),
     };
     return { d, notifyCalls, saved };
+  }
+
+  /** A file of `bytes` bytes without writing them all: create empty, then extend. */
+  async function writeSized(path: string, bytes: number): Promise<void> {
+    await writeFile(path, '');
+    await truncate(path, bytes);
   }
 
   const ctx = () => ({ now: 1_700_000_000_000, everyMs: 1_800_000 });
@@ -76,8 +84,8 @@ describe('c-disk-floor-watchdog job', () => {
     const a = join(scanDir, 'big-a');
     const b = join(scanDir, 'small-b');
     for (const dir of [a, b]) await mkdir(dir, { recursive: true });
-    await writeFile(join(a, 'f.bin'), Buffer.alloc(6 * MB));
-    await writeFile(join(b, 'f.bin'), Buffer.alloc(6 * KB));
+    await writeSized(join(a, 'f.bin'), 200 * MB);
+    await writeSized(join(b, 'f.bin'), 60 * MB);
 
     const { d, notifyCalls, saved } = deps({ freeBytes: 1_900_000_000, scanRoot: scanDir });
     const result = await mod.runCDiskFloorWatchdog(ctx(), d);
@@ -95,6 +103,61 @@ describe('c-disk-floor-watchdog job', () => {
     assert.ok(orderA >= 0 && orderB > orderA, 'consumers listed largest-first');
     assert.equal(saved.current?.wasBelow, true);
     assert.equal(saved.current?.freeBytes, 1_900_000_000);
+  });
+
+  it('names the Windows memory file right after Free: when the page-file read works', async () => {
+    const { d, notifyCalls } = deps({ freeBytes: 1 * GB, pageFileFn: async () => 14.5 * GB });
+    await mod.runCDiskFloorWatchdog(ctx(), d);
+    assert.equal(notifyCalls.length, 1);
+    assert.match(
+      notifyCalls[0].body,
+      /^Free: 1\.0 GB \(floor 5\.0 GB\)\nWindows memory file: 14\.5 GB \(it grows when many programs run\)\n/,
+    );
+  });
+
+  it('leaves the memory-file line out when the page-file read is null or throws, and the alert still goes out', async () => {
+    const readers: Array<() => Promise<number | null>> = [async () => null, async () => { throw new Error('no powershell'); }];
+    for (const pageFileFn of readers) {
+      const { d, notifyCalls } = deps({ freeBytes: 1 * GB, pageFileFn });
+      const r = await mod.runCDiskFloorWatchdog(ctx(), d);
+      assert.equal(r.touched, 1);
+      assert.equal(notifyCalls.length, 1);
+      assert.doesNotMatch(notifyCalls[0].body, /Windows memory file/);
+    }
+  });
+
+  it('a consumer that rounds to 0.0 GB is left out of the list', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pa-cdisk-mixed-'));
+    try {
+      const big = join(root, 'real-big');
+      const tiny = join(root, 'tiny-noise');
+      await mkdir(big, { recursive: true });
+      await mkdir(tiny, { recursive: true });
+      await writeSized(join(big, 'f.bin'), 200 * MB);
+      await writeFile(join(tiny, 'f.bin'), Buffer.alloc(1024));
+      const { d, notifyCalls } = deps({ freeBytes: 1 * GB, scanRoot: root });
+      await mod.runCDiskFloorWatchdog(ctx(), d);
+      assert.match(notifyCalls[0].body, /Top .* consumers:\n/);
+      assert.match(notifyCalls[0].body, /real-big 0\.2 GB/);
+      assert.doesNotMatch(notifyCalls[0].body, /tiny-noise/);
+      assert.doesNotMatch(notifyCalls[0].body, /0\.0 GB/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('when every consumer rounds to 0.0 GB the consumers heading is left out too', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pa-cdisk-tiny-'));
+    try {
+      const child = join(root, 'tiny-only');
+      await mkdir(child, { recursive: true });
+      await writeFile(join(child, 'f.bin'), Buffer.alloc(1024));
+      const { d, notifyCalls } = deps({ freeBytes: 1 * GB, scanRoot: root });
+      await mod.runCDiskFloorWatchdog(ctx(), d);
+      assert.doesNotMatch(notifyCalls[0].body, /consumers/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('stays silent while the breach persists (wasBelow suppresses the re-page)', async () => {
@@ -157,10 +220,43 @@ describe('c-disk-floor-watchdog job', () => {
     await assert.rejects(() => mod.runCDiskFloorWatchdog(ctx(), d), /unparseable free-space output/);
   });
 
+  it('off Windows: reads the disk holding PA_HOME, never PowerShell, and alerts without a C: label or a made-up scan path', async () => {
+    const { d, notifyCalls, saved } = deps({ freeBytes: 0 });
+    delete d.execFn;
+    const asked: string[] = [];
+    d.statfsFn = async (p: string) => {
+      asked.push(p);
+      return { bavail: (2 * GB) / 4096, bsize: 4096 };
+    };
+    const result = await mod.runCDiskFloorWatchdog(ctx(), d);
+    assert.deepEqual(asked, [paHomeDir]);
+    assert.equal(result.detail!.freeBytes, 2 * GB);
+    assert.equal(saved.current?.wasBelow, true);
+    assert.equal(notifyCalls.length, 1);
+    assert.match(notifyCalls[0].subject, /^Disk free space below 5\.0 GB floor$/);
+    assert.doesNotMatch(notifyCalls[0].body, /nonexistent|sweep|consumers/);
+  });
+
+  it('off Windows: a failed or nonsense reading throws', async () => {
+    const { d } = deps({ freeBytes: 0 });
+    delete d.execFn;
+    d.statfsFn = async () => { throw new Error('ENOENT'); };
+    await assert.rejects(() => mod.runCDiskFloorWatchdog(ctx(), d), /free-space query failed/);
+    d.statfsFn = async () => ({ bavail: NaN, bsize: 4096 });
+    await assert.rejects(() => mod.runCDiskFloorWatchdog(ctx(), d), /unparseable free-space output/);
+  });
+
+  it('real default reading works on this host', async () => {
+    const { d } = deps({ freeBytes: 0 });
+    delete d.execFn;
+    const result = await mod.runCDiskFloorWatchdog(ctx(), d);
+    assert.ok((result.detail!.freeBytes as number) > 0);
+  });
+
   it('consumer scan skips junctions/symlinks (worktree junctions must not be followed)', async () => {
     const a = join(scanDir, 'link-target');
     await mkdir(a, { recursive: true });
-    await writeFile(join(a, 'f.bin'), Buffer.alloc(6 * MB));
+    await writeSized(join(a, 'f.bin'), 200 * MB);
     const link = join(scanDir, 'z-link');
     try {
       await symlink(a, link, 'junction');
@@ -188,6 +284,13 @@ describe('c-disk-floor-watchdog job', () => {
     assert.equal(mod.parseFreeBytes('  987654321\n'), 987654321);
     assert.ok(Number.isNaN(mod.parseFreeBytes('Free (GB)\n')));
     assert.ok(Number.isNaN(mod.parseFreeBytes('')), 'empty stdout must throw, never read as 0');
+  });
+
+  it('parsePageFileBytes reads bytes and rejects empty/non-numeric/zero output', () => {
+    assert.equal(parsePageFileBytes('18246369280\r\n'), 18246369280);
+    assert.equal(parsePageFileBytes(''), null);
+    assert.equal(parsePageFileBytes('abc'), null);
+    assert.equal(parsePageFileBytes('0'), null);
   });
 
   it('default state functions round-trip through PA_HOME (durable across fresh processes)', async () => {
@@ -229,7 +332,7 @@ describe('c-disk-floor-watchdog job', () => {
     try {
       const child = join(root, 'envknob-a');
       await mkdir(child, { recursive: true });
-      await writeFile(join(child, 'f.bin'), Buffer.alloc(2 * KB));
+      await writeSized(join(child, 'f.bin'), 60 * MB);
       const saved = process.env.PA_CDISK_SCAN_ROOT;
       process.env.PA_CDISK_SCAN_ROOT = root;
       try {

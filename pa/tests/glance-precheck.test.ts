@@ -190,7 +190,7 @@ before(async () => {
       if (mockJudgeResponse) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
-          model: 'jev-latest',
+          model: 'jev-1.16.0',
           answers: {
             gate: {
               type: 'choice',

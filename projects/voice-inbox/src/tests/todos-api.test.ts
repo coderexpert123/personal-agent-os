@@ -11,14 +11,18 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import {
   LEDGER_SCHEMA_SQL,
+  createTask,
   LEDGER_SCHEMA_VERSION,
+  summarizeConversationById,
+  setConversationViewed,
   openLedger,
   upsertTenant,
 } from '../ledger.js';
 import { createRouter, type ApiRequest, type RouteDeps } from '../routes.js';
 import type { VoiceInboxConfig } from '../config.js';
 import { createSession } from '../identity.js';
-import { TODO_MAX, TODO_TEXT_MAX, type TodoItem } from '../todos.js';
+import { buildTargetInjectionTextWithBriefing } from '../conversation-briefing.js';
+import { createTodo, listTodos, setTodo, TODO_MAX, TODO_TEXT_MAX, type TodoItem } from '../todos.js';
 
 process.env.VOICE_INBOX_JWT_SECRET = 'vi-test-jwt-secret-todos-api';
 
@@ -293,7 +297,7 @@ describe('todos API (/api/v1/todos, schema v27)', () => {
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       assert.ok(LEDGER_SCHEMA_VERSION >= 27);
       const cols = (db.pragma('table_info(todos)') as Array<{ name: string }>).map((c) => c.name);
-      assert.deepEqual(cols, ['id', 'tenant_id', 'text', 'done', 'created_at', 'updated_at']);
+      assert.deepEqual(cols, ['id', 'tenant_id', 'text', 'done', 'created_at', 'updated_at', 'note', 'conversation_id']);
       const idx = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'todos_tenant'")
         .all();
@@ -307,6 +311,213 @@ describe('todos API (/api/v1/todos, schema v27)', () => {
     } finally {
       reopened.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('T10: a v32 todos table gains note and conversation_id and keeps its rows', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'voice-inbox-todos-v33-'));
+    const dbPath = join(dir, 'ledger.sqlite');
+    openLedger(dbPath).close();
+    const pre = new Database(dbPath);
+    pre.exec('ALTER TABLE todos DROP COLUMN conversation_id');
+    pre.exec('ALTER TABLE todos DROP COLUMN note');
+    pre.exec("INSERT INTO tenants (tenant_id, telegram_user_id, telegram_chat_id, created_at) VALUES ('t-1', 1, 1, '2026-01-01T00:00:00.000Z')");
+    pre.exec("INSERT INTO todos VALUES ('td-1', 't-1', 'Old one', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')");
+    pre.pragma('user_version = 32');
+    pre.close();
+    const db = openLedger(dbPath);
+    try {
+      assert.deepEqual(listTodos(db, 't-1').map((t) => [t.text, t.note, t.conversationId]), [['Old one', null, null]]);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('T11: notes are saved and cleared; a to-do never holds both a note and a conversation', async () => {
+    const fx = makeFixture();
+    try {
+      const a = createTodo(fx.db, fx.opTenantId, 'Book flights', { note: '  Aisle seat  ' });
+      assert.equal(a.note, 'Aisle seat');
+      assert.equal(setTodo(fx.db, fx.opTenantId, a.id, { note: null }).note, null);
+      const task = createTask(fx.db, fx.opTenantId, { source: 'text', requestText: 'x' });
+      const link = { conversationId: task.conversation_id };
+      assert.throws(() => createTodo(fx.db, fx.opTenantId, 'Both', { ...link, note: 'n' }), /not both/);
+      assert.equal(createTodo(fx.db, fx.opTenantId, 'z'.repeat(51), link).text.length, 51, 'a long step is kept whole');
+      assert.throws(() => createTodo(fx.db, fx.memberTenantId, 'Not mine', link), /conversation not found/);
+      const first = createTodo(fx.db, fx.opTenantId, 'First words', link);
+      assert.throws(() => setTodo(fx.db, fx.opTenantId, first.id, { note: 'n' }), /not both/);
+      createTodo(fx.db, fx.opTenantId, 'Better words', link);
+      assert.deepEqual(
+        listTodos(fx.db, fx.opTenantId).filter((t) => t.conversationId).map((t) => t.text), ['Better words'],
+        'one open to-do per conversation',
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('T12: a linked to-do takes its conversation out of Needs You; ticking it closes the step; a newer question asks again', () => {
+    const fx = makeFixture();
+    try {
+      const at = (min: number) => new Date(Date.UTC(2026, 11, 16, 10, min)).toISOString();
+      const status = (id: string) => summarizeConversationById(fx.db, fx.opTenantId, id, new Date(at(50)))?.status;
+      const parked = (id: string) => summarizeConversationById(fx.db, fx.opTenantId, id, new Date(at(50)))?.on_todo_list;
+      const todoAt = (id: string, iso: string) => fx.db.prepare('UPDATE todos SET created_at = ? WHERE id = ?').run(iso, id);
+      const patch = (id: string, body: unknown) => fx.handle(req('PATCH', '/api/v1/todos/' + id, body, fx.opAuth));
+
+      // A finished answer that left a step for the operator.
+      const step = createTask(fx.db, fx.opTenantId, { source: 'text', requestText: 'x' });
+      fx.db.prepare("UPDATE tasks SET state = 'done', created_at = ?, updated_at = ? WHERE task_id = ?").run(at(0), at(1), step.task_id);
+      fx.db.prepare('INSERT INTO conversation_meta (conversation_id, tenant_id, updated_at, next_action) VALUES (?, ?, ?, ?)')
+        .run(step.conversation_id, fx.opTenantId, at(1), 'Call the bank');
+      assert.equal(status(step.conversation_id), 'needs_you');
+      assert.equal(parked(step.conversation_id), false);
+      const todo = createTodo(fx.db, fx.opTenantId, 'Call the bank', { conversationId: step.conversation_id });
+      todoAt(todo.id, at(5));
+      assert.equal(status(step.conversation_id), 'waiting');
+      assert.equal(parked(step.conversation_id), true, 'off the list, though its answer was never opened');
+
+      // New work shows it again, so does the answer, until the answer is read.
+      const more = createTask(fx.db, fx.opTenantId, { source: 'text', requestText: 'more' });
+      const setMore = (state: string, iso: string) => fx.db.prepare(
+        'UPDATE tasks SET conversation_id = ?, state = ?, created_at = ?, updated_at = ? WHERE task_id = ?',
+      ).run(step.conversation_id, state, at(6), iso, more.task_id);
+      const setStep = (text: string | null, viewed: string | null) => fx.db.prepare(
+        'UPDATE conversation_meta SET next_action = ?, viewed_at = ? WHERE conversation_id = ?',
+      ).run(text, viewed, step.conversation_id);
+      setMore('running', at(7));
+      assert.equal(parked(step.conversation_id), false, 'running work shows');
+      setStep(null, null);
+      setMore('done', at(8));
+      assert.equal(status(step.conversation_id), 'ready');
+      assert.equal(parked(step.conversation_id), false, 'a newer answer shows');
+      setStep(null, at(10));
+      assert.equal(parked(step.conversation_id), true, 'a read answer goes back behind its to-do');
+      fx.db.prepare('DELETE FROM events WHERE task_id = ?').run(more.task_id);
+      fx.db.prepare('DELETE FROM tasks WHERE task_id = ?').run(more.task_id);
+      setStep('Call the bank', null);
+
+      // An open question: held by the to-do, back once a newer one is asked or the to-do goes.
+      const ask = createTask(fx.db, fx.opTenantId, { source: 'text', requestText: 'y' });
+      fx.db.prepare("UPDATE tasks SET state = 'awaiting_input', created_at = ?, updated_at = ? WHERE task_id = ?").run(at(0), at(2), ask.task_id);
+      const addAsk = (id: string, iso: string) => fx.db.prepare(
+        "INSERT INTO input_requests (request_id, task_id, tenant_id, kind, prompt, status, created_at) VALUES (?, ?, ?, 'text', 'Which one?', 'pending', ?)",
+      ).run(id, ask.task_id, fx.opTenantId, iso);
+      addAsk('ir-000000000001', at(2));
+      assert.equal(status(ask.conversation_id), 'needs_you');
+      const held = createTodo(fx.db, fx.opTenantId, 'Pick one', { conversationId: ask.conversation_id });
+      todoAt(held.id, at(5));
+      assert.equal(status(ask.conversation_id), 'waiting');
+      assert.equal(parked(ask.conversation_id), true);
+      addAsk('ir-000000000002', at(9));
+      assert.equal(status(ask.conversation_id), 'needs_you', 'a newer question asks again');
+      assert.equal(parked(ask.conversation_id), false, 'and is back on the list');
+
+      return Promise.resolve(patch(todo.id, { done: true })).then((res) => {
+        assert.equal(res.status, 200);
+        assert.notEqual(status(step.conversation_id), 'needs_you', 'the ticked step does not come back');
+        assert.equal(parked(step.conversation_id), false, 'a ticked to-do gives the conversation back to the list');
+        const meta = fx.db.prepare('SELECT next_action FROM conversation_meta WHERE conversation_id = ?').get(step.conversation_id) as { next_action: string | null };
+        assert.equal(meta.next_action, null);
+      }).finally(() => fx.cleanup());
+    } catch (e) {
+      fx.cleanup();
+      throw e;
+    }
+  });
+
+  it('T13: opening a newer answer re-words the linked to-do to the step it leaves, or removes it when none is left', async () => {
+    const fx = makeFixture();
+    try {
+      const at = (min: number) => new Date(Date.UTC(2026, 11, 16, 10, min)).toISOString();
+      const root = createTask(fx.db, fx.opTenantId, { source: 'text', requestText: 'x' });
+      const cid = root.conversation_id;
+      const set = (id: string, state: string, asked: string, landed: string) => fx.db.prepare(
+        'UPDATE tasks SET conversation_id = ?, state = ?, created_at = ?, updated_at = ? WHERE task_id = ?',
+      ).run(cid, state, asked, landed, id);
+      const step = (text: string | null) => fx.db.prepare('UPDATE conversation_meta SET next_action = ? WHERE conversation_id = ?').run(text, cid);
+      const turn = (asked: string, landed: string, state = 'done') => {
+        const t = createTask(fx.db, fx.opTenantId, { source: 'text', requestText: 'more' });
+        set(t.task_id, state, asked, landed);
+        return t.task_id;
+      };
+      const open = async (min: number) => setConversationViewed(fx.db, fx.opTenantId, cid, { now: new Date(at(min)) });
+      const todos = () => listTodos(fx.db, fx.opTenantId).filter((t) => t.conversationId === cid).map((t) => t.text);
+      const summary = (min: number) => summarizeConversationById(fx.db, fx.opTenantId, cid, new Date(at(min)));
+
+      set(root.task_id, 'done', at(0), at(1));
+      fx.db.prepare('INSERT INTO conversation_meta (conversation_id, tenant_id, updated_at, next_action) VALUES (?, ?, ?, ?)')
+        .run(cid, fx.opTenantId, at(1), 'Call the bank');
+      const todo = createTodo(fx.db, fx.opTenantId, 'Call the bank', { conversationId: cid });
+      fx.db.prepare('UPDATE todos SET created_at = ? WHERE id = ?').run(at(5), todo.id);
+      createTodo(fx.db, fx.opTenantId, 'Buy milk');
+
+      // The answer it was made from is not news.
+      assert.equal((await open(6)).todo, undefined);
+      assert.deepEqual(todos(), ['Call the bank']);
+
+      // A newer answer with a new step: on the list until opened, then back behind the re-worded to-do.
+      turn(at(7), at(8));
+      step('Send the bank the signed form before the end of this week');
+      assert.equal(summary(9)?.on_todo_list, false);
+      assert.deepEqual(todos(), ['Call the bank'], 'unchanged until it is opened');
+      fx.db.prepare("UPDATE conversation_meta SET title = 'Bank account' WHERE conversation_id = ?").run(cid);
+      assert.deepEqual(listTodos(fx.db, fx.opTenantId).map((t) => t.conversationTitle), ['Bank account', null]);
+      const res = await fx.handle(req('POST', '/api/v1/conversations/' + cid + '/viewed', {}, fx.opAuth));
+      const body = res.body as { todo?: { change: string; text: string } };
+      assert.deepEqual(body.todo, { change: 'updated', text: 'Send the bank the signed form before the end of this week' });
+      assert.deepEqual(todos(), [body.todo?.text]);
+      fx.db.prepare('UPDATE todos SET created_at = ? WHERE id = ?').run(at(10), todo.id);
+      fx.db.prepare('UPDATE conversation_meta SET viewed_at = ? WHERE conversation_id = ?').run(at(10), cid);
+      assert.equal(summary(11)?.status, 'waiting');
+      assert.equal(summary(11)?.on_todo_list, true);
+
+      // Other work still running, or an open question: its answer decides.
+      step(null);
+      turn(at(12), at(13));
+      const busy = turn(at(14), at(14), 'running');
+      assert.equal((await open(15)).todo, undefined);
+      assert.equal(todos().length, 1);
+      set(busy, 'done', at(14), at(16));
+      const ask = "INSERT INTO input_requests (request_id, task_id, tenant_id, kind, prompt, status, created_at) VALUES ('ir-000000000009', ?, ?, 'text', 'Which?', 'pending', ?)";
+      fx.db.prepare(ask).run(busy, fx.opTenantId, at(16));
+      assert.equal((await open(17)).todo, undefined);
+      assert.equal(todos().length, 1);
+      fx.db.prepare("UPDATE input_requests SET status = 'answered' WHERE request_id = 'ir-000000000009'").run();
+
+      // Nothing left for the operator: the to-do goes, the others stay.
+      turn(at(18), at(19));
+      const gone = await open(20);
+      assert.deepEqual(gone.todo, { change: 'removed', text: 'Send the bank the signed form before the end of this week' });
+      assert.deepEqual(listTodos(fx.db, fx.opTenantId).map((t) => t.text), ['Buy milk']);
+
+      // A to-do the assistant added while answering survives that answer.
+      turn(at(21), at(24));
+      const added = createTodo(fx.db, fx.opTenantId, 'Renew the card', { conversationId: cid });
+      fx.db.prepare('UPDATE todos SET created_at = ? WHERE id = ?').run(at(23), added.id);
+      assert.equal((await open(25)).todo, undefined);
+      assert.deepEqual(todos(), ['Renew the card']);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('T14: a worker is told about the open linked to-do, in the conversation itself and not in a fork', () => {
+    const fx = makeFixture();
+    try {
+      const root = createTask(fx.db, fx.opTenantId, { source: 'text', requestText: 'x' });
+      const prompt = (fork?: { from: string; title: string }) => buildTargetInjectionTextWithBriefing(fx.db, fx.opTenantId, {
+        taskId: root.task_id, requestText: 'x', reason: 'r', repoRoot: 'C:/repo', conversationId: root.conversation_id, ...(fork ? { fork } : {}),
+      });
+      assert.ok(!prompt().includes('## Linked to-do'));
+      const todo = createTodo(fx.db, fx.opTenantId, 'Call the bank', { conversationId: root.conversation_id });
+      assert.ok(prompt().includes('to-do list as "Call the bank"'));
+      assert.ok(!prompt({ from: root.conversation_id, title: 'Parent' }).includes('## Linked to-do'));
+      setTodo(fx.db, fx.opTenantId, todo.id, { done: true });
+      assert.ok(!prompt().includes('## Linked to-do'));
+    } finally {
+      fx.cleanup();
     }
   });
 });

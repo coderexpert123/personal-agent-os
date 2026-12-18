@@ -447,6 +447,9 @@ public class NotificationService extends Service {
         return bumpBackoff();
       }
       if (body == null) return bumpBackoff();
+      // A phone step waiting on this profile's server (adb's backup): the
+      // 'changed' nudge that announced it brought us here. Returns at once.
+      PhoneRemote.check(NotificationService.this, origin, token);
       List<NotificationPlanner.Conv> conversations;
       try {
         conversations = parseConversations(body);

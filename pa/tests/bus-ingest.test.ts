@@ -860,6 +860,7 @@ describe('sendCrossMachine', () => {
     await expectFail({ class: 'memory' }, 'class-denied');
     await expectFail({ body: 'x'.repeat(8193) }, 'oversize');
     await expectFail({ body: `use ${FAKE_SLACK_BOT_SHORT} to post` }, 'secret-pattern');
+    await expectFail({ replyTo: FAKE_SLACK_BOT_SHORT }, 'secret-pattern');
     process.env.PA_WORKER_TENANT_ROLE = 'member';
     try {
       await expectFail({}, 'member-context');

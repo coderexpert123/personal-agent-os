@@ -15,7 +15,7 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:net';
@@ -25,6 +25,10 @@ import WebSocket from 'ws';
 import { signJwt } from '../jwt.js';
 import { openLedger } from '../ledger.js';
 import { upsertTenant } from '../ledger.js';
+
+// The folder this test was compiled into (dist or dist-test) is the parent
+// of the tests folder — spawn that copy's server, never a hardcoded folder.
+const SERVER_JS = join(dirname(fileURLToPath(import.meta.url)), '..', 'server.js');
 
 const JWT_SECRET = 'vi-ws-endpoint-test-secret';
 const SHELL_CACHE_PATTERN = /SHELL_CACHE\s*=\s*'voice-inbox-shell-(v\d+)'/;
@@ -101,7 +105,7 @@ describe('WS endpoint (real server)', () => {
       VOICE_INBOX_JWT_SECRET: JWT_SECRET,
     };
 
-    serverProc = spawn(process.execPath, ['dist/server.js'], {
+    serverProc = spawn(process.execPath, [SERVER_JS], {
       cwd: '.',
       env,
       stdio: ['ignore', 'pipe', 'pipe'],

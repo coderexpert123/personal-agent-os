@@ -11,6 +11,7 @@ import { runReleaseNightly } from '../src/lib/maintenance/jobs/release-nightly.j
 import { runEndOfDayCommit } from '../src/lib/maintenance/jobs/end-of-day-commit.js';
 import type { EndOfDayCommitDeps } from '../src/lib/maintenance/jobs/end-of-day-commit.js';
 import { resolveFlow } from '../src/lib/git-cadence.js';
+import { diskBelowFloor } from '../src/lib/flow/watch.js';
 import type { GitWorkflowConfig } from '../src/types.js';
 import type { RepoEntry } from '../src/lib/git-repo-set.js';
 import type { FlowContext } from '../src/lib/flow/run-git.js';
@@ -97,6 +98,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete process.env.PA_FLOW_DISK_FREE_GB;
+  delete process.env.PA_FLOW_PAGE_FILE_GB;
   delete process.env.PA_FLOW_NOTIFY_CMD;
   rmSync(home, { recursive: true, force: true });
 });
@@ -537,5 +539,65 @@ describe('end-of-day-commit dispatch argv (2.9)', () => {
     const r = await h.run();
     assert.equal(h.spawns.length, 0, 'the pair state file is the in-flight/idempotence source');
     assert.equal((r.detail as { push?: { skipped?: string } }).push?.skipped, 'already-dispatched');
+  });
+});
+
+// ------------------------------------------------- disk floor: the page says why
+// The drive under its floor pages on the first reading, and the body names the
+// Windows memory file when its size is known: on Windows the page file is the
+// usual cause of a sudden shortage.
+
+describe('disk floor page names the Windows memory file (2.9)', () => {
+  const lowFlow = (over: Partial<FlowContext['flow']> = {}, machine = 'windows'): FlowContext => {
+    const f = flowCtx();
+    return { ...f, refs: { ...f.refs, machine }, flow: { ...f.flow, ...over } };
+  };
+  const diskPages = () => pages.read().filter((p) => p.dedupKey.startsWith('flow:disk:'));
+  const withEnv = <T>(env: Record<string, string | undefined>, fn: () => T): T => {
+    const saved: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(env)) {
+      saved[k] = process.env[k];
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    try { return fn(); } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      }
+    }
+  };
+
+  it('A: the first reading under the floor pages once, with the memory-file size in the body', () => {
+    withEnv({ PA_FLOW_PAGE_FILE_GB: '17.4', PA_FLOW_DISK_FREE_GB: '3.79' }, () => {
+      assert.equal(diskBelowFloor(lowFlow({ disk_floor_gb: 5 })).below, true);
+      const p = diskPages();
+      assert.equal(p.length, 1, JSON.stringify(pages.read()));
+      assert.equal(p[0].subject, 'Release flow alarm: disk below 5 GiB on windows');
+      assert.equal(p[0].body,
+        "Only 3.7 GB is free on this machine's drive (minimum 5 GB). The Windows memory file is 17.4 GB and grows when many programs run. Release checks here are paused. No work is lost, and they restart by themselves when space returns.");
+      assert.equal(p[0].severity, 'error');
+      assert.equal((p[0] as { failed?: boolean }).failed, true, 'an error page is a failed card');
+      assert.ok(p[0].subject.length + 1 + p[0].body.length <= 300,
+        `subject + body = ${p[0].subject.length + 1 + p[0].body.length}`);
+    });
+  });
+
+  it('B: PA_FLOW_PAGE_FILE_GB=none leaves the memory-file sentence out', () => {
+    withEnv({ PA_FLOW_PAGE_FILE_GB: 'none', PA_FLOW_DISK_FREE_GB: '3.79' }, () => {
+      diskBelowFloor(lowFlow({ disk_floor_gb: 5 }));
+      const p = diskPages();
+      assert.equal(p.length, 1, JSON.stringify(pages.read()));
+      assert.equal(p[0].body,
+        "Only 3.7 GB is free on this machine's drive (minimum 5 GB). Release checks here are paused. No work is lost, and they restart by themselves when space returns.");
+    });
+  });
+
+  it('C: a faked disk with no page-file seam leaves the sentence out and never spawns a shell', () => {
+    withEnv({ PA_FLOW_PAGE_FILE_GB: undefined, PA_FLOW_DISK_FREE_GB: '3.79' }, () => {
+      diskBelowFloor(lowFlow({ disk_floor_gb: 5 }));
+      const p = diskPages();
+      assert.equal(p.length, 1, JSON.stringify(pages.read()));
+      assert.equal(p[0].body,
+        "Only 3.7 GB is free on this machine's drive (minimum 5 GB). Release checks here are paused. No work is lost, and they restart by themselves when space returns.");
+    });
   });
 });

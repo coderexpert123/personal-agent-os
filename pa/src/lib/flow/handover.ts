@@ -26,6 +26,14 @@ export function fastForwardPush(cwd: string, remote: string, sha: string, destRe
   return 'ok';
 }
 
+/** Whether `<remote> <destRef>` already contains `sha` (the exchange may have pushed newer work meanwhile). */
+function remoteHolds(cwd: string, remote: string, sha: string, destRef: string): boolean {
+  const tip = lsRemoteTip({ cwd }, remote, destRef);
+  if (tip === null) return false;
+  if (tip !== sha && runGit(['fetch', '--quiet', '--no-tags', remote, destRef], { cwd }).code !== 0) return false;
+  return runGit(['merge-base', '--is-ancestor', sha, tip], { cwd }).code === 0;
+}
+
 function readMessage(file: string): string | null {
   let raw: Buffer;
   try { raw = readFileSync(file); } catch { return null; }
@@ -45,7 +53,9 @@ function freeApprovalName(ctx: FlowContext, machine: string, now: Date): string 
   throw new Error('no-free-stamp');
 }
 
-export interface HandoverArgs { messageFile: string; task?: string; fix?: { commit: string; branch: string } }
+/** `candidate`: hand over exactly this commit of the machine branch instead of its tip (`pa flow share` hands over the
+ *  commit the privacy read judged, while the branch may have moved on). */
+export interface HandoverArgs { messageFile: string; task?: string; candidate?: string; fix?: { commit: string; branch: string } }
 
 export function handover(ctx: FlowContext, a: HandoverArgs): HandoverResult {
   const { refs } = ctx;
@@ -74,7 +84,10 @@ export function handover(ctx: FlowContext, a: HandoverArgs): HandoverResult {
     destRef = `refs/heads/${refs.machine_branch}`;
     const k = runGit(['rev-parse', '--verify', '-q', `${destRef}^{commit}`], { cwd: ctx.trunk });
     if (k.code !== 0) return { lines: ['FLOW HANDOVER FAILED reason=no-machine-branch'], code: 1 };
-    candidate = k.stdout.trim();
+    candidate = a.candidate ?? k.stdout.trim();
+    if (runGit(['merge-base', '--is-ancestor', candidate, k.stdout.trim()], { cwd: ctx.trunk }).code !== 0) {
+      return { lines: ['FLOW HANDOVER FAILED reason=candidate-not-on-branch'], code: 1 };
+    }
     const treeOf = (x: string): string => gitOut(['rev-parse', `${x}^{tree}`], { cwd: ctx.trunk });
     if (treeOf(candidate) === treeOf(mergeTip)) return { lines: [`FLOW HANDOVER NOTHING-NEW merge=${sha12(mergeTip)}`], code: 0 };
     if (runGit(['merge-base', '--is-ancestor', mergeTip, candidate], { cwd: ctx.trunk }).code !== 0) {
@@ -84,7 +97,7 @@ export function handover(ctx: FlowContext, a: HandoverArgs): HandoverResult {
   const uncommitted = a.fix ? 0 : runGit(['status', '--porcelain'], { cwd: ctx.trunk }).stdout.split('\n').filter((l) => l.trim() !== '').length;
 
   try {
-    if (fastForwardPush(ctx.trunk, refs.private_remote, candidate, destRef) === 'diverged') {
+    if (!(a.candidate && remoteHolds(ctx.trunk, refs.private_remote, candidate, destRef)) && fastForwardPush(ctx.trunk, refs.private_remote, candidate, destRef) === 'diverged') {
       return { lines: [`FLOW HANDOVER DIVERGED branch=${destRef.slice('refs/heads/'.length)}`], code: 5 };
     }
   } catch { return { lines: ['FLOW HANDOVER FAILED reason=push-failed'], code: 1 }; }

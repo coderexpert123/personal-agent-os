@@ -173,7 +173,7 @@ describe('fork + rename — the menu entries (FU1)', () => {
       renderListBody: () => {},
       renderArchiveBody: () => {},
     };
-    const slices = `${sliceFn('pinMenuRow')}\n${sliceFn('forkIcon')}\n${sliceFn('forkMenuRow')}\n${sliceFn('renameMenuRow')}`;
+    const slices = `${sliceFn('pinMenuRow')}\n${sliceFn('forkIcon')}\n${sliceFn('forkMenuRow')}\n${sliceFn('renameMenuRow')}\n${sliceFn('deleteMenuRow')}`;
     const rowSheet = new Function(...Object.keys(sandbox),
       `${slices}\n${sliceFn('openRowActionsSheet')}\nopenRowActionsSheet(state.conversations[0]);\nreturn sheetEl;`)(
       ...Object.values(sandbox)) as FakeEl;
@@ -182,6 +182,12 @@ describe('fork + rename — the menu entries (FU1)', () => {
     const wanted = ['Give feedback', 'Fork conversation', 'Rename', 'Pin'];
     assert.deepEqual(wanted.map((w) => labels.findIndex((l) => l === w)), [0, 1, 2, 3],
       `row-sheet order must be ${wanted.join(', ')}; got ${labels.join(' | ')}`);
+    // A row that waits on the operator leads with the to-do list.
+    const parkable = { ...sandbox, document: docStub([]), canMakeTodo: () => true, todoMenuRow: () => h('button', {}, 'Make it a to-do') };
+    const parkSheet = new Function(...Object.keys(parkable),
+      `${slices}\n${sliceFn('openRowActionsSheet')}\nopenRowActionsSheet(state.conversations[0]);\nreturn sheetEl;`)(
+      ...Object.values(parkable)) as FakeEl;
+    assert.equal(textOf((findByClass([parkSheet], 'menu-rows') as FakeEl).children[0] as FakeEl), 'Make it a to-do');
     // Fork hands the conversation id + title straight to the composer; Rename to the rename sheet.
     (findByText([rowSheet], 'Fork conversation') as FakeEl).handlers.click[0]();
     (findByText([rowSheet], 'Rename') as FakeEl).handlers.click[0]();
@@ -275,7 +281,8 @@ function runComposer(opts: Record<string, unknown>): ComposerOut {
     imageIcon: iconStub('image'), stopIcon: iconStub('stop'), keyboardIcon: iconStub('kb'),
     openTextPreview: () => {}, openIntentMenu: () => {}, openModelSelectSheet: () => {},
     composerSteerChip: () => h('span', {}),
-    composerPasteIsInline: () => true,
+    composerPasteIsInline: () => true, composerPasteSpans: () => [], composerMendPastes: () => null,
+    composerExpandPastes: (v: string) => String(v || '').trim(),
     stopTakePreview: () => {},
     trackSteer: () => {},
     refreshConversation: () => Promise.resolve({}),

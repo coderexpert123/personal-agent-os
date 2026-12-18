@@ -170,7 +170,7 @@ function resolveDeps(deps?: BrowserLauncherDeps): ResolvedDeps {
 export interface EnsureBrowserChromeOptions {
   port: number;
   profileDir: string;
-  /** Total budget for /json/version to come up after spawn. Default 10s. */
+  /** Total budget for /json/version to come up after spawn. Default 45s. */
   timeoutMs?: number;
   /** Poll interval. Default 250ms. */
   pollIntervalMs?: number;
@@ -369,7 +369,7 @@ function modeFromCmdline(cmdline: string): 'headed' | 'headless' {
  * untouched (startedByUs false). On a mode mismatch the running Chrome is
  * only relaunched when the browser-session lock is free — while a `pa run`
  * holds it the existing mode is returned with modeOverride. On spawn, waits
- * for /json/version (default ~10s); a spawn that never answers is killed and
+ * for /json/version (default ~45s); a spawn that never answers is killed and
  * its pidfile removed before the throw — a half-up Chrome is never leaked to
  * the operator's desktop.
  *
@@ -467,6 +467,11 @@ export async function ensureBrowserChrome(
     ...(headless ? ['--headless=new'] : []),
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${opts.profileDir}`,
+    // The profile dir holds more than one profile (Default, Profile 1): an
+    // unnamed launch can land on the "Who's using Chrome?" chooser
+    // (chrome://profile-picker/) and every automation connection then fails
+    // with "Browser context management is not supported". Pin Default.
+    '--profile-directory=Default',
     '--no-first-run',
     '--no-default-browser-check',
     '--restore-last-session=false',
@@ -493,6 +498,11 @@ export async function ensureBrowserChrome(
     '--disable-renderer-backgrounding',
     '--disable-features=CalculateNativeWinOcclusion,TabDiscarding,TabFreezing,IntensiveWakeUpThrottling',
   ];
+  // Snapshot the profile holders BEFORE spawning: after a timeout only a pid
+  // that was already holding the profile can explain it. The new Chrome's own
+  // children carry the same --user-data-dir, so a post-timeout scan alone
+  // would blame the Chrome we just started (2026-12-17).
+  const holdersBeforeSpawn = await chromePidsOnProfile(opts.profileDir, d);
   // detached + unref: PA exiting must not take the operator's visible browser
   // down. windowsHide:false is deliberate — this IS the operator's browser.
   const child = d.spawnProcess(chromePath, args, { detached: true, stdio: 'ignore', windowsHide: false });
@@ -507,7 +517,7 @@ export async function ensureBrowserChrome(
   child.unref();
   await writePidFile(d, { pid, port, profileDir: opts.profileDir, startedAt: new Date().toISOString() });
 
-  const timeoutMs = opts.timeoutMs ?? 10_000;
+  const timeoutMs = opts.timeoutMs ?? 45_000; // 45 s: a cold Chrome on a busy machine can need ~20 s+ to bind the debug port; 10 s killed a still-starting Chrome (2026-12-17).
   const pollIntervalMs = opts.pollIntervalMs ?? 250;
   const deadline = Date.now() + timeoutMs;
   const cleanupSpawn = async () => {
@@ -545,8 +555,12 @@ export async function ensureBrowserChrome(
   // holds our profile — the spawned chrome.exe hands off to it and exits, so
   // the DevTools port never binds (live-smoke 2026-09-15: an orphaned
   // Playwright MCP pipe-Chrome held browser-profile; ensure timed out
-  // opaquely). Name the holders so the operator knows the fix.
-  const holders = (await chromePidsOnProfile(opts.profileDir, d)).filter((p) => p !== pid);
+  // opaquely). Name the holders so the operator knows the fix. Only pids that
+  // held the profile BEFORE our spawn count: everything else carrying the
+  // marker appeared with the Chrome we started.
+  const holders = (await chromePidsOnProfile(opts.profileDir, d)).filter(
+    (p) => p !== pid && holdersBeforeSpawn.includes(p),
+  );
   if (holders.length > 0) {
     throw new Error(
       `Chrome failed to answer on port ${port} — profile ${opts.profileDir} ` +

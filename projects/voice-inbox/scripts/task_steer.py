@@ -16,7 +16,10 @@ same conversation that is still live ({"redirected_by": --task}).
 'redirected' and 'started' are landings: they supersede the
 conversation's other awaiting_input tasks ({"superseded_by": --task}) —
 UNLESS the task is chase-shaped or a machine-origin turn (its newest
-task.received payload has origin == "system"): neither supersedes.
+task.received payload has origin == "system"): neither supersedes. A question
+the operator had not yet seen when writing (raised after the message was sent)
+is superseded like any other, so the old turn closes; task_complete.py then
+makes the new turn raise it again as its own (vi-38a4184d8e3a, 2026-12-18).
 
 land: the tasks a drain or lane just released. Two or more live tasks get
 {"landed": true, "batch_head", "batch"} + BATCH_LANDED_SUMMARY each; one live

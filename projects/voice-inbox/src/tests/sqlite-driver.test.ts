@@ -13,7 +13,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const VI_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
-const VI_DIST = join(VI_ROOT, 'dist');
+// The folder this test was compiled into (dist or dist-test) is the parent
+// of the tests folder.
+const VI_DIST = fileURLToPath(new URL('../', import.meta.url));
 const DRIVER_JS_URL = pathToFileURL(join(VI_DIST, 'sqlite-driver.js')).href;
 
 const SEAM_HINT =

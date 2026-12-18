@@ -797,12 +797,37 @@ ACT_NOT_ANSWER_FRAMING = (
     "The operator already got a quick answer to this message and it was not what they wanted: they want it acted on. Work out what it asks to be done or fixed and do it; do not reply with only another explanation. ")
 
 
+# "Not happy with the answer" (2026-12-18): the quick answer itself fell short.
+# Byte-twin of bridge-writer.ts ANSWER_NOT_GOOD_FRAMING (sync-twins.test.ts).
+ANSWER_NOT_GOOD_FRAMING = (
+    "The operator already got a quick answer to this message and was not happy with it: it was wrong, thin or missed the point. Check properly and give a full, correct answer, doing any work it needs; do not repeat the quick answer. ")
+
+
+def action_framing(conn, task) -> str:
+    """The framing a quick-answer choice asks for: redo_now gets the answer
+    framing, work/work_now the act framing, anything else ''. Fail-open."""
+    try:
+        row = conn.execute(
+            "SELECT requested FROM followups WHERE tenant_id = ? AND task_id = ?",
+            (task["tenant_id"], task["task_id"])).fetchone()
+    except sqlite3.OperationalError:
+        return ""
+    if row is None:
+        return ""
+    if row[0] == "redo_now":
+        return ANSWER_NOT_GOOD_FRAMING
+    if row[0] in ("work", "work_now"):
+        return ACT_NOT_ANSWER_FRAMING
+    return ""
+
+
 def wants_action(conn, task) -> bool:
     """The followups row of this task says the operator tapped "Act on this
-    instead". Fail-open: a ledger without the table has no such row."""
+    instead" (work) or "Stop the work and do this" (work_now). Fail-open: a
+    ledger without the table has no such row."""
     try:
         return conn.execute(
-            "SELECT 1 FROM followups WHERE tenant_id = ? AND task_id = ? AND requested = 'work'",
+            "SELECT 1 FROM followups WHERE tenant_id = ? AND task_id = ? AND requested IN ('work', 'work_now')",
             (task["tenant_id"], task["task_id"])).fetchone() is not None
     except sqlite3.OperationalError:
         return False
@@ -859,10 +884,10 @@ MEMBER_PAGING_CLAUSE = (
 )
 
 OPERATOR_NEXT_PARENTHETICAL = (
-    "operator's next step only; omitted when nothing runnable by operator"
+    "operator's next step only, in 50 characters or fewer; omitted when nothing runnable by operator"
 )
 MEMBER_NEXT_PARENTHETICAL = (
-    "requester's next step only; omitted when nothing runnable by requester"
+    "requester's next step only, in 50 characters or fewer; omitted when nothing runnable by requester"
 )
 
 # PINNED COPY (spec §3.2 A1, member-tenant leak fence wave 2026-11-18): the
@@ -1506,6 +1531,8 @@ def route_text_max_for_framing(framing: str | None,
         return max_text + len(STATUS_CHASE_FRAMING)
     if framing and framing.endswith(ACT_NOT_ANSWER_FRAMING):
         return max_text + len(ACT_NOT_ANSWER_FRAMING)
+    if framing and framing.endswith(ANSWER_NOT_GOOD_FRAMING):
+        return max_text + len(ANSWER_NOT_GOOD_FRAMING)
     return max_text
 
 
@@ -1870,6 +1897,69 @@ def resolve_conversation_channel(key: str) -> dict:
     return {"key": key, "channel": channel, "entry": entry}
 
 
+def _stored_row(registry: dict, key: str) -> object:
+    """The registry value stored for `key` (thread keys matched through their
+    canonical integer form), or None. Any value shape counts as a row."""
+    chat_str, sep, thread_str = (key or "").rpartition("_")
+    if not sep:
+        return None
+    chat = registry.get(chat_str)
+    if not isinstance(chat, dict):
+        return None
+    for stored_thread, value in chat.items():
+        if _canonical_thread_key(chat_str, stored_thread) == key:
+            return value
+    return None
+
+
+def _lineage_split_for(entry: dict, key: str) -> str | None:
+    """The newest splitAt this row's lineage or lineage_chain records for
+    `key`, or None when it names key nowhere. Malformed shapes are ignored:
+    a non-list chain, non-dict items, non-string parents/splitAts (a missing
+    or non-string splitAt counts as '')."""
+    best: str | None = None
+    lineage = entry.get("lineage")
+    if isinstance(lineage, dict) and lineage.get("parent") == key:
+        split = lineage.get("splitAt")
+        best = split if isinstance(split, str) else ""
+    chain = entry.get("lineage_chain")
+    if isinstance(chain, list):
+        for item in chain:
+            if not isinstance(item, dict) or item.get("parent") != key:
+                continue
+            split = item.get("splitAt")
+            split = split if isinstance(split, str) else ""
+            if best is None or split > best:
+                best = split
+    return best
+
+
+def _lineage_successor(chat0: dict, key: str) -> str | None:
+    """Arm (b): the chat-`0` row whose lineage/lineage_chain names `key` with
+    the newest splitAt; None when no row matches OR two DIFFERENT rows tie on
+    the newest splitAt (an ambiguous address is no address)."""
+    best_key: str | None = None
+    best_split: str | None = None
+    tied = False
+    for stored_thread, value in chat0.items():
+        canonical = _canonical_thread_key("0", stored_thread)
+        if canonical is None or not isinstance(value, dict):
+            continue
+        if value.get("hidden"):
+            continue
+        name = value.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        split = _lineage_split_for(value, key)
+        if split is None:
+            continue
+        if best_key is None or split > (best_split or ""):
+            best_key, best_split, tied = canonical, split, False
+        elif split == best_split and canonical != best_key:
+            tied = True
+    return None if tied else best_key
+
+
 def remap_dead_destination(key: str) -> str:
     """WP-B (telegram-rehome wave, 2026-11-16): a dead destination's live pwa
     successor, or the key unchanged.
@@ -1877,15 +1967,19 @@ def remap_dead_destination(key: str) -> str:
     Dead classification (wave SPEC §1): a row OUTSIDE chat `0` whose resolved
     channel is 'telegram' (an explicit stamp, or an absent one — absent
     channel on a non-zero scope classifies telegram), or which carries
-    `hidden: true`. Chat-`0` rows are never dead. The successor lookup, among
-    chat-`0` entries that are NOT hidden, in order (lane-librarian wave SPEC
-    §2.1, 2026-11-18): (0) the dead row's own `merged_into` stamp, when it
-    matches `^0_\\d+$`, names an existing non-hidden chat-`0` row, and is not
-    the dead key itself; (a) `area_id == <oldKey>`;
-    (b) `lineage.parent == <oldKey>` (newest `splitAt` wins); (c)
-    case-insensitive `name` equal to the dead row's name. No match ⇒ the key
-    unchanged. A missing, malformed, self-referencing, or dead-targeting
-    `merged_into` falls through to (a)/(b)/(c) — never raises.
+    `hidden: true`. Chat-`0` rows are never dead: a chat-`0` key WITH a row
+    (hidden or not) returns unchanged, and one WITHOUT a row in a non-empty
+    chat `0` is a RETIRED area resolved through arm (b) alone (2026-12-17).
+    The successor lookup, among chat-`0` entries that are NOT hidden, in
+    order (lane-librarian wave SPEC §2.1, 2026-11-18): (0) the dead row's own
+    `merged_into` stamp, when it matches `^0_\\d+$`, names an existing
+    non-hidden chat-`0` row, and is not the dead key itself; (a)
+    `area_id == <oldKey>`; (b) `lineage.parent == <oldKey>` OR any
+    `lineage_chain` item's parent (newest `splitAt` wins; two different rows
+    tying on the newest `splitAt` is no match); (c) case-insensitive `name`
+    equal to the dead row's name. No match ⇒ the key unchanged. A missing,
+    malformed, self-referencing, or dead-targeting `merged_into` falls through
+    to (a)/(b)/(c) — never raises.
 
     READER path: tolerant load, no lock, never raises. A missing or corrupt
     registry (load_topic_registry ⇒ {}) reads as no successor — fail OPEN: a
@@ -1896,15 +1990,21 @@ def remap_dead_destination(key: str) -> str:
     chat_str, sep, thread_str = key.rpartition("_")
     if not sep or not chat_str.lstrip("-").isdigit() or not thread_str.isdigit():
         return key
+    registry = load_topic_registry()
     if chat_str == "0":
-        return key
+        chat0 = registry.get("0")
+        if not isinstance(chat0, dict):
+            return key
+        if _stored_row(registry, key) is not None:
+            return key
+        successor = _lineage_successor(chat0, key)
+        return successor if successor is not None else key
     resolved = resolve_conversation_channel(key)
     entry = resolved["entry"]
     hidden = isinstance(entry, dict) and bool(entry.get("hidden"))
     if resolved["channel"] != "telegram" and not hidden:
         return key
     dead_name = entry.get("name") if isinstance(entry, dict) else None
-    registry = load_topic_registry()
     chat0 = registry.get("0")
     if not isinstance(chat0, dict):
         return key
@@ -1920,8 +2020,6 @@ def remap_dead_destination(key: str) -> str:
             if (canonical == merged_into and isinstance(value, dict)
                     and not value.get("hidden")):
                 return canonical
-    lineage_key = None
-    lineage_split = None
     name_key = None
     for stored_thread, value in chat0.items():
         canonical = _canonical_thread_key("0", stored_thread)
@@ -1934,19 +2032,51 @@ def remap_dead_destination(key: str) -> str:
             continue
         if value.get("area_id") == key:
             return canonical
-        lineage = value.get("lineage")
-        if isinstance(lineage, dict) and lineage.get("parent") == key:
-            split = lineage.get("splitAt")
-            split = split if isinstance(split, str) else ""
-            if lineage_key is None or split > lineage_split:
-                lineage_key, lineage_split = canonical, split
+        if _lineage_split_for(value, key) is not None:
             continue
         if (name_key is None and isinstance(dead_name, str) and dead_name
                 and name.lower() == dead_name.lower()):
             name_key = canonical
+    lineage_key = _lineage_successor(chat0, key)
     if lineage_key is not None:
         return lineage_key
     return name_key if name_key is not None else key
+
+
+def is_dead_or_unregistered(key: str) -> bool:
+    """True when `key` has no registry row, or is a non-zero-chat row that is
+    still dead: hidden, or its channel resolves to telegram. A chat-`0` row
+    is never dead (chat '0' is the live pwa scope). One helper so every
+    caller tests the same thing (2026-12-17)."""
+    registry = load_topic_registry()
+    row = _stored_row(registry, key)
+    if row is None:
+        return True
+    chat_str = key.rpartition("_")[0]
+    if chat_str == "0":
+        return False
+    hidden = isinstance(row, dict) and bool(row.get("hidden"))
+    return hidden or resolve_conversation_channel(key)["channel"] == "telegram"
+
+
+def has_live_inbox_row() -> bool:
+    """True when chat '0' carries a non-hidden 0_0 row (the inbox fallback)."""
+    row = _stored_row(load_topic_registry(), "0_0")
+    if row is None:
+        return False
+    return not (isinstance(row, dict) and row.get("hidden"))
+
+
+def topic_area_name(key: str) -> str:
+    """The registry name of `key`'s area, or the key itself when unnamed."""
+    row = _stored_row(load_topic_registry(), key)
+    if isinstance(row, dict):
+        name = row.get("name")
+        if isinstance(name, str) and name:
+            return name
+    elif isinstance(row, str) and row:
+        return row
+    return key
 
 
 def remap_topic_pair(chat_id: int, thread_id: int) -> tuple[int, int]:
@@ -2359,6 +2489,24 @@ def read_notes_digest(conn, tenant_id: str, conversation_id: str) -> str:
         return ""
     value = row[0]
     return value if isinstance(value, str) else ""
+
+
+def read_linked_todo_note(conn, tenant_id: str, conversation_id: str) -> str:
+    """What a worker is told about the conversation's open to-do, so a step that
+    still stands is named again instead of lost. TS twin: todos.ts
+    linkedTodoPromptNote. "" = no open to-do. Never raises."""
+    try:
+        row = conn.execute(
+            "SELECT text FROM todos WHERE tenant_id = ? AND conversation_id = ?"
+            " AND done = 0 ORDER BY created_at DESC LIMIT 1",
+            (tenant_id, conversation_id)).fetchone()
+    except sqlite3.Error:
+        return ""
+    if row is None:
+        return ""
+    return (f"\n## Linked to-do\nThis conversation is on the operator's to-do list as \"{row[0]}\". "
+            "When they open your answer, the to-do changes to your --next step, or goes away if you give none. "
+            "If it is still theirs to do, pass it again as --next, in 50 characters or fewer.\n")
 
 
 def read_global_default_topic(pa_home_path: str) -> tuple[int, int] | None:
@@ -3779,8 +3927,8 @@ def main(argv: list[str] | None = None) -> None:
                 briefing_conversation_id = fork_from
             # "Act on this instead" outranks the text-shape guesses below: the
             # diagnose-only and status framings would both answer again.
-            if not framing and wants_action(conn, task):
-                framing = ACT_NOT_ANSWER_FRAMING
+            if not framing:
+                framing = action_framing(conn, task)
             # WP-3: a chase-shaped turn (no feedback framing in the way — the
             # explicit feedback link is the more specific contract) renders the
             # pinned progress line in the existing {framing} slot; the worker
@@ -3934,6 +4082,9 @@ def main(argv: list[str] | None = None) -> None:
             ) if budget >= floor else ""
             notes_digest = read_notes_digest(
                 conn, task["tenant_id"], briefing_conversation_id)
+            if briefing_conversation_id != fork_from:
+                notes_digest += read_linked_todo_note(
+                    conn, task["tenant_id"], briefing_conversation_id)
     finally:
         conn.close()
 
