@@ -80,8 +80,13 @@ export function buildLockDisabled(): boolean {
 }
 
 /** Session label an npm script claims under: `npm-<pkg>-<pid>`. */
-export function buildLockLabel(pkg: 'pa' | 'voice-inbox'): string {
-  return `npm-${pkg}-${process.pid}`;
+export function buildLockLabel(pkg: 'pa' | 'voice-inbox', kind: 'build' | 'test' = 'build'): string {
+  return `npm-${pkg}-${kind === 'test' ? 'test-' : ''}${process.pid}`;
+}
+
+/** Is `@build` held by a test run, which compiles nothing? */
+export function isTestLockLabel(label: string): boolean {
+  return /^npm-(?:pa|voice-inbox)-test-\d+$/.test(label);
 }
 
 function defaultSleep(ms: number): Promise<void> {

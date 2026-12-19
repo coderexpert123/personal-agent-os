@@ -54,12 +54,16 @@ final class DictationBubbleView {
   /** Tap → the service toggles record start/stop. Called on the main thread. */
   interface OnTapListener {
     void onBubbleTap();
+
+    /** Held still for LONG_PRESS_MS: live voice control on or off. */
+    void onBubbleLongPress();
   }
 
   private static final int DP_WINDOW = 68;
   private static final int DP_CORE = 50;
   private static final int TOUCH_SLOP_PX = 8;
   private static final long TAP_MAX_MS = 450;
+  private static final long LONG_PRESS_MS = 600;
   private static final long SNAP_MS = 250;
   private static final long SHOW_MS = 220;
   private static final long PRESS_MS = 90;
@@ -106,6 +110,15 @@ final class DictationBubbleView {
   private float grabOffsetY;
   private long downAt;
   private ValueAnimator snapAnimator;
+  private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+  private final Runnable longPress = new Runnable() {
+    @Override
+    public void run() {
+      if (dragging || core == null || onTap == null) return;
+      core.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+      onTap.onBubbleLongPress();
+    }
+  };
 
   DictationBubbleView(Context context, OnTapListener onTap) {
     this.context = context;
@@ -207,6 +220,11 @@ final class DictationBubbleView {
         .setInterpolator(new OvershootInterpolator(1.6f)).start();
   }
 
+  /** Out of the way for one touch of live mode, and back. */
+  void aside(boolean on) {
+    if (container != null) container.setVisibility(on ? View.INVISIBLE : View.VISIBLE);
+  }
+
   /** Remove the bubble window. Safe to call repeatedly. */
   void hide() {
     if (snapAnimator != null) {
@@ -279,6 +297,7 @@ final class DictationBubbleView {
         grabOffsetX = downRawX - params.x;
         grabOffsetY = downRawY - params.y;
         dragging = false;
+        main.postDelayed(longPress, LONG_PRESS_MS);
         cancelSnap();
         if (core != null) {
           core.animate().scaleX(PRESS_SCALE).scaleY(PRESS_SCALE)
@@ -292,6 +311,7 @@ final class DictationBubbleView {
         if (!dragging && (Math.abs(rawX - downRawX) > TOUCH_SLOP_PX
             || Math.abs(rawY - downRawY) > TOUCH_SLOP_PX)) {
           dragging = true;
+          main.removeCallbacks(longPress);
           if (core != null) {
             core.animate().scaleX(1f).scaleY(1f).setDuration(PRESS_MS).start();
           }
@@ -315,6 +335,7 @@ final class DictationBubbleView {
       case MotionEvent.ACTION_UP:
       case MotionEvent.ACTION_CANCEL: {
         boolean wasDrag = dragging;
+        main.removeCallbacks(longPress);
         long elapsed = android.os.SystemClock.uptimeMillis() - downAt;
         dragging = false;
         if (core != null) {
@@ -369,6 +390,7 @@ final class DictationBubbleView {
   }
 
   private void cleanup() {
+    main.removeCallbacks(longPress);
     container = null;
     core = null;
     pulseRing = null;

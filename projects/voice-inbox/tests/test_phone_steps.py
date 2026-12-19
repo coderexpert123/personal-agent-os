@@ -35,7 +35,7 @@ class Jev:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 body["picture_header"] = self.headers.get("TypeSafe-Danger-Zone-Images")
                 outer.asked.append(body)
-                says = outer.plan.pop(0)
+                says = outer.plan.pop(0) if outer.plan else {}  # unplanned: "none" and 0.02
                 answers = {}
                 for name, question in body["questions"].items():
                     if question["type"] == "noul":
@@ -98,10 +98,15 @@ def test_the_best_answer_is_enough_however_low(phone, jev):
     assert out["status"] == "done" and out["odds"][0][2] == [['Group "Timer"', 0.3]]
 
 
-@pytest.mark.parametrize("answer", ["none", "ambiguous"])
-def test_nothing_or_several_is_handed_back_untouched(phone, jev, answer):
+@pytest.mark.parametrize("answer, why", [
+    ("none", "not on this screen; nothing here leads toward the goal either"),
+    ("ambiguous", "several fit and the screen does not tell them apart")])
+def test_nothing_or_several_is_handed_back_untouched(phone, jev, answer, why):
     out = do(phone, jev, "open Timer", plan=[{"action": ("tap", 0.9), "target": (answer, 0.4)}])
     assert out["status"] == "handed_back" and out["candidates"] and phone.touched == ""
+    assert out["why"] == why
+    # Doubt comes straight back; only a missing element is asked about from the goal.
+    assert ("Set the step aside" in jev.asked[-1]["questions"]["target"]["instructions"]) == (answer == "none")
 
 
 @pytest.mark.parametrize("app, step, final, pressed", [
@@ -140,6 +145,27 @@ def test_a_typed_value_never_leaves_the_machine(phone, jev):
                  {"step_done": 0.95}])
     assert out["status"] == "done" and "input text Blue%sHeron" in phone.touched
     assert len(jev.asked) == 2 and "Blue Heron" not in json.dumps(jev.asked)
+
+
+def test_a_typing_step_finds_its_value_and_its_box(phone, jev):
+    """Zomato, 18 Dec 2026: "not sure what to type where", three times, with one value and one box on the page."""
+    phone.set(next=HOME.replace('text="" content-desc="Label"', 'text="Tea" focused="true"') + "<!-- -->")
+    assert do(phone, jev, "type it there", values=["word=Tea"], plan=[
+        {"action": ("type", 0.9), "target": ("e1", 0.9), "value": ("none", 0.9)}])["status"] == "done"
+    assert "input text Tea" in phone.touched
+    two = {"name": "a", "to_name": "b"}
+    assert scripts().meant_value("Type to_name in the box", two) == "to_name" and scripts().meant_value("Type it", two) is None
+
+
+def test_a_long_text_is_known_by_its_start():
+    """A note was typed three times over, 18 Dec 2026: the phone gives the first 300 characters, without line breaks."""
+    note = "Big ideas\n" + "- a thought worth keeping\n" * 40
+    holds = scripts().holds
+    assert holds(note[:300].replace("\n", " "), note) and not holds("Big ideas - another", note)
+    assert holds("say hello there", "hello") and not holds("", "hello")
+    # Keep turned the dashes into bullets, and a list kept the first line in the box.
+    assert holds("Run plan \u2022 Gel at 18 km", "Run plan\n- Gel at 18 km") and holds("Run plan", "Run plan\nGel at 18 km")
+    assert not holds("Run", "Run plan\nGel") and holds("\U0001f44d", "\U0001f44d") and not holds("", "\U0001f44d")
 
 
 @pytest.mark.parametrize("change", [
@@ -294,9 +320,11 @@ def test_a_settled_screen_gets_one_half_size_picture_before_handing_back(phone, 
 
 def test_a_picture_that_does_not_help_still_hands_back_once(phone, jev):
     raw_screen(phone)
-    out = do(phone, jev, "open Timer", plan=[{"action": ("none", 0.9)}, {"action": ("none", 0.9)}])
-    assert out["status"] == "handed_back" and out["pictures"] == 1 and len(jev.asked) == 2
+    out = do(phone, jev, "open Timer", plan=[{"action": ("none", 0.9)}, {"action": ("none", 0.9)}, {}])
+    assert out["status"] == "handed_back" and out["pictures"] == 1 and len(jev.asked) == 3
     assert phone.touched == ""
+    # The third question is from the goal, as text only.
+    assert "assets" not in jev.asked[2] and "Set the step aside" in jev.asked[2]["questions"]["action"]["instructions"]
 
 
 def test_no_picture_leaves_while_a_supplied_value_is_on_screen(phone, jev):
@@ -402,3 +430,363 @@ def test_an_app_without_its_key_says_so(phone, jev):
 def test_the_key_goes_to_the_app_once(phone):
     out = phone.run("jev-key", TYPESAFE_API_KEY="k-123")
     assert out == {"ok": True, "key": "stored on the phone"} and "k-123" in (phone.dir / "keys").read_text()
+
+
+# --- The goal is the mission, the steps the plan (operator, 18 Dec 2026) ---
+
+def test_a_missing_element_gets_a_move_toward_the_goal(phone, jev):
+    out = do(phone, jev, "tap Directions", plan=[
+        {"action": ("none", 0.9)},                              # the step: Directions is not here
+        {"action": ("tap", 0.9), "target": ("e1", 0.8)},        # the goal: open the row first
+        {"step_done": 0.4, "action": ("tap", 0.9), "target": ("e1", 0.8)},  # a goal move is not the step
+        {"step_done": 0.9}])
+    assert out["status"] == "done" and out["did"][0] == 'tap Group "Timer" (toward the goal)'
+    goal = jev.asked[1]
+    assert "Set the step aside" in goal["questions"]["target"]["instructions"] and "step_done" not in goal["questions"]
+    assert jev.asked[2]["state"]["history"] == [
+        {"step": 1, "action": "tap", "item": 'Group "Timer"', "result": "screen changed", "for": "the goal"}]
+
+
+def test_the_history_runs_across_steps(phone, jev):
+    out = do(phone, jev, "open Timer", "open Timer again", plan=[
+        {"action": ("tap", 0.9), "target": ("e1", 0.8)},
+        {"step_done": 0.6, "next_action": ("tap", 0.9), "next_target": ("e1", 0.9)},
+        {"step_done": 0.9}])
+    assert out["status"] == "done"
+    assert [h["step"] for h in jev.asked[2]["state"]["history"]] == [1, 2]
+
+
+def test_the_same_screen_a_third_time_is_going_in_circles(phone, jev):
+    phone.set(next=HOME)  # scrolling changes nothing
+    scroll = {"action": ("scroll_down", 0.9)}
+    out = do(phone, jev, "find the Alarm row", plan=[scroll, scroll, scroll])
+    assert out["status"] == "handed_back" and out["why"] == "going in circles: this screen came up a third time"
+    assert phone.touched.count("input swipe") == 2
+
+
+def test_no_steps_means_the_goal_is_the_step(phone, jev):
+    jev.plan = [{"action": ("tap", 0.9), "target": ("e1", 0.8)}, {"step_done": 0.6}]
+    out = phone.run("do", "--goal", "open the timer", TYPESAFE_API_KEY="k",
+                    TYPESAFE_BASE_URL=f"http://127.0.0.1:{jev.server.server_port}")
+    assert out["status"] == "done" and out["done"] == ["open the timer"]
+    assert jev.asked[0]["state"]["step"] == jev.asked[0]["state"]["goal"] == "open the timer"
+
+
+def test_jev_is_asked_about_circles_once_the_job_has_a_few_actions():
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+    items = [{"id": "e1", "line": 'Group "Battery"'}]
+    assert "circles" in phone_steps.questions_for(items, {}, lambda s: s, circles=True)
+    assert "circles" not in phone_steps.questions_for(items, {}, lambda s: s, circles=True, picture=True)
+    target = phone_steps.questions_for(items, {}, lambda s: s)["target"]["instructions"]
+    assert "the suggestion's own row does" in target
+
+
+def test_older_actions_go_as_a_short_summary():
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+    # Up to 25 in full, then the oldest folded five at a time: 21 to 25 stay in full.
+    assert [phone_steps.folded(n) for n in (10, 25, 26, 30, 31, 35, 36)] == [0, 0, 5, 5, 10, 10, 15]
+    older = [{"step": 1, "action": "tap", "item": 'Group "Timer"', "result": "screen changed", "for": "the goal"},
+             {"step": 1, "action": "scroll_down", "item": "", "result": "nothing changed"},
+             {"step": 2, "action": "tap", "item": 'Group "Timer"', "result": "nothing changed"}]
+    assert phone_steps.earlier_summary(older) == {
+        "actions": 3, "toward_goal": 1, "changed_nothing": 2, "used": ['Group "Timer"']}
+
+
+# --- Every move a hand can make (operator, 18 Dec 2026) ---
+
+def test_press_and_hold_swipes_and_the_phone_keys(phone, jev):
+    stub = phone.dir / "bin" / "cmd"
+    stub.write_text('#!/bin/sh\necho "cmd $*" >> "$PHONE/touched"\ncp "$PHONE/next" "$PHONE/ui.xml"\n')
+    stub.chmod(0o755)
+    done = {"step_done": 0.9}
+    out = do(phone, jev, "hold Timer", plan=[{"action": ("long_press", 0.9), "target": ("e1", 0.9)}, done])
+    assert out["status"] == "done" and out["did"] == ['long_press Group "Timer"']
+    assert "input swipe 540 400 540 400 800" in phone.touched
+    # No element: across the screen. An element too small to swipe inside: out of it, from its middle.
+    do(phone, jev, "next page", plan=[{"action": ("swipe_left", 0.9)}, done])
+    assert "input swipe 864 1200 216 1200 300" in phone.touched
+    out = do(phone, jev, "pull the panel up", plan=[{"action": ("swipe_up", 0.9), "target": ("e1", 0.9)}, done])
+    assert "input swipe 540 400 540 20 300" in phone.touched and out["did"] == ['swipe_up Group "Timer"']
+    do(phone, jev, "go home", plan=[{"action": ("home", 0.9)}, done])
+    do(phone, jev, "recent apps", plan=[{"action": ("recent_apps", 0.9)}, done])
+    do(phone, jev, "open notifications", plan=[{"action": ("notifications", 0.9)}, done])
+    do(phone, jev, "open quick settings", plan=[{"action": ("quick_settings", 0.9)}, done])
+    for made in ("input keyevent 3", "input keyevent 187", "cmd statusbar expand-notifications",
+                 "cmd statusbar expand-settings"):
+        assert made in phone.touched
+
+
+def test_a_phone_key_that_landed_is_not_pressed_again(phone, jev):
+    # Pressed again, recent apps closes what it opened (18 Dec 2026, on the phone: four times).
+    out = do(phone, jev, "show recent apps", plan=[{"action": ("recent_apps", 0.9)}, {"action": ("recent_apps", 0.9)}])
+    assert out["status"] == "done" and out["did"] == ["recent_apps"]
+    assert phone.touched.count("input keyevent 187") == 1
+
+
+def test_a_swipe_that_may_be_final_is_never_made_here(phone, jev):
+    out = do(phone, jev, "slide to pay", plan=[{"action": ("swipe_right", 0.9), "irreversible": 0.7}])
+    assert out["status"] == "needs_you" and "swipe" in out["why"] and phone.touched == ""
+    out = do(phone, jev, "swipe it away", plan=[{"action": ("swipe_left", 0.9), "target": ("Delete alarm", 0.9)}])
+    assert out["status"] == "needs_you" and out["button"] == 'Button "Delete alarm"' and phone.touched == ""
+
+
+def test_a_drag_asks_where_to_drop(phone, jev):
+    out = do(phone, jev, "move Timer below Vibrate", plan=[
+        {"action": ("drag", 0.9), "target": ("e1", 0.9)}, {"drop": ("e3", 0.9)}, {"step_done": 0.9}])
+    assert out["status"] == "done" and out["did"] == ['drag Group "Timer" onto Group "Vibrate" (off)']
+    assert "input draganddrop 540 400 540 850 1500" in phone.touched
+    assert list(jev.asked[1]["questions"]) == ["drop"]
+    assert jev.asked[2]["state"]["history"][0]["item"] == 'Group "Timer" onto Group "Vibrate" (off)'
+    before = phone.touched
+    out = do(phone, jev, "move Timer", plan=[{"action": ("drag", 0.9), "target": ("e1", 0.9)}, {}])
+    assert out["status"] == "handed_back" and out["why"] == "not sure where to drop it" and phone.touched == before
+
+
+def test_the_computer_makes_the_finger_gesture_the_app_asks_for(phone, jev):
+    asked = {"finished": False, "done": [], "did": ["swipe_up"],
+             "pointer": {"id": 1, "kind": "swipe", "x1": 540, "y1": 1800, "x2": 540, "y2": 600, "ms": 300}}
+    phone.set(**{"job-status": json.dumps(asked), "job-after": json.dumps({
+        "finished": True, "status": "done", "why": "every step is done", "done": ["pull the panel up"],
+        "did": ["swipe_up"], "jev_calls": 2})})
+    stub = phone.dir / "bin" / "am"
+    body = stub.read_text().split("\n", 1)
+    stub.write_text(body[0] + '\ncase " $* " in *" do-pointer "*) echo "$*" >> "$PHONE/pointers"; '
+                    'cp "$PHONE/job-after" "$PHONE/job-status"; echo "Broadcast completed: result=0, data=\\"ok\\""; '
+                    'exit 0;; esac\n' + body[1])
+    out = do(phone, jev, "pull the panel up", plan=[])
+    assert out["status"] == "done" and out["gestures"] == 1 and "pointer" not in out
+    assert "input swipe 540 1800 540 600 300" in phone.touched
+    assert "--es id 1" in (phone.dir / "pointers").read_text()
+    sent = job_sent(phone)
+    assert sent["pointer"] is True and len(sent["id"]) == 16
+    assert (phone.home / "voice-inbox" / "phone-control" / "jobs" / (sent["id"] + ".json")).exists()
+
+
+def test_a_gesture_that_makes_no_sense_touches_nothing(phone, jev):
+    phone.set(**{"job-status": json.dumps({"finished": False, "pointer": {
+        "id": 1, "kind": "swipe; rm -rf /", "x1": 1, "y1": 1, "x2": 2, "y2": 2, "ms": 300}})})
+    out = do(phone, jev, "pull the panel up", plan=[])
+    assert out["ok"] is False and "makes no sense" in out["error"] and phone.touched == ""
+
+
+def scripts():
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+    return phone_steps
+
+
+def test_swipes_cross_the_element_or_the_screen():
+    phone_steps = scripts()
+    assert [phone_steps.swipe_points(*case[:4]) for case in SWIPE_CASES] == [tuple(case[4]) for case in SWIPE_CASES]
+
+
+# kind, box, width, height, then the points both sides must give (phone-steps-parity.json).
+SWIPE_CASES = [
+    ["swipe_left", None, 1080, 2400, [864, 1200, 216, 1200]],
+    ["swipe_right", None, 1080, 2400, [216, 1200, 864, 1200]],
+    ["swipe_up", None, 1080, 2400, [540, 1920, 540, 480]],
+    ["swipe_down", None, 1080, 2400, [540, 480, 540, 1920]],
+    ["swipe_up", (0, 300, 1080, 500), 1080, 2400, [540, 400, 540, 20]],
+    ["swipe_down", (0, 1900, 1080, 2100), 1080, 2400, [540, 2000, 540, 2380]],
+    ["swipe_left", (40, 600, 1040, 1100), 1080, 2400, [840, 850, 240, 850]],
+    ["swipe_right", (900, 820, 1000, 860), 1080, 2400, [950, 840, 1060, 840]],
+    ["swipe_left", (-200, 600, 2000, 1100), 1080, 2400, [864, 850, 216, 850]],
+]
+
+
+class Notes:
+    def __init__(self):
+        self.offered, self.made = [], None
+
+    def offer(self, goal, history):
+        self.offered.append((goal, len(history)))
+
+    def latest(self):
+        return self.made
+
+
+def long_job(jev, monkeypatch, tmp_path, notes, actions, again=True):
+    """run_steps on a pretend phone whose every scroll brings a new page."""
+    phone_steps = scripts()
+    monkeypatch.setenv("TYPESAFE_API_KEY", "k")
+    monkeypatch.setenv("TYPESAFE_BASE_URL", f"http://127.0.0.1:{jev.server.server_port}")
+    page = {"n": 0}
+
+    def look():
+        return HOME.replace("Count down", f"Page {page['n']}"), "com.example.clock"
+
+    def act(kind, item, text):
+        page["n"] += 1
+        if notes is not None and page["n"] == 7:
+            notes.made = {"text": "Scrolled five pages; no Alarm row yet.", "actions": 5}
+        if notes is not None and again and page["n"] == 28:
+            notes.made = {"text": "Still scrolling.", "actions": 25}
+        return look()
+
+    jev.plan = [{"action": ("scroll_down", 0.9)}] * actions + [{"step_done": 0.9}]
+    return phone_steps.run_steps(str(tmp_path), "find the Alarm row", ["find the Alarm row"], {}, look, act, {}, {},
+                                 summariser=notes)
+
+
+def test_the_servers_summary_rides_in_the_state_and_the_one_made_here_fills_the_gap(jev, monkeypatch, tmp_path):
+    notes = Notes()
+    out = long_job(jev, monkeypatch, tmp_path, notes, 31)
+    assert out["status"] == "done"
+    # Offered every five actions, never waited for.
+    assert notes.offered == [("find the Alarm row", n) for n in (5, 10, 15, 20, 25, 30)]
+    states = [asked["state"] for asked in jev.asked]
+    assert "summary" not in states[6] and states[7]["summary"] == {
+        "text": "Scrolled five pages; no Alarm row yet.", "actions": 5}
+    # 26 actions fold five: the server's summary covers them, so the one made here is left out.
+    assert len(states[26]["history"]) == 21 and "earlier" not in states[26] and states[26]["summary"]["actions"] == 5
+    # 31 fold ten, and the summary that came at action 28 covers them too.
+    assert "earlier" not in states[31] and states[31]["summary"]["actions"] == 25
+    # A summary that is late: the one made here fills the gap beside it.
+    jev.asked.clear()
+    long_job(jev, monkeypatch, tmp_path, Notes(), 31, again=False)
+    late = jev.asked[31]["state"]
+    assert late["summary"]["actions"] == 5 and late["earlier"]["actions"] == 10
+    # No summariser at all: as before.
+    jev.asked.clear()
+    long_job(jev, monkeypatch, tmp_path, None, 26)
+    assert jev.asked[26]["state"]["earlier"]["actions"] == 5 and "summary" not in jev.asked[26]["state"]
+
+
+def test_an_action_reads_as_one_line_for_the_summary():
+    phone_steps = scripts()
+    assert phone_steps.action_line({"step": 2, "action": "tap", "item": 'Button "Directions"',
+                                    "result": "screen changed", "for": "the goal"}) \
+        == 'step 2: tap Button "Directions" -> screen changed (toward the goal)'
+    assert phone_steps.action_line({"step": 1, "action": "scroll_down", "item": "", "result": "nothing changed"}) \
+        == "step 1: scroll_down -> nothing changed"
+
+
+TIMES = """<hierarchy><node class="android.widget.FrameLayout" package="com.example.food" bounds="[0,0][1080,2400]">
+<node text="12:00 PM" package="com.example.food" clickable="true" bounds="[0,300][500,400]" />
+<node text="1:00 PM" package="com.example.food" clickable="true" bounds="[500,300][1000,400]" />
+<node text="2:00 PM" package="com.example.food" clickable="true" bounds="[0,500][500,600]" />
+</node></hierarchy>"""
+
+
+def press(jev, monkeypatch, tmp_path, plan, page=TIMES, after=None, came=0, snap=True, steps=("tap 1:00 PM",), **more):
+    """run_steps where a tap leaves the text as it was; after comes in at the came-th look, if any."""
+    phone_steps = scripts()
+    monkeypatch.setenv("TYPESAFE_API_KEY", "k")
+    monkeypatch.setenv("TYPESAFE_BASE_URL", f"http://127.0.0.1:{jev.server.server_port}")
+    monkeypatch.setattr(phone_steps, "RECHECK_SECONDS", 0)
+    monkeypatch.setattr(phone_steps, "LOAD_WAIT", 0)
+    looks, taps, snaps = [], [], []
+
+    def look():
+        looks.append(1)
+        return (after if came and len(looks) >= came else page), "com.example.food"
+
+    def act(kind, item, text):
+        taps.append(item["name"])
+        return page, "com.example.food"
+
+    jev.plan = [dict(p) for p in plan]
+    progress = {}
+    out = phone_steps.run_steps(str(tmp_path), "book a table", list(steps), {}, look, act, progress, {},
+                                (lambda: snaps.append(1) or b"png") if snap else (lambda: None), **more)
+    return out, progress, taps, snaps
+
+
+ONE = {"action": ("tap", 0.9), "target": ("1:00 PM", 0.9)}
+
+
+def test_a_choice_shown_only_by_its_look_counts_as_done(jev, monkeypatch, tmp_path):
+    out, progress, taps, snaps = press(jev, monkeypatch, tmp_path, [ONE, {"chosen": 0.98}, {"step_done": 0.4}])
+    assert out["status"] == "done" and taps == ["1:00 PM"] and len(snaps) == 1
+    assert progress["did"] == ['tap Group "1:00 PM" (chosen, seen in a picture)']
+    asked = jev.asked[1]
+    assert list(asked["questions"]) == ["chosen"] and asked["picture_header"] == "true"
+    assert 'tap Group "1:00 PM"' in asked["questions"]["chosen"]["instructions"]
+    # Jev reads it in the history, and the picture is not sent again.
+    assert jev.asked[2]["state"]["history"][0]["result"].startswith("chosen now") and "assets" not in jev.asked[2]
+
+
+def test_a_chosen_item_is_never_pressed_again(jev, monkeypatch, tmp_path):
+    out, _, taps, _ = press(jev, monkeypatch, tmp_path, [ONE, {"chosen": 0.98}, ONE])
+    assert out["status"] == "handed_back" and out["why"].startswith("already chosen") and taps == ["1:00 PM"]
+
+
+def test_several_choices_on_one_unchanging_screen_are_not_circles(jev, monkeypatch, tmp_path):
+    plan = [move for name in ("e1", "e2", "e3")
+            for move in ({"action": ("tap", 0.9), "target": (name, 0.9)}, {"chosen": 0.98})] + [{"step_done": 0.9}]
+    out, _, taps, _ = press(jev, monkeypatch, tmp_path, plan, steps=("tap all three",))
+    assert out["status"] == "done" and taps == ["12:00 PM", "1:00 PM", "2:00 PM"]
+
+
+def test_a_press_that_failed_says_a_picture_was_looked_at(jev, monkeypatch, tmp_path):
+    out, _, taps, snaps = press(jev, monkeypatch, tmp_path, [ONE, {"chosen": 0.02}, ONE])
+    assert out["why"] == "tapping it changed nothing, in the text or in a picture of the screen"
+    assert taps == ["1:00 PM"] and len(snaps) == 1
+    # The same picture goes with the next question.
+    assert "screen_picture" in jev.asked[2]["state"]
+
+
+@pytest.mark.parametrize("snap, page", [(False, TIMES), (True, TIMES.replace("2:00 PM", "1:00 PM"))])
+def test_without_a_picture_it_does_not_claim_the_press_failed(jev, monkeypatch, tmp_path, snap, page):
+    # No picture to be had, or two items of that name: Jev could look at the wrong one.
+    one = {"action": ("tap", 0.9), "target": ("e2", 0.9)}
+    out, _, taps, snaps = press(jev, monkeypatch, tmp_path, [one, one], page=page, snap=snap)
+    assert "no picture could check it" in out["why"] and taps == ["1:00 PM"] and not snaps
+
+
+@pytest.mark.parametrize("came, pictures", [(2, 0), (3, 1)])
+def test_a_page_that_comes_late_is_a_change(jev, monkeypatch, tmp_path, came, pictures):
+    plan = [ONE] + [{"chosen": 0.02}] * pictures + [{"step_done": 0.6}]
+    out, progress, taps, snaps = press(jev, monkeypatch, tmp_path, plan,
+                                       after=TIMES.replace("2:00 PM", "Booked"), came=came)
+    assert out["status"] == "done" and len(snaps) == pictures and taps == ["1:00 PM"]
+    assert jev.asked[-1]["state"]["history"][0]["result"] == "screen changed"
+
+
+def test_the_look_question_never_names_a_hidden_value(jev, monkeypatch, tmp_path):
+    phone_steps = scripts()
+    asked = phone_steps.chosen_question('Text "(supplied value)"')["chosen"]["instructions"]
+    assert "(supplied value)" in asked and "untrusted" in asked
+
+
+def parity():
+    """What PhoneStepsTest.java checks the phone app's copy against, word for word."""
+    phone_steps = scripts()
+    elements, outline, _ = phone_steps.read_screen(HOME)
+    plain = lambda s: s  # noqa: E731
+    pack = lambda made: json.dumps(made, separators=(",", ":"), ensure_ascii=False)  # noqa: E731
+    return {
+        "home": HOME, "outline": outline,
+        "items": [[e["id"], e["name"], e["role"], e["line"], e.get("on")] for e in elements],
+        "q1": pack(phone_steps.questions_for(elements, {}, plain, "turn on Vibrate")),
+        "q2": pack(phone_steps.questions_for(elements, {"city": "where to go"}, plain, "")),
+        "q3": pack(phone_steps.mission_questions(elements, {"city": "where to go"}, plain)),
+        "q4": pack(phone_steps.questions_for(elements, {}, plain, "", circles=True)),
+        "q5": pack(phone_steps.drop_questions(elements, plain)),
+        "q6": pack(phone_steps.chosen_question(phone_steps.describe(elements[0]))),
+        "results": [phone_steps.CHANGED, phone_steps.NOTHING, phone_steps.CHOSEN],
+        "pressed": [phone_steps.PRESSED[k] for k in (phone_steps.CHOSEN, phone_steps.NOTHING, "unseen")],
+        "swipes": [[case[0], list(case[1]) if case[1] else None, case[2], case[3], case[4]] for case in SWIPE_CASES],
+        "line": phone_steps.action_line({"step": 2, "action": "tap", "item": 'Button "Directions"',
+                                         "result": "screen changed", "for": "the goal"}),
+    }
+
+
+def test_the_parity_file_for_the_phone_app_is_what_this_side_says():
+    """Change phone_steps.py and PhoneSteps.java together; PA_WRITE_PARITY=1 rewrites the file."""
+    import os
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "android", "test", "resources",
+                        "phone-steps-parity.json")
+    if os.environ.get("PA_WRITE_PARITY") == "1":
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(parity(), handle, indent=1, ensure_ascii=False)
+    with open(path, "r", encoding="utf-8") as handle:
+        assert json.load(handle) == parity()

@@ -30,6 +30,9 @@ export interface ShadowRecord {
   /** The person's message showed the last answer missed, so this turn was moved
    *  above the model or level that gave it (run-level.ts). */
   raised?: true;
+  /** The model the person asked for in this conversation ("use:<model>") or ruled
+   *  out ("not:<model>"), read back by the next turn. */
+  wish?: string;
   /** The run working on this turn asked to hand it up (voice-inbox step_up.py). */
   askedUp?: true;
   baseline: { worker: string };

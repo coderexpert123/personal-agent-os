@@ -126,6 +126,14 @@ public final class A11yManifestPinTest {
     // it, so a bare-name pin is unsatisfiable alongside the verbatim contract.
     check("service never calls setServiceInfo (XML is the SOLE declaration)",
         !s.contains("setServiceInfo("));
+    // Being a keyboard is asked for while a phone job types and given back at its end (PhoneKeyboard, 18 Dec 2026):
+    // never declared, and nothing else is ever added to the declaration from code.
+    String k = readRelaxed(PKG.resolve("PhoneKeyboard.java"));
+    check("PhoneKeyboard changes the one editor flag and nothing else",
+        occurrences(k, "setServiceInfo(") == 1 && occurrences(k, "info.flags ^= EDITOR;") == 1
+            && occurrences(k, "AccessibilityServiceInfo.FLAG_") == 1 && k.contains("EDITOR = AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR"));
+    check("a phone job gives the editor flag back when it ends",
+        readRelaxed(PKG.resolve("PhoneJobRunner.java")).contains("PhoneKeyboard.end(service);\n        run.result = result;"));
     check("service never builds AccessibilityServiceInfo",
         !s.contains("AccessibilityServiceInfo"));
     check("service never re-asserts TYPE_WINDOW_STATE_CHANGED",
@@ -148,6 +156,9 @@ public final class A11yManifestPinTest {
       boolean isResXml = name.endsWith(".xml") && f.startsWith(MAIN.resolve("res"));
       if (!isJava && !isResXml) continue;
       String src = readRelaxed(f);
+      if (!name.equals("PhoneKeyboard.java")) {
+        check("sweep: " + MAIN.relativize(f) + " never calls setServiceInfo", !src.contains("setServiceInfo("));
+      }
       for (String token : banned) {
         check("sweep: " + MAIN.relativize(f) + " free of " + token,
             !src.contains(token));

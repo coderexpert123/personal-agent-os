@@ -168,6 +168,39 @@ describe('image viewer: source pins (2026-10-24 WP-1)', () => {
   });
 });
 
+describe('image viewer: bars, Back and picture lifetime (2026-12-18 vi-987bfe916efb)', () => {
+  it('every state/position class the viewer sets has a rule in styles.css', () => {
+    const src = sliceFn(APP_SRC, 'openImageOverlay');
+    for (const cls of ['imgviewer-chrome-top', 'imgviewer-chrome-bottom', 'imgviewer-chrome-hidden', 'imgviewer-frame-animating']) {
+      assert.ok(src.includes(cls), `viewer no longer sets ${cls}`);
+      assert.match(STYLES_SRC, new RegExp(`\\.${cls}[ {]`), `${cls} has no CSS rule`);
+    }
+    assert.match(STYLES_SRC, /\.imgviewer-chrome-bottom \{\s*bottom: 0;/, 'the percentage bar must sit at the bottom');
+  });
+
+  it('Back closes the viewer and is swallowed; with no viewer it navigates', () => {
+    const run = new Function(`let imageViewerClose = null, imageViewerOwnPop = false; const calls = [];
+      ${sliceFn(APP_SRC, 'imageViewerHandlePop')}
+      const none = imageViewerHandlePop();
+      imageViewerClose = (h) => { calls.push(h); imageViewerClose = null; };
+      const open = imageViewerHandlePop(); const after = imageViewerHandlePop();
+      imageViewerOwnPop = true; const own = imageViewerHandlePop();
+      return { none, open, after, own, calls };`)();
+    assert.deepEqual(run, { none: false, open: true, after: false, own: true, calls: [true] });
+  });
+
+  it('a step screenshot keeps its shared thumbnail URL; sizes follow the loaded picture', () => {
+    const src = sliceFn(APP_SRC, 'openImageOverlay');
+    assert.match(src, /if \(taskId\) URL\.revokeObjectURL\(url\)/);
+    assert.match(src, /addEventListener\('load', layout\)/);
+  });
+
+  it('the page policy lets Share and Save read the picture (blob:)', () => {
+    const html = readFileSync(join(PKG_ROOT, 'public', 'index.html'), 'utf8');
+    assert.match(html, /connect-src 'self' blob:/);
+  });
+});
+
 describe('image viewer: Share and Save buttons (2026-11-01 vi-044dda65b5a7)', () => {
   it('openImageOverlay top chrome wires Share and Save icon buttons beside Close', () => {
     const src = sliceFn(APP_SRC, 'openImageOverlay');

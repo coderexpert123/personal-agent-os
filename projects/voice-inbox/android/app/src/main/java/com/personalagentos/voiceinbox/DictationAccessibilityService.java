@@ -261,6 +261,11 @@ public class DictationAccessibilityService extends AccessibilityService {
           // (device crash 2026-11-19, RUNBOOK R6).
           DictationAccessibilityService.this.onBubbleTap();
         }
+
+        @Override
+        public void onBubbleLongPress() {
+          LiveModeService.fromBubble(DictationAccessibilityService.this);
+        }
       });
     }
     bubble.show();
@@ -269,6 +274,11 @@ public class DictationAccessibilityService extends AccessibilityService {
     bubble.setProcessing(
         DictationService.captureInFlight && !DictationService.captureActive);
     bubble.setRecording(DictationService.captureActive);
+  }
+
+  /** Main thread. */
+  void bubbleAside(boolean on) {
+    if (bubble != null) bubble.aside(on);
   }
 
   private void hideBubble() {

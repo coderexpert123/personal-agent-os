@@ -207,7 +207,17 @@ const INPUT_KINDS = ['secret', 'text', 'choice', 'oauth', 'file', 'confirm', 'fo
 // v366: a message a turn already answered with a shared part stays inside that turn when the turn starts again (a restart or a stronger model) - it no longer shows a second time as its own card below the turn (app.js, sw.js).
 // v367: the progress list has two see-through round arrow buttons, up for the first update and down for the newest, side by side in the lower middle of the screen where either thumb reaches them; they replace the Top button and show only while the list is there and there is somewhere to go (app.js, sw.js, styles.css).
 // v368: tapping the progress line to open it also moves the page so the newest update sits on screen with room to spare above the bottom bar (app.js, sw.js).
-const SHELL_VERSION = 'v368';
+// v369: the progress list no longer scrolls inside its own box - it is part of the page, so one swipe or fling runs through it and on up or down the page in the same motion; opening it moves the page smoothly to the newest update, and the up and down arrows move the page to the first or newest update (app.js, sw.js, styles.css).
+// v370: opening the progress list first brings the progress bar to the middle of the screen, then carries on scrolling down to the newest update; a touch stops it (app.js, sw.js).
+// v373: going back to the thread list and re-entering a conversation returns to the same reading place, with the same parts open (app.js, sw.js).
+// v372: folded history cards use the space the timestamp used to take - the time now sits as a small label on the card's top border, the question and answer use the full width, and the answer preview shows two lines (app.js, sw.js, styles.css).
+// v374: folded history cards look quieter - the time and the feedback flag are cut into the card's top border, the arrow on the right is gone so the question and answer use the whole width, and the small keyboard or microphone mark keeps one size on every card (app.js, sw.js, styles.css).
+// v375: coming back to a conversation from the list lands on the same passage with the same parts open, also when the progress list was open at the bottom of the page (app.js, sw.js).
+// v376: while a redirect counts down, Send now sits beside Undo to skip the wait - the two buttons are at opposite edges with a wide gap, and the first tap locks both (app.js, sw.js, styles.css).
+// v377: messages answered together show one merge note in the progress log instead of one copy for every merged prompt and close receipt (app.js).
+// v378: picture viewer - the percentage bar sits at the bottom again instead of over Share/Save/Close, a tap hides the bars, zoom measures the loaded picture, Back closes the viewer, and a step screenshot opens again after closing (app.js, sw.js, styles.css).
+// v379: Settings, This app: a switch for live mode's full access (payments, bank and password screens, a spoken PIN), shown by Android app 2.1.47 and up; a phone with a newer app than the one on offer is no longer told to download it (app.js, sw.js).
+const SHELL_VERSION = 'v379';
 /** WP-5 recap pagination: folded earlier turns render in pages of this size. */
 const RECAP_PAGE = 10;
 
@@ -776,8 +786,21 @@ function viewerClamp(scale, tx, ty, stageW, stageH, baseW, baseH) {
 
 /** Dedicated image viewer (WP-1, 2026-10-24): fully opaque ground, fitted
  *  and centred image, chrome that fades, pinch/pan/double-tap/drag-down
- *  gestures ported from the working prototype.  Blob lifecycle unchanged —
- *  the caller revokes the object URL on close. */
+ *  gestures ported from the working prototype.  An attachment's object URL
+ *  (taskId given) belongs to the viewer and is revoked on close; a step
+ *  screenshot's URL is shared with its cached thumbnail and never is.
+ *  The viewer owns one history entry, so the phone's Back closes it. */
+let imageViewerClose = null; // close(fromHistory) of the open viewer
+let imageViewerOwnPop = false; // the viewer's own history.back() is in flight
+
+/** popstate hook: true when the pop only closed the viewer. */
+function imageViewerHandlePop() {
+  if (imageViewerOwnPop) { imageViewerOwnPop = false; return true; }
+  if (!imageViewerClose) return false;
+  imageViewerClose(true);
+  return true;
+}
+
 function openImageOverlay(url, name, taskId) {
   let scale = 1, tx = 0, ty = 0;
   let baseW = 0, baseH = 0;
@@ -785,6 +808,7 @@ function openImageOverlay(url, name, taskId) {
   let gesture = null;        // { kind:'pan'|'pinch'|'swipe', ... }
   let lastTap = 0;
   let lastTapPoint = { x: 0, y: 0 };
+  let tapTimer = null;
   let chromeTimer = null;
   let closing = false;
 
@@ -807,9 +831,11 @@ function openImageOverlay(url, name, taskId) {
   const closeBtn = h('button', {
     class: 'icon-btn imgviewer-btn-close', type: 'button',
     'aria-label': 'Close image', title: 'Close',
-    onclick: closeViewer,
+    onclick: () => closeViewer(),
   }, crossIcon(18, 'currentColor'));
-  const topChrome = h('div', { class: 'imgviewer-chrome imgviewer-chrome-top' }, titleEl, shareBtn, saveBtn, closeBtn);
+  const topChrome = h('div', { class: 'imgviewer-chrome imgviewer-chrome-top' }, titleEl,
+    navigator.share ? shareBtn : null, // the Android app has no share sheet: Share would only repeat Save
+    saveBtn, closeBtn);
   const metaEl = h('span', { class: 'imgviewer-meta' }, '100%');
   const bottomChrome = h('div', { class: 'imgviewer-chrome imgviewer-chrome-bottom' }, metaEl);
   const stage = h('div', { class: 'imgviewer-stage' });
@@ -820,7 +846,8 @@ function openImageOverlay(url, name, taskId) {
   overlay.append(topChrome, stage, bottomChrome);
 
   function fallbackDownload() {
-    const a = h('a', { href: url, download: name || 'photo.jpg' });
+    const fileName = attachmentExtension(name || '') ? name : (name || 'photo') + '.jpg';
+    const a = h('a', { href: url, download: fileName });
     document.body.append(a);
     a.click();
     a.remove();
@@ -867,18 +894,28 @@ function openImageOverlay(url, name, taskId) {
     metaEl.textContent = Math.round(scale * 100) + '%';
   }
 
+  // offsetWidth/Height ignore the transform, so this is safe at any zoom.
   function layout() {
-    frame.style.transform = 'none';
-    const r = img.getBoundingClientRect();
-    baseW = r.width || 1;
-    baseH = r.height || 1;
     frame.style.transformOrigin = '50% 50%';
-    frame.style.transform = 'translate(0px,0px) scale(1)';
+    baseW = img.offsetWidth || 1;
+    baseH = img.offsetHeight || 1;
+    const c = viewerClamp(scale, tx, ty, stage.clientWidth, stage.clientHeight, baseW, baseH);
+    tx = c.tx; ty = c.ty;
+    apply(false);
   }
 
-  function closeViewer() {
+  function closeViewer(fromHistory) {
     if (closing) return;
     closing = true;
+    imageViewerClose = null;
+    clearTimeout(tapTimer);
+    clearTimeout(chromeTimer);
+    document.removeEventListener('keydown', escHandler);
+    window.removeEventListener('resize', layout);
+    if (!fromHistory && history.state && history.state.viewer) {
+      imageViewerOwnPop = true;
+      history.back();
+    }
     frame.classList.add('imgviewer-frame-animating');
     const dy = Math.max(stage.clientHeight * 0.6, 200);
     frame.style.transform = 'translate(0px,' + dy + 'px) scale(' + (scale * 0.9) + ')';
@@ -886,33 +923,34 @@ function openImageOverlay(url, name, taskId) {
     overlay.style.opacity = '0';
     setTimeout(() => {
       overlay.remove();
-      URL.revokeObjectURL(url);
-      document.removeEventListener('keydown', escHandler);
-      overlay.style.opacity = '';
-      overlay.style.transition = '';
-      frame.classList.remove('imgviewer-frame-animating');
-      scale = 1; tx = 0; ty = 0;
+      if (taskId) URL.revokeObjectURL(url);
     }, 170);
   }
 
   const escHandler = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); closeViewer(); } };
 
-  function doZoom(nextScale, px, py) {
+  function doZoom(nextScale, px, py, anim) {
     const r = viewerZoomAt(scale, tx, ty, stage.clientWidth, stage.clientHeight, nextScale, px, py);
     scale = r.scale;
     const c = viewerClamp(scale, r.tx, r.ty, stage.clientWidth, stage.clientHeight, baseW, baseH);
     tx = c.tx; ty = c.ty;
-    apply(false);
+    apply(anim);
   }
 
-  function tapToggleChrome() {
+  // A single tap waits out the double-tap window, so zooming never flips the bars.
+  function handleTap() {
     const now = Date.now();
+    clearTimeout(tapTimer);
     if (now - lastTap < 260) {
       lastTap = 0;
-      doZoom(scale > 1.05 ? 1 : 2.6, lastTapPoint.x, lastTapPoint.y);
+      doZoom(scale > 1.05 ? 1 : 2.6, lastTapPoint.x, lastTapPoint.y, true);
       return;
     }
     lastTap = now;
+    tapTimer = setTimeout(toggleChrome, 260);
+  }
+
+  function toggleChrome() {
     overlay.classList.toggle('imgviewer-chrome-hidden');
     clearTimeout(chromeTimer);
     if (!overlay.classList.contains('imgviewer-chrome-hidden')) {
@@ -921,7 +959,7 @@ function openImageOverlay(url, name, taskId) {
   }
 
   stage.addEventListener('pointerdown', (e) => {
-    if (overlay.hidden) return;
+    if (closing) return;
     stage.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     frame.classList.remove('imgviewer-frame-animating');
@@ -931,6 +969,7 @@ function openImageOverlay(url, name, taskId) {
       gesture = { kind: scale > 1 ? 'pan' : 'swipe', x0: e.clientX, y0: e.clientY, tx0: tx, ty0: ty, moved: false };
     } else if (pointers.size === 2) {
       const [a, b] = [...pointers.values()];
+      frame.style.opacity = ''; // a started swipe-down becomes a pinch
       gesture = {
         kind: 'pinch',
         d0: Math.hypot(a.x - b.x, a.y - b.y),
@@ -944,7 +983,7 @@ function openImageOverlay(url, name, taskId) {
   stage.addEventListener('pointermove', (e) => {
     if (!pointers.has(e.pointerId)) return;
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (!gesture) return;
+    if (!gesture || closing) return;
 
     if (gesture.kind === 'pinch' && pointers.size >= 2) {
       const [a, b] = [...pointers.values()];
@@ -973,30 +1012,35 @@ function openImageOverlay(url, name, taskId) {
       tx = c.tx; ty = c.ty;
       apply(false);
     } else if (gesture.kind === 'swipe') {
-      if (dy > 0) {
-        ty = dy;
-        frame.style.opacity = String(Math.max(0.35, 1 - dy / (stage.clientHeight * 0.8)));
-        frame.style.transform = 'translate(0px,' + ty + 'px) scale(1)';
-      }
+      ty = Math.max(0, dy);
+      frame.style.opacity = String(Math.max(0.35, 1 - ty / (stage.clientHeight * 0.8)));
+      frame.style.transform = 'translate(0px,' + ty + 'px) scale(1)';
     }
   });
 
   function endPointer(e) {
     if (!pointers.has(e.pointerId)) return;
     pointers.delete(e.pointerId);
-    if (!gesture) return;
+    if (!gesture || closing) return;
+
+    // One finger of a pinch lifted: the other carries on as a pan.
+    if (pointers.size === 1 && gesture.kind === 'pinch' && scale > 1.02) {
+      const [p] = [...pointers.values()];
+      gesture = { kind: 'pan', x0: p.x, y0: p.y, tx0: tx, ty0: ty, moved: true };
+      return;
+    }
 
     if (pointers.size === 0) {
       const g = gesture;
       gesture = null;
+      const cancelled = e.type === 'pointercancel';
 
       if (g.kind === 'swipe') {
-        if (ty > 110) { closeViewer(); return; }
+        if (ty > 110 && !cancelled) { closeViewer(); return; }
         frame.style.opacity = '';
-        frame.classList.add('imgviewer-frame-animating');
         tx = 0; ty = 0;
         apply(true);
-        if (!g.moved) tapToggleChrome();
+        if (!g.moved && !cancelled) handleTap();
         return;
       }
 
@@ -1008,37 +1052,31 @@ function openImageOverlay(url, name, taskId) {
         return;
       }
 
-      if (g.kind === 'pan' && !g.moved) tapToggleChrome();
+      if (g.kind === 'pan' && !g.moved && !cancelled) handleTap();
     }
   }
   stage.addEventListener('pointerup', endPointer);
   stage.addEventListener('pointercancel', endPointer);
 
   stage.addEventListener('wheel', (e) => {
-    if (overlay.hidden) return;
     e.preventDefault();
+    if (closing) return;
     const rect = stage.getBoundingClientRect();
     doZoom(scale * Math.exp(-e.deltaY * 0.0018), e.clientX - rect.left, e.clientY - rect.top);
   }, { passive: false });
 
-  window.addEventListener('resize', () => {
-    if (overlay.hidden) return;
-    const s = scale;
-    layout();
-    scale = s;
-    const c = viewerClamp(scale, tx, ty, stage.clientWidth, stage.clientHeight, baseW, baseH);
-    tx = c.tx; ty = c.ty;
-    apply(false);
-  });
-
-  overlay.addEventListener('click', (e) => { if (e.target === overlay) closeViewer(); });
+  window.addEventListener('resize', layout);
+  img.addEventListener('load', layout); // the size is unknown until the picture has loaded
 
   document.addEventListener('keydown', escHandler);
   document.body.append(overlay);
   overlay.hidden = false;
   overlay.classList.remove('imgviewer-chrome-hidden');
-  requestAnimationFrame(() => { layout(); apply(false); });
+  layout();
   overlay.focus();
+  if (imageViewerClose) imageViewerClose(true); // never two viewers
+  else history.pushState({ ...history.state, viewer: true }, '');
+  imageViewerClose = closeViewer;
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,7 +1154,10 @@ const state = {
  */
 function navigate(view, id) {
   if (view === 'settings') { if (listPlace.keepSettings) listPlace.keepSettings = false; else listPlace.y.settings = 0; } // only back/reload restore Settings, a fresh visit starts at the top
-  if (state.view !== null) history.pushState({ v: view, id: id || null }, '');
+  if (typeof imageViewerClose === 'function') { // leaving the page takes its picture viewer, and that viewer's history entry, with it
+    imageViewerClose(true);
+    history.replaceState({ v: view, id: id || null }, '');
+  } else if (state.view !== null) history.pushState({ v: view, id: id || null }, '');
   renderView(view, id);
 }
 function renderView(view, id) {
@@ -1128,6 +1169,9 @@ function renderView(view, id) {
   // Leaving the conversation detail view (back button, list switch, any
   // view change) — or opening a DIFFERENT conversation — must not leave a
   // recording playing: stop every live playback (back-nav cleanup).
+  // Leaving a conversation remembers where the operator was in it, so coming
+  // back from the list lands on the same passage with the same parts open.
+  if (state.view === 'conversation' && state.conversation && typeof convPlaceRemember === 'function') convPlaceRemember();
   if (state.view === 'conversation' && (view !== 'conversation' || String(id || '') !== String(state.conversationId || ''))) stopAllAudio();
   // The docked Notes panel belongs to one conversation: leaving it (or opening
   // another) closes the panel and hands the page its space back.
@@ -1793,6 +1837,32 @@ async function uploadLegacyReadMarks(conversations) {
  * conversation's place. The split viewport keeps its own pane scroll and never arms.
  */
 const LIST_PLACE_MS = 3000;
+/**
+ * In-app return (2026-12-18, operator request): going back to the list and opening
+ * the same conversation again comes back to the same place, as a reload does. The
+ * place lives in memory only, for the last 12 conversations left; a reload's own
+ * record always wins over it.
+ */
+const convPlaces = new Map();
+function convPlaceRemember() {
+  if (isSplitViewport()) return;
+  const id = state.conversationId;
+  if (!id) return;
+  convPlaces.delete(id);
+  convPlaces.set(id, placeConversationCapture(id));
+  if (convPlaces.size > 12) convPlaces.delete(convPlaces.keys().next().value);
+}
+function placeConversationCapture(id) {
+  const cur = Math.max(0, Math.round(window.scrollY || 0));
+  const max = Math.max(0, (document.documentElement.scrollHeight || 0) - (window.innerHeight || 0));
+  const pend = listPlace.want;
+  const y = pend && pend.view === 'conversation' ? pend.y : cur;
+  const bottom = !pend && cur >= max - 8;
+  const anchor = pend ? pend.anchor : placeAnchorTake();
+  const open = placeOpenState(id);
+  // No draft: an in-app return keeps the reply box as it already is.
+  return { y, bottom, anchor, open, draft: '' };
+}
 const RELOAD_PLACE_LOAD_MS = 15000; // after a reload the rows may come over a slow connection: wait this long for them
 const RELOAD_PLACE_HOLD_MS = 8000;  // a reloaded conversation is held in place this long, while pictures and frames above finish loading
 const listPlace = { y: { list: 0, archive: 0, settings: 0 }, sub: null, keepSettings: false, want: null, timer: null, lastSet: null, setAt: 0, convSeed: null, reloaded: false, archiveSeed: null };
@@ -9853,9 +9923,10 @@ function settingsAboutPane() {
       { href: state.authOptions.gatewayUrl + '/' });
   }
   const installed = settingsAppVersion();
-  const current = installed === ANDROID_APP_VERSION;
+  const current = installed !== '' && installed.localeCompare(ANDROID_APP_VERSION, undefined, { numeric: true }) >= 0;
   return h('div', { class: 'settings-about-pane' },
     settingsDictationBubbleRow(),
+    settingsLiveAccessRow(),
     profileLine,
     settingsLine('Version', installed ? 'Android app ' + installed + ', screens ' + SHELL_VERSION : 'Screens ' + SHELL_VERSION, null),
     current
@@ -10677,7 +10748,8 @@ function brainOverviewNodes(view, open) {
     h('details', { class: 'brain-wording' },
       h('summary', null, 'The exact questions it is asked'),
       h('p', null, view.questions.model), h('p', null, view.questions.missed),
-      view.questions.stay ? h('p', null, view.questions.stay) : null),
+      view.questions.stay ? h('p', null, view.questions.stay) : null,
+      view.questions.wish ? h('p', null, view.questions.wish) : null),
   ];
 }
 
@@ -11685,6 +11757,22 @@ function settingsDictationBubbleRow() {
   return row;
 }
 
+/** Live mode without its limits (operator, 18 Dec 2026: "make it a toggle"). The
+ *  phone keeps the switch, off until it is turned on here. Android app 2.1.47. */
+function settingsLiveAccessRow() {
+  if (!nativeBridgeHas('liveModeFullAccess')) return null;
+  const key = 'vi:live-full-access';
+  const on = nativeSyncValue(nativeBridgeCall('liveModeFullAccess', []), key, false, renderSettingsBody) === true;
+  return settingsLine('Live mode: full access',
+    'Makes payments, reads bank and password screens, and types a PIN you say. Off, it leaves those to you.',
+    settingsSwitch(on, () => {
+      Promise.resolve(nativeBridgeCall('setLiveModeFullAccess', [!on])).then((now) => {
+        nativeCacheValue(key, now === true);
+        renderSettingsBody();
+      }).catch(() => { /* a refused answer leaves the switch as it was */ });
+    }));
+}
+
 /** The installed Android app's version, or '' outside the wrapper. */
 function settingsAppVersion() {
   if (!nativeBridgeHas('appVersion')) return '';
@@ -12117,6 +12205,10 @@ function showConversation(id) {
   state.expandedTurns.clear();
   state.expandedAnswers.clear();
   state.expandedOriginals.clear();
+  if (listPlace.convSeed == null && !isSplitViewport() && convPlaces.has(id)) {
+    const p = convPlaces.get(id);
+    listPlace.convSeed = { id, y: p.y, bottom: p.bottom, anchor: p.anchor, open: p.open, draft: '' };
+  }
   if (typeof listPlaceApplyOpen === 'function') listPlaceApplyOpen(id); // back from a reload: the same parts open
   stopLiveWatch();
   resetLiveWatchDismissals(); // a fresh view session may re-show a closed pane
@@ -13961,7 +14053,7 @@ function newestAnsweredRequest(conv) {
 }
 
 /**
- * Rendered directly under the newest answered request's "Answered" line
+ * Rendered at the end of the turn holding the newest answered request
  * while the conversation is non-terminal (a widget answer used to strand the
  * operator with no visible way to add more). Reuses the composer's own
  * continue/steer paths (openComposer / startReplyCapture, both driven by the
@@ -14221,7 +14313,10 @@ function renderTurnContent(task, conv, newestAnswered, opts) {
     if (req.status === 'pending') {
       nodes.push(widgetTurn(task.task_id, req, conv));
     } else if (req.status === 'answered') {
-      nodes.push(h('div', { class: 'turn-assistant' }, h('p', { class: 'meta' }, 'Answered · ' + clockTime(req.answered_at))));
+      // No "Answered · time" marker (2026-12-18, vi-1f0927f6c36e): the
+      // progress list already shows each question and its answer, so the
+      // bare marker only repeated it. The follow-up row still sits here, at
+      // the end of the turn that holds the newest answered question.
       if (req === newestAnswered && !isTerminal(conv.state)) {
         nodes.push(followUpRow(conv));
       }
@@ -15845,8 +15940,19 @@ function groupCombinedTurns(conv) {
     const merged = [];
     for (const m of liveMembers) for (const e of m.events || []) merged.push({ ...e });
     merged.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+    // Per grouped turn: has one merge bookkeeping line been kept yet? Resets
+    // for every separate grouped turn (declared inside the per-turn block).
+    let mergeBookkeepingKept = false;
     const allEvents = [];
     for (const e of merged) {
+      // Merge bookkeeping (turn markers, coverage receipts) is stamped PER
+      // MEMBER by the steer/close writers — copies of one machine fact, not
+      // separate work updates, so the merged display keeps only the first.
+      if (e.kind === 'task.progress'
+        && (typeof e.payload?.turn_group === 'string' || typeof e.payload?.coverage_declared_by === 'string')) {
+        if (mergeBookkeepingKept) continue;
+        mergeBookkeepingKept = true;
+      }
       const prev = allEvents[allEvents.length - 1];
       const step = e.kind === 'task.progress' ? e.payload?.step : undefined;
       if (step && prev && prev.kind === 'task.progress' && prev.payload?.step === step) continue;
@@ -17286,113 +17392,91 @@ function workBlock(task, conv) {
   for (let hi = 1; hi < hops.length; hi++) hops[hi].prevCli = hops[hi - 1].w.cli;
   const hopMode = hops.length > 0;
   const laneMode = events.some((ev) => workEventSubWorker(ev) !== null);
-  // Newest first in view (2026-12-18, operator request): the open log is its
-  // own scroll box that opens at the bottom (latest update) and follows new
-  // lines while the operator is at the bottom; a re-render keeps a scrolled-up
-  // position. Two see-through arrow buttons float in the middle of the box
-  // (v367, operator request): up jumps to the first line, down to the newest;
-  // each shows only when there is somewhere to go.
-  const scrollMemo = state.workLogScroll || (state.workLogScroll = new Map());
-  const syncTop = () => {
-    if (!toTop || !toEnd) return;
-    const top = log.scrollTop || 0;
-    const left = (log.scrollHeight || 0) - top - (log.clientHeight || 0);
-    // An arrow with nowhere to go is disabled (drawn invisible) rather than
-    // hidden, so up stays on the left and down on the right.
-    toTop.disabled = !!log.hidden || !(top > 40);
-    toEnd.disabled = !!log.hidden || !(left > 40);
-    nav.hidden = !inBand || (toTop.disabled && toEnd.disabled);
-  };
-  // Thumb zone (v367, operator request: comfortable one-handed, left or
-  // right): the arrows sit at a fixed spot in the lower part of the screen,
-  // centred over the box, and show only while the box passes that spot.
-  let inBand = typeof IntersectionObserver !== 'function';
-  const log = h('div', {
-    class: 'work-log work-log-box', hidden: !open,
-    ontouchstart: () => { glideId += 1; },
-    onwheel: () => { glideId += 1; },
-    onscroll: () => {
-      if (gliding) { syncTop(); return; }
-      scrollMemo.set(task.task_id, {
-        top: log.scrollTop || 0,
-        stick: (log.scrollHeight || 0) - (log.scrollTop || 0) - (log.clientHeight || 0) < 24,
-      });
-      syncTop();
-    },
-  },
+  // Progress list (2026-12-18, operator requests, v369): the open log is part
+  // of the page with no scroll box of its own, so a swipe or fling through it
+  // is one page motion with the phone's own speed and slow-down, never a stop
+  // at the list's end. Tapping the line to open it moves the page smoothly
+  // down until the newest update rests above the bottom bar with room to
+  // spare. Two see-through arrows in the lower middle of the screen (easy for
+  // either thumb) move the page to the first or the newest update; each shows
+  // only when there is somewhere to go, and only while the open list passes
+  // that spot. Up stays on the left and down on the right.
+  const log = h('div', { class: 'work-log', hidden: !open },
     !hopMode && provText ? h('div', { class: 'work-line work-provenance faded' },
       h('span', { class: 'meta' }, provText)) : null,
     glanceAt(-1),
     hopMode || laneMode ? workHopLines(task, hops, renderWorkLine, glanceAt) : events.map((ev, idx) => [renderWorkLine(ev, idx), ...glanceAt(idx)]));
-  const jumpTo = (top) => {
-    glideId += 1;
-    if (typeof log.scrollTo === 'function') log.scrollTo({ top, behavior: 'smooth' });
-    else log.scrollTop = top;
+  const endMark = h('div', { class: 'work-log-end', 'aria-hidden': 'true' });
+  const footCover = () => {
+    const foot = typeof document.querySelector === 'function' ? document.querySelector('.footer') : null;
+    if (!foot || typeof foot.getBoundingClientRect !== 'function') return 0;
+    const fr = foot.getBoundingClientRect();
+    return fr.height > 0 ? Math.max(0, (window.innerHeight || 0) - fr.top) : 0;
+  };
+  const showNewest = () => {
+    if (log.hidden || typeof endMark.scrollIntoView !== 'function') return;
+    endMark.style.scrollMarginBottom = Math.round(footCover() + 48) + 'px';
+    endMark.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  };
+  // Two-stage open (2026-12-18, operator request): the page first brings the
+  // progress bar to the middle of the screen, then carries on down to the
+  // newest update. A touch or wheel during it stops the second stage.
+  const openGlide = () => {
+    if (typeof toggle.scrollIntoView !== 'function' || typeof requestAnimationFrame !== 'function') { showNewest(); return; }
+    let stopped = false;
+    const stop = () => { stopped = true; };
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('touchstart', stop, { once: true, passive: true });
+      window.addEventListener('wheel', stop, { once: true, passive: true });
+    }
+    const done = () => {
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener('touchstart', stop);
+        window.removeEventListener('wheel', stop);
+      }
+    };
+    toggle.style.scrollMarginTop = '';
+    toggle.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    // Wait until the bar has settled (same spot for a few frames), pause a
+    // beat so the eye catches it, then continue.
+    const t0 = Date.now();
+    let last = NaN;
+    let still = 0;
+    const watch = () => {
+      if (stopped || log.hidden) { done(); return; }
+      const y = Math.round(toggle.getBoundingClientRect().top);
+      still = y === last ? still + 1 : 0;
+      last = y;
+      if (still < 4 && Date.now() - t0 < 1500) { requestAnimationFrame(watch); return; }
+      setTimeout(() => { if (!stopped && !log.hidden) showNewest(); done(); }, 220);
+    };
+    requestAnimationFrame(watch);
+  };
+  const showFirst = () => {
+    if (typeof toggle.scrollIntoView !== 'function') return;
+    toggle.style.scrollMarginTop = '96px';
+    toggle.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  };
+  let inBand = typeof IntersectionObserver !== 'function';
+  let upOn = false;
+  let downOn = false;
+  const syncNav = () => {
+    if (!toTop || !toEnd) return;
+    // An arrow with nowhere to go is disabled (drawn invisible) rather than
+    // hidden, so up stays on the left and down on the right.
+    toTop.disabled = !!log.hidden || !upOn;
+    toEnd.disabled = !!log.hidden || !downOn;
+    nav.hidden = !!log.hidden || !inBand || (toTop.disabled && toEnd.disabled);
   };
   const toTop = h('button', {
     class: 'work-log-jump', type: 'button', disabled: true, 'aria-label': 'Go to the first update', title: 'First update',
-    onclick: () => jumpTo(0),
+    onclick: () => showFirst(),
   }, chevron(18, 'currentColor', 'M6 15l6-6 6 6', 'work-log-jump-icon'));
   const toEnd = h('button', {
     class: 'work-log-jump', type: 'button', disabled: true, 'aria-label': 'Go to the newest update', title: 'Newest update',
-    onclick: () => jumpTo(log.scrollHeight || 0),
+    onclick: () => showNewest(),
   }, chevron(18, 'currentColor', 'M6 9l6 6 6-6', 'work-log-jump-icon'));
   const nav = h('div', { class: 'work-log-nav', hidden: true }, toTop, toEnd);
-  if (!inBand) {
-    const band = new IntersectionObserver((entries) => {
-      const e = entries[entries.length - 1];
-      inBand = !!(e && e.isIntersecting);
-      if (inBand && e.boundingClientRect) nav.style.left = Math.round(e.boundingClientRect.left + e.boundingClientRect.width / 2) + 'px';
-      syncTop();
-    }, { rootMargin: '-64% 0px -28% 0px' });
-    band.observe(log);
-  }
-  // Opening glides from the first update down to the newest (2026-12-18,
-  // operator request: show the scroll so it is clear the list moved); a
-  // touch or wheel stops the glide. Re-renders jump without animating.
-  let gliding = false;
-  let glideId = 0;
-  const glideToBottom = () => {
-    const end = (log.scrollHeight || 0) - (log.clientHeight || 0);
-    if (!(end > 0) || typeof requestAnimationFrame !== 'function') { log.scrollTop = log.scrollHeight || 0; syncTop(); return; }
-    const id = ++glideId;
-    const dur = Math.min(900, 450 + end / 4);
-    const t0 = Date.now();
-    gliding = true;
-    scrollMemo.set(task.task_id, { top: end, stick: true });
-    log.scrollTop = 0;
-    const step = () => {
-      if (id !== glideId || log.hidden) { gliding = false; return; }
-      const p = Math.min(1, (Date.now() - t0) / dur);
-      const target = (log.scrollHeight || 0) - (log.clientHeight || 0);
-      log.scrollTop = Math.round(target * (1 - Math.pow(1 - p, 3)));
-      syncTop();
-      if (p < 1) requestAnimationFrame(step); else gliding = false;
-    };
-    requestAnimationFrame(step);
-  };
-  // Opening also moves the page (2026-12-18, operator request): the box's
-  // foot (the newest update) lands on screen with room to spare above the
-  // fixed bottom bar; a box already in full view does not move the page.
-  const bringIntoView = () => {
-    if (log.hidden || typeof log.scrollIntoView !== 'function') return;
-    let cover = 0;
-    const foot = typeof document.querySelector === 'function' ? document.querySelector('.footer') : null;
-    if (foot && typeof foot.getBoundingClientRect === 'function') {
-      const fr = foot.getBoundingClientRect();
-      if (fr.height > 0) cover = Math.max(0, (window.innerHeight || 0) - fr.top);
-    }
-    log.style.scrollMarginBottom = Math.round(cover + 48) + 'px';
-    log.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  };
-  const placeScroll = (fresh) => {
-    if (log.hidden) return;
-    const memo = fresh ? null : scrollMemo.get(task.task_id);
-    if (!memo) { glideToBottom(); return; }
-    log.scrollTop = memo.stick ? (log.scrollHeight || 0) : memo.top;
-    syncTop();
-  };
-  if (open && typeof requestAnimationFrame === 'function') requestAnimationFrame(() => placeScroll(false));
   const toggle = h('button', {
     class: isLive ? 'work work-live' : 'work', type: 'button', 'aria-expanded': open ? 'true' : 'false',
     onclick: () => {
@@ -17400,11 +17484,33 @@ function workBlock(task, conv) {
       if (nowOpen) state.expanded.add(task.task_id); else state.expanded.delete(task.task_id);
       toggle.setAttribute('aria-expanded', nowOpen ? 'true' : 'false');
       log.hidden = !nowOpen;
-      if (nowOpen) { scrollMemo.delete(task.task_id); placeScroll(true); bringIntoView(); } else syncTop();
+      syncNav();
+      if (nowOpen) openGlide();
     },
   }, isLive ? h('span', { class: 'live-dot', 'aria-hidden': 'true' }) : null,
      chevron(12, 'currentColor', 'M9 6l6 6-6 6', 'work-chevron tone-faint'), h('span', { class: 'meta' }, label));
-  return h('div', null, toggle, h('div', { class: 'work-log-wrap' }, log, nav),
+  if (!inBand) {
+    // The thumb band: the arrows' own strip of the screen.
+    new IntersectionObserver((entries) => {
+      const e = entries[entries.length - 1];
+      inBand = !!(e && e.isIntersecting);
+      if (inBand && e.boundingClientRect) nav.style.left = Math.round(e.boundingClientRect.left + e.boundingClientRect.width / 2) + 'px';
+      syncNav();
+    }, { rootMargin: '-64% 0px -28% 0px' }).observe(log);
+    // Up: the list's first line (its heading) is above the screen's top bar.
+    new IntersectionObserver((entries) => {
+      const e = entries[entries.length - 1];
+      upOn = !!(e && !e.isIntersecting && e.boundingClientRect && e.boundingClientRect.top < 96);
+      syncNav();
+    }, { rootMargin: '-96px 0px 0px 0px' }).observe(toggle);
+    // Down: the newest update is below the bottom bar.
+    new IntersectionObserver((entries) => {
+      const e = entries[entries.length - 1];
+      downOn = !!(e && !e.isIntersecting && e.boundingClientRect && e.boundingClientRect.top > 0);
+      syncNav();
+    }, { rootMargin: '0px 0px -96px 0px' }).observe(endMark);
+  }
+  return h('div', null, toggle, h('div', { class: 'work-log-wrap' }, log, endMark, nav),
     typeof runHeartbeatLine === 'function' ? runHeartbeatLine(task) : null);
 }
 
@@ -19180,12 +19286,27 @@ function followupStatusNodes(task) {
       const secs = undoSecondsLeft(f.undo_until);
       const word = h('span', { class: 'fu-word', dataset: { undoUntil: f.undo_until || '' } }, secs > 0 ? '↪ Redirecting in ' + secs + ' s' : '↪ Redirecting…');
       const bar = h('i', { dataset: { undoUntil: f.undo_until || '', undoTotal: String(Math.max(secs * 1000, 10000)) } });
+      // The first tap locks both, so a stray second tap never reverses it; a
+      // tap that did not go through unlocks them again.
+      const choice = (label, tone, action) => h('button', {
+        class: 'act ' + tone, type: 'button',
+        onclick: (e) => {
+          e.stopPropagation();
+          const pair = e.currentTarget ? [...e.currentTarget.parentNode.children] : [];
+          for (const b of pair) b.disabled = true;
+          Promise.resolve(followupAction(task, action)).then((ok) => { if (ok === false) for (const b of pair) b.disabled = false; });
+        },
+      }, label);
       return [
-        h('div', { class: 'fu-status fu-pending' }, word,
-          h('button', { class: 'fu-act', type: 'button', onclick: (e) => { e.stopPropagation(); followupAction(task, 'undo'); } }, 'Undo')),
+        h('div', { class: 'fu-status fu-pending' }, word),
         h('div', { class: 'fu-countrow' },
           h('div', { class: 'fu-count' }, bar),
           f.decided_by !== 'operator' && f.reason ? h('span', { class: 'fu-why-cap' }, f.reason) : null),
+        // Opposite edges with an empty gap between them (operator 2026-12-18):
+        // a thumb aimed at one cannot land on the other.
+        h('div', { class: 'fu-choice' },
+          choice('Undo', 'act-quiet', 'undo'),
+          choice('Send now', 'act-primary', 'redirect_now')),
       ];
     }
     case 'redirecting':
@@ -22470,6 +22591,7 @@ async function boot() {
   window.addEventListener('pagehide', writeReloadPlace);
   for (const evName of ['touchstart', 'wheel', 'keydown', 'mousedown']) window.addEventListener(evName, listPlaceOperatorInput, { passive: true });
   window.addEventListener('popstate', (ev) => {
+    if (imageViewerHandlePop()) return;
     renderView((ev.state && ev.state.v) || 'list', (ev.state && ev.state.id) || null);
   });
   splitMedia.addEventListener('change', onSplitViewportChange);

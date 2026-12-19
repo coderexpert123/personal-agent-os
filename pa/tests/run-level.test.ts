@@ -238,6 +238,84 @@ describe('a follow-up that shows the last answer missed (2026-12-17, vi-e7e4b467
   });
 });
 
+describe('a model the person names (2026-12-18, vi-32016c0664eb)', () => {
+  const fable = { model: 'claude-fable-5-2', effort: 'xhigh' };
+  const run = (p: Record<string, number>, extra: object = {}, seen: TypeSafeRequest[] = []) =>
+    decideRunLevels({ hops, deps: withScores(), text: 'No need to come to fables. Stick to opus.', contextDigest: 'earlier', needs: four, home: 'claude', lastRun: fable, hold: true, ask: judge(p, seen), ...extra });
+
+  it('"stick to Opus" leaves Fable, even when the last answer also reads as missed', async () => {
+    const r = await run({ 'use:claude-opus-5-5': 1, missed: 0.93, still_hard: 0.55, 'claude-opus-5-5@high': 0.7, 'claude-fable-5-2@xhigh': 0.3 });
+    assert.equal(picked(r), 'claude-opus-5-5 high');
+    assert.equal(r.wish, 'use:claude-opus-5-5');
+    assert.equal(r.raised, undefined);
+  });
+  it('"no need for Fable" keeps every assistant off it and leaves the rest open', async () => {
+    const d = withScores();
+    d.catalog!.workers.devin.live.push('claude-fable-5-2-high');
+    const r = await run({ 'not:claude-fable-5-2': 1, missed: 1, 'claude-fable-5-2@xhigh': 1 }, { deps: d });
+    assert.ok(r.hops.every((h) => !h.model?.includes('fable')), JSON.stringify(r.hops));
+    assert.equal(r.wish, 'not:claude-fable-5-2');
+  });
+  it('a wish stands on later turns in one request, and a missed answer then means more thinking on that model', async () => {
+    const seen: TypeSafeRequest[] = [];
+    const r = await run({ none: 1, missed: 1, 'claude-opus-5-5@high': 1 }, { askedBefore: 'use:claude-opus-5-5', lastRun: { model: 'claude-opus-5-5', effort: 'high' }, hold: false }, seen);
+    assert.equal(picked(r), 'claude-opus-5-5 xhigh');
+    assert.deepEqual([seen.length, r.wish, r.raised], [1, 'use:claude-opus-5-5', true]);
+    assert.ok(offered(seen[0]).every((o) => o.startsWith('claude-opus-5-5@')));
+  });
+  it('at the top of the named model it stays there', async () => {
+    const r = await run({ none: 1, missed: 1 }, { askedBefore: 'use:claude-opus-5-5', lastRun: { model: 'claude-opus-5-5', effort: 'max' }, effortTried: true });
+    assert.equal(picked(r), 'claude-opus-5-5 max');
+  });
+  it('can name a dear or a light model for any work, and the other assistant stays as the backup', async () => {
+    for (const [model, score] of [['claude-fable-5-2', 2], ['claude-haiku-5-5', 5]] as const) {
+      const r = await run({ [`use:${model}`]: 1, [`${model}@medium`]: 1 }, { needs: { ...needs, score: score as EffortScore }, lastRun: undefined, hold: false });
+      assert.equal(picked(r), `${model} medium`);
+      assert.equal(r.hops[1].worker, 'devin');
+    }
+  });
+  it('leaves the assistant when the named model runs only on another', async () => {
+    assert.equal((await run({ 'use:swe-2-1': 1, 'swe-2-1@medium': 1 })).hops[0].model, 'swe-2-1-medium');
+  });
+  it('a newer wish replaces it, and "you choose" ends it', async () => {
+    assert.equal((await run({ 'use:claude-fable-5-2': 1, 'claude-fable-5-2@high': 1 }, { askedBefore: 'use:claude-opus-5-5' })).wish, 'use:claude-fable-5-2');
+    const open = await run({ over: 1, 'claude-opus-5-5@high': 1 }, { askedBefore: 'use:claude-fable-5-2' });
+    assert.equal(open.wish, undefined);
+  });
+  it('an unsure answer, no answer, or a model that cannot run changes nothing and keeps the wish', async () => {
+    assert.equal((await run({ 'use:claude-opus-5-5': 0.5, none: 0.5 })).wish, undefined);
+    const down = async (): Promise<TypeSafeResult> => ({ ok: false, error: 'timeout', latencyMs: 1, retries: 0 }) as unknown as TypeSafeResult;
+    const r = await run({}, { askedBefore: 'use:claude-opus-5-5', ask: down });
+    assert.match(picked(r), /^claude-opus-5-5 /);
+    assert.equal(r.wish, 'use:claude-opus-5-5');
+    assert.equal((await run({ none: 1 }, { askedBefore: 'use:some-gone-model' })).wish, 'use:some-gone-model');
+  });
+  it('a name means the newest version, and "not" means every version', async () => {
+    const d = withScores();
+    d.catalog!.workers.claude.live.push('claude-fable-5-1', 'claude-opus-5');
+    Object.assign(d.scores!.scores!.models, { 'claude-fable-5-1': row(0.1, 55, 57, 62, 63, 66), 'claude-opus-5': row(0.1, 36, 47, 52, 58, 60) });
+    const seen: TypeSafeRequest[] = [];
+    const r = await run({ 'not:claude-fable-5-2': 1, 'claude-fable-5-1@high': 1 }, { deps: d }, seen);
+    assert.doesNotMatch(picked(r), /fable/);
+    const asked = Object.keys((seen[0].questions.wish as { criteria: Record<string, unknown> }).criteria);
+    assert.ok(asked.includes('use:claude-opus-5') && asked.includes('not:claude-opus-5-5') && !asked.includes('not:claude-opus-5'));
+    assert.match(picked(await run({ 'use:claude-opus-5-5': 1, 'claude-opus-5@high': 1 }, { deps: d })), /^claude-opus-5-5 /);
+  });
+  it('a pinned model is not asked about', async () => {
+    const seen: TypeSafeRequest[] = [];
+    await run({}, { homeFixed: true, fixedModel: { worker: 'claude', model: 'claude-haiku-5-5' } }, seen);
+    assert.equal('wish' in seen[0].questions, false);
+  });
+  it('is read back from the log', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'run-level-'));
+    try {
+      const p = join(dir, 's.jsonl');
+      writeFileSync(p, JSON.stringify({ store: 'voice-inbox', conversation: 'vi-1', topicKey: '0_0', score: 3, wish: 'use:m' }) + '\n');
+      assert.equal(readEffortHistory(p, '0_0', 'voice-inbox', 1, 'vi-1')[0].wish, 'use:m');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
 describe('off an expensive model again (2026-12-17, vi-b1a481c5979f)', () => {
   const at = (model: string, effort: string, minutes: number, worker = 'claude') => ({ worker, model, effort, minutes });
   const fable = { model: 'claude-fable-5-2', effort: 'low' };
@@ -330,7 +408,7 @@ describe('what feeds it', () => {
 
 describe('the run working on a turn asks to hand it up (2026-12-18, vi-63317cb50b8e)', () => {
   const up = async (last: { model: string; effort?: string }, p: Record<string, number>, extra: object = {}, seen: TypeSafeRequest[] = []) =>
-    decideRunLevels({ hops, deps: withScores(), text: 'The previous run asked for more', contextDigest: 'earlier', needs: { ...needs, score: 2 as EffortScore }, home: 'claude', lastRun: last, lastScore: 3, askedUp: true, ask: judge(p, seen), ...extra });
+    decideRunLevels({ hops, deps: withScores(), text: 'The previous run asked for more', contextDigest: 'earlier', needs: { ...needs, score: 2 as EffortScore }, home: 'claude', lastRun: last, lastScore: 3, askedUp: true, ask: judge({ raise: 1, ...p }, seen), ...extra });
 
   it('only something above the run that asked is chosen, it is stamped raised, and no verdict on an answer is asked or logged', async () => {
     const seen: TypeSafeRequest[] = [];
@@ -346,6 +424,18 @@ describe('the run working on a turn asks to hand it up (2026-12-18, vi-63317cb50
   });
   it('already at the top, the same run goes on', async () => {
     assert.equal(picked(await up({ model: 'claude-fable-5-2', effort: 'max' }, {})), 'claude-fable-5-2 max');
+  });
+  it('the brain judges the hand-up: "stay" keeps the setting that asked, not raised (vi-a0f71b3162bc)', async () => {
+    const seen: TypeSafeRequest[] = [];
+    const r = await up({ model: 'claude-sonnet-5-5', effort: 'low' }, { 'claude-opus-5-5@high': 1, stay: 0.9, raise: 0.1 }, {}, seen);
+    assert.equal(picked(r), 'claude-sonnet-5-5 low');
+    assert.equal(r.raised, undefined);
+    assert.equal('hand_up' in seen[0].questions, true);
+  });
+  it('the brain judges the hand-up: "raise" goes above the setting that asked', async () => {
+    const r = await up({ model: 'claude-sonnet-5-5', effort: 'low' }, { 'claude-sonnet-5-5@low': 1, stay: 0.1, raise: 0.9 });
+    assert.notEqual(picked(r), 'claude-sonnet-5-5 low');
+    assert.equal(r.raised, true);
   });
   it('without the ask, the same easy turn stays where it is', async () => {
     const r = await decideRunLevels({ hops, deps: withScores(), text: 'x', contextDigest: 'earlier', needs: { ...needs, score: 2 as EffortScore }, home: 'claude', lastRun: { model: 'claude-sonnet-5-5', effort: 'low' }, lastScore: 3, ask: judge({ 'claude-sonnet-5-5@low': 1, fine: 1 }) });

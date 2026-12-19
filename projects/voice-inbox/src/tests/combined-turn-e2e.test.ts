@@ -18,6 +18,11 @@
  * → the "exactly ONE task.completed" and answered_in asserts go red when B3 is neutered.
  */
 
+// Shared SQLite image (same as pwa-unified-engine-e2e.test.ts): the preload binds ONE better-sqlite3 for the process;
+// two better-sqlite3 copies in one process split the WAL on POSIX (macOS/Linux) because a close by one copy drops
+// the other's locks. Without the runner's --import preload (a bare `node --test dist/tests/<file>`) the helpers
+// then stop seeing fx.db's writes. See src/sqlite-driver.ts and src/tests/test-env-setup.ts.
+import './test-env-setup.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';

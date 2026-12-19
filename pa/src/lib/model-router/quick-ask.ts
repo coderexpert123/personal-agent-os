@@ -43,6 +43,7 @@ import { paHome } from '../../paths.js';
 import { createClaudeLabelerRunner } from '../typesafe-judge-eval.js';
 import { isMemberLaneStoreKey } from '../lane-engine/lane-key.js';
 import { isPeakWindow } from '../peak-window.js';
+import { availabilityHealthSnapshot } from '../worker-availability.js';
 import { redactSecrets } from '../redact.js';
 import { log } from '../log.js';
 
@@ -93,24 +94,38 @@ export interface ToolLessResolveDeps {
   prefs?: ModelPrefs;
   resolution?: ModelResolutionDeps;
   nowFn?: () => Date;
+  healthFn?: (workerNames: string[]) => Promise<Map<string, { isCoolingDown: boolean }>>;
 }
 
 /** The cheapest tool-less model: the first enabled, non-manual-only config
- *  worker of a verified tool-less family, at its `quick_lookup` tier model. */
+ *  worker of a verified tool-less family, at its `quick_lookup` tier model.
+ *
+ *  A COOLING worker is skipped (2026-12-19): `loadModelResolutionDeps` only
+ *  benches rate-limit state and spent `scope: 'paid'` windows, so a worker with
+ *  a fresh 100%-spent plan window still resolved here and every notes refresh
+ *  spawned it into HTTP 429 `usage_limit_reached`. The availability seam's
+ *  health snapshot owns that fact (live cooldown OR a fresh measured spent
+ *  window); a health read that throws fails OPEN, as before. */
 export async function resolveCheapestToolLessModel(families: ReadonlySet<string> = GLANCE_WRITER_FAMILIES, deps: ToolLessResolveDeps = {}): Promise<{ cli: string; command: string; model: string } | undefined> {
   try {
     const config = await (deps.loadConfigFn ?? loadConfig)();
     const prefs = deps.prefs ?? loadModelPrefs();
     const resolution = deps.resolution ?? loadModelResolutionDeps();
     const nowFn = deps.nowFn ?? (() => new Date());
-    for (const worker of config.workers ?? []) {
-      if (!families.has(worker.name)) continue;
-      if (worker.manual_only === true) continue;
-      if (!isCliEnabled(worker.name, prefs)) continue;
+    const eligible = (config.workers ?? []).filter((worker) => {
+      if (!families.has(worker.name)) return false;
+      if (worker.manual_only === true) return false;
+      if (!isCliEnabled(worker.name, prefs)) return false;
       // z.ai quiet-window directive (2026-12-04 rung-2 wave): zclaude never
       // becomes the rung-2 pick inside the z.ai peak-billing window; outside it
       // zclaude is a first-class candidate.
-      if (worker.name === 'zclaude' && isPeakWindow(nowFn())) continue;
+      if (worker.name === 'zclaude' && isPeakWindow(nowFn())) return false;
+      return true;
+    });
+    if (eligible.length === 0) return undefined;
+    const health = await (deps.healthFn ?? availabilityHealthSnapshot)(eligible.map((w) => w.name)).catch(() => undefined);
+    for (const worker of eligible) {
+      if (health?.get(worker.name)?.isCoolingDown === true) continue;
       const res = resolveHopModel(worker.name, { tier: 'quick_lookup', score: 1 }, resolution);
       if (res.model !== undefined) return { cli: worker.name, command: worker.command, model: res.model };
     }

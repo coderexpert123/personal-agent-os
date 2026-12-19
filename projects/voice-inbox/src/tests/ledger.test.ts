@@ -2789,7 +2789,11 @@ describe('setConversationViewed — the v14 server view time', () => {
     const f = makeLedger();
     try {
       const root = answer(f);
-      backdateCompletion(f, root, 2);
+      const rootAt = backdateCompletion(f, root, 2);
+      // The second answer below must sort after the first: created in the same
+      // millisecond, the tie breaks on the random task id and the view check
+      // read the first (old) answer half the time (release gate, 2026-12-18).
+      f.db.prepare('UPDATE tasks SET created_at = ? WHERE task_id = ?').run(rootAt, root);
       const viewedAt = new Date(Date.now() - 3_600_000);
       assert.deepEqual(setConversationViewed(f.db, T_A, root, { now: viewedAt }), { changed: true, viewed_at: viewedAt.toISOString() });
       assert.deepEqual(setConversationViewed(f.db, T_A, root, { now: new Date() }), { changed: false, viewed_at: viewedAt.toISOString() });

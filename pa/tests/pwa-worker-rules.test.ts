@@ -454,11 +454,11 @@ describe('PWA_WORKER_RULES_MEMBER seam: every taught command line is runnable by
 });
 
 // Operator byte-identity pin (spec §2.11, F11): the built PWA_WORKER_RULES
-// sha256 must match the pinned value for the member capabilities wave (re-pinned on the Mac trunk after its operator-rules change in 04b8833). Re-pinned 2026-12-06 after the same-thread follow-up guidance change (operator ruling 2026-12-06). Re-pinned 2026-12-10 for the cross-profile turn bullet (operator ask 2026-12-10). Re-pinned 2026-12-11 for the risk-based other-profile rule (operator feedback 2026-12-11). Re-pinned again 2026-12-11 for the approval-location and ask-override wording (verifier W1/W2). Re-pinned 2026-12-15 for the prompt dedupe (operator vi-5f920d4ccfa0). Re-pinned 2026-12-16 for the hand-over routing reason (operator vi-d6821d4a60fc). Re-pinned 2026-12-16 for past work first (operator vi-324a4d31cea2). Re-pinned 2026-12-16 for the search-again guidance (operator vi-82a622257f6d). Re-pinned 2026-12-16 for work stays in the turn (operator vi-4e176dded604). Re-pinned 2026-12-16: the tracked-run and watch bullets no longer promise that background work wakes the conversation (length 18286). Re-pinned 2026-12-16: the assistant-step wording (brief 12; length 18312). Re-pinned 2026-12-16 for Wingman as the main browser tool (operator vi-aa8cfc900736). Re-pinned again 2026-12-16 for Wingman as the only browser tool (operator vi-8e1b668fb683). Re-pinned 2026-12-16 for the two machines' changes merged. Re-pinned 2026-12-17 for phone control may use every app (operator vi-6b52b1c1e76e; length kept within 18400). Re-pinned 2026-12-18 for the in-turn step up (operator vi-63317cb50b8e; length 18803).
+// sha256 must match the pinned value for the member capabilities wave (re-pinned on the Mac trunk after its operator-rules change in 04b8833). Re-pinned 2026-12-06 after the same-thread follow-up guidance change (operator ruling 2026-12-06). Re-pinned 2026-12-10 for the cross-profile turn bullet (operator ask 2026-12-10). Re-pinned 2026-12-11 for the risk-based other-profile rule (operator feedback 2026-12-11). Re-pinned again 2026-12-11 for the approval-location and ask-override wording (verifier W1/W2). Re-pinned 2026-12-15 for the prompt dedupe (operator vi-5f920d4ccfa0). Re-pinned 2026-12-16 for the hand-over routing reason (operator vi-d6821d4a60fc). Re-pinned 2026-12-16 for past work first (operator vi-324a4d31cea2). Re-pinned 2026-12-16 for the search-again guidance (operator vi-82a622257f6d). Re-pinned 2026-12-16 for work stays in the turn (operator vi-4e176dded604). Re-pinned 2026-12-16: the tracked-run and watch bullets no longer promise that background work wakes the conversation (length 18286). Re-pinned 2026-12-16: the assistant-step wording (brief 12; length 18312). Re-pinned 2026-12-16 for Wingman as the main browser tool (operator vi-aa8cfc900736). Re-pinned again 2026-12-16 for Wingman as the only browser tool (operator vi-8e1b668fb683). Re-pinned 2026-12-16 for the two machines' changes merged. Re-pinned 2026-12-17 for phone control may use every app (operator vi-6b52b1c1e76e; length kept within 18400). Re-pinned 2026-12-18 for the in-turn step up (operator vi-63317cb50b8e; length 18803). Re-pinned 2026-12-18: the step-up bullet points at the This run section and leaves the hand-up call to the routing brain (operator vi-fc9b2a6e57e7, vi-d8f6610e5bf9, vi-a0f71b3162bc). Re-pinned 2026-12-18: every phone move goes through Jev (operator vi-79b242604d3f; length 18985).
 describe('PWA_WORKER_RULES operator byte-identity (member capabilities wave)', () => {
   it('has the pinned sha256 hash', () => {
     const hash = createHash('sha256').update(PWA_WORKER_RULES, 'utf8').digest('hex');
-    assert.equal(hash, '38c75588379e50d2a8643366b2cfd292c30ca3f2bb29fda0e214e4b97683a547');
+    assert.equal(hash, '0d7ad9165a4a8f31b77e0d8ec77a568f1f04c22a0fe12c2447135491ccdcac03');
   });
 
   it('Wingman is the main browser tool, named by the tool it really serves', () => {
@@ -469,11 +469,12 @@ describe('PWA_WORKER_RULES operator byte-identity (member capabilities wave)', (
 
   it('phone steps are done with permission, never listed as taps; members never get it', () => {
     assert.ok(PWA_WORKER_RULES.includes('phone_control.py ask'));
+    assert.ok(PWA_WORKER_RULES.includes('Every move goes through Jev'));
     assert.ok(!PWA_WORKER_RULES.includes('form filings, taps'));
     assert.ok(!PWA_WORKER_RULES_MEMBER!.includes('phone_control'));
   });
 
-  it('prompt dedupe: no bullet contains " || python " and length is at most 18900', () => {
+  it('prompt dedupe: no bullet contains " || python " and length is at most 19000', () => {
     for (const bullet of PWA_WORKER_RULES.split('\n')) {
       assert.ok(!bullet.includes(' || python '), `bullet must not contain a doubled python command: ${bullet.slice(0, 80)}`);
     }
@@ -487,7 +488,8 @@ describe('PWA_WORKER_RULES operator byte-identity (member capabilities wave)', (
     // 2026-12-16: the assistant-step wording (brief 12) left it at 18312, so the bound is 18400.
     // Both machines' changes merged: 18390.
     // 2026-12-18: the in-turn step-up bullet (operator vi-63317cb50b8e) left it at 18803, so the bound is 18900.
-    assert.ok(PWA_WORKER_RULES.length <= 18900, `PWA_WORKER_RULES.length ${PWA_WORKER_RULES.length} exceeds 18900`);
+    // 2026-12-18: every phone move goes through Jev (operator vi-79b242604d3f) left it at 18985, so the bound is 19000.
+    assert.ok(PWA_WORKER_RULES.length <= 19000, `PWA_WORKER_RULES.length ${PWA_WORKER_RULES.length} exceeds 19000`);
   });
 });
 

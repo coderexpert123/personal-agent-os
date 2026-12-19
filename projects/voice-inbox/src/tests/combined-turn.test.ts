@@ -233,13 +233,16 @@ function baseTask(id: string, state: string = 'running', events: unknown[] = [])
 }
 
 function turnMarkerEvent(turnGroup: string, turnTasks: string[]): Record<string, unknown> {
+  // The real marker payload (scripts/task_steer.py turn) carries turn_group +
+  // turn_tasks and NO step — the fake step this helper used to add masked the
+  // per-member copies (adjacent copies folded on the shared step, hiding that
+  // real markers do not fold).
   return {
     kind: 'task.progress',
     ts: NOW,
     payload: {
       turn_group: turnGroup,
       turn_tasks: turnTasks,
-      step: 'turn marker',
     },
   };
 }
@@ -539,6 +542,81 @@ describe('CT6: only a side-by-side repeated step folds', () => {
       .map((e) => (e.payload as Record<string, unknown> | undefined)?.step)
       .filter((s) => s === 'reading' || s === 'writing');
     assert.deepEqual(steps, ['reading', 'writing', 'reading'], 'the side-by-side duplicate folds; the later recurrence stays');
+  });
+});
+
+// Merge bookkeeping folds to one display line (2026-12-18): task_steer.py
+// writes the SAME turn marker onto every member (and again per redispatch),
+// and task_complete.py writes a coverage receipt onto every covered member —
+// machine rows the close logic reads member-by-member. The combined turn's
+// progress log must show that bookkeeping exactly once, however many prompts
+// were merged and however often the turn was redispatched.
+describe('CT8: one merge bookkeeping line survives in the merged progress log', () => {
+  const T = (s: number) => new Date(Date.parse('2026-12-18T09:00:00.000Z') + s * 1000).toISOString();
+  const mk = (g: string, ids: string[], ts: string) => ({ ...turnMarkerEvent(g, ids), ts });
+  const coverage = (anchor: string, ts: string) => ({
+    kind: 'task.progress',
+    ts,
+    payload: { step: 'Answered together with your other messages in one reply', coverage_declared_by: anchor },
+  });
+  const done = (answeredIn: string | null, ts: string) => ({
+    kind: 'task.completed',
+    ts,
+    payload: { answered_in: answeredIn },
+  });
+  const conv = (tasks: Array<Record<string, unknown>>) => ({
+    conversation_id: 'vi-test8', state: 'done', updated_at: T(40), tasks, task_count: 3,
+    status: 'done', next_action: null, next_action_suppressed: false, viewed_at: T(40),
+  });
+
+  it('exactly one turn_group event and zero coverage_declared_by events survive; the survivor is the oldest merge marker', () => {
+    const { app } = loadApp();
+    // Three prompts merged, then the turn redispatched with the same
+    // membership: each member carries BOTH markers; the covered members also
+    // carry close-time coverage receipts, interleaved with the completions
+    // exactly the way task_complete.py writes them (the receipt lands on the
+    // covered member, the completion of the covering anchor sits between
+    // them, so the adjacent-step fold can never collapse them).
+    const grouped = app.groupCombinedTurns(conv([
+      baseTask(A, 'done', [mk('turn-1', [A, B, C], T(1)), mk('turn-2', [A, B, C], T(5)), done(null, T(20))]),
+      baseTask(B, 'done', [mk('turn-1', [A, B, C], T(1)), mk('turn-2', [A, B, C], T(5)), coverage(A, T(10)), done(A, T(11))]),
+      baseTask(C, 'done', [mk('turn-1', [A, B, C], T(1)), mk('turn-2', [A, B, C], T(5)), coverage(A, T(30)), done(A, T(31))]),
+    ])) as unknown as GroupedConv;
+    assert.equal(grouped.tasks.length, 1, 'the three messages group into one combined turn');
+    const events = grouped.tasks[0].events || [];
+    const markers = events.filter((e) => typeof (e.payload as Record<string, unknown> | undefined)?.turn_group === 'string');
+    assert.equal(markers.length, 1, 'one merge marker line no matter how many members or redispatches');
+    assert.equal((markers[0].payload as Record<string, unknown>).turn_group, 'turn-1', 'the first/oldest merge marker survives, not a redispatch copy');
+    assert.equal(markers[0].ts, T(1), 'the surviving marker is the oldest by time');
+    const receipts = events.filter((e) => typeof (e.payload as Record<string, unknown> | undefined)?.coverage_declared_by === 'string');
+    assert.equal(receipts.length, 0, 'coverage receipts never reach the merged display stream');
+    // The turn markers keep ordering sanity: no second copy anywhere later.
+    const markerIdx = events.findIndex((e) => typeof (e.payload as Record<string, unknown> | undefined)?.turn_group === 'string');
+    assert.equal(markerIdx, 0, 'the marker sits where the oldest member event sorted');
+  });
+
+  it('the fold stays inside the grouped turn: a task outside it keeps its bookkeeping events untouched', () => {
+    const { app } = loadApp();
+    const D = 'vi-dddddddddddd';
+    // A+B form a combined turn; D is an ungrouped task in the same
+    // conversation whose events carry the same bookkeeping shapes — they must
+    // pass through exactly as they arrived (the filter lives only inside the
+    // grouped-turn event merge).
+    const grouped = app.groupCombinedTurns(conv([
+      baseTask(A, 'done', [mk('turn-1', [A, B], T(1)), done(null, T(20))]),
+      baseTask(B, 'done', [mk('turn-1', [A, B], T(1)), coverage(A, T(10)), done(A, T(11))]),
+      baseTask(D, 'done', [coverage(D, T(12)), done(null, T(13))]),
+    ])) as unknown as GroupedConv;
+    assert.equal(grouped.tasks.length, 2, 'the pair groups; the ungrouped task stays its own row');
+    const ownRow = grouped.tasks.find((t) => t.task_id === D);
+    assert.ok(ownRow, 'the ungrouped task is still present');
+    const dEvents = (ownRow!.events || []) as Array<Record<string, unknown>>;
+    const dReceipts = dEvents.filter((e) => typeof (e.payload as Record<string, unknown> | undefined)?.coverage_declared_by === 'string');
+    assert.equal(dReceipts.length, 1, 'an ungrouped task keeps its coverage receipt event byte-for-byte');
+    assert.deepEqual((dReceipts[0] as Record<string, unknown>).ts, T(12));
+    const anchor = grouped.tasks.find((t) => t.task_id !== D);
+    const aEvents = (anchor!.events || []) as Array<Record<string, unknown>>;
+    assert.equal(aEvents.filter((e) => typeof (e.payload as Record<string, unknown> | undefined)?.coverage_declared_by === 'string').length, 0, 'inside the turn the receipt still folds away');
   });
 });
 

@@ -8,9 +8,14 @@
  * The blanket drop (dropRunningPwaThreads, below) cancels
  * EVERY running record with RESTART_DROP_REASON regardless of worker
  * liveness, and the deterministic fallback re-delivers 20+ minutes later.
- * This module replaces that blanket drop with three arms, so a server
- * restart is invisible to running conversations:
+ * This module replaces that blanket drop, so a server restart is invisible to
+ * running conversations:
  *
+ *   (0) the run OUTLIVED the restart (2026-12-18, vi-ab2c861c7748) → pick it
+ *       up: the same process keeps working and this server follows it to its
+ *       end (pa lib/durable-run.ts, lane-engine/reattach.ts). This is the
+ *       normal case on macOS and Linux. The arms below are for runs that did
+ *       not survive: a machine reboot, a crash, Windows.
  *   (a) dispatch ALIVE  → leave the record running; watch its pid. On pid
  *       exit (or a 2 h deadline) re-decide that ONE record through arms
  *       (b)/(c). The surviving worker self-closes its ledger task through
@@ -21,8 +26,9 @@
  *       carries the resume pointer (session id + worker); the engine's
  *       normal startup pump claims it. The resumed worker continues its own
  *       prior run instead of the fallback's minutes-long wait.
- *   (c) dispatch DEAD + no session → today's path: cancel with
- *       RESTART_DROP_REASON; the fallback re-delivers.
+ *   (c) dispatch DEAD + no session → cancel with RESTART_DROP_REASON; the
+ *       fallback re-delivers. A run whose worker had not started yet did no
+ *       work, so it is sent again at once instead.
  *
  * Why no harvest: every pwa lane worker gets task_complete.py in its
  * contract and closes its own tasks; a worker that finished without closing
@@ -109,6 +115,9 @@ export interface RestartAdoptionDeps {
   liveWorkerPid?: (resource: string, dispatchId: string | undefined) => Promise<number | null | undefined>;
   /** Optional: stop a worker by resource + dispatchId. */
   stopWorker?: (resource: string, dispatchId: string | undefined) => Promise<number>;
+  /** Arm (0): pick up the record's own run when it outlived the restart.
+   *  Resolves false when there is none; the record then takes the other arms. */
+  reattach?: (key: string, rec: ThreadRecord) => Promise<boolean>;
   /** Optional: the machine's boot instant in ms (tests inject a fixed value;
    *  production leaves it undefined → machineBootTimeMs() at compose time). */
   bootTimeMs?: number;
@@ -117,6 +126,8 @@ export interface RestartAdoptionDeps {
 export interface RestartAdoptionOutcome {
   /** Running records found at scan time. */
   scanned: number;
+  /** Arm (0): still the same run, followed by this server. */
+  reattached: number;
   /** Arm (a): left running, pid-watched. */
   watched: number;
   /** Arm (b): cancelled + resume record enqueued. */
@@ -403,7 +414,7 @@ interface WatchEntry {
 export async function scanRunningPwaThreads(deps: RestartAdoptionDeps): Promise<RestartAdoptionOutcome> {
   const now = deps.now ?? Date.now;
   const pidAlive = deps.pidAlive ?? defaultPidAlive;
-  const outcome: RestartAdoptionOutcome = { scanned: 0, watched: 0, resumed: 0, dropped: 0, closed: 0 };
+  const outcome: RestartAdoptionOutcome = { scanned: 0, reattached: 0, watched: 0, resumed: 0, dropped: 0, closed: 0 };
   let live: Array<{ resource: string; pid?: number }>;
   try {
     live = await deps.readLive();
@@ -433,16 +444,24 @@ export async function scanRunningPwaThreads(deps: RestartAdoptionDeps): Promise<
       // cancel the record, stamp the exact restart-closed lastError, and if
       // liveWorkerPid returns a number, stop that worker. No resume, no drop warn.
       // Follow-ups v2: a waiting follow-up item's tasks count as the record's.
+      let anyCancelled = false;
       const carriedIds = [...(rec.voiceTaskIds ?? []), ...(rec.pendingItems ?? []).flatMap((i) => i.taskIds)];
       if (deps.taskStates && carriedIds.length > 0 && rec.voiceTaskIds !== undefined && rec.voiceTaskIds.length > 0) {
         const states = await deps.taskStates(carriedIds);
         let allTerminal = true;
         for (const tid of carriedIds) {
           const st = states.get(tid);
+          if (st?.state === 'cancelled') anyCancelled = true;
           if (!st || !TERMINAL_TASK_STATES.has(st.state)) {
             allTerminal = false;
             break;
           }
+        }
+        // Finished tasks with the run still there: it is writing its last words
+        // (or wrote them while no server was up). Only a stop ends it here.
+        if (allTerminal && !anyCancelled && await pickUp(deps, key, rec)) {
+          outcome.reattached++;
+          continue;
         }
         if (allTerminal) {
           await deps.store.cancelOneThread(key, rec.id);
@@ -459,6 +478,11 @@ export async function scanRunningPwaThreads(deps: RestartAdoptionDeps): Promise<
           outcome.closed++;
           continue;
         }
+      }
+
+      if (await pickUp(deps, key, rec)) {
+        outcome.reattached++;
+        continue;
       }
 
       // Arm (a): alive test becomes observation pid alive OR liveWorkerPid returns a number.
@@ -505,9 +529,23 @@ export async function scanRunningPwaThreads(deps: RestartAdoptionDeps): Promise<
   return outcome;
 }
 
+/** Arm (0). A failure to pick a run up never blocks the other arms. */
+async function pickUp(deps: RestartAdoptionDeps, key: string, rec: ThreadRecord): Promise<boolean> {
+  if (deps.reattach === undefined) return false;
+  try {
+    const picked = await deps.reattach(key, rec);
+    if (picked) deps.log('info', `restart adoption: ${laneResource(key, rec.n)} kept running through the restart; following it`, { key, id: rec.id });
+    return picked;
+  } catch (err) {
+    deps.log('warn', `restart adoption: could not pick up ${laneResource(key, rec.n)}: ${(err as Error).message}`, { key, id: rec.id });
+    return false;
+  }
+}
+
 /** Arms (b)/(c) for ONE dead record. Returns 'resumed' | 'dropped'; never
- *  throws (an error downgrades to arm (c) — fail-open per record). */
-async function decideDeadRecord(
+ *  throws (an error downgrades to arm (c) — fail-open per record). Also the
+ *  way on for a picked-up run that ended without an answer. */
+export async function decideDeadRecord(
   deps: RestartAdoptionDeps,
   key: string,
   rec: ThreadRecord
@@ -543,7 +581,10 @@ async function decideDeadRecord(
 /** Arm (b): cancel the dead record, enqueue its resume record. False when the
  *  resume could not be composed or landed (caller falls to arm (c)). */
 async function resumeDeadRecord(deps: RestartAdoptionDeps, key: string, rec: ThreadRecord): Promise<boolean> {
-  if (rec.session === undefined) return false;
+  // No session: a worker that had started may have done part of the work, so the
+  // fallback decides. One that had not did nothing, and is simply sent again.
+  const started = rec.runState?.phase === 'worker-started';
+  if (rec.session === undefined && (started || rec.runState === undefined)) return false;
   try {
     // Re-read: only a STILL-running record may be adopted (a watcher fire or a
     // second scan must never double-enqueue a terminal record).
@@ -551,12 +592,10 @@ async function resumeDeadRecord(deps: RestartAdoptionDeps, key: string, rec: Thr
     if (cur === undefined || cur.status !== 'running') return false;
     const result = await redispatchLaneRecord(deps.store, deps.log, key, cur, {
       cause: 'voice-inbox server restarted mid-run',
-      titlePrefix: 'restart resume: ',
+      titlePrefix: rec.session !== undefined ? 'restart resume: ' : 're-dispatch: ',
       bootTimeMs: deps.bootTimeMs,
     });
     if (!result.ok) return false;
-    // Arm (b) still requires rec.session (unchanged gate) — the helper's
-    // no-session goal branch serves the live reconciler only.
     // The superseded record's final lastError for arm (b) stays byte-identical
     // to today's: `restart-dropped: ${RESTART_DROP_REASON} — superseded by resume record ${id}`
     await deps.store
@@ -564,7 +603,7 @@ async function resumeDeadRecord(deps: RestartAdoptionDeps, key: string, rec: Thr
         lastError: `restart-dropped: ${RESTART_DROP_REASON} — superseded by resume record ${result.newId}`.slice(0, 300),
       })
       .catch(() => {});
-    deps.log('info', `restart adoption: dead dispatch had a captured session — resume record ${result.newId} enqueued (was ${laneResource(key, rec.n)})`, {
+    deps.log('info', `restart adoption: dead dispatch ${rec.session !== undefined ? 'had a captured session — resume' : 'had not started its worker — fresh'} record ${result.newId} enqueued (was ${laneResource(key, rec.n)})`, {
       key,
       was: rec.id,
       now: result.newId,

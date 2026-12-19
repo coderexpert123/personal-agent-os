@@ -1,0 +1,457 @@
+package com.personalagentos.voiceinbox;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+
+/** Live voice control (18 Dec 2026): cutting speech, the words on the screen, and the wiring. */
+public final class LiveModeTest {
+
+  private static int failures = 0;
+  private static int checks = 0;
+  private static final Path MAIN = Paths.get("app", "src", "main");
+
+  public static void main(String[] args) throws Exception {
+    speech();
+    turns();
+    words();
+    comingAndGoing();
+    buttons();
+    pins();
+    underTheBanner();
+    wiring();
+    places();
+    System.out.println("LiveModeTest: " + (checks - failures) + "/" + checks + " ok");
+    if (failures > 0) System.exit(1);
+  }
+
+  /** One frame of noise (or a voice-like tone) at about this level. */
+  private static short[] frame(Random random, double level) {
+    short[] f = new short[LiveVad.FRAME];
+    for (int i = 0; i < f.length; i++) f[i] = (short) Math.max(-32000, Math.min(32000, random.nextGaussian() * level));
+    return f;
+  }
+
+  private static short[] feed(LiveVad vad, Random random, double level, int frames) {
+    short[] last = null;
+    for (int i = 0; i < frames; i++) {
+      short[] piece = vad.feed(frame(random, level));
+      if (piece != null) last = piece;
+    }
+    return last;
+  }
+
+  private static void speech() {
+    Random random = new Random(7);
+    LiveVad vad = new LiveVad();
+    check("a quiet room is nothing said", feed(vad, random, 60, 500) == null && !vad.speaking());
+    check("speech starts a piece", feed(vad, random, 1500, 60) == null && vad.speaking());
+    check("a breath does not end it", feed(vad, random, 60, LiveVad.PAUSE_FRAMES - 5) == null && vad.speaking());
+    feed(vad, random, 1500, 40);
+    short[] piece = feed(vad, random, 60, LiveVad.PAUSE_FRAMES + 5);
+    check("a pause ends it", piece != null && !vad.speaking());
+    int frames = piece == null ? 0 : piece.length / LiveVad.FRAME;
+    check("how loud it was is known, its pauses left out", vad.spoken() > 1200 && vad.spoken() < 1800 && vad.room() < vad.spoken() / 3);
+    check("the whole sentence is in it, with the moment before it",
+        frames >= 60 + 40 + LiveVad.PAUSE_FRAMES && frames <= 60 + 40 + 2 * LiveVad.PAUSE_FRAMES + LiveVad.BEFORE_FRAMES);
+
+    LiveVad knock = new LiveVad();
+    feed(knock, random, 60, 200);
+    check("a knock is not speech", feed(knock, random, 3000, 5) == null
+        && feed(knock, random, 60, 100) == null && !knock.speaking());
+
+    LiveVad fan = new LiveVad();
+    feed(fan, random, 200, 600);
+    check("a steady fan is the room", feed(fan, random, 420, 300) == null && !fan.speaking());
+    check("speech over the fan is heard", feed(fan, random, 2500, 50) == null && fan.speaking());
+
+    LiveVad endless = new LiveVad();
+    feed(endless, random, 60, 200);
+    short[] cut = feed(endless, random, 2000, LiveVad.MOST_FRAMES + 5);
+    check("talk without a pause is cut at the limit", cut != null && cut.length <= LiveVad.MOST_FRAMES * LiveVad.FRAME);
+
+    LiveVad longTalk = new LiveVad();
+    feed(longTalk, random, 60, 200);
+    for (int i = 0; i < 18; i++) {
+      feed(longTalk, random, 3000, 24);
+      feed(longTalk, random, 60, 4);
+    }
+    check("a long loud sentence is one piece", longTalk.speaking());
+    check("and is not taken for the room", feed(longTalk, random, 60, LiveVad.PAUSE_FRAMES + 5) != null && longTalk.room() < 200);
+    check("so softer words after it are heard", feed(longTalk, random, 700, 30) == null && longTalk.speaking());
+
+    LiveVad dropped = new LiveVad();
+    feed(dropped, random, 1500, 60);
+    dropped.reset();
+    check("a reset forgets what was being said", !dropped.speaking() && feed(dropped, random, 60, 100) == null);
+
+    byte[] wav = LiveVad.wav(new short[]{1, -2, 300});
+    ByteBuffer b = ByteBuffer.wrap(wav).order(ByteOrder.LITTLE_ENDIAN);
+    check("the sound goes out as a WAV file", new String(wav, 0, 4, StandardCharsets.US_ASCII).equals("RIFF")
+        && new String(wav, 8, 8, StandardCharsets.US_ASCII).equals("WAVEfmt ") && b.getInt(24) == 16000
+        && b.getShort(22) == 1 && b.getShort(34) == 16 && b.getInt(40) == 6 && wav.length == 50 && b.getShort(48) == 300);
+    check("the longest piece fits the server's limit (1.5 MB)",
+        LiveVad.MOST_FRAMES * LiveVad.FRAME * 2 + 44 < 1_500_000);
+  }
+
+  private static Map<String, Object> answer(String route, int quiet) {
+    Map<String, Object> a = new LinkedHashMap<String, Object>();
+    a.put("route", route);
+    if (quiet > 0) a.put("quiet", quiet);
+    return a;
+  }
+
+  /** One request said with pauses in it is one request (operator, 18 Dec 2026: "wait for a longer pause"). */
+  private static void turns() {
+    LiveTurn t = new LiveTurn();
+    Map<String, Object> job = answer("job", 2500);
+    check("nothing is due before anything was said", t.due(false, 0) == null && !t.open());
+    check("the first piece stands alone", Arrays.equals(t.heard(1000), new int[]{1, 1}) && t.open());
+    check("the next one belongs to it while nothing was done", Arrays.equals(t.heard(3000), new int[]{2, 1}));
+    check("an answer to the first half is not used", !t.answered(1, job) && t.due(false, 60_000) == null);
+    check("the one to all of it is", t.answered(2, job));
+    long due = 3000 + 2500 - LiveTurn.CUT_MS;
+    check("it waits until the person has been quiet long enough", t.due(false, due - 1) == null);
+    check("and while they are speaking again", t.due(true, due) == null);
+    check("then it is done, once", t.due(false, due) == job && t.due(false, due) == null && !t.open());
+    check("what is said next is a new request", Arrays.equals(t.heard(9000), new int[]{3, 3}));
+    t.answered(3, job);
+    check("more words take the place of an answer that was waiting", Arrays.equals(t.heard(9500), new int[]{4, 3})
+        && t.due(false, 99_000) == null);
+    Map<String, Object> stop = answer("stop_job", 0);
+    t.answered(4, stop);
+    check("a stop, a change or a plain press does not wait, whoever is speaking", t.due(true, 9501) == stop);
+    t.heard(20_000);
+    t.answered(5, job);
+    check("a TV in the room is not waited for for ever", t.due(true, 20_000 + LiveTurn.MOST_MS - 1) == null
+        && t.due(true, 20_000 + LiveTurn.MOST_MS) == job);
+  }
+
+  private static void words() {
+    List<String> steps = Arrays.asList("Open search", "Tap the group [e6] \"Priya\"");
+    check("each step of a longer job is named as it comes, without the item's number",
+        LiveText.step(steps, 0).equals("Open search") && LiveText.step(steps, 1).equals("Tap the group \"Priya\"")
+        && LiveText.step(steps, 2).equals("Tap the group \"Priya\""));
+    check("a single step is what the thinking already says", LiveText.step(Arrays.asList("scroll down"), 0).isEmpty()
+        && LiveText.step(Collections.<String>emptyList(), 0).isEmpty());
+    check("what was heard is quoted back", LiveText.heard(" open   maps ").equals("\u201copen maps\u201d")
+        && LiveText.heard("").isEmpty());
+    Map<String, Object> reply = new LinkedHashMap<String, Object>();
+    reply.put("route", "done");
+    check("a finished job is not a question", !LiveText.asks(reply) && !LiveText.asks(null));
+    reply.put("question", true);
+    check("an answer marked as a question is one", LiveText.asks(reply));
+    reply.remove("question");
+    reply.put("route", "ask");
+    check("so is one that wants a yes or no", LiveText.asks(reply));
+    Map<String, Object> m = new LinkedHashMap<String, Object>();
+    m.put("n", 4);
+    check("a missing or wrong field reads as empty", LiveText.text(m, "n").isEmpty() && LiveText.text(null, "x").isEmpty()
+        && LiveText.map(m, "n") == null && LiveText.list(m, "n").isEmpty());
+  }
+
+  /** Words that come and go: "it should go immediately after coming" (operator, 18 Dec 2026). */
+  private static void comingAndGoing() {
+    LiveWords w = new LiveWords();
+    check("nothing is on the screen until there is something to say", w.at(0).isEmpty() && w.changesIn(0) == -1);
+    w.say("Opening YouTube", 1000);
+    check("a line shows at once", w.at(1000).equals("Opening YouTube"));
+    long gone = 1000 + LiveWords.readingTime("Opening YouTube");
+    check("and is gone once it could be read", w.changesIn(1000) == gone - 1000
+        && w.at(gone - 1).equals("Opening YouTube") && w.at(gone).isEmpty());
+    check("a long line gets longer, never more than six seconds", LiveWords.readingTime(new String(new char[60])) > 2500
+        && LiveWords.readingTime(new String(new char[400])) == 6000 && LiveWords.readingTime("Done.") == 1500);
+    w.say("one", 10_000);
+    w.say("two", 10_100);
+    check("a newer line waits until the first could be seen", w.at(10_900).equals("one") && w.at(11_000).equals("two"));
+    w.say("a", 20_000);
+    w.say("b", 20_010);
+    w.say("c", 20_020);
+    w.say("d", 20_030);
+    check("of many, the oldest waiting line is dropped", w.at(20_500).equals("a") && w.at(21_000).equals("c")
+        && w.at(22_000).equals("d"));
+    check("the same words are not said twice in a row", same());
+    w.ask("Press Send? Say yes or no.");
+    check("a question shows at once", w.at(30_000).equals("Press Send? Say yes or no.") && w.changesIn(30_000) == -1);
+    w.say("Still waiting for a yes or no", 31_000);
+    check("another line is seen over it for a moment", w.at(31_000).equals("Still waiting for a yes or no") && w.changesIn(31_000) > 0);
+    check("a question stays until it is answered", w.at(60_000).equals("Press Send? Say yes or no.") && w.changesIn(60_000) == -1);
+    w.clear();
+    check("then it goes", w.at(60_001).isEmpty() && w.changesIn(60_001) == -1);
+    w.busy(true);
+    check("while it works there are dots", w.at(70_000).startsWith("\u2022"));
+    check("the dots move on every half second", !w.at(70_000).equals(w.at(70_500)) && w.changesIn(70_100) == 400);
+    w.say("Opening Keep", 71_000);
+    check("a line comes before the dots", w.at(71_000).equals("Opening Keep") && w.at(80_000).startsWith("\u2022"));
+    w.ask("Shall I go on?");
+    check("and so does a question", w.at(81_000).equals("Shall I go on?"));
+    w.clear();
+    w.busy(false);
+    check("no dots when nothing is worked on", w.at(82_000).isEmpty() && w.changesIn(82_000) == -1);
+  }
+
+  private static boolean same() {
+    LiveWords w = new LiveWords();
+    w.say("x", 0);
+    w.say("x", 100);
+    return w.at(1600).isEmpty();
+  }
+
+  private static void buttons() {
+    String node = "<node i=\"%d\" class=\"android.widget.Button\" text=\"%s\" clickable=\"true\" bounds=\"[0,%d][100,%d]\"></node>";
+    PhoneSteps.Screen one = PhoneSteps.readScreen("<hierarchy>" + String.format(node, 0, "Send", 0, 90)
+        + String.format(node, 1, "Cancel", 100, 190) + "</hierarchy>");
+    String send = null;
+    for (PhoneSteps.Item i : one.items) if (i.name.contains("Send")) send = PhoneSteps.describe(i);
+    PhoneSteps.Item found = send == null ? null : LiveText.named(one, send);
+    check("the final press is found by its name", found != null && found.box[3] == 90);
+    PhoneSteps.Screen two = PhoneSteps.readScreen("<hierarchy>" + String.format(node, 0, "Send", 0, 90)
+        + String.format(node, 1, "Send", 100, 190) + "</hierarchy>");
+    check("two buttons of that name: none is guessed", send != null && LiveText.named(two, send) == null);
+    check("a button that is gone is not found", LiveText.named(one, "button \"Delete\"") == null);
+  }
+
+  /** YouTube's top bar under the banner, with the boxes read on the phone on 18 Dec 2026. */
+  private static void underTheBanner() {
+    int[] banner = {0, 135, 1080, 400};
+    check("a bar partly under the banner is gone through", PhoneSteps.underBanner(new int[]{0, 0, 1080, 262}, banner, true));
+    check("the search button wholly under it is read", PhoneSteps.underBanner(new int[]{954, 136, 1080, 262}, banner, false));
+    check("an invisible button beside it stays unread", !PhoneSteps.underBanner(new int[]{0, 0, 1080, 262}, banner, false)
+        && !PhoneSteps.underBanner(new int[]{0, 500, 200, 600}, banner, true));
+    check("with no banner nothing is under it", !PhoneSteps.underBanner(new int[]{0, 0, 10, 10}, new int[]{0, 0, 0, 0}, true));
+    PhoneSteps.Screen s = PhoneSteps.readScreen("<hierarchy><node i=\"0\" class=\"android.widget.ImageView\" clickable=\"true\""
+        + " bounds=\"[954,136][1080,262]\"></node><node i=\"1\" class=\"android.widget.Button\" text=\"Home\" clickable=\"true\""
+        + " bounds=\"[0,2200][200,2300]\"></node></hierarchy>");
+    String placed = LiveText.placed(s, 1080, 2400);
+    check("a button without words comes with its place", placed.contains("[e1] (no label, top right)")
+        && !placed.contains("[e2] (no label"));
+    check("places read as a person would say them", LiveText.place(new int[]{0, 388, 1080, 514}, 1080, 2400).equals("upper, full width")
+        && LiveText.place(new int[]{480, 2200, 600, 2300}, 1080, 2400).equals("bottom centre"));
+  }
+
+  private static void wiring() throws Exception {
+    Path pkg = MAIN.resolve(Paths.get("java", "com", "personalagentos", "voiceinbox"));
+    String service = read(pkg.resolve("LiveModeService.java"));
+    String manifest = read(MAIN.resolve("AndroidManifest.xml"));
+    String banner = read(pkg.resolve("PhoneControlReceiver.java"));
+    String bubble = read(pkg.resolve("DictationBubbleView.java"));
+    check("the service is not open to other apps", tag(manifest, ".LiveModeService").contains("android:exported=\"false\""));
+    check("the switch is not open to other apps", tag(manifest, ".LiveModeActivity").contains("android:exported=\"false\""));
+    check("the service says it uses the microphone", tag(manifest, ".LiveModeService").contains("microphone|specialUse")
+        && manifest.contains("android.permission.FOREGROUND_SERVICE_MICROPHONE"));
+    check("the app does not ask for the list of all packages", !manifest.contains("QUERY_ALL_PACKAGES"));
+    check("the app icon's long-press menu has it", manifest.contains("@xml/shortcuts")
+        && read(MAIN.resolve(Paths.get("res", "xml", "shortcuts.xml"))).contains("LiveModeActivity"));
+    String caption = read(pkg.resolve("LiveCaption.java"));
+    check("its words have no bar or ground, let touches through and keep the screen on", caption.contains("FLAG_NOT_TOUCHABLE")
+        && caption.contains("FLAG_KEEP_SCREEN_ON") && caption.contains("TYPE_ACCESSIBILITY_OVERLAY")
+        && !caption.contains("setBackground") && !caption.contains("new Button"));
+    check("a question goes once it is answered, a press that waits for a yes keeps its question",
+        service.contains("isEmpty() && asking && pending == null) answered();"));
+    check("live mode puts up no banner", !service.contains("phone_control_stop") && banner.contains("if (SESSION.bannerDue(now) && !heldByLive) {")
+        && banner.contains("if (!heldByLive && SESSION.bannerDue("));
+    check("it never takes the phone from the assistant",
+        banner.contains("if (SESSION.bannerDue(now) && !heldByLive) return \"busy\";"));
+    String mic = read(pkg.resolve("LiveMic.java"));
+    check("it has no voice", !service.contains("TextToSpeech") && !service.contains("AUDIOFOCUS_GAIN)") && !service.contains("AUDIOFOCUS_GAIN_TRANSIENT)") && !manifest.contains("TTS_SERVICE"));
+    check("its one sound is the beep of a question", occurrences(service, "startTone(") == 1 && occurrences(service, " beep();") == 1
+        && service.contains("if (question) beep();"));
+    check("its own beep starts nothing", service.contains("if (!vad.speaking() && SystemClock.elapsedRealtime() < beepUntil) continue;"));
+    check("a dictation is not an instruction", service.contains("if (DictationService.captureInFlight) {"));
+    check("other apps keep their microphone", mic.contains("setPrivacySensitive(false)"));
+    check("it never switches the phone to call sound", !service.contains("setMode(") && !mic.contains("setMode("));
+    check("the sound is compared by its level only", !mic.contains("FileOutputStream") && !mic.contains("LiveVad.wav"));
+    check("a locked screen, a call and quiet switch it off", service.contains("Intent.ACTION_SCREEN_OFF")
+        && service.contains("AudioManager.MODE_IN_CALL") && service.contains("IDLE_MS = 180_000"));
+    check("it works with the profile open in the app, not the dictation one", read(pkg.resolve("DictationApiClient.java"))
+        .contains("ProfileStore.currentKey(all, profiles)") && service.contains("client.openLabel()"));
+    check("it does not start during a call", service.contains("} else if (inCall()) {"));
+    check("a TV in the room does not keep it on", service.contains("quiet > (mid ? most + LAST_WORDS_MS : most)"));
+    check("it listens longer only while the assistant has something of theirs", service.contains("most = away || awayOther ? AWAY_MS : IDLE_MS")
+        && service.contains("AWAY_MS = 600_000"));
+    check("what went to the assistant is heard, and what came back waits for a quiet moment", service.contains("ToneGenerator.TONE_PROP_ACK")
+        && service.contains("} else if (!working && !mid && !asking) {"));
+    check("words it could not make out leave an open question open",
+        service.indexOf("if (\"busy\".equals(route) || failed) {") > 0
+        && service.indexOf("if (\"busy\".equals(route) || failed) {") < service.indexOf("    if (asking) answered();"));
+    check("banks and password fields are never sent", service.contains("LiveText.password(screen)")
+        && service.contains("BubbleDenylist.isDenied(front[0])"));
+    check("holding the bubble starts it, dragging it does not", bubble.contains("onTap.onBubbleLongPress()")
+        && occurrences(bubble, "main.removeCallbacks(longPress);") == 3);
+    check("words added to a running request go along with its next result", service.contains("body.put(\"steer\", more);")
+        && service.contains("if (mission == null && more.isEmpty()"));
+    check("words that come as a job ends are not lost", service.contains("if (!working) again();")
+        && occurrences(service, "again();") == 2);
+    check("a new instruction gives the old job's session up before it starts", service.indexOf("newSession();\n        startWork(reply);") > 0);
+    check("a second request waits until nothing runs and no question is open",
+        service.contains("if (!working && !mid && !asking && !later.isEmpty())"));
+    check("what is said over a job stops it before the next press", service.contains("if (!wasAdded()) continue;")
+        && service.contains("if (!over(mine)) newSession();"));
+    check("a move decided without the last words is decided again", service.contains("wasAdded() && (i < 2 && moves(reply)"));
+    check("each piece goes out with its number and the first one it belongs to", service.contains("body.put(\"seq\", piece[0]);")
+        && service.contains("body.put(\"since\", piece[1]);"));
+    check("nothing heard is dropped", !service.contains("if (waiting.get() >= 2) return;"));
+    check("an answer is acted on only when it is due", occurrences(service, "heard(due)") == 1 && occurrences(service, " heard(reply)") == 0);
+    check("the assistant gets a request once the person is done talking", service.contains("post(\"send\", body)"));
+    check("words about a running job are heard out before its next move", occurrences(service, "more.addAll(restOfIt(mine));") == 2);
+    check("a question stays while its answer is being said", service.contains("if (asking && !mid && now - askedAt > QUESTION_MS)"));
+    check("the server is told why there is no screen", service.contains("seen.hidden = \"password\"")
+        && service.contains("seen.hidden = \"private\""));
+    check("an app is searched only where it lets others in", service.contains("if (!a.exported || a.permission != null"));
+    check("no sound is written to disk or the log", !service.contains("FileOutputStream"));
+    String runner = read(pkg.resolve("PhoneJobRunner.java"));
+    check("full access is off until it is switched on", service.contains(".getBoolean(FULL_ACCESS, false)")
+        && occurrences(service, "boolean full = fullAccess(this);") == 3);
+    check("a job has it only with the switch on", runner.contains("Boolean.TRUE.equals(job.get(\"full\")) && LiveModeService.fullAccess(context)"));
+    check("a PIN that worked is kept in memory only, the one that pays until live mode ends", !service.contains("PROVEN.toString")
+        && service.contains("if (!on) PROVEN.clear();") && service.contains("startsWith(\"upi \")) doors.remove();")
+        && service.contains("!\"code\".equals(gate.kind)) PROVEN.put(spot, secret);") && service.contains("!typed.contains(spot)"));
+    check("a page that asks for a PIN is never in a picture, nor any page without full access", service.contains("if (!shown && gate == null) shot = PhoneJobRunner.see(sid);")
+        && service.indexOf("if (!fullAccess(this)) return body;") < service.indexOf("body.put(\"picture\"") && occurrences(service, "PhoneJobRunner.see(") == 1);
+    check("a finger only with full access, and one touch for a yes", runner.contains("run.finger = run.fullAccess ? finger : null;")
+        && service.contains("if (full) return said(PhoneJobRunner.press(sid, finger, x, y));"));
+    check("a PIN is kept in memory, used once and never logged", service.contains("all.remove();") && occurrences(service, "secrets.clear();") == 1
+        && occurrences(service, "forget();") == 2 && service.contains("Log.i(TAG, \"live mode PIN: \" + made);") && !service.contains("putString("));
+    check("what was said for one kind of page goes into no other", runner.contains("!gate.kind.equals(kind) || !gate.takes(value)")
+        && service.contains("!gate.kind.equals(LiveText.text(pin, \"kind\")) || !gate.takes(value)"));
+    check("without full access Jev does not see a bank", runner.contains("run.keepsOut = job.get(\"full\") != null && !run.fullAccess;")
+        && runner.contains("return job.keepsOut && LiveModeService.isPrivate(service, app);"));
+  }
+
+  /** Places the model names in its picture, and the page they were on. */
+  private static void places() {
+    List<String> steps = LiveText.onScreen(Arrays.asList("Touch 180,420: the account Work", "Type the name"), 3f, 3.05f);
+    check("a place in the picture becomes one on the screen", steps.equals(Arrays.asList("Touch 540,1281: the account Work", "Type the name")));
+    check("a step is shown without its numbers", LiveText.step(steps, 0).equals("Touch the account Work"));
+    steps = LiveText.onScreen(Arrays.asList("Drag 20,200 to 300,200: the bar of the video", "x"), 3f, 3.05f);
+    check("both ends of a drag are places too", steps.get(0).equals("Drag 60,610 to 900,610: the bar of the video")
+        && LiveText.step(steps, 0).equals("Drag the bar of the video"));
+    String was = "in.org.npci.upiapp\nPay 500\nTo Asha\nBank account\n10:41";
+    check("a clock that moved leaves it the same page", LiveText.samePage(was, was.replace("10:41", "10:42")));
+    check("another app or another page is not", !LiveText.samePage(was, was.replace("in.org.npci.upiapp", "com.whatsapp"))
+        && !LiveText.samePage(was, "in.org.npci.upiapp\nPaid\nShare receipt") && !LiveText.samePage("", was));
+  }
+
+  private static final String PAY = "in.org.npci.upiapp", SHOP = "com.example.shop", SYSTEM = "com.android.systemui";
+
+  private static PhoneSteps.Screen page(String... nodes) {
+    return PhoneSteps.readScreen("<hierarchy><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\">"
+        + String.join("", nodes) + "</node></hierarchy>");
+  }
+
+  private static String at(String kind, String text, String more, int x, int y) {
+    return "<node class=\"android.widget." + kind + "\" text=\"" + text + "\" " + more
+        + " bounds=\"[" + x + "," + y + "][" + (x + 300) + "," + (y + 100) + "]\" />";
+  }
+
+  private static String label(String text) {
+    return at("TextView", text, "", 0, 100);
+  }
+
+  private static String button(String text, int x, int y) {
+    return at("Button", text, "clickable=\"true\"", x, y);
+  }
+
+  private static String box(boolean secret, int y) {
+    return at("EditText", "", "editable=\"true\" password=\"" + secret + "\"", 0, y);
+  }
+
+  /** 1 2 3 / 4 5 6 / 7 8 9 / left 0 right. */
+  private static String keys(String left, String right) {
+    StringBuilder out = new StringBuilder();
+    for (int i = 1; i <= 9; i++) out.append(button("" + i, (i - 1) % 3 * 350, 1000 + (i - 1) / 3 * 150));
+    return out + button(left, 0, 1450) + button("0", 350, 1450) + button(right, 700, 1450);
+  }
+
+  /**
+   * On 18 Dec 2026 live mode pressed "Use PIN", and the page that came up was thrown away unread, since a password
+   * box was on it. The pages below are Android 15's own and the kinds that payment apps show.
+   */
+  private static void pins() {
+    LivePin own = LivePin.on(page(label("Enter your PIN to continue"), box(true, 900)), SYSTEM);
+    check("the page behind Use PIN is seen", own != null && own.boxes.size() == 1 && own.kind.equals("pin"));
+    check("a password for some site does not go in there", own != null && own.takes("2468") && !own.takes("mango7"));
+    check("and it says what it wants", own != null && own.line(true).equals("It wants your PIN. Say it, or type it.")
+        && own.line(false).equals("Type your PIN, and I'll go on by myself."));
+    LivePin finger = LivePin.on(page(label("Unlock BHIM"), button("Use PIN", 0, 2200)), SYSTEM);
+    check("the fingerprint prompt is seen, with the way to the PIN", finger != null && finger.instead != null
+        && finger.instead.name.equals("Use PIN") && finger.line(true).equals("Touch the fingerprint sensor, or say your PIN."));
+    check("the finger and the PIN box behind it are not the same question", finger != null && !finger.like(own) && finger.like(finger));
+    check("the phone's own lock wants the phone's PIN, whatever app it opens", LivePin.on(page(label("Unlock BHIM UPI"),
+        button("Use PIN", 0, 2200)), SYSTEM).kind.equals("pin"));
+    LivePin drawn = LivePin.on(page(label("Touch the fingerprint sensor"), button("Use pattern", 0, 2200)), SYSTEM);
+    check("a pattern cannot be said", drawn != null && drawn.instead == null && !drawn.takes("2468")
+        && drawn.line(true).equals("Touch the fingerprint sensor, and I'll go on."));
+    check("a Use PIN in some app is only a button", LivePin.on(page(label("Unlock"), button("Use PIN", 0, 2200)), SHOP) == null);
+
+    PhoneSteps.Screen pad = page(label("Enter 4-digit UPI PIN"), keys("", ""));
+    LivePin upi = LivePin.on(pad, PAY);
+    check("a page with its own number keys is seen, and that its PIN moves money", upi != null && upi.kind.equals("upi") && upi.keys != null
+        && upi.keys[7].name.equals("7") && upi.takes("1357") && !upi.takes("mango7"));
+    PhoneSteps.Item tick = upi == null ? null : upi.button(pad);
+    check("its tick without a name is right of the 0", tick != null && tick.box[0] == 700 && tick.box[1] == 1450);
+    PhoneSteps.Screen wipes = page(label("Enter 4-digit UPI PIN"), keys("", "Delete"));
+    check("a key that deletes is no tick", LivePin.on(wipes, PAY).button(wipes) == null);
+    PhoneSteps.Screen named = page(label("Enter 4-digit UPI PIN"), keys("", ""), button("Submit", 0, 2000));
+    check("a button with a name comes first", LivePin.on(named, PAY).button(named).name.equals("Submit"));
+    check("a phone dial is no PIN page", LivePin.on(page(label("Call"), keys("*", "#")), SHOP) == null);
+
+    String[] digits = new String[4];
+    for (int i = 0; i < 4; i++) digits[i] = box(true, 300 + 200 * i);
+    LivePin four = LivePin.on(page(label("Enter MPIN"), String.join("", digits)), SHOP);
+    check("a box for each digit takes just that many", four != null && four.takes("1234") && !four.takes("123456"));
+    check("the MPIN of a bank is not the phone's PIN", four.kind.equals("upi") && four.line(true).equals("It wants your MPIN. Say it, or type it."));
+    LivePin sms = LivePin.on(page(label("Enter the OTP sent to your phone"), box(true, 300)), SHOP);
+    check("a one-time code is neither", sms != null && sms.kind.equals("code") && sms.line(false).equals("Type the code, and I'll go on by myself."));
+    check("a form to sign in with a name is filled in by Jev", LivePin.on(page(label("Sign in"), box(false, 300), box(true, 500)), SHOP) == null);
+    LivePin word = LivePin.on(page(label("Enter your password"), box(true, 300)), SHOP);
+    check("a password alone is asked for as one", word != null && word.kind.equals("password") && word.takes("mango7")
+        && word.line(true).startsWith("It wants your password. Type it, or say"));
+    check("no PIN, no door", LivePin.on(page(label("Send money"), button("Meera", 0, 300)), PAY) == null && LivePin.on(null, PAY) == null);
+
+    PhoneSteps.Screen blank = page(at("FrameLayout", "", "", 0, 0));
+    check("a payment app that shows nothing may be at its PIN page", LivePin.unseen(blank, PAY, "me").unseen
+        && LivePin.unseen(null, PAY, "me").line(true).startsWith("I can't see this page."));
+    check("any other app is not, and nor is one with words", LivePin.unseen(blank, SHOP, "me") == null
+        && LivePin.unseen(blank, PAY, PAY) == null && LivePin.unseen(page(label("Send money")), PAY, "me") == null);
+    check("a wrong one is noticed", LivePin.refused(page(label("Incorrect PIN. 2 attempts left"))) && !LivePin.refused(page(label("Enter UPI PIN"))));
+
+    Map<String, Object> job = new LinkedHashMap<String, Object>();
+    job.put("goal", "pay");
+    job.put("steps", Arrays.asList("a", "b", "c"));
+    check("after the PIN the steps left over go on", LiveText.rest(job, 1).get("steps").equals(Arrays.asList("b", "c"))
+        && "pay".equals(LiveText.rest(job, 9).get("goal")) && LiveText.list(LiveText.rest(job, 9), "steps").isEmpty());
+  }
+
+  private static String tag(String manifest, String name) {
+    int at = manifest.indexOf("\"" + name + "\"");
+    return at < 0 ? "" : manifest.substring(at, manifest.indexOf('>', at));
+  }
+
+  private static int occurrences(String haystack, String needle) {
+    int count = 0;
+    for (int at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length())) count++;
+    return count;
+  }
+
+  private static String read(Path p) throws Exception {
+    return Files.isRegularFile(p) ? new String(Files.readAllBytes(p), StandardCharsets.UTF_8) : "";
+  }
+
+  private static void check(String name, boolean ok) {
+    checks++;
+    if (!ok) {
+      failures++;
+      System.out.println("FAIL: " + name);
+    }
+  }
+}

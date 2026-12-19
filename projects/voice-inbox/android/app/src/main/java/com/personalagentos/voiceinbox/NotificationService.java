@@ -810,7 +810,11 @@ public class NotificationService extends Service {
         .setContentText(getString(R.string.service_notification_text))
         .setContentIntent(openAppIntent(null, null, SERVICE_NOTIFICATION_ID))
         .setOngoing(true)
-        .setShowWhen(false);
+        .setShowWhen(false)
+        .addAction(new Notification.Action.Builder(null, getString(R.string.live_mode_label),
+            PendingIntent.getActivity(this, SERVICE_NOTIFICATION_ID, new Intent(this, LiveModeActivity.class)
+                .setAction(LiveModeService.ACTION_TOGGLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build());
     if (Build.VERSION.SDK_INT >= 31) {
       // Show the foreground notification immediately instead of the default
       // 10 s deferral — this service IS the connection.

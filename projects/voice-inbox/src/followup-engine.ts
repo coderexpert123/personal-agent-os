@@ -1638,8 +1638,62 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     } catch { /* best-effort */ }
   }
 
+  /** How long a `picked_up` row must have rested before its pre-running task is
+   *  judged lost: the window between a run taking a message and the worker's own
+   *  running stamp (the stamp then flips the task, which ends the check). */
+  const PICKED_UP_STRAND_GRACE_MS = 120_000;
+  /** Most `picked_up` rows looked at per tick (they are terminal, so the open-row query never sees them). */
+  const PICKED_UP_STRAND_MAX = 50;
+
+  /** A `picked_up` row whose task is STILL pre-running (`received`/`routed`) after the grace
+   *  (counted from the later of the row's and the task's last write: the fallback flipping a task
+   *  back to `routed` for a re-send restarts it, so the two never both deliver),
+   *  and whose every holder record is gone (cancelled, none, or finished while the task never
+   *  started; a holder that settled within the grace still counts as in hands), lost its run: a
+   *  restart cancelled the record that took it and nothing minted a successor. The row goes back to `queued` (target_record cleared, kind kept) and the
+   *  re-home branch of advanceItem places it as a QUEUE item next, so a running worker is never
+   *  stopped for it. A record that is queued or running and carries the task (the restart-resume
+   *  successor chain counts) means it is still in hands: nothing changes. A message a finished
+   *  run took without closing it is re-delivered once as a queued next turn; a second loss
+   *  re-opens it again, and the grace (the row's updated_at restarts at each re-open) keeps that
+   *  from becoming a hot loop. Never throws: a failure logs and the tick goes on. */
+  async function reopenLostPickups(): Promise<void> {
+    try {
+      const cutoff = new Date(now() - PICKED_UP_STRAND_GRACE_MS).toISOString();
+      const rows = db.prepare(
+        `SELECT f.* FROM followups f JOIN tasks t ON t.tenant_id = f.tenant_id AND t.task_id = f.task_id
+         WHERE f.state = 'picked_up' AND t.state IN ('received', 'routed') AND f.updated_at < ? AND t.updated_at < ?
+         ORDER BY f.updated_at ASC LIMIT ${PICKED_UP_STRAND_MAX}`,
+      ).all(cutoff, cutoff) as FollowupRow[];
+      for (const row of rows) {
+        try {
+          if (row.target_key === null) continue;
+          const ids = new Set(listConversationTasks(db, row.tenant_id, row.conversation_id).map((t) => t.task_id));
+          const recs = await conversationRecords(row.target_key, row.conversation_id, ids);
+          // Still in hands: a queued/running record carries it, OR a record that carries it
+          // settled (cancelled/done/failed) less than the grace ago. The second half covers the
+          // two non-atomic gaps: restart-resume cancels the old record BEFORE it mints the
+          // successor, and a done record arms its close-resume nudge a few awaits after it
+          // settles; the row's own age says nothing about either.
+          const inHands = recs.some((r) => ((r.pendingItems ?? []).some((i) => i.id === row.task_id) || (r.voiceTaskIds ?? []).includes(row.task_id))
+            && (r.status === 'queued' || r.status === 'running'
+              || now() - Date.parse(r.updatedAt) < PICKED_UP_STRAND_GRACE_MS));
+          if (inHands) continue;
+          const moved = transitionFollowup(db, row.tenant_id, row.task_id, ['picked_up'], { state: 'queued', target_record: null }, row.version);
+          if (moved !== undefined) log('warn', 'follow-up re-opened after its run was lost', { task_id: row.task_id, record: row.target_record });
+        } catch (err) {
+          log('warn', `follow-up lost-run check failed: ${(err as Error).message}`, { task_id: row.task_id });
+        }
+      }
+    } catch (err) {
+      log('warn', `follow-up lost-run sweep failed: ${(err as Error).message}`);
+    }
+  }
+
   async function tickInner(): Promise<void> {
     await sweepEvidence();
+    // 0a. A message a lost run took goes back in the queue (before the open-row query: it joins it).
+    await reopenLostPickups();
     const open = listOpenFollowups(db);
     if (open.length === 0) return;
     // 0. A reply that answered a waiting message while it ran closes it here:

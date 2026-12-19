@@ -12,7 +12,7 @@ names the new-task topic.
 |---|---|---|
 | `inbox_topic` | — (required) | `<chatId>_<threadId>` topic key that receives new tasks |
 | `port` | `8787` | API port; binds `127.0.0.1` only — a tunnel dials it locally (1..65535) |
-| `idle_restart` | `false` | Enable automatic server restart when built dist is newer than server start (requires `pa` host maintenance job `inbox-idle-restart`). Restarts wait only for running builds and tests (the `@build` reservation, or a tracked background run executing a build, test or gate); conversations do not block and resume on their own. After two idle one-minute checks, or at the first idle check once 15 minutes pending. A running build or test is never cut. |
+| `idle_restart` | `false` | Enable automatic server restart when built dist is newer than server start (requires `pa` host maintenance job `inbox-idle-restart`). Restarts wait only for running builds (the `@build` reservation when a build holds it, or a tracked background run executing a build); conversations and test runs do not block and keep running. After two idle one-minute checks, or at the first idle check once 15 minutes pending. A running build is never cut. |
 | `max_upload_mb` | unset (no limit) | Opt-in upload cap for voice notes and `file` widgets; unset/0 = no limit (default), explicit N (1..1024) enforced with 413 |
 | `max_text_chars` | unset (no limit) | Opt-in cap on the `text` part of `POST /tasks` (JSON and multipart); unset/0 = no limit (default), explicit N (1..1000000) enforced with 400 |
 | `session_ttl_hours` | `168` | Session JWT lifetime after pairing — sets the token's `exp` claim (1..8760) |

@@ -19,6 +19,7 @@ import {
   MIN_WORKER_REPLY_LEN,
   verifyInstallCommand,
   classifyHealthFails,
+  defaultRunHealth,
   type VerifyInstallIo,
 } from '../src/commands/verify-install.js';
 import {
@@ -283,6 +284,22 @@ describe('verify-install', () => {
     assert.equal(classifyHealthFails('  [FAIL] secrets         missing in ~/.pa/secrets.env: OPENAI_API_KEY\n').failCount, 1);
     assert.equal(classifyHealthFails('  [FAIL] secrets         missing in ~/.pa/secrets.env: TELEGRAM_BOT_TOKEN\n').failCount, 1, 'WP-12: the telegram pardon arm is gone — every [FAIL] row is hard');
     assert.equal(classifyHealthFails('  [FAIL] secrets         missing in ~/.pa/secrets.env: PA_OPERATOR_USER_ID\n').failCount, 1);
+  });
+
+  it('a health check cut off by its time limit says so; one that answers in time is clean', async () => {
+    const home = freshHome();
+    const slow = join(home, 'slow.js');
+    writeFileSync(slow, 'setTimeout(() => {}, 60000);\n', 'utf8');
+    const cut = await defaultRunHealth(slow, 1000);
+    assert.deepEqual(cut, { failCount: 1, detail: 'pa health did not finish within 1 s' });
+    const quick = join(home, 'quick.js');
+    writeFileSync(quick, "console.log('  [OK]   workers  all available');\n", 'utf8');
+    assert.deepEqual(await defaultRunHealth(quick, 30_000), { failCount: 0, detail: 'pa health clean' });
+    const broken = join(home, 'broken.js');
+    writeFileSync(broken, 'process.exit(3);\n', 'utf8');
+    const b = await defaultRunHealth(broken, 30_000);
+    assert.equal(b.failCount, 1);
+    assert.match(b.detail, /^pa health could not be run: /);
   });
 
   // --- skill-end-to-end probe (2026-11-30 fix): the probe runs the REAL example

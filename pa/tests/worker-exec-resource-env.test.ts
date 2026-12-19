@@ -121,8 +121,8 @@ describe('PA_WORKER_RESOURCE env injection (worker-exec.ts)', () => {
       'expected worker-exec.ts to inject PA_WORKER_DISPATCH_ID: dispatchId'
     );
     assert.ok(
-      /addWorkerPid\(\{[\s\S]*?\bdispatchId,/.test(src),
-      'expected worker-exec.ts to register dispatchId, inside the addWorkerPid literal'
+      /const registrationFields = \{\s*spawnedBy: process\.pid,[\s\S]*?\bdispatchId,/.test(src),
+      'expected worker-exec.ts to register dispatchId, inside the registration literal'
     );
   });
 });

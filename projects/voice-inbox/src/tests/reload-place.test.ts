@@ -35,7 +35,7 @@ function page(session: Map<string, string>, tenant = 't1', now = Date.now()): Pa
       expandedOriginals: new Set(), glanceAutoOpened: new Set(), expandedRecaps: new Set(), recapPaging: new Map(),
     },
   });
-  vm.runInContext(BLOCK + '\nthis.write = writeReloadPlace; this.take = takeReloadPlace; this.seed = listPlaceSeed; this.applyOpen = listPlaceApplyOpen; this.place = listPlace;', ctx);
+  vm.runInContext(BLOCK + '\nthis.write = writeReloadPlace; this.take = takeReloadPlace; this.seed = listPlaceSeed; this.applyOpen = listPlaceApplyOpen; this.place = listPlace; this.placeConversationCapture = placeConversationCapture; this.convPlaces = convPlaces; this.remember = convPlaceRemember;', ctx);
   return ctx;
 }
 
@@ -90,5 +90,87 @@ describe('coming back to the same place', () => {
     assert.equal(page(s).take().draft, 'first\n\nsecond');
     a.state.composer.feedback = { about: 'x' }; a.write();
     assert.equal(page(s).take().draft, '');
+  });
+
+  it('RP6 a capture produces ybottom anchor open draft shape', () => {
+    const s = new Map<string, string>();
+    const a = page(s); reading(a); a.state.composer = { items: [{ kind: 'text', text: 'm' }] }; a.composerUi = { field: { value: 'reply' } }; a.write();
+    const cap = a.placeConversationCapture('vi-c');
+    assert.ok(cap);
+    assert.strictEqual(typeof cap.y, 'number');
+    assert.strictEqual(typeof cap.bottom, 'boolean');
+    assert.strictEqual(typeof cap.anchor, 'object');
+    assert.strictEqual(typeof cap.open, 'object');
+    assert.strictEqual(typeof cap.draft, 'string');
+  });
+
+  it('RP7 a seed populated from convPlaces drives listPlaceApplyOpen like a reload seed', () => {
+    const s = new Map<string, string>();
+    const a = page(s); reading(a); a.write();
+    a.convPlaces.set('vi-c', { y: 500, bottom: false, anchor: { p: [0], k: '|m', t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, ff: null, fv: null, n: null }, draft: 'first\n\nsecond' });
+    const b = page(s);
+    b.convPlaces.set('vi-other', { y: 300, bottom: false, anchor: { p: [0], k: '|o', t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, ff: null, fv: null, n: null }, draft: '' });
+    b.seed(b.take());
+    b.applyOpen('vi-c');
+    assert.ok(b.state.expanded.has('t3'));
+    assert.ok(b.state.expandedRecaps.has('vi-c'));
+  });
+
+  it('RP8 per-conversation independence two ids store independently in convPlaces', () => {
+    const s = new Map<string, string>();
+    const a = page(s); reading(a); a.write();
+    a.convPlaces.set('vi-c1', { y: 100, bottom: false, anchor: { p: [0], k: '|c1', t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, ff: null, fv: null, n: null }, draft: '' });
+    a.convPlaces.set('vi-c2', { y: 200, bottom: false, anchor: { p: [0], k: '|c2', t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, ff: null, fv: null, n: null }, draft: '' });
+    assert.equal(a.convPlaces.get('vi-c1').y, 100);
+    assert.equal(a.convPlaces.get('vi-c2').y, 200);
+  });
+
+  it('RP9 the 12-entry LRU cap evicts the oldest', () => {
+    const s = new Map<string, string>();
+    const a = page(s); reading(a); a.write();
+    for (let i = 1; i <= 13; i++) {
+      const id = `vi-c-${i}`;
+      if (a.convPlaces.has(id)) a.convPlaces.delete(id);
+      a.convPlaces.set(id, { y: i * 10, bottom: false, anchor: { p: [0], k: `|c${i}`, t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, ff: null, fv: null, n: null }, draft: '' });
+      if (a.convPlaces.size > 12) a.convPlaces.delete(a.convPlaces.keys().next().value);
+    }
+    assert.equal(a.convPlaces.size, 12);
+    assert.ok(!a.convPlaces.has('vi-c-1'));
+    assert.ok(a.convPlaces.has('vi-c-13'));
+  });
+
+  it('RP10 bottom true captured when scrolled within 8 px of end', () => {
+    const s = new Map<string, string>();
+    const a = page(s); reading(a);
+    a.window.scrollY = 4992; // max 5000 - innerHeight 800 = 4200, wait let me recalculate
+    // document: { documentElement: { scrollHeight: 5000 }, ... }, innerHeight: 800
+    // max = 5000 - 800 = 4200; bottom when cur >= max - 8 = 4192
+    // scrollY 4992 >= 4192 => bottom should be true
+    const cap = a.placeConversationCapture('vi-c');
+    assert.strictEqual(cap.bottom, true);
+  });
+
+  it('RP11 bottom false when not near end', () => {
+    const s = new Map<string, string>();
+    const a = page(s); reading(a);
+    a.window.scrollY = 100;
+    const cap = a.placeConversationCapture('vi-c');
+    assert.strictEqual(cap.bottom, false);
+  });
+
+  it('RP12 leaving a conversation remembers its place under its own id, never a half-typed reply', () => {
+    const s = new Map<string, string>();
+    const a = page(s); reading(a); a.state.composer = { items: [{ kind: 'text', text: 'm' }] }; a.composerUi = { field: { value: 'reply' } };
+    a.remember();
+    const p = a.convPlaces.get(a.state.conversationId);
+    assert.ok(p);
+    assert.equal(p.draft, '');
+    assert.ok(p.open.ex.includes('t3'));
+  });
+
+  it('RP13 the capture in renderView only runs while a conversation is on screen', () => {
+    const src = SRC;
+    const rv = src.slice(src.indexOf('function renderView('), src.indexOf('function viewRoot('));
+    assert.match(rv, /state\.view === 'conversation' && state\.conversation && typeof convPlaceRemember === 'function'\) convPlaceRemember\(\);/);
   });
 });

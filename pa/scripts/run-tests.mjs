@@ -27,7 +27,7 @@ function loadBuildLock(repoRoot) {
 async function withBuildLockOrRun(repoRoot, pkg, fn) {
   const bl = loadBuildLock(repoRoot);
   if (!bl) return await fn();
-  return await bl.withBuildLock(bl.buildLockLabel(pkg), fn);
+  return await bl.withBuildLock(bl.buildLockLabel(pkg, 'test'), fn);
 }
 
 // Deployment-env scrub (AI-199, 2026-09-03): `pa run` hands every secrets.env

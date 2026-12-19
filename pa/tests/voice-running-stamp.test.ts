@@ -15,7 +15,7 @@ import {
   markVoiceTasksServedModel,
   voiceInboxWorkerScriptPath,
 } from '../src/lib/voice-running-stamp.js';
-import { voiceInboxFoldedTaskIds } from '../src/lib/voice-inbox-ledger.js';
+import { voiceInboxFoldedTaskIds, voiceInboxFollowupOwners } from '../src/lib/voice-inbox-ledger.js';
 import type { StampSpawnFn, VoiceLedgerResult } from '../src/lib/voice-running-stamp.js';
 
 const TOPIC_KEY = '-1001234567890_5303';
@@ -195,6 +195,142 @@ describe('voice-running-stamp (pa core)', () => {
       const folded = voiceInboxFoldedTaskIds(['vi-111111111111', 'vi-222222222222', 'vi-333333333333', 'vi-444444444444']);
       assert.deepEqual([...folded].sort(), ['vi-111111111111'],
         'only the fold-note marker marks a task fold-consumed; queued/step markers do not');
+    } finally {
+      if (savedHome === undefined) delete process.env.PA_HOME;
+      else process.env.PA_HOME = savedHome;
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  // ---- follow-up ownership (2026-12-18): a received, unrouted follow-up task is stamped by its lane ----
+  const FU = 'vi-aaaaaaaaaaaa';
+  const fuStates = (state = 'received', routedTo: string | null = null) =>
+    new Map([[FU, { state, routedTo, workerDispatchId: null }]]) as unknown as Map<string, any>;
+  const stampArgs = { resource: 'topic-x-th1', dispatchId: 'abc123def456', worker: 'codex', topicKey: TOPIC_KEY, env: { PA_WORKER_MODEL: 'opus-x' } };
+  const owners = (state: string, targetKey: string | null) => () => new Map([[FU, { state, targetKey }]]);
+  const none = () => new Set<string>();
+
+  it('T1: received + routed_to NULL + follow-up row redirected -> this lane -> start is spawned with the hop env', async () => {
+    const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    const res = await markVoiceTasksRunningInLedger([FU], stampArgs,
+      { pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readVoiceTaskStates: () => fuStates(), readFoldedTaskIds: none, readFollowupOwners: owners('redirected', TOPIC_KEY) } as never);
+    assert.deepEqual(res, [{ ok: true, taskId: FU }]);
+    assert.deepEqual(calls.map((c) => c.args), [['t.py', 'start', '--task', FU]]);
+    assert.equal(calls[0].env?.PA_WORKER_DISPATCH_ID, 'abc123def456');
+    assert.equal(calls[0].env?.PA_WORKER_CLI, 'codex');
+    assert.equal(calls[0].env?.PA_WORKER_MODEL, 'opus-x');
+  });
+
+  it('T1b: every owning follow-up state stamps (queued, redirect_waiting, redirecting, redirected, picked_up)', async () => {
+    for (const st of ['queued', 'redirect_waiting', 'redirecting', 'redirected', 'picked_up']) {
+      const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+      await markVoiceTasksRunningInLedger([FU], stampArgs,
+        { pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readVoiceTaskStates: () => fuStates('received', ''), readFoldedTaskIds: none, readFollowupOwners: owners(st, TOPIC_KEY) } as never);
+      assert.equal(calls.length, 1, st);
+    }
+  });
+
+  it('T2: follow-up row targets ANOTHER lane -> not spawned', async () => {
+    const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    const res = await markVoiceTasksRunningInLedger([FU], stampArgs,
+      { pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readVoiceTaskStates: () => fuStates(), readFoldedTaskIds: none, readFollowupOwners: owners('redirected', '0_999') } as never);
+    assert.deepEqual(res, []);
+    assert.equal(calls.length, 0);
+  });
+
+  it('T3: received + routed_to NULL + NO follow-up row -> not spawned (the routing run owns it)', async () => {
+    const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    const res = await markVoiceTasksRunningInLedger([FU], stampArgs,
+      { pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readVoiceTaskStates: () => fuStates(), readFoldedTaskIds: none, readFollowupOwners: () => new Map() } as never);
+    assert.deepEqual(res, []);
+    assert.equal(calls.length, 0);
+  });
+
+  it('T4: follow-up row released or failed (or any non-owning state) -> not spawned', async () => {
+    for (const st of ['released', 'failed', 'new', 'deciding', 'decided', 'answered', 'removed']) {
+      const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+      const res = await markVoiceTasksRunningInLedger([FU], stampArgs,
+        { pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readVoiceTaskStates: () => fuStates(), readFoldedTaskIds: none, readFollowupOwners: owners(st, TOPIC_KEY) } as never);
+      assert.deepEqual(res, [], st);
+      assert.equal(calls.length, 0, st);
+    }
+  });
+
+  it('T5: a fold-consumed follow-up task is NOT stamped even with an owning follow-up row', async () => {
+    const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    const res = await markVoiceTasksRunningInLedger([FU], stampArgs,
+      { pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readVoiceTaskStates: () => fuStates(), readFoldedTaskIds: () => new Set([FU]), readFollowupOwners: owners('queued', TOPIC_KEY) } as never);
+    assert.deepEqual(res, []);
+    assert.equal(calls.length, 0);
+  });
+
+  it('T6: routed task routed to this topic is stamped exactly as before, even with no follow-up reader result', async () => {
+    const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    const res = await markVoiceTasksRunningInLedger(ALL, stampArgs,
+      { pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readVoiceTaskStates: states, readFoldedTaskIds: none, readFollowupOwners: () => new Map() } as never);
+    assert.deepEqual(res.map((r) => r.taskId), ['vi-111111111111', 'vi-222222222222']);
+    assert.deepEqual(calls.map((c) => c.args), [['t.py', 'start', '--task', 'vi-111111111111'], ['t.py', 'start', '--task', 'vi-222222222222']]);
+  });
+
+  it('T7: a routed_to-set received task or a non-received task is never stamped via a follow-up row; a throwing reader fails open', async () => {
+    const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    const every = () => new Map([['vi-333333333333', { state: 'queued', targetKey: TOPIC_KEY }], ['vi-444444444444', { state: 'queued', targetKey: TOPIC_KEY }]]);
+    const res = await markVoiceTasksRunningInLedger(['vi-333333333333', 'vi-444444444444'], stampArgs,
+      { pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readVoiceTaskStates: () => new Map([
+        ['vi-333333333333', { state: 'received', routedTo: '0_999', workerDispatchId: null }],
+        ['vi-444444444444', { state: 'done', routedTo: null, workerDispatchId: null }],
+      ]) as unknown as Map<string, any>, readFoldedTaskIds: none, readFollowupOwners: every } as never);
+    assert.deepEqual(res, []);
+    const res2 = await markVoiceTasksRunningInLedger([FU], stampArgs,
+      { pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readVoiceTaskStates: () => fuStates(), readFoldedTaskIds: none, readFollowupOwners: () => { throw new Error('boom'); } } as never);
+    assert.deepEqual(res2, []);
+    assert.equal(calls.length, 0);
+  });
+
+  it('T9: a MEMBER lane follow-up (target_key carries the .t-<id> store suffix) is stamped by that lane\'s routing key; another routing key is not', async () => {
+    const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    const member = { ...stampArgs, topicKey: '0_5' };
+    const res = await markVoiceTasksRunningInLedger([FU], member,
+      { pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readVoiceTaskStates: () => fuStates(), readFoldedTaskIds: none, readFollowupOwners: owners('picked_up', '0_5.t-1700000000001') } as never);
+    assert.deepEqual(res, [{ ok: true, taskId: FU }]);
+    const other = await markVoiceTasksRunningInLedger([FU], member,
+      { pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readVoiceTaskStates: () => fuStates(), readFoldedTaskIds: none, readFollowupOwners: owners('picked_up', '0_6.t-1700000000001') } as never);
+    assert.deepEqual(other, []);
+    const nullKey = await markVoiceTasksRunningInLedger([FU], member,
+      { pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readVoiceTaskStates: () => fuStates(), readFoldedTaskIds: none, readFollowupOwners: owners('picked_up', null) } as never);
+    assert.deepEqual(nullKey, []);
+    assert.equal(calls.length, 1);
+  });
+
+  it('T8 (real reader over the real followups schema): voiceInboxFollowupOwners feeds the stamp end to end; a ledger without the table reads as none', async () => {
+    const savedHome = process.env.PA_HOME;
+    const home = mkdtempSync(join(tmpdir(), 'voice-running-stamp-fu-'));
+    process.env.PA_HOME = home;
+    try {
+      mkdirSync(join(home, 'voice-inbox'), { recursive: true });
+      const db = new Database(join(home, 'voice-inbox', 'ledger.sqlite'));
+      db.exec('CREATE TABLE tasks (task_id TEXT PRIMARY KEY)');
+      // Ledger without a followups table: fail-open, no owners.
+      assert.equal(voiceInboxFollowupOwners([FU]).size, 0);
+      // Real schema columns (projects/voice-inbox/src/ledger.ts followups table), trimmed to the NOT NULL set.
+      db.exec(`CREATE TABLE followups (
+        task_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, conversation_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        requested TEXT NOT NULL, state TEXT NOT NULL, target_key TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+      const ins = db.prepare("INSERT INTO followups (task_id, tenant_id, conversation_id, seq, requested, state, target_key, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)");
+      ins.run(FU, 't', 'vi-cccccccccccc', 1, 'auto', 'redirected', TOPIC_KEY, 'x', 'x');
+      ins.run('vi-bbbbbbbbbbbb', 't', 'vi-cccccccccccc', 2, 'auto', 'released', TOPIC_KEY, 'x', 'x');
+      db.close();
+      const got = voiceInboxFollowupOwners([FU, 'vi-bbbbbbbbbbbb', 'vi-dddddddddddd', 'not-an-id']);
+      assert.deepEqual([...got.entries()].sort(), [[FU, { state: 'redirected', targetKey: TOPIC_KEY }], ['vi-bbbbbbbbbbbb', { state: 'released', targetKey: TOPIC_KEY }]]);
+      const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+      const res = await markVoiceTasksRunningInLedger([FU, 'vi-bbbbbbbbbbbb'], stampArgs, {
+        pythonCmd: 'py', scriptPath: 't.py', spawnFn: fakeSpawn(calls), readFoldedTaskIds: none,
+        readVoiceTaskStates: () => new Map([
+          [FU, { state: 'received', routedTo: null, workerDispatchId: null }],
+          ['vi-bbbbbbbbbbbb', { state: 'received', routedTo: null, workerDispatchId: null }],
+        ]) as unknown as Map<string, any>,
+      } as never);
+      assert.deepEqual(res.map((r) => r.taskId), [FU], 'only the owning (redirected) follow-up is stamped; the released one is not');
     } finally {
       if (savedHome === undefined) delete process.env.PA_HOME;
       else process.env.PA_HOME = savedHome;

@@ -43,6 +43,8 @@ export interface EffortHistoryEntry {
   at?: number;
   /** That turn was moved up because the answer before it missed. */
   raised?: true;
+  /** The model the person wanted, or did not want, as that turn left it. */
+  wish?: string;
 }
 
 /** Default tail-read budget: 256 KiB of the shadow log. */
@@ -167,7 +169,7 @@ function parseUsableLine(
   conversation: string | undefined,
 ): EffortHistoryEntry | undefined {
   try {
-    const rec = JSON.parse(line) as { at?: unknown; topicKey?: unknown; store?: unknown; conversation?: unknown; score?: unknown; effortScore?: unknown; chosen?: { worker?: unknown; model?: unknown; effort?: unknown }; raised?: unknown };
+    const rec = JSON.parse(line) as { at?: unknown; topicKey?: unknown; store?: unknown; conversation?: unknown; score?: unknown; effortScore?: unknown; chosen?: { worker?: unknown; model?: unknown; effort?: unknown }; raised?: unknown; wish?: unknown };
     if (rec.store !== store) return undefined;
     if (conversation !== undefined ? rec.conversation !== conversation : rec.topicKey !== topicKey) return undefined;
     const score = asScore(rec.score);
@@ -177,7 +179,7 @@ function parseUsableLine(
     const at = typeof rec.at === 'string' ? Date.parse(rec.at) : NaN;
     const run = typeof model === 'string' ? { model, ...(typeof effort === 'string' ? { effort } : {}) } : undefined;
     const ran = run && `${run.model}${run.effort !== undefined ? ` at ${run.effort}` : ''}`;
-    return { score, ...(effortScore !== undefined ? { effortScore } : {}), ...(run ? { ran, run } : {}), ...(typeof worker === 'string' ? { worker } : {}), ...(Number.isFinite(at) ? { at } : {}), ...(rec.raised === true ? { raised: true as const } : {}) };
+    return { score, ...(effortScore !== undefined ? { effortScore } : {}), ...(run ? { ran, run } : {}), ...(typeof worker === 'string' ? { worker } : {}), ...(Number.isFinite(at) ? { at } : {}), ...(rec.raised === true ? { raised: true as const } : {}), ...(typeof rec.wish === 'string' ? { wish: rec.wish } : {}) };
   } catch {
     return undefined;
   }

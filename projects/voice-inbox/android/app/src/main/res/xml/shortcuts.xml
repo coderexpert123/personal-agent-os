@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app icon's long-press menu: live voice control first, the profiles below it. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+  <shortcut
+      android:shortcutId="live-mode"
+      android:enabled="true"
+      android:icon="@drawable/live_mode_icon"
+      android:shortcutShortLabel="@string/live_mode_label"
+      android:shortcutLongLabel="@string/live_mode_shortcut">
+    <intent
+        android:action="com.personalagentos.voiceinbox.action.LIVE_MODE"
+        android:targetPackage="com.personalagentos.voiceinbox"
+        android:targetClass="com.personalagentos.voiceinbox.LiveModeActivity" />
+  </shortcut>
+</shortcuts>

@@ -70,14 +70,13 @@ A conflict leaves the scratch worktree in place and prints `SYNC-IN CONFLICT wor
 
 ## Exchange between machines
 
-`pa update --from peers` gives each machine the other machines' latest work without waiting for publication. It brings in every other machine's branch from the private repository through the same sync-in walk, then pushes this machine's branch there. When the other machine's branch already contains this trunk, the trunk fast-forwards to it, so the two machines settle instead of merging into each other forever. A failed rebuild after an exchange pages at once.
+`pa update --from peers` gives each machine the other machines' latest work without waiting for publication. It brings in every other machine's branch from the private repository through the same sync-in walk, then pushes this machine's branch there. When the other machine's branch already contains this trunk, the trunk fast-forwards to it, so the two machines settle. A failed rebuild pages at once. A failed install check after a good rebuild has its own page, which names the check; that exchange counts as done.
 
 A conflict is never left behind. The scratch merge is aborted, the trunk stays as it was, and one page names the files; each later exchange tries again. Every run writes its outcome to `<PA_HOME>/flow/exchange-state.json` and its output to `<PA_HOME>/flow/exchange-log.txt`.
 
 The exchange never publishes. Only the publisher's nightly `share` step or a requested push does.
 
-On a merge that lands commits, `pa update --from` rebuilds `pa` and, where it is installed, the voice-inbox server, and runs `verify-install`, exactly as the plain `pa update` path does. Without `--from`, `pa update` behaves as it always has.
-
+On a merge that lands commits, `pa update --from` rebuilds `pa` and, where it is installed, the voice-inbox server, and runs `verify-install`, exactly as the plain `pa update` path does.
 ## The nightly release
 
 The nightly release puts the publisher's finished changes on `merge`, then moves `main` to the tip of `merge`. The publisher's branch holds the other machines' work through the exchange, so one share covers them all. Uncommitted work is never shared. It runs between `flow.nightly.start` and `flow.nightly.deadline`, one dispatch per night, and every job checks the disk floor first.

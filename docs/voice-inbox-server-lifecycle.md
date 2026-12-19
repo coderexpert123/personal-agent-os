@@ -84,6 +84,8 @@ The label is `com.pa.voice-inbox`, hash-suffixed for non-default homes by the sa
 
 The darwin supervision covers the RELAY poller too: `pa svc start|stop|restart|status relay` (full plist, wrapper and log facts: `docs/CONFIGURATION.md` § `pa svc` on macOS and other POSIX). Start REFUSES until `<PA_HOME>/voice-inbox/relay.json` exists — copy it from the provisioning bundle first.
 
+**A restart does not stop conversations (2026-12-18).** Their workers run in their own process groups (Windows: under a runner of their own) and write to files, so `kickstart -k`, `bootout`, the Windows stop scripts and a crash leave them working; the next server picks each one up by its worker-pids entry and follows it to its end. Queued messages wait as usual. Mechanics: `docs/pa-lane-engine.md` § durable-runs. A machine reboot still ends them: those runs are resumed from their captured session.
+
 ## Stopping the server (and the 2026-09-11 stale-server incident)
 
 Do not stop this process with a plain `taskkill /PID <pid>`. Use

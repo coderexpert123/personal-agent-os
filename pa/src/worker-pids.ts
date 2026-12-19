@@ -1,10 +1,13 @@
-import { writeFile, readFile, readdir, unlink, mkdir, rename, stat } from 'fs/promises';
+import { writeFile, readFile, readdir, unlink, mkdir, stat } from 'fs/promises';
+import { mkdirSync, renameSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { paHome } from './paths.js';
 import { killProcessTree, getProcessSnapshot } from './process-tree.js';
 import type { ProcessRecord } from './process-tree.js';
 import { log } from './lib/log.js';
+import { renameWithRetry } from './lib/atomic-write.js';
 import { isSupervisorCmdline, isVerifiedWorkerCmdline } from './lib/worker-liveness.js';
+import { removeDurableRunFiles, type DurableRun } from './lib/durable-run.js';
 
 export interface WorkerPidEntry {
   pid: number;
@@ -56,21 +59,49 @@ export interface WorkerPidEntry {
    * env stripped. Omitted for operator / unset-role dispatches. */
   tenantRole?: string;
   tenantId?: string;
+  /** Set when the run outlives its spawner (lib/durable-run.ts): the files the
+   *  next host reads to pick it up. */
+  durable?: DurableRun;
 }
 
-function pidsDir(): string {
+export function workerPidsDir(): string {
   return join(paHome(), 'worker-pids');
 }
 
 export async function addWorkerPid(entry: WorkerPidEntry): Promise<void> {
-  const dir = pidsDir();
+  const dir = workerPidsDir();
   await mkdir(dir, { recursive: true });
   const tmp = join(dir, `${entry.pid}.json.tmp`);
   const target = join(dir, `${entry.pid}.json`);
   await writeFile(tmp, JSON.stringify(entry), 'utf8');
-  await rename(tmp, target);
+  await renameWithRetry(tmp, target); // Windows refuses while a reader has it open
   // Note: `.json.tmp` files left on crash are ignored by cleanupOrphanedWorkers
   // because the filter `file.endsWith('.json')` skips files ending in `.tmp`.
+}
+
+/** addWorkerPid for a durable run just started on POSIX: written before anything else can happen, so a
+ *  host that dies right after the spawn still leaves a run the next one finds. */
+export function addWorkerPidSync(entry: WorkerPidEntry): void {
+  const dir = workerPidsDir();
+  mkdirSync(dir, { recursive: true });
+  const tmp = join(dir, `${entry.pid}.json.tmp`);
+  writeFileSync(tmp, JSON.stringify(entry), 'utf8');
+  renameSync(tmp, join(dir, `${entry.pid}.json`));
+}
+
+/** How long a finished durable run waits for the next host to read its answer. */
+export const DURABLE_FINISHED_WAIT_MS = 10 * 60 * 1000;
+/** How long a durable run may work on with no host at all (the server is down). */
+export const DURABLE_HOSTLESS_MAX_MS = 2 * 60 * 60 * 1000;
+
+/** A durable run between two hosts: its spawner is gone and the next one has
+ *  not picked it up yet. The clean-up jobs leave it alone. `heartbeatAt` is the
+ *  last time a host held it. */
+export function isDurableAwaitingHost(entry: WorkerPidEntry, now: number): boolean {
+  if (entry.durable === undefined || isProcessAlive(entry.spawnedBy)) return false;
+  const age = now - (entry.heartbeatAt ?? Date.parse(entry.startedAt));
+  if (!Number.isFinite(age)) return false;
+  return age < (isProcessAlive(entry.pid) ? DURABLE_HOSTLESS_MAX_MS : DURABLE_FINISHED_WAIT_MS);
 }
 
 /**
@@ -79,13 +110,13 @@ export async function addWorkerPid(entry: WorkerPidEntry): Promise<void> {
  * last-known worker tree on disk for the orphan reaper's liveness check.
  */
 export async function updateWorkerPidDescendants(pid: number, descendants: number[]): Promise<void> {
-  const target = join(pidsDir(), `${pid}.json`);
+  const target = join(workerPidsDir(), `${pid}.json`);
   try {
     const entry: WorkerPidEntry = JSON.parse(await readFile(target, 'utf8'));
     entry.descendants = descendants;
-    const tmp = join(pidsDir(), `${pid}.json.tmp`);
+    const tmp = join(workerPidsDir(), `${pid}.json.tmp`);
     await writeFile(tmp, JSON.stringify(entry), 'utf8');
-    await rename(tmp, target);
+    await renameWithRetry(tmp, target);
   } catch (err: unknown) {
     // ENOENT (entry already removed — worker finished) is normal and silent.
     // Anything else is the write that *creates* the data /stop depends on
@@ -99,7 +130,7 @@ export async function updateWorkerPidDescendants(pid: number, descendants: numbe
 
 export async function removeWorkerPid(pid: number): Promise<void> {
   try {
-    await unlink(join(pidsDir(), `${pid}.json`));
+    await unlink(join(workerPidsDir(), `${pid}.json`));
   } catch (err: unknown) {
     // ENOENT means already deleted — normal and silent. Anything else is
     // logged rather than swallowed (AI-112); other errors are still handled
@@ -123,7 +154,7 @@ export function isProcessAlive(pid: number): boolean {
 
 /** All currently registered worker PID entries (corrupt files skipped). */
 export async function listWorkerPids(): Promise<WorkerPidEntry[]> {
-  const dir = pidsDir();
+  const dir = workerPidsDir();
   let files: string[];
   try {
     files = await readdir(dir);
@@ -159,7 +190,7 @@ const TMP_STALE_MS = 5 * 60 * 1000;
  * filter skips them), so without this they accumulate forever. Returns count removed.
  */
 export async function reapStaleWorkerPidTmps(): Promise<number> {
-  const dir = pidsDir();
+  const dir = workerPidsDir();
   let files: string[];
   try {
     files = await readdir(dir);
@@ -288,7 +319,7 @@ export async function adoptOrphanedWorkers(
 ): Promise<number> {
   const adopterPid = opts.adopterPid ?? process.pid;
   const now = opts.now ?? Date.now();
-  const dir = pidsDir();
+  const dir = workerPidsDir();
   let files: string[];
   try {
     files = await readdir(dir);
@@ -346,7 +377,7 @@ export async function adoptOrphanedWorkers(
         }),
         'utf8'
       );
-      await rename(tmp, target); // fresh mtime = the supervision heartbeat
+      await renameWithRetry(tmp, target); // fresh mtime = the supervision heartbeat
       adopted++;
     } catch {
       /* unreadable/racing entry: best-effort, never throws into the reaper */
@@ -375,7 +406,7 @@ export async function cleanupOrphanedWorkers(
   excludeSkills?: Set<string>,
   opts?: { now?: number; snapshot?: ReadonlyMap<number, ProcessRecord> }
 ): Promise<number> {
-  const dir = pidsDir();
+  const dir = workerPidsDir();
   let files: string[];
   try {
     files = await readdir(dir);
@@ -394,6 +425,11 @@ export async function cleanupOrphanedWorkers(
       const raw = await readFile(join(dir, file), 'utf8');
       const entry: WorkerPidEntry = JSON.parse(raw);
       if (excludeSkills?.has(entry.skill)) continue; // reaper-protected (AI-095)
+      if (entry.durable !== undefined) {
+        const heartbeatAt = (await stat(join(dir, file))).mtimeMs;
+        if (isDurableAwaitingHost({ ...entry, heartbeatAt }, now)) continue;
+        if (!isProcessAlive(entry.spawnedBy)) removeDurableRunFiles(entry.durable);
+      }
       // Only act if the spawning process is dead. If the spawner is alive, the
       // worker is still actively managed — leave the file alone so it can be
       // cleaned up when the spawner eventually exits normally or crashes.

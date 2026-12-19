@@ -6,7 +6,8 @@ import android.content.Intent;
 import android.util.Log;
 
 /**
- * Re-arms the notification service after a reboot, so notifications resume
+ * Re-arms the notification service after a reboot or an update of the app (which
+ * stops it: alerts stayed off until the app was opened), so notifications resume
  * without the operator having to open the app. A refused start (background
  * restrictions on some OEM builds) is logged, never fatal — the service is
  * also re-asserted on every app launch. Also re-arms USB + wireless debugging
@@ -15,7 +16,8 @@ import android.util.Log;
 public class BootReceiver extends BroadcastReceiver {
   @Override
   public void onReceive(Context context, Intent intent) {
-    if (intent == null || !Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
+    String action = intent == null ? null : intent.getAction();
+    if (!Intent.ACTION_BOOT_COMPLETED.equals(action) && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) return;
     try {
       NotificationService.start(context);
     } catch (Exception e) {

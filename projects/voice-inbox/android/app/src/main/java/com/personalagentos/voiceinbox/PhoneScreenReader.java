@@ -29,7 +29,7 @@ final class PhoneScreenReader {
   /** Two equal looks this far apart mean the screen has stopped moving. */
   private static final long SETTLE_GAP_MS = 120;
   /** A screen that never rests (video, counters) is taken as it is after this. */
-  private static final long SETTLE_LIMIT_MS = 1500;
+  static final long SETTLE_LIMIT_MS = 1500;
   private static final int MAX_NODES = 1500;
   private static final int MAX_DEPTH = 60;
   private static final int MAX_TEXT = 300;
@@ -55,7 +55,7 @@ final class PhoneScreenReader {
    * Where the keyboard really is, from the window list (empty when it is down). Its
    * window spans the whole screen; only this area holds keys.
    */
-  private static Rect keyboardArea(DictationAccessibilityService service) {
+  static Rect keyboardArea(DictationAccessibilityService service) {
     Rect area = new Rect();
     try {
       for (android.view.accessibility.AccessibilityWindowInfo w : service.getWindows()) {
@@ -77,8 +77,14 @@ final class PhoneScreenReader {
    */
   static String readForJob(DictationAccessibilityService service, Rect banner,
       java.util.List<AccessibilityNodeInfo> nodes, String[] front) {
+    return readForJob(service, banner, nodes, front, SETTLE_LIMIT_MS);
+  }
+
+  /** most: how long a screen that keeps moving may take to rest. 0 takes it as it is. */
+  static String readForJob(DictationAccessibilityService service, Rect banner,
+      java.util.List<AccessibilityNodeInfo> nodes, String[] front, long most) {
     if (service == null) return null;
-    long limit = SystemClock.elapsedRealtime() + SETTLE_LIMIT_MS;
+    long limit = SystemClock.elapsedRealtime() + most;
     String last = "";
     try {
       while (true) {
@@ -154,7 +160,11 @@ final class PhoneScreenReader {
     // Results that appear while the keyboard slides up are all called invisible, even
     // above the keys, until the keyboard closes or opens again (Settings search,
     // 18 Dec 2026): with the keyboard up, a node outside its keys still counts.
-    if (!n.isVisibleToUser() && (r.isEmpty() || !(banner.contains(r.centerX(), r.centerY())
+    // A bar only partly under the banner still holds buttons that are wholly under it: YouTube's
+    // Search sat in a top bar whose middle was above the banner, and went unread (18 Dec 2026).
+    if (!n.isVisibleToUser() && (r.isEmpty() || !(PhoneSteps.underBanner(
+            new int[]{r.left, r.top, r.right, r.bottom},
+            new int[]{banner.left, banner.top, banner.right, banner.bottom}, n.getChildCount() > 0)
         || (!keyboard.isEmpty() && screen.contains(r.centerX(), r.centerY())
             && !keyboard.contains(r.centerX(), r.centerY()))))) return;
     nodes++;

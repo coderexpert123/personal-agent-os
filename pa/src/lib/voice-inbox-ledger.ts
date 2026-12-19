@@ -249,6 +249,56 @@ export function voiceInboxTaskStates(taskIds: readonly string[]): Map<string, Vo
   }
 }
 
+/** One follow-up row's ownership facts: the follow-up engine's own state for the
+ *  task and the lane key it targets (followups.state / followups.target_key). */
+export interface VoiceInboxFollowupOwner {
+  state: string;
+  targetKey: string | null;
+}
+
+/**
+ * Follow-up ownership for the given task ids, one batched read-only query on the
+ * ledger's `followups` table (the follow-up engine's per-task row; task_id is its
+ * primary key). Ids not matching the vi-<12 hex> shape are dropped; ids with no
+ * follow-up row are ABSENT from the map. Same fail-open contract as
+ * voiceInboxTaskStates: any failure (missing file, a ledger without the
+ * `followups` table, any throw) returns an empty map, i.e. "no follow-up owns it".
+ */
+export function voiceInboxFollowupOwners(taskIds: readonly string[]): Map<string, VoiceInboxFollowupOwner> {
+  const validIds = [...new Set(taskIds.filter((id) => VALID_TASK_ID_RE.test(id)))];
+  if (validIds.length === 0) return new Map();
+
+  let db: Database.Database | undefined;
+  try {
+    db = openSqliteDb(voiceInboxLedgerPath(), { readonly: true, fileMustExist: true });
+    db.pragma('busy_timeout = 3000');
+    const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'followups'").get();
+    if (!hasTable) return new Map();
+
+    const owners = new Map<string, VoiceInboxFollowupOwner>();
+    for (let i = 0; i < validIds.length; i += ID_CHUNK_SIZE) {
+      const chunk = validIds.slice(i, i + ID_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = db
+        .prepare(`SELECT task_id, state, target_key FROM followups WHERE task_id IN (${placeholders})`)
+        .all(...chunk) as Array<{ task_id: string; state: string; target_key: string | null }>;
+      for (const row of rows) owners.set(row.task_id, { state: row.state, targetKey: row.target_key });
+    }
+    return owners;
+  } catch (err) {
+    logger.warn('voice-inbox-ledger', 'failed to read voice-inbox follow-up owners; failing open', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return new Map();
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* already closed or never successfully opened */
+    }
+  }
+}
+
 /** One task's request as the operator gave it, read read-only from the
  *  voice-inbox ledger for the bot's turn-routing classifier. `requestText` is
  *  tasks.request_text: the typed text, or for a voice task the transcript once

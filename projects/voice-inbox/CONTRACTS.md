@@ -1076,7 +1076,7 @@ A run adopted after a server restart (restart-adoption's watcher) is stopped but
 refired — the watcher re-dispatches the record, carrying its items. Orphaned `running`
 records (crash between stop and refire) belong to the lane reconciler's A3 re-dispatch
 (it carries `pendingItems` + `lineage` to the new record); only when the reconciler is
-not wired does the engine refire one itself, after 15 s with no executor. A dispatch that delivers a redirect item is ONE turn with the work it changes: it stamps the item tasks running and writes one turn marker for the stopped turn's live tasks plus the taken items (pwa-thread-adapter prepareDispatch), so the steps share one log and the one close covers the message (--covers).
+not wired does the engine refire one itself, after 15 s with no executor. A dispatch that delivers a redirect item is ONE turn with the work it changes: it stamps the item tasks running and writes one turn marker for the stopped turn's live tasks plus the taken items (pwa-thread-adapter prepareDispatch; any dispatch of two or more tasks stamps its taken items first, also two redirects sent back to back and waiting messages taken together, because the marker only joins routed/running tasks), so the steps share one log and the one close covers the message (--covers).
 
 **Continuation (lane-executor).** Each CLI resumes its OWN newest session (per-CLI
 `lineage` on the record); a CLI with no session of its own starts fresh. Both prompts carry

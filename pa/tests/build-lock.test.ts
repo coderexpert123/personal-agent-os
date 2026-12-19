@@ -8,6 +8,7 @@ import {
   withBuildLock,
   buildLockDisabled,
   buildLockLabel,
+  isTestLockLabel,
   parseHolderPid,
   isHolderAlive,
   defaultHolderStartTimeMs,
@@ -534,6 +535,10 @@ describe('build-lock: withBuildLock', () => {
   it('buildLockLabel("pa") matches npm-pa-<pid> (the bot label died at WP-12)', () => {
     assert.match(buildLockLabel('pa'), /^npm-pa-\d+$/);
     assert.match(buildLockLabel('voice-inbox'), /^npm-voice-inbox-\d+$/);
+    assert.equal(isTestLockLabel(buildLockLabel('voice-inbox')), false);
+    const test = buildLockLabel('voice-inbox', 'test');
+    assert.equal(isTestLockLabel(test), true);
+    assert.equal(parseHolderPid(test), process.pid, 'a dead test run is still found by its pid');
   });
 
   it('real end-to-end against the suite temp PA_HOME: a genuine @build reservation is visible during fn and gone after', async () => {

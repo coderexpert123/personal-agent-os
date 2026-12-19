@@ -217,7 +217,9 @@ import type { ScreencastStore } from './screencast-store.js';
 import type { ScreencastInputStore } from './screencast-input-store.js';
 import { handleLiveRoute } from './routes-live.js';
 import { handleFrameTicketRoute } from './frame-ticket-route.js';
-import { handlePhoneRoute, phoneQueueDir } from './phone-remote-route.js';
+import { handlePhoneRoute, handlePhoneSummary, phoneQueueDir } from './phone-remote-route.js';
+import { defaultLiveDeps, handleVoiceLiveRoute, liveDir } from './live-mode-route.js';
+import type { LiveOutcome } from './live-mode.js';
 import { createCommandPalette } from './command-palette.js';
 import { createClientLogger, formatClientLogLine } from './client-log.js';
 import { handleDoctorRun, handleDoctorStatus, type DoctorDeps } from './doctor.js';
@@ -1898,7 +1900,43 @@ export function createRouter(deps: RouteDeps): Router {
     // Raw-html frame tickets (2026-11-23): frame-ticket-route.ts owns the mint.
     if (rest[0] === 'frames') return handleFrameTicketRoute(req, method, rest, tenant.tenant_id, deps.now);
     // Phone jobs through the app's own link, adb's backup (phone-remote-route.ts).
+    // The running summary of a phone job: the app sends action lines, a small model updates the summary.
+    if (rest[0] === 'phone' && rest.length === 2 && rest[1] === 'summary') {
+      return handlePhoneSummary(req, method, tenant.role, phoneQueueDir(deps.db));
+    }
     if (rest[0] === 'phone') return handlePhoneRoute(req, method, rest, tenant.role, phoneQueueDir(deps.db));
+    // Live voice control of the phone (live-mode.ts): what the phone heard comes here and
+    // the answer says what it does next. Words for the assistant become a normal message.
+    if (rest[0] === 'voice-live') {
+      const toAssistant = async (text: string, continues?: string): Promise<boolean | string> => {
+        const made = await createTaskHandler({
+          ...req, method: 'POST', pathname: '/api/v1/tasks', query: new URLSearchParams(),
+          headers: { ...req.headers, 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ text, ...(continues ? { continues } : {}) })),
+        }, tenant);
+        if (made.status < 200 || made.status >= 300) return false;
+        const id = (made.body as { task_id?: unknown } | undefined)?.task_id;
+        return typeof id === 'string' ? id : true;
+      };
+      // What it was given can be taken back, and the phone is told when it is done.
+      const cancel = async (id: string): Promise<boolean> => {
+        const given = getTask(deps.db, tenant.tenant_id, id);
+        return given !== undefined && (await conversationCancelHandler(tenant, given.conversation_id)).status === 200;
+      };
+      const outcome = async (id: string): Promise<LiveOutcome | null> => {
+        const given = getTask(deps.db, tenant.tenant_id, id);
+        if (given === undefined) return null;
+        const turns = listVisibleConversationTasks(deps.db, tenant.tenant_id, given.conversation_id);
+        const conversation = given.conversation_id;
+        const asks = turns.find((t) => t.state === 'awaiting_input');
+        if (asks) return { state: 'asks', conversation, text: listInputRequests(deps.db, tenant.tenant_id, asks.task_id, { status: 'pending' }).pop()?.prompt ?? '' };
+        const last = turns[turns.length - 1] ?? given;
+        if (last.state === 'cancelled') return null;
+        if (last.state === 'failed') return { state: 'failed', conversation, text: '' };
+        return last.state === 'done' && turns.every((t) => ['done', 'failed', 'cancelled'].includes(t.state))
+          ? { state: 'done', conversation, text: last.result_short ?? last.result_summary ?? '', more: last.result_summary ?? '' } : { state: 'working', conversation, text: '' };
+      };
+      return handleVoiceLiveRoute(req, method, rest, tenant.role, defaultLiveDeps(liveDir(deps.db), { toAssistant, cancel, outcome }));
+    }
 
     // --- Dictation endpoints (WP-1) -----------------------------------------
 

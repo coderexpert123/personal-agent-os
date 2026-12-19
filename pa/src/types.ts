@@ -1,5 +1,7 @@
 import type { RateLimitClassification, RateLimitSource } from './rate-limits.js';
 import type { SystemicConfigInput } from './lib/systemic-types.js';
+import type { DurableRun } from './lib/durable-run.js';
+import type { WorkerPidEntry } from './worker-pids.js';
 
 export type FailoverKind = 'rate-limit' | 'unavailable' | 'failure' | 'proactive-warning';
 
@@ -686,6 +688,13 @@ export interface RunOptions {
   // plus slack — `pa run` skill dispatches leave it unset, keeping today's
   // kill-within-60s hygiene.
   harvestWindowMs?: number;
+  /** The run keeps working when this process restarts, and the next one picks it
+   *  up (lib/durable-run.ts). Only for callers that DO pick runs up again: the
+   *  pwa lanes. */
+  outliveHost?: boolean;
+  /** Pick up the run an earlier host left (its worker-pids entry) instead of
+   *  starting one: same files, same process, same result. */
+  reattach?: WorkerPidEntry & { durable: DurableRun };
   bgTasksConfig?: BgTasksConfig; // BG-task alert thresholds; defaults to 300s/1800s if absent
   _bgTaskHooks?: { // injectable for tests
     getDescendantPids?: (pid: number) => Promise<Array<{ pid: number; parentPid: number }>>;

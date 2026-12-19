@@ -79,6 +79,91 @@ public final class DictationApiClient {
     return p == null ? null : new DictationTarget(p);
   }
 
+  /** The profile live mode works with: the one open in the app when it was switched on, until it ends. */
+  private String kept;
+
+  /**
+   * The profile open in the app. Live voice control works with that one, not the
+   * one dictation goes to: what it hands over lands in that assistant's inbox.
+   */
+  private Profile openProfile() {
+    Map<String, ?> all = context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE).getAll();
+    List<Profile> profiles = ProfileStore.decode(all);
+    Profile p = kept == null ? null : ProfileStore.find(profiles, kept);
+    return p != null ? p : ProfileStore.find(profiles, ProfileStore.currentKey(all, profiles));
+  }
+
+  /** Taken to the other profile's work, live mode goes on with the one it began with. */
+  void keepOpen() {
+    Profile p = openProfile();
+    kept = p == null ? null : p.key();
+  }
+
+  /** The other one of two, when it is signed in; else null. */
+  private Profile otherProfile() {
+    Map<String, ?> all = context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE).getAll();
+    List<Profile> profiles = ProfileStore.decode(all);
+    Profile open = openProfile();
+    Profile other = open == null ? null : ProfileStore.find(profiles, ProfileStore.otherProfileKey(profiles, open.key()));
+    return other == null || !other.hasSession() || other.label == null || other.label.isEmpty() ? null : other;
+  }
+
+  String otherLabel() {
+    Profile p = otherProfile();
+    return p == null ? "" : p.label;
+  }
+
+  String otherKey() {
+    Profile p = otherProfile();
+    return p == null ? "" : p.key();
+  }
+
+  /** Its name when there is more than one to tell apart, else "". */
+  String openLabel() {
+    Map<String, ?> all = context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE).getAll();
+    Profile p = openProfile();
+    return p == null || p.label == null || ProfileStore.decode(all).size() < 2 ? "" : p.label;
+  }
+
+  /**
+   * Live voice control (LiveModeService): one JSON POST to the profile open in the
+   * app. The answer's text; null when nobody is signed in; any
+   * answer but 200 throws.
+   */
+  String postJson(String path, String json, int readMs) throws Exception {
+    return post(openProfile(), path, json, readMs);
+  }
+
+  /** The same to the other profile's assistant: a request that is not for the one live mode works with. */
+  String postOther(String path, String json, int readMs) throws Exception {
+    return post(otherProfile(), path, json, readMs);
+  }
+
+  private static String post(Profile open, String path, String json, int readMs) throws Exception {
+    DictationTarget t = open == null ? null : new DictationTarget(open);
+    if (t == null || !t.signedIn()) return null;
+    if (t.base == null) throw new IllegalStateException("dictation profile has no origin");
+    HttpURLConnection conn = (HttpURLConnection) new URL(t.base + path).openConnection();
+    try {
+      conn.setConnectTimeout(8000);
+      conn.setReadTimeout(readMs);
+      conn.setRequestMethod("POST");
+      conn.setRequestProperty("Authorization", "Bearer " + t.token);
+      conn.setRequestProperty("Content-Type", "application/json");
+      conn.setDoOutput(true);
+      byte[] body = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      conn.setFixedLengthStreamingMode(body.length);
+      java.io.OutputStream out = conn.getOutputStream();
+      out.write(body);
+      out.close();
+      int code = conn.getResponseCode();
+      if (code != 200) throw new java.io.IOException("HTTP " + code);
+      return readAll(conn.getInputStream());
+    } finally {
+      conn.disconnect();
+    }
+  }
+
   /**
    * Multipart POST of one field named "audio" with the Bearer session token.
    * Returns the dictation id, or null when the operator has not signed in

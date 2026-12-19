@@ -45,4 +45,17 @@
   <string name="signin_failed">Sign-in did not finish. Try again.</string>
   <string name="phone_control_title">Assistant is using your phone. Please don\'t touch.</string>
   <string name="phone_control_stop">Stop</string>
+  <string name="live_mode_label">Live mode</string>
+  <string name="live_mode_shortcut">Live mode: talk to your phone</string>
+  <string name="live_mode_notification">Listening. Say \u201cstop listening\u201d to switch it off.</string>
+  <string name="live_mode_off">Switch off</string>
+  <string name="live_mode_is_off">Live mode is off</string>
+  <string name="live_mode_idle">Live mode switched itself off after 3 quiet minutes</string>
+  <string name="live_mode_call">Live mode is off during calls</string>
+  <string name="live_mode_taken">Live mode is off: your assistant needed the phone</string>
+  <string name="live_mode_busy">Your assistant is using the phone right now. Try again when it is done.</string>
+  <string name="live_mode_failed">Live mode could not start. Open the Voice Inbox app once and try again.</string>
+  <string name="live_mode_no_mic">The microphone stopped, so live mode is off</string>
+  <string name="live_mode_locked">Unlock the phone first</string>
+  <string name="live_mode_need_service">Live mode needs the Voice Inbox accessibility service switched on</string>
 </resources>

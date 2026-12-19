@@ -6,7 +6,7 @@
 
 import { resolveHopModel, modelGuide } from './model-resolution.js';
 import type { ModelResolutionDeps } from './model-resolution.js';
-import { LAST_ANSWER_INSTRUCTIONS, RUN_INSTRUCTIONS, STAY_INSTRUCTIONS, allowanceText, runModels } from './run-level.js';
+import { LAST_ANSWER_INSTRUCTIONS, RUN_INSTRUCTIONS, STAY_INSTRUCTIONS, WISH_INSTRUCTIONS, allowanceText, runModels } from './run-level.js';
 import { DIFFICULTY_BAR, modelScore } from './model-scores.js';
 import type { ModelScore } from './model-scores.js';
 import type { Allowance } from './quota-headroom.js';
@@ -23,7 +23,7 @@ export type BrainOffer =
 
 export interface BrainOverview {
   /** The exact wording of the questions. */
-  questions: { model: string; missed: string; stay: string };
+  questions: { model: string; missed: string; stay: string; wish: string };
   /** The lowest score allowed at difficulty 1 to 5. */
   bars: readonly number[];
   /** Where the scores come from and how old they are; absent = none installed. */
@@ -45,7 +45,7 @@ export interface BrainOverview {
 export function brainOverview(workers: readonly string[], deps: ModelResolutionDeps, allowance?: ReadonlyMap<string, Allowance>): BrainOverview {
   const file = deps.scores?.scores;
   return {
-    questions: { model: RUN_INSTRUCTIONS, missed: LAST_ANSWER_INSTRUCTIONS, stay: STAY_INSTRUCTIONS },
+    questions: { model: RUN_INSTRUCTIONS, missed: LAST_ANSWER_INSTRUCTIONS, stay: STAY_INSTRUCTIONS, wish: WISH_INSTRUCTIONS },
     bars: DIFFICULTY_BAR,
     ...(file ? { scores: { at: file.at, models: Object.keys(file.models).length,
       ...(file.sources.tests?.rows ? { tests: file.sources.tests.at } : {}), ...(file.sources.users?.rows ? { users: file.sources.users.at } : {}) } } : {}),

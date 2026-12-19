@@ -372,3 +372,31 @@ describe('WP-4-toggle - dictation bubble settings row', () => {
     assert.equal(appVersion, swVersion, `SHELL_VERSION (v${appVersion}) must equal SHELL_CACHE (v${swVersion})`);
   });
 });
+
+describe('live mode: the full access row', () => {
+  const load = (native: Record<string, unknown>) => {
+    (globalThis as any).window = { VoiceInboxNative: native };
+    return new Function('h', 'settingsSwitch', 'renderSettingsBody',
+      [adapterBlock(), sliceFn(APP_SRC, 'settingsLine'), sliceFn(APP_SRC, 'settingsLiveAccessRow'), 'return settingsLiveAccessRow;'].join('\n'),
+    )(fakeH, makeMockSwitch(), () => {}) as () => FakeNode | null;
+  };
+  const pressed = (row: FakeNode | null) => findByClass(row, 'settings-switch')[0].props['aria-pressed'];
+
+  it('shows only with an app that has it', () => {
+    assert.equal(load({ dictationBubbleEnabled: () => true })(), null);
+  });
+
+  it('shows what the phone says, before and after a tap', async () => {
+    let on = false;
+    let refuses = false;
+    const row = load({ liveModeFullAccess: () => on, setLiveModeFullAccess: (want: boolean) => { if (!refuses) on = want; return on; } });
+    const tap = async () => { (findByClass(row(), 'settings-switch')[0].props.onclick as () => void)(); await flush(); };
+    assert.match(getTextContent(row()), /Live mode: full access.*types a PIN you say/);
+    assert.equal(pressed(row()), 'false');
+    await tap();
+    assert.deepEqual([on, pressed(row())], [true, 'true']);
+    refuses = true;
+    await tap();
+    assert.deepEqual([on, pressed(row())], [true, 'true'], 'still on when the phone did not switch it off');
+  });
+});

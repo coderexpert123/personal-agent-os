@@ -29,12 +29,13 @@ import { dirname, join } from 'node:path';
 
 import {
   inboxIdleRestartJob,
-  isBuildOrTestCommand,
+  isBuildCommand,
   isRunTrackedWrapper,
   resetInboxIdleRestartStateForTest,
   setInboxIdleRestartDepsForTest,
   type InboxIdleRestartDeps,
 } from '../src/lib/maintenance/jobs/inbox-idle-restart.js';
+import { buildLockLabel } from '../src/lib/build-lock.js';
 import { runTracked } from '../src/commands/run-tracked.js';
 import { observationFilePath, readLiveAsyncWork, writerForDispatch } from '../src/lib/observations.js';
 import { APP_LOG_QUEUE_KEY } from '../src/lib/log.js';
@@ -79,8 +80,8 @@ function baseDeps(overrides: Partial<InboxIdleRestartDeps> = {}): InboxIdleResta
       isAliveFn: (pid) => pid === SERVER_PID,
     },
     isEnabled: () => true,
-    hasBuildOrTestLock: () => false,
-    hasLiveBuildOrTestRun: () => false,
+    hasBuildLock: () => false,
+    hasLiveBuildRun: () => false,
     processStartTime: () => serverStart,
     newestDistMtime: () => serverStart + MINUTE,
     restart: async () => 0,
@@ -180,11 +181,11 @@ describe('inbox idle-restart stands down while @build is reserved', () => {
     await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
-  function row(resource: string, expiresAtMs: number) {
+  function row(resource: string, expiresAtMs: number, session = 'npm-pa-1') {
     return {
       id: 'r-00000001',
       paths: [resource],
-      session: 'npm-pa-1',
+      session,
       note: 'build/test gate',
       claimedAt: new Date(NOW0 - MINUTE).toISOString(),
       expiresAt: new Date(expiresAtMs).toISOString(),
@@ -196,7 +197,7 @@ describe('inbox idle-restart stands down while @build is reserved', () => {
     await writeFile(join(home, 'reservations.json'), JSON.stringify(store), 'utf8');
     let restarts = 0;
     setInboxIdleRestartDepsForTest(baseDeps({
-      hasBuildOrTestLock: undefined,
+      hasBuildLock: undefined,
       restart: async () => { restarts += 1; return 0; },
     }));
     await tick(NOW0);
@@ -206,6 +207,17 @@ describe('inbox idle-restart stands down while @build is reserved', () => {
 
   it('an active @build reservation blocks the restart', async () => {
     assert.equal(await restartsWith({ reservations: [row('@build', NOW0 + HOUR)] }), 0);
+  });
+
+  it('@build held by a test run does not block', async () => {
+    for (const session of [buildLockLabel('pa', 'test'), buildLockLabel('voice-inbox', 'test')]) {
+      resetInboxIdleRestartStateForTest();
+      assert.equal(await restartsWith({ reservations: [row('@build', NOW0 + HOUR, session)] }), 1, session);
+    }
+  });
+
+  it('@build claimed by hand under any other label blocks', async () => {
+    assert.equal(await restartsWith({ reservations: [row('@build', NOW0 + HOUR, 'my-test-session')] }), 0);
   });
 
   it('an expired @build reservation does not block', async () => {
@@ -292,7 +304,7 @@ async function registerConversation(skill: string): Promise<void> {
   });
 }
 
-describe('inbox idle-restart waits only for builds and tests', () => {
+describe('inbox idle-restart waits only for builds', () => {
   let home: string;
   let previousHome: string | undefined;
   let restarts: number;
@@ -332,30 +344,30 @@ describe('inbox idle-restart waits only for builds and tests', () => {
   }
 
   it('(i) @build held for many ticks → no restart', async () => {
-    setInboxIdleRestartDepsForTest(baseDeps({ hasBuildOrTestLock: () => true, restart: restartSpy }));
+    setInboxIdleRestartDepsForTest(baseDeps({ hasBuildLock: () => true, restart: restartSpy }));
     for (let i = 0; i <= 30; i++) await tick(NOW0 + i * MINUTE);
     assert.equal(restarts, 0);
   });
 
-  it('(ii) a live build/test tracked run → no restart', async () => {
+  it('(ii) a live tracked build → no restart', async () => {
     setInboxIdleRestartDepsForTest(baseDeps({
-      hasLiveBuildOrTestRun: () => true,
+      hasLiveBuildRun: () => true,
       restart: restartSpy,
     }));
     for (let i = 0; i < 5; i++) await tick(NOW0 + i * MINUTE);
     assert.equal(restarts, 0);
   });
 
-  it('(iii) pending more than 15 min with a build/test run live → still no restart', async () => {
+  it('(iii) pending more than 15 min with a build live → still no restart', async () => {
     setInboxIdleRestartDepsForTest(baseDeps({
-      hasLiveBuildOrTestRun: () => true,
+      hasLiveBuildRun: () => true,
       restart: restartSpy,
     }));
     for (let i = 0; i <= 40; i++) await tick(NOW0 + i * MINUTE);
     assert.equal(restarts, 0);
   });
 
-  for (const blocker of ['hasBuildOrTestLock', 'hasLiveBuildOrTestRun']) {
+  for (const blocker of ['hasBuildLock', 'hasLiveBuildRun']) {
     it(`(iv) pending more than 15 min behind ${blocker} → restart on the first idle tick`, async () => {
       let busy = true;
       setInboxIdleRestartDepsForTest(baseDeps({
@@ -372,7 +384,7 @@ describe('inbox idle-restart waits only for builds and tests', () => {
 
   it('under 15 min pending, the 2-tick rule still applies after a build', async () => {
     let busy = true;
-    setInboxIdleRestartDepsForTest(baseDeps({ hasBuildOrTestLock: () => busy, restart: restartSpy }));
+    setInboxIdleRestartDepsForTest(baseDeps({ hasBuildLock: () => busy, restart: restartSpy }));
     await tick(NOW0);
     busy = false;
     await tick(NOW0 + 14 * MINUTE);
@@ -385,7 +397,7 @@ describe('inbox idle-restart waits only for builds and tests', () => {
     let distMtime = NOW0 + MINUTE;
     let busy = true;
     setInboxIdleRestartDepsForTest(baseDeps({
-      hasBuildOrTestLock: () => busy,
+      hasBuildLock: () => busy,
       newestDistMtime: () => distMtime,
       restart: restartSpy,
     }));
@@ -403,7 +415,7 @@ describe('inbox idle-restart waits only for builds and tests', () => {
     let distMtime = NOW0 + MINUTE;
     let busy = true;
     setInboxIdleRestartDepsForTest(baseDeps({
-      hasBuildOrTestLock: () => busy,
+      hasBuildLock: () => busy,
       processStartTime: () => serverStart,
       newestDistMtime: () => distMtime,
       restart: restartSpy,
@@ -499,7 +511,7 @@ describe('inbox idle-restart reads live tracked runs', { skip: process.platform 
       let restarts = 0;
       const now = Date.now();
       setInboxIdleRestartDepsForTest(baseDeps({
-        hasLiveBuildOrTestRun: undefined,
+        hasLiveBuildRun: undefined,
         // Other tracked runs on this machine must not decide the result.
         isTrackedWrapper: () => false,
         processStartTime: () => now - HOUR,
@@ -515,20 +527,24 @@ describe('inbox idle-restart reads live tracked runs', { skip: process.platform 
     }
   }
 
-  for (const script of ['run-build.sh', 'run-verify.sh', 'gate_scoped.sh']) {
-    it(`a tracked chain running ${script} blocks the restart`, async () => {
-      assert.equal(await restartsDuring('bash ./' + script + '\n:\n', { [script]: 'sleep 30\n:\n' }), 0);
+  for (const [script, restarts] of [['run-build.sh', 0], ['run-verify.sh', 1], ['gate_scoped.sh', 1]] as const) {
+    it(`a tracked chain running ${script} ${restarts ? 'does not block' : 'blocks'} the restart`, async () => {
+      assert.equal(await restartsDuring('bash ./' + script + '\n:\n', { [script]: 'sleep 30\n:\n' }), restarts);
     });
   }
+
+  it('a build inside a tracked gate blocks the restart', async () => {
+    assert.equal(await restartsDuring('bash ./gate_x.sh\n:\n', { 'gate_x.sh': 'bash ./run-build.sh\n:\n', 'run-build.sh': 'sleep 30\n:\n' }), 0);
+  });
 
   it('a tracked extensionless program whose prompt names a build script does not block', async () => {
     const chain = '/bin/bash "$PWD/mycli" -p fix the bug then run bash run-build.sh\n:\n';
     assert.equal(await restartsDuring(chain, { mycli: 'sleep 30\n:\n' }), 1);
   });
 
-  it('a tracked python3 -m unittest run blocks the restart', async () => {
+  it('a tracked python3 -m unittest run does not block the restart', async () => {
     const test = 'import time, unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        time.sleep(30)\n';
-    assert.equal(await restartsDuring('python3 -m unittest test_x\n:\n', { 'test_x.py': test }), 0);
+    assert.equal(await restartsDuring('python3 -m unittest test_x\n:\n', { 'test_x.py': test }), 1);
   });
 
   it('a tracked run that only mentions build commands in an argument does not block', async () => {
@@ -581,9 +597,9 @@ describe('inbox idle-restart tracked-run fail-safes', () => {
   async function restartsWith(overrides: Partial<InboxIdleRestartDeps>): Promise<number> {
     let restarts = 0;
     setInboxIdleRestartDepsForTest(baseDeps({
-      hasLiveBuildOrTestRun: undefined,
+      hasLiveBuildRun: undefined,
       processSnapshot: table,
-      commandLines: lines('bash gate_x.sh'),
+      commandLines: lines('bash run-build.sh'),
       restart: async () => { restarts += 1; return 0; },
       ...overrides,
     }));
@@ -619,6 +635,20 @@ describe('inbox idle-restart tracked-run fail-safes', () => {
     assert.equal(await restartsWith({ commandLines: async () => new Map() }), 0);
   });
 
+  it('a process that ends while it is being listed does not block', async () => {
+    await registryRow('started', 0);
+    let look = 0;
+    const passing = async () => new Map([...(await table()), [CHILD + ++look, { parentPid: WRAPPER, cmdline: '' }]]);
+    assert.equal(await restartsWith({ processSnapshot: passing, commandLines: lines('npm test') }), 1);
+  });
+
+  it('a build seen on the second look blocks', async () => {
+    await registryRow('started', 0);
+    let look = 0;
+    const commandLines = async () => new Map([[WRAPPER, 'bash chain.sh'], [CHILD, ++look % 2 ? '' : 'npm run build']]);
+    assert.equal(await restartsWith({ commandLines }), 0);
+  });
+
   it('one unreadable descendant beside a readable one reads as busy', async () => {
     await registryRow('started', 0);
     const three = async () => new Map([...(await table()), [CHILD + 1, { parentPid: WRAPPER, cmdline: '' }]]);
@@ -643,8 +673,8 @@ describe('inbox idle-restart finds a run-tracked wrapper without a registry row'
     previousHome = process.env.PA_HOME;
     home = await mkdtemp(join(tmpdir(), 'pa-idle-restart-'));
     process.env.PA_HOME = home;
-    await writeFile(join(home, 'gate_x.sh'), 'sleep 30\n:\n', 'utf8');
-    await writeFile(join(home, 'pa.js'), "require('node:child_process').spawnSync('bash', [__dirname + '/gate_x.sh']);\n", 'utf8');
+    await writeFile(join(home, 'run-build.sh'), 'sleep 30\n:\n', 'utf8');
+    await writeFile(join(home, 'pa.js'), "require('node:child_process').spawnSync('bash', [__dirname + '/run-build.sh']);\n", 'utf8');
     child = spawn(process.execPath, [join(home, 'pa.js'), 'run-tracked', '--task', 'vi-000000000000'], { stdio: 'ignore', detached: true });
     await new Promise((r) => setTimeout(r, 1500));
   });
@@ -658,11 +688,11 @@ describe('inbox idle-restart finds a run-tracked wrapper without a registry row'
     await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
-  it('its running gate blocks the restart', async () => {
+  it('its running build blocks the restart', async () => {
     let restarts = 0;
     const now = Date.now();
     setInboxIdleRestartDepsForTest(baseDeps({
-      hasLiveBuildOrTestRun: undefined,
+      hasLiveBuildRun: undefined,
       isTrackedWrapper: (pid, cmd) => pid === child.pid && isRunTrackedWrapper(cmd),
       processStartTime: () => now - HOUR,
       newestDistMtime: () => now - MINUTE,
@@ -674,18 +704,32 @@ describe('inbox idle-restart finds a run-tracked wrapper without a registry row'
   });
 });
 
-describe('inbox idle-restart build/test command matcher', () => {
+describe('inbox idle-restart build command matcher', () => {
   for (const cmd of [
     'npm run build',
-    'npm test -- inbox-idle-restart',
-    'npm --prefix pa run test',
     '"C:\\Program Files\\nodejs\\node.exe" "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js" run build',
     '/usr/local/bin/node /a/sp ace/npm/bin/npm-cli.js run build',
     '/bin/bash /x/plans/run-build.sh',
     'bash /a/sp ace/run-build.sh',
+    'bash run-build.sh -c',
+    'npx tsc -p .',
+    'npm exec tsc -p .',
+    'tsc -b',
+    'node /a/sp ace/node_modules/.bin/tsc -p tsconfig.json',
+    '/bin/bash /a/My Repo/sub dir/run-build.sh --fast',
+    'node --import tsx scripts/build.mjs',
+    'powershell -File "C:\\my dir\\build.mjs"',
+    'powershell -NoProfile -Command & .\\run-build.sh; exit $LASTEXITCODE',
+  ]) {
+    it(`matches: ${cmd}`, () => assert.equal(isBuildCommand(cmd), true));
+  }
+
+  for (const cmd of [
+    // Tests and gates: they survive a restart (operator, 2026-12-19).
+    'npm test -- inbox-idle-restart',
+    'npm --prefix pa run test',
     '/bin/bash /a/sp ace/gate_x.sh --fast',
     'bash -x run-verify.sh',
-    'bash run-build.sh -c',
     'bash gate_x.sh -xc',
     'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\x\\gate_w1.ps1',
     'powershell -File "C:\\my dir\\gate_a.ps1"',
@@ -708,18 +752,9 @@ describe('inbox idle-restart build/test command matcher', () => {
     '/usr/bin/python3 /usr/local/bin/pytest tests',
     'python3 tests/test_x.py',
     'python3 /a/sp ace/x_test.py -v',
-    'npx tsc -p .',
-    'npm exec tsc -p .',
-    'tsc -b',
-    'node /a/sp ace/node_modules/.bin/tsc -p tsconfig.json',
     'npx vitest run',
     'npx --yes jest',
     'node /x/node_modules/.bin/vitest run',
-  ]) {
-    it(`matches: ${cmd}`, () => assert.equal(isBuildOrTestCommand(cmd), true));
-  }
-
-  for (const cmd of [
     'bash /x/plans/chain.sh',
     'bash /a/sp ace/chain.sh',
     'bash chain.sh run-build.sh',
@@ -743,7 +778,7 @@ describe('inbox idle-restart build/test command matcher', () => {
     'npx prettier tsc',
     'tsc --watch',
   ]) {
-    it(`does not match: ${cmd}`, () => assert.equal(isBuildOrTestCommand(cmd), false));
+    it(`does not match: ${cmd}`, () => assert.equal(isBuildCommand(cmd), false));
   }
 
   it('recognises run-tracked wrapper command lines only', () => {

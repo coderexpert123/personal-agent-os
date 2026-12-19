@@ -36,6 +36,19 @@ public final class PhoneControlTest {
     check("a new session can start after a stop", "active".equals(s.start("d", 2)));
     check("the stopped one stays stopped", "stopped".equals(s.status("c", 3)));
 
+    // Waiting (18 Dec 2026): a quiet phone says so instead of looking stuck.
+    final long quiet = PhoneControlSession.WAITING_MS;
+    PhoneControlSession w = new PhoneControlSession();
+    check("no session is never waiting", !w.waiting(quiet * 2));
+    w.start("e", 1000);
+    check("a fresh session is not waiting", !w.waiting(1000 + quiet - 1) && w.waitingFrom() == 1000 + quiet);
+    check("no command for a while: waiting", w.waiting(1000 + quiet));
+    check("a command ends the wait", "active".equals(w.beat("e", 1000 + quiet + 5)) && !w.waiting(1000 + quiet + 6)
+        && w.waiting(1000 + 2 * quiet + 5));
+    check("the wait ends with the lease", !w.waiting(1000 + quiet + 5 + lease));
+    check("waiting comes well before the session ends by itself", quiet * 2 <= lease
+        && PhoneControlSession.WAITING_TEXT.startsWith("Waiting for the assistant"));
+
     Path main = Paths.get("app", "src", "main");
     String manifest = read(main.resolve("AndroidManifest.xml"));
     int at = manifest.indexOf(".PhoneControlReceiver");
@@ -56,6 +69,23 @@ public final class PhoneControlTest {
     check("both layers use the same placement rule", 
         src.contains("params.setFitInsetsTypes(WindowInsets.Type.displayCutout())"));
     check("Stop is wired", src.contains("SESSION.stopByPerson()"));
+    check("the banner turns to waiting and back", src.contains("SESSION.waiting(now)")
+        && src.contains("PhoneControlSession.WAITING_TEXT") && occurrences(src, "commandCame();") >= 3);
+    check("a job's own beats count as commands",
+        src.contains("if (PhoneControlSession.ACTIVE.equals(status[0])) commandCame();"));
+    String runner = read(main.resolve(Paths.get(
+        "java", "com", "personalagentos", "voiceinbox", "PhoneJobRunner.java")));
+    check("the app makes no finger gesture itself", !runner.contains("dispatchGesture")
+        && runner.contains("job.progress.put(\"pointer\", ask)") && src.contains("\"do-pointer\""));
+    check("without a computer watching, a finger gesture is handed back", runner.contains("if (!job.pointer)"));
+    check("without a computer, what lies under a swipe scrolls itself first",
+        runner.contains("if (job.pointer || !listSwipe(p[0], p[1], p[2], p[3])) pointer("));
+    String remote = read(main.resolve(Paths.get(
+        "java", "com", "personalagentos", "voiceinbox", "PhoneRemote.java")));
+    int single = remote.indexOf("PhoneJobRunner.SINGLE.contains(kind)");
+    check("a single move over the app's link comes only after the session check",
+        single > 0 && remote.indexOf("if (!PhoneControlSession.ACTIVE.equals(status)) return status;") < single);
+    check("a password field is never typed into from afar", runner.contains("if (field.isPassword()) return \"password\""));
     check("start needs the overlay permission", src.contains("Settings.canDrawOverlays(context)"));
 
     int read = src.indexOf("private void read(String sid)");
@@ -68,7 +98,7 @@ public final class PhoneControlTest {
         "java", "com", "personalagentos", "voiceinbox", "PhoneScreenReader.java")));
     check("the reader does not consult BubbleDenylist", !reader.contains("BubbleDenylist"));
     check("what lies under our own banner is still read",
-        body.contains("bannerSpot()") && reader.contains("banner.contains(r.centerX(), r.centerY())"));
+        body.contains("bannerSpot()") && reader.contains("PhoneSteps.underBanner("));
     check("with the keyboard up, what lies outside its keys is still read",
         reader.contains("TYPE_INPUT_METHOD") && reader.contains("!keyboard.contains(r.centerX(), r.centerY())"));
     check("the go-ahead waits until the banner has left the spot",
@@ -87,6 +117,12 @@ public final class PhoneControlTest {
     } catch (java.io.IOException e) {
       return "";
     }
+  }
+
+  private static int occurrences(String text, String piece) {
+    int count = 0;
+    for (int at = text.indexOf(piece); at >= 0; at = text.indexOf(piece, at + piece.length())) count++;
+    return count;
   }
 
   private static void check(String name, boolean ok) {

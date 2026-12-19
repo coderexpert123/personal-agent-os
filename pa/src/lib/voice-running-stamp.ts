@@ -16,9 +16,10 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { resolvePythonCommand } from './python.js';
 import { logger } from './log.js';
-import { voiceInboxTaskStates, voiceInboxFoldedTaskIds } from './voice-inbox-ledger.js';
-import type { VoiceInboxTaskState } from './voice-inbox-ledger.js';
+import { voiceInboxTaskStates, voiceInboxFoldedTaskIds, voiceInboxFollowupOwners } from './voice-inbox-ledger.js';
+import type { VoiceInboxTaskState, VoiceInboxFollowupOwner } from './voice-inbox-ledger.js';
 import { walkUpToRepoRoot } from './git-root.js';
+import { routingKeyOfStoreKey } from './lane-engine/lane-key.js';
 import type { DispatchPhaseEvent } from '../types.js';
 
 /** Structural slice of a ChildProcess the stamp consumes (a fake spawn
@@ -186,6 +187,11 @@ function hopStampBaseEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+/** Follow-up row states in which the follow-up engine has handed the message to a
+ *  lane run (or is about to): the task is owned by that lane even though the ledger
+ *  keeps it `received` with routed_to NULL. 'released'/'failed' etc. are not. */
+const FOLLOWUP_OWNING_STATES: ReadonlySet<string> = new Set(['queued', 'redirect_waiting', 'redirecting', 'redirected', 'picked_up']);
+
 /** Test seam: marks carried voice tasks running; never throws. */
 export type VoiceMarkRunningFn = (taskIds: readonly string[], stamp: VoiceRunningStamp) => Promise<VoiceLedgerResult[]>;
 
@@ -207,7 +213,16 @@ export type VoiceMarkServedFn = (taskIds: readonly string[], stamp: VoiceRunning
  * line and the new hop's own `started` line — failover attribution, 2026-10-30)
  * are touched. A `received` (never routed — the routing run owns
  * it; a running stamp would make route_task.py refuse it), awaiting_input or
- * terminal task is left alone. Since WP-FOLD (2026-11-10, vi-f0ed8aa4344c) a
+ * terminal task is left alone — with ONE exception (2026-12-18): a FOLLOW-UP
+ * message. A message sent into a busy conversation is owned by the follow-up
+ * engine, so its task stays `received` with routed_to NULL for the whole run
+ * and no routing run will ever touch it; skipping it left it `received` unless
+ * the worker happened to call task_telemetry.py start itself (the chip then
+ * read Delayed and a restart saw it as never started). Such a task is stamped
+ * when it is `received` with an empty routed_to AND its `followups` row is in
+ * queued/redirect_waiting/redirecting/redirected/picked_up whose target_key, as a
+ * routing key (a member lane's `.t-<id>` store suffix stripped), equals this lane's
+ * topicKey (`start` moves received -> running). Since WP-FOLD (2026-11-10, vi-f0ed8aa4344c) a
  * FOLD-CONSUMED task is also left alone: a steer folded into a not-yet-started
  * sibling has no dispatch of its own — its work rides the carrier's run — so
  * the caller's id sweep (the bot's `extractVoiceInboxTaskIds` over the injected
@@ -224,6 +239,8 @@ export async function markVoiceTasksRunningInLedger(
     readVoiceTaskStates?: (ids: readonly string[]) => Map<string, VoiceInboxTaskState>;
     /** Test seam; production is `voiceInboxFoldedTaskIds`. */
     readFoldedTaskIds?: (ids: readonly string[]) => Set<string>;
+    /** Test seam; production is `voiceInboxFollowupOwners`. */
+    readFollowupOwners?: (ids: readonly string[]) => Map<string, VoiceInboxFollowupOwner>;
   },
 ): Promise<VoiceLedgerResult[]> {
   const out: VoiceLedgerResult[] = [];
@@ -232,6 +249,19 @@ export async function markVoiceTasksRunningInLedger(
     if (!script) return [{ ok: false, taskId: taskIds[0] ?? '', error: 'task_telemetry.py not found' }];
     const states = (deps?.readVoiceTaskStates ?? voiceInboxTaskStates)(taskIds);
     const foldedIds = (deps?.readFoldedTaskIds ?? voiceInboxFoldedTaskIds)(taskIds);
+    // One batched read, only for `received` rows with no routed_to (the sole candidates).
+    const pendingFollowupIds = taskIds.filter((id) => {
+      const r = states.get(id);
+      return r !== undefined && r.state === 'received' && !r.routedTo;
+    });
+    let followupOwners = new Map<string, VoiceInboxFollowupOwner>();
+    if (pendingFollowupIds.length > 0) {
+      try {
+        followupOwners = (deps?.readFollowupOwners ?? voiceInboxFollowupOwners)(pendingFollowupIds);
+      } catch {
+        // Fail open: no follow-up ownership read -> today's behavior (not stamped).
+      }
+    }
     const env: NodeJS.ProcessEnv = {
       ...hopStampBaseEnv(),
       ...(stamp.env ?? {}),
@@ -244,7 +274,16 @@ export async function markVoiceTasksRunningInLedger(
       if (foldedIds.has(taskId)) continue;
       const row = states.get(taskId);
       // Ownership: only a task routed to THIS lane's topic (state routed/running).
-      if (!row || (row.state !== 'routed' && row.state !== 'running') || row.routedTo !== stamp.topicKey) continue;
+      if (!row) continue;
+      const routedHere = (row.state === 'routed' || row.state === 'running') && row.routedTo === stamp.topicKey;
+      // Follow-up exception: a received, unrouted task the follow-up engine handed to THIS lane.
+      const owner = followupOwners.get(taskId);
+      // followups.target_key is the lane STORE key (a member tenant's carries a `.t-<id>` suffix);
+      // stamp.topicKey is the ROUTING key (lane-executor strips the suffix, as ledger routed_to never has one).
+      const followupHere = row.state === 'received' && !row.routedTo
+        && owner !== undefined && FOLLOWUP_OWNING_STATES.has(owner.state)
+        && owner.targetKey !== null && routingKeyOfStoreKey(owner.targetKey) === stamp.topicKey;
+      if (!routedHere && !followupHere) continue;
       const run = await runVoiceLedgerScript([script, 'start', '--task', taskId], deps, 'task_telemetry.py', env);
       out.push(run.ok ? { ok: true, taskId } : { ok: false, taskId, error: run.error });
     }

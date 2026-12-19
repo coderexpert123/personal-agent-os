@@ -166,6 +166,7 @@ import {
 } from '../../voice-inbox-routing-config.js';
 import { routeVoiceInboxTaskTyped, type TypedRouteContext, type TypedRouteOutcome } from '../../voice-inbox-typed-route-action.js';
 import {
+  isDurableAwaitingHost,
   listWorkerPids,
   removeWorkerPid,
   type WorkerPidEntry,
@@ -3673,6 +3674,15 @@ export async function runVoiceInboxFallback(
             else counts.running += 1;
             touched += 1;
           }
+          continue;
+        }
+        // The app server is between two runs: this worker outlived the old one
+        // (or finished while none was up) and the next one picks it up.
+        if (registeredEntries.some((e) => e.dispatchId !== undefined && e.dispatchId === task.worker_dispatch_id && isDurableAwaitingHost(e, now))) {
+          logAction(task.task_id, `${lp}-skipped-awaiting-server`, {
+            dispatchId: task.worker_dispatch_id,
+            reason: 'the run outlived its app server and waits for the next one to pick it up',
+          });
           continue;
         }
         const aliveTargets = await collectDispatchAliveTargets(

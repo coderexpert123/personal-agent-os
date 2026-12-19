@@ -42,6 +42,7 @@ interface Fx {
   askCalls: ThreadAskEvidenceLike[];
   historyCalls: Array<[string, string]>;
   attention: Array<[string, string, string]>;
+  cleared: string[];
   refreshImpl: (input: NotesRefreshInputLike) => Promise<NotesRefreshResultLike>;
   askImpl: (ev: ThreadAskEvidenceLike) => Promise<ThreadAskResultLike>;
   make: (over?: Partial<ThreadNotesEngineDeps>) => ThreadNotesEngine;
@@ -60,7 +61,7 @@ function fixture(): Fx {
   const fx: Fx = {
     db, tenant, member,
     clock: { t: T0 },
-    refreshCalls: [], askCalls: [], historyCalls: [], attention: [],
+    refreshCalls: [], askCalls: [], historyCalls: [], attention: [], cleared: [],
     refreshImpl: async () => ({ ok: true, ops: [{ op: 'add', text: 'A fact worth keeping' }], by: 'model' }),
     askImpl: async () => ({ ok: true, answer: 'The answer.', by: 'model', notFound: false }),
     make: (over = {}) => createThreadNotesEngine({
@@ -69,6 +70,7 @@ function fixture(): Fx {
       refreshNotes: (input) => { fx.refreshCalls.push(input); return fx.refreshImpl(input); },
       readRunningHistory: async (t, c) => { fx.historyCalls.push([t, c]); return undefined; },
       raiseAttention: (k, s, b) => { fx.attention.push([k, s, b]); },
+      clearAttention: (key) => fx.cleared.push(key),
       spokenSave: true, historyMaxChars: 800000,
       quietMs: 45000, answerBudgetMs: 30000, refreshBudgetMs: 60000, dailyCap: 400,
       now: () => fx.clock.t,
@@ -262,6 +264,35 @@ describe('thread notes engine (C8)', () => {
       const { ask } = eng.submitAsk(f.tenant, convs[0]!.conversationId, { question: 'Still answering?' });
       await eng.idle();
       assert.equal(getAsk(f.db, f.tenant, convs[0]!.conversationId, ask.id)?.state, 'answered', 'asks answer while paused');
+    } finally { f.cleanup(); }
+  });
+
+  it('E6b the first successful refresh after the pause clears the paused alert once', async () => {
+    const f = fixture();
+    try {
+      f.refreshImpl = async () => ({ ok: false, reason: 'no-model' });
+      const eng = f.make();
+      const convs = [0, 1, 2, 3, 4].map(() => doneTurn(f));
+      await eng.tick();
+      advance(f, 46000);
+      for (let i = 0; i < 6; i++) {
+        await eng.tick();
+        await eng.idle();
+      }
+      assert.deepEqual(f.attention, [[ATTENTION_KEY, ATTENTION_SUBJECT, ATTENTION_BODY]]);
+      assert.deepEqual(f.cleared, [], 'nothing is cleared while the alert is still armed');
+      advance(f, 15 * 60000 + 60000);
+      f.refreshImpl = async () => ({ ok: true, ops: [], by: 'model' });
+      await eng.tick();
+      await eng.idle();
+      assert.deepEqual(f.cleared, [ATTENTION_KEY]);
+      assert.equal(f.cleared[0], 'thread-notes-paused');
+      doneTurn(f, { conversationId: convs[0]!.conversationId });
+      await eng.tick();
+      advance(f, 46000);
+      await eng.tick();
+      await eng.idle();
+      assert.deepEqual(f.cleared, [ATTENTION_KEY], 'a later refresh clears nothing more');
     } finally { f.cleanup(); }
   });
 

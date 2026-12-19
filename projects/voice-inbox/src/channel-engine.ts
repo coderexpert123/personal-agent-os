@@ -27,7 +27,7 @@
 
 import { join } from 'node:path';
 import { loadConfig as loadVoiceInboxConfig, paHome, voiceInboxDir } from './config.js';
-import { laneConcurrency } from './channel-engine-lanes.js';
+import { laneConcurrency, laneResource } from './channel-engine-lanes.js';
 import type { LaneExecutorDeps } from './lane-executor.js';
 import {
   startLivenessSweep,
@@ -37,6 +37,7 @@ import {
   firePwaRecords,
   pumpAllPwaThreads,
   pumpPwaThreads,
+  reattachPwaRun,
   wakePwaParkedOnFleetReturn,
   type FleetWakeState,
   type PwaThreadDeps,
@@ -45,7 +46,7 @@ import { handlePwaThreadCancel, steerIntoPwaThreads, type PwaThreadSteerDeps } f
 import { manualSelectsForTasks, openLedger, priorConversationPicks, tenantRoleCached, type TenantRole } from './ledger.js';
 import { briefingForReleasedSteer } from './conversation-briefing.js';
 import { buildTargetInjectionText, type DeviceMetaInput } from './bridge-writer.js';
-import { dropRunningPwaThreads, isAdoptionWatched, listAdoptionWatched, scanRunningPwaThreads, type RestartAdoptionDeps } from './restart-adoption.js';
+import { decideDeadRecord, dropRunningPwaThreads, isAdoptionWatched, listAdoptionWatched, scanRunningPwaThreads, type RestartAdoptionDeps } from './restart-adoption.js';
 import { reconcilePwaLanes, type LaneReconcileDeps } from './lane-reconcile.js';
 import { createFollowupEngine, type FollowupEngine } from './followup-engine.js';
 import { markAsksPassed, newAsksForTurn, type NewAsk } from './thread-notes-store.js';
@@ -56,6 +57,8 @@ import { repoRootFromModule } from './repo-root.js';
 import { createRelatedHelper, type RelatedHelper } from './related-helper.js';
 
 type ThreadRecord = import('../../../pa/dist/src/lib/lane-engine/thread-store.js').ThreadRecord;
+
+type ReattachableRun = import('../../../pa/dist/src/lib/lane-engine/reattach.js').ReattachableRun;
 
 const MODULE = 'channel-engine';
 
@@ -279,6 +282,9 @@ export interface PaSurface {
    *  it, fail-open (any error → ''). Absent ⇒ the PWA prompt is byte-identical
    *  to the pre-seam skeleton. */
   standingRulesSection?: (threadKey: string) => string;
+  /** The running model's own setting (2026-12-18): model, thinking level, what
+   *  it is for and what is above. Optional; absent or '' leaves the prompt as is. */
+  runSettingSection?: (model: string | undefined, effort: string | undefined) => string;
   /** Earlier-conversations search (brief 02, 2026-12-16): runs `pa recall --related <task_id>`
    *  in a child process (the search takes 0.4 to 4 s and must not block the
    *  server). Optional like the seams above; loadEnginePa always fills it
@@ -375,7 +381,7 @@ export async function loadEnginePa(): Promise<PaSurface> {
     observationsMod, steerResolveMod, laneLivenessMod, modelCatalogMod,
     voiceRunningStampMod, feedbackRulesMod,
     followupClassifyMod, followupAnswerMod, sessionHistoryMod, memberEnvMod,
-    knowledgeSpacesMod, notesRefresherMod, infraAlertsMod,
+    knowledgeSpacesMod, notesRefresherMod, infraAlertsMod, runSettingMod,
   ] = await Promise.all([
     import('../../../pa/dist/src/config.js'),
     import('../../../pa/dist/src/lib/channels.js'),
@@ -461,6 +467,7 @@ export async function loadEnginePa(): Promise<PaSurface> {
     // the notes engine then stays off with one warn line, never an import failure.
     import('../../../pa/dist/src/lib/model-router/notes-refresher.js').catch(() => undefined),
     import('../../../pa/dist/src/lib/maintenance/jobs/async-escalation-router.js').catch(() => undefined),
+    import('../../../pa/dist/src/lib/model-router/run-setting.js').catch(() => undefined),
   ]);
   // Model-SOT WP-4: inject the default-model provider next to the
   // resolveWorkerLlm wiring so lane-executor's optional seam call inherits the
@@ -618,6 +625,7 @@ export async function loadEnginePa(): Promise<PaSurface> {
     // for every key.
     // Earlier conversations (brief 02): a child process, never in-process.
     relatedConversations: (taskId) => getRelatedHelper().search(taskId),
+    ...(runSettingMod !== undefined ? { runSettingSection: runSettingMod.runSettingSection } : {}),
     ...(feedbackRulesMod !== undefined
       ? {
           standingRulesSection: (key: string) => {
@@ -1009,6 +1017,21 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
       log('warn', `could not raise the ${key} alert: ${(err as Error).message}`);
     }
   };
+  // The matching clear for raiseEngineAlert: remove one engine alert once the
+  // condition behind it recovered. A key that is not there writes nothing.
+  const clearEngineAlert = (key: string): void => {
+    const infraAlerts = pa.infraAlerts;
+    if (infraAlerts === undefined) return;
+    try {
+      const path = infraAlerts.infraAlertsPath();
+      const kept = infraAlerts.pruneInfraAlerts(infraAlerts.readInfraAlerts(path), now()).entries;
+      if (!Object.prototype.hasOwnProperty.call(kept, key)) return;
+      delete kept[key];
+      infraAlerts.writeInfraAlerts(path, kept);
+    } catch (err) {
+      log('warn', `could not clear the ${key} alert: ${(err as Error).message}`);
+    }
+  };
   const cfg = threadNotesCfg;
   const answerer = pa.followupAnswer;
   const refresher = pa.notesRefresher;
@@ -1047,6 +1070,7 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
         readRunningHistory: (t, c) => followups?.sessionHistory(t, c) ?? Promise.resolve(undefined),
         deepSearch: (t, c, q, a) => followups?.deepSearch(t, c, q, a) ?? Promise.resolve(undefined),
         raiseAttention: raiseEngineAlert,
+        clearAttention: clearEngineAlert,
         spokenSave: cfg.threadNotesSpokenSave !== false,
         historyMaxChars: cfg.threadNotesHistoryMaxChars ?? 800000,
         quietMs: (cfg.threadNotesQuietSeconds ?? 45) * 1000,
@@ -1253,14 +1277,29 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
   });
   const transcribeDrain = pa.createVoiceInboxTranscribeDrain();
 
-  // Restart adoption of the unified store. vi-ccef30fbacac (2026-10-18):
-  // the blanket drop became the three-arm adoption — a dispatch the OS
+  // Restart adoption of the unified store. A run that outlived the restart is
+  // picked up and followed to its end (2026-12-18, vi-ab2c861c7748); the arms
+  // of vi-ccef30fbacac (2026-10-18) cover the rest: a dispatch the OS
   // still proves alive is left running and watched (it self-closes its
   // ledger task); a dead dispatch with a captured session resumes straight
   // away (one queued record carrying the resume pointer); only a dead
   // dispatch with no session takes today's drop. Fail-open doctrine: ANY
   // adoption error — including the observations seam being absent — takes
   // today's blanket drop. A misfire must never be worse than status quo.
+  let active = true; // before the adoption: a picked-up run's engine reads it
+  let leftRuns: Promise<ReattachableRun[]> | undefined;
+  const readLeftRuns = (): Promise<ReattachableRun[]> => (leftRuns ??= pa.laneEngine.listReattachableRuns());
+  const pickedRuns = new Set<ReattachableRun>();
+  const stopLeftRuns = async (which: (run: ReattachableRun) => boolean): Promise<void> => {
+    try {
+      for (const run of (await readLeftRuns()).filter(which)) {
+        log('info', `restart adoption: stopping ${run.skill}, no conversation is waiting for it`, { pid: run.pid, dispatchId: run.dispatchId });
+        await pa.laneEngine.stopReattachableRun(run);
+      }
+    } catch (err) {
+      log('warn', `restart adoption: could not stop the runs left behind: ${(err as Error).message}`, {});
+    }
+  };
   try {
     if (pa.observations === undefined) throw new Error('observations seam absent');
     // Dispatch-durability WP-9c/9b: arm (d) needs ledger task states, and arm
@@ -1288,6 +1327,14 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
       log,
       readLive: () => pa.observations!.readLiveDispatches(),
       taskStates: async (ids) => pa.voiceInboxTaskStates(ids),
+      reattach: async (key, rec) => {
+        const free = (await readLeftRuns()).filter((r) => !pickedRuns.has(r));
+        const run = pa.laneEngine.pickReattachableRun(free, laneResource(key, rec.n), rec.runState);
+        if (run === undefined) return false;
+        pickedRuns.add(run);
+        reattachPwaRun(key, rec, run, threadDeps, async (cur) => { await decideDeadRecord(adoptionDeps, key, cur); });
+        return true;
+      },
       ...(pa.laneLiveness !== undefined && pa.getProcessSnapshot !== undefined
         ? {
             liveWorkerPid: async (resource: string, dispatchId: string | undefined) => {
@@ -1303,16 +1350,17 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
     const outcome = await scanRunningPwaThreads(adoptionDeps);
     log(
       'info',
-      `restart adoption: ${outcome.scanned} running record(s) — ${outcome.watched} watched (alive), ${outcome.resumed} resumed, ${outcome.dropped} dropped to the fallback, ${outcome.closed} closed (every task already finished)`,
+      `restart adoption: ${outcome.scanned} running record(s) — ${outcome.reattached} still running and followed, ${outcome.watched} watched (alive), ${outcome.resumed} resumed, ${outcome.dropped} dropped to the fallback, ${outcome.closed} closed (every task already finished)`,
       {}
     );
+    await stopLeftRuns((run) => !pickedRuns.has(run));
   } catch (err) {
     log('warn', `restart adoption scan failed, taking today's blanket drop: ${(err as Error).message}`, {});
+    await stopLeftRuns(() => true); // their records are dropped next: never two runs of one task
     await dropRunningPwaThreads({ store: pa.threadStore, log });
   }
 
   // --- Tick loop -----------------------------------------------------------------
-  let active = true;
   let tickInFlight: Promise<void> | null = null;
   let tickScheduled: NodeJS.Timeout | null = null;
   let lastTickAt = 0; // the sweep's own event-kick cadence tracker (allowlisted)
@@ -1416,11 +1464,9 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
       stopRelatedHelper();
       if (tickInFlight !== null) await tickInFlight.catch(() => {});
       for (const owned of ownedLedgerDbs.splice(0)) { try { owned.close(); } catch { /* already closed */ } }
-      // In-flight dispatches are LEFT RUNNING (v1: no mid-run cancel) — they
-      // complete and settle on their own; on process death the orphan reaper
-      // owns them (spawnedBy-dead ⇒ reaped ⇒ fallback re-delivers). stop()
-      // deliberately does NOT await them — a hung worker would otherwise hold
-      // shutdown open for the whole worker timeout.
+      // In-flight dispatches are LEFT RUNNING: they work on while no server is
+      // up, and the next one picks them up (restart adoption above). stop()
+      // does not await them.
     },
     enabled: () => true,
     runningCount: () => pa.laneEngine.activeThreadExecutions.size,

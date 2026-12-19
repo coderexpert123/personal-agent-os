@@ -564,7 +564,18 @@
 // v366: a message a turn already answered with a shared part stays inside that turn when the turn starts again (a restart or a stronger model) - it no longer shows a second time as its own card below the turn (app.js, sw.js).
 // v367: the progress list has two see-through round arrow buttons, up for the first update and down for the newest, side by side in the lower middle of the screen where either thumb reaches them; they replace the Top button and show only while the list is there and there is somewhere to go (app.js, sw.js, styles.css).
 // v368: tapping the progress line to open it also moves the page so the newest update sits on screen with room to spare above the bottom bar (app.js, sw.js).
-const SHELL_CACHE = 'voice-inbox-shell-v368';
+// v369: the progress list no longer scrolls inside its own box - it is part of the page, so one swipe or fling runs through it and on up or down the page in the same motion; opening it moves the page smoothly to the newest update, and the up and down arrows move the page to the first or newest update (app.js, sw.js, styles.css).
+// v370: opening the progress list first brings the progress bar to the middle of the screen, then carries on scrolling down to the newest update; a touch stops it (app.js, sw.js).
+// v371: folded history cards use the space the timestamp used to take - the time now sits as a small label on the card's top border, the question and answer use the full width, and the answer preview shows two lines (app.js, sw.js, styles.css).
+// v373: going back to the thread list and re-entering a conversation returns to the same reading place, with the same parts open (app.js, sw.js).
+// v372: the bare "Answered · time" lines under a turn are gone - the progress list already shows each question and its answer; the "Add your follow-up" box stays at the end of the turn (app.js, sw.js).
+// v374: folded history cards look quieter - the time and the feedback flag are cut into the card's top border, the arrow on the right is gone so the question and answer use the whole width, and the small keyboard or microphone mark keeps one size on every card (app.js, sw.js, styles.css).
+// v375: coming back to a conversation from the list lands on the same passage with the same parts open, also when the progress list was open at the bottom of the page (app.js, sw.js).
+// v376: while a redirect counts down, Send now sits beside Undo to skip the wait - the two buttons are at opposite edges with a wide gap, and the first tap locks both (app.js, sw.js, styles.css).
+// v377: messages answered together show one merge note in the progress log instead of one copy for every merged prompt and close receipt (app.js).
+// v378: picture viewer - the percentage bar sits at the bottom again instead of over Share/Save/Close, a tap hides the bars, zoom measures the loaded picture, Back closes the viewer, and a step screenshot opens again after closing (app.js, sw.js, styles.css).
+// v379: Settings, This app: a switch for live mode's full access (payments, bank and password screens, a spoken PIN), shown by Android app 2.1.47 and up; a phone with a newer app than the one on offer is no longer told to download it (app.js, sw.js).
+const SHELL_CACHE = 'voice-inbox-shell-v379';
 
 const SHELL_ASSETS = [
   './',

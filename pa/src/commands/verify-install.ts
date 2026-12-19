@@ -1,4 +1,4 @@
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 
 /** promisify(exec) loses the (cmd, options) overload under the Node16 CJS
@@ -7,6 +7,7 @@ const execP = promisify(exec) as unknown as (
   cmd: string,
   opts: { cwd?: string; timeout?: number; windowsHide?: boolean; maxBuffer?: number; env?: NodeJS.ProcessEnv },
 ) => Promise<{ stdout: string; stderr: string }>;
+const execFileP = promisify(execFile);
 import { readFile, stat, mkdir, writeFile, rm, mkdtemp, cp } from 'fs/promises';
 import { existsSync } from 'fs';
 import { createHash } from 'crypto';
@@ -128,16 +129,26 @@ export function classifyHealthFails(stdout: string): HealthFails {
   return { failCount: failLines.length, expectedWarns: 0 };
 }
 
-async function defaultRunHealth(): Promise<{ failCount: number; detail: string }> {
-  // Spawn the freshly built CLI: `pa health` end-to-end, then count its FAIL
-  // lines. WARN lines never count.
+/** How long the health check may take. A healthy Windows machine with a busy
+ *  disk needed more than three minutes (2026-12-18); the old two-minute limit
+ *  failed sound installs. */
+export const HEALTH_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** Check 1 default. The parameters are test seams. */
+export async function defaultRunHealth(
   // CJS layout: this file is dist/src/commands/verify-install.js → the CLI
   // entry is dist/bin/pa.js (two levels up), never dist/src/bin/pa.js.
-  const paJs = join(__dirname, '..', '..', 'bin', 'pa.js');
+  paJs: string = join(__dirname, '..', '..', 'bin', 'pa.js'),
+  timeoutMs: number = HEALTH_TIMEOUT_MS,
+): Promise<{ failCount: number; detail: string }> {
+  // Spawn the freshly built CLI: `pa health` end-to-end, then count its FAIL
+  // lines. WARN lines never count. No shell, so the time limit stops the check
+  // itself and not just a shell around it.
   try {
-    const { stdout } = await execP(
-      `"${process.execPath}" "${paJs}" health --no-color`,
-      { timeout: 120_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+    const { stdout } = await execFileP(
+      process.execPath,
+      [paJs, 'health', '--no-color'],
+      { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
     );
     const { failCount: hardFails, expectedWarns } = classifyHealthFails(stdout);
     if (hardFails > 0) {
@@ -170,6 +181,9 @@ async function defaultRunHealth(): Promise<{ failCount: number; detail: string }
         failCount: 0,
         detail: `pa health exited nonzero, but stdout held only ${expectedWarns} expected-absence check(s) — reclassified to WARN per D4 (expected on a fresh install)`,
       };
+    }
+    if (err?.killed === true && err?.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+      return { failCount: 1, detail: `pa health did not finish within ${Math.round(timeoutMs / 1000)} s` };
     }
     return { failCount: 1, detail: `pa health could not be run: ${err?.message ?? err}` };
   }
@@ -540,16 +554,21 @@ export async function runVerifyInstall(io: VerifyInstallIo = {}): Promise<Verify
   checks.push(await busHooksCheck(io));
   checks.push(await busReceiverCheck(io));
 
-  const hasFail = checks.some((c) => c.status === 'FAIL');
-  // bus-hooks / bus-receiver WARN means "not installed on this machine yet" — a
-  // disclosed state like the two ids above, never an install defect.
-  const otherWarn = checks.some(
-    (c) => c.status === 'WARN'
-      && c.id !== 'worker-reply' && c.id !== 'pii-guard-semantic-off'
-      && c.id !== 'bus-hooks' && c.id !== 'bus-receiver',
-  );
-  const verdict: VerifyInstallResult['verdict'] = hasFail ? 'FAIL' : (otherWarn ? 'DEGRADED' : 'PASS');
+  const problems = problemChecks(checks);
+  const verdict: VerifyInstallResult['verdict'] = problems.length === 0
+    ? 'PASS'
+    : (problems.some((c) => c.status === 'FAIL') ? 'FAIL' : 'DEGRADED');
   return { verdict, degradedFloor, checks };
+}
+
+/** Disclosed states whose WARN is never an install defect. bus-hooks /
+ *  bus-receiver WARN means "not installed on this machine yet". */
+const DISCLOSED_WARN_IDS = new Set(['worker-reply', 'pii-guard-semantic-off', 'bus-hooks', 'bus-receiver']);
+
+/** The checks that keep a run from PASS: every FAIL, and every WARN that is not
+ *  a disclosed state. */
+export function problemChecks(checks: VerifyCheck[]): VerifyCheck[] {
+  return checks.filter((c) => c.status === 'FAIL' || (c.status === 'WARN' && !DISCLOSED_WARN_IDS.has(c.id)));
 }
 
 async function sha256Of(path: string): Promise<string | null> {

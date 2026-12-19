@@ -58,12 +58,40 @@ public final class PhoneStepsTest {
     }
 
     @Override
+    public String act(String kind, PhoneSteps.Item item, String text, PhoneSteps.Item to) throws PhoneSteps.Stopped {
+      acts.add(kind + " " + item.id + "@" + item.index + " onto " + to.id);
+      if (after != null) screen = after;
+      return screen;
+    }
+
+    @Override
     public void pause(long ms) {}
 
     @Override
     public long now() {
       return 0;
     }
+  }
+
+  /** A screen whose text never changes, with a picture to give (or null). */
+  static class Snapping extends Pretend {
+    final byte[] shot;
+    int snaps = 0;
+
+    Snapping(String screen, byte[] shot) {
+      super(screen, null);
+      this.shot = shot;
+    }
+
+    @Override
+    public byte[] picture() {
+      snaps++;
+      return shot;
+    }
+  }
+
+  private static int num(Object o) {
+    return ((Number) o).intValue();
   }
 
   /** Answers from a plan, one map per question asked; unnamed questions get "none" / 0.02. */
@@ -102,6 +130,278 @@ public final class PhoneStepsTest {
       }
       return answers;
     }
+  }
+
+  /** Live mode with full access: a real finger may be had, and what cannot be read is left to the model's picture. */
+  static class Guided extends Pretend {
+    final List<String> touches = new ArrayList<String>();
+    final List<String> onlyFinger = new ArrayList<String>();
+    String touched; // the screen a real touch leads to; null: nothing happens
+    boolean finger = true, cursor = false, floats = false;
+    int snaps = 0, quicks = 0;
+
+    Guided(String screen, String after) {
+      super(screen, after);
+    }
+
+    @Override
+    public boolean guided() {
+      return true;
+    }
+
+    @Override
+    public boolean fullAccess() {
+      return true;
+    }
+
+    @Override
+    public String touch(PhoneSteps.Item item, int x, int y) throws PhoneSteps.Unable {
+      if (!finger) throw new PhoneSteps.Unable("no finger");
+      touches.add(item == null ? x + "," + y : item.name);
+      if (touched != null) screen = touched;
+      return screen;
+    }
+
+    @Override
+    public String touch(int x, int y, boolean quick) throws PhoneSteps.Unable {
+      if (quick) quicks++;
+      return touch(null, x, y);
+    }
+
+    @Override
+    public String slide(int x1, int y1, int x2, int y2, boolean quick) throws PhoneSteps.Unable {
+      if (quick) quicks++;
+      return touch(new PhoneSteps.Item(), x1 + "," + y1 + ">" + x2 + "," + y2);
+    }
+
+    private String touch(PhoneSteps.Item item, String name) throws PhoneSteps.Unable {
+      item.name = name;
+      return touch(item, 0, 0);
+    }
+
+    @Override
+    public String closeFloating() throws PhoneSteps.Unable {
+      if (!floats) throw new PhoneSteps.Unable(PhoneSteps.NO_FLOATING);
+      floats = false;
+      return screen;
+    }
+
+    @Override
+    public void needsFinger(String app) {
+      onlyFinger.add(app);
+    }
+
+    @Override
+    public boolean typeAtCursor(String text) {
+      if (cursor) acts.add("typed " + text);
+      return cursor;
+    }
+
+    @Override
+    public byte[] picture() {
+      snaps++;
+      return null;
+    }
+  }
+
+  private static String page(String... nodes) {
+    return "<hierarchy><node class=\"android.widget.FrameLayout\" package=\"com.example.food\" bounds=\"[0,0][1080,2400]\">"
+        + String.join("", nodes) + "</node></hierarchy>";
+  }
+
+  private static String node(String cls, String text, String more, int top) {
+    return "<node class=\"android.widget." + cls + "\" text=\"" + text + "\" " + more + " bounds=\"[40," + top + "][1040," + (top + 100) + "]\" />";
+  }
+
+  private static Map<String, String> values(String... pairs) {
+    Map<String, String> out = new LinkedHashMap<String, String>();
+    for (int i = 0; i < pairs.length; i += 2) out.put(pairs[i], pairs[i + 1]);
+    return out;
+  }
+
+  private static Set<String> plain(Map<String, String> values) {
+    return new HashSet<String>(values.keySet());
+  }
+
+  /** "You're not able to click a lot of things, you're not able to see a lot of things" (operator, 18 Dec 2026). */
+  private static void guided() {
+    String tiles = page(node("Button", "To Mobile Number", "clickable=\"true\"", 300), node("Button", "History", "clickable=\"true\"", 500));
+    String contacts = page(node("TextView", "Choose a contact", "", 300));
+
+    // A place that only the picture shows is touched there, with no question to Jev.
+    Pretend plainPhone;
+    Guided p = new Guided(tiles, null);
+    p.touched = contacts;
+    Plan jev = new Plan();
+    Map<String, Object> out = run(p, jev, "Touch 540,1260: the account Work");
+    check("a place from the picture is touched", "done".equals(out.get("status")) && p.touches.equals(Arrays.asList("540,1260"))
+        && jev.states.isEmpty() && p.acts.isEmpty());
+    p = new Guided(tiles, null);
+    out = run(p, new Plan().add("irreversible", 0.97), "touch (540, 1260) Pay now");
+    check("a place that may be final is asked about, with where it is", "needs_you".equals(out.get("status")) && p.touches.isEmpty()
+        && "Pay now".equals(out.get("button")) && num(out.get("x")) == 540 && num(out.get("y")) == 1260);
+    p = new Guided(tiles, null);
+    out = PhoneSteps.run("use the clock", Arrays.asList("Touch 540,1260: Pay now"), values(), values(), new HashSet<String>(), p, new PhoneSteps.Asker() {
+      @Override
+      public Map<String, Object> ask(Map<String, Object> state, Map<String, Object> questions) throws PhoneSteps.Unavailable {
+        throw new PhoneSteps.Unavailable("no line");
+      }
+    }, new LinkedHashMap<String, Object>());
+    check("with nobody to judge it, the person is asked", "needs_you".equals(out.get("status")) && p.touches.isEmpty());
+    p = new Guided(tiles, contacts);
+    out = run(p, new Plan().add("irreversible", 0.01), "Touch 540,1260: the tile Order history");
+    check("a place that only opens something is touched", "done".equals(out.get("status")) && p.touches.size() == 1);
+
+    // "Press Order history? Say yes or no." was asked over a name that only opens a list (18 Dec 2026).
+    String orders = page(node("Button", "Order history", "clickable=\"true\"", 300), node("Button", "Place order", "clickable=\"true\"", 500));
+    p = new Guided(orders, contacts);
+    out = run(p, new Plan().add("action", "tap", "target", "e1", "irreversible", 0.0).add("step_done", 0.9), "Tap Order history");
+    check("a final word in a name that only opens a list asks nothing", "done".equals(out.get("status")) && p.acts.size() == 1);
+    p = new Guided(orders, contacts);
+    out = run(p, new Plan().add("action", "tap", "target", "e2", "irreversible", 0.1), "Tap Place order");
+    check("any doubt about it still asks", "needs_you".equals(out.get("status")) && p.acts.isEmpty());
+    plainPhone = new Pretend(orders, contacts);
+    out = run(plainPhone, new Plan().add("action", "tap", "target", "e1", "irreversible", 0.0), "Tap Order history");
+    check("without full access a final word always asks", "needs_you".equals(out.get("status")) && plainPhone.acts.isEmpty());
+    p = new Guided(tiles, null);
+    out = run(p, jev, "Touch 540,200: the box Search for a dish to order");
+    check("a search box is not a last press", "done".equals(out.get("status")) && p.touches.size() == 1);
+    p = new Guided(tiles, null);
+    p.finger = false;
+    Map<String, Object> progress = new LinkedHashMap<String, Object>();
+    out = PhoneSteps.run("use the clock", Arrays.asList("Touch 540,1260: the account Work"), values(), values(), new HashSet<String>(), p, jev, progress);
+    check("no finger: handed back, and nothing is claimed", "no finger".equals(out.get("why"))
+        && ((List<?>) progress.get("done")).isEmpty() && ((List<?>) progress.get("did")).isEmpty());
+    plainPhone = new Pretend(tiles, contacts);
+    run(plainPhone, new Plan().add("action", "tap", "target", "e1").add("step_done", 0.9), "Touch 540,1260: To Mobile Number");
+    check("without full access it is a step like any other", plainPhone.acts.equals(Arrays.asList("tap e1@-1")));
+
+    // A video hides its controls again after a moment: the second touch came 5 seconds after the first (18 Dec 2026).
+    p = new Guided(tiles, null);
+    out = run(p, new Plan(), "Touch 540,400: the middle of the video", "Drag 60,600 to 700,600: the bar of the video", "Touch 540,400: the middle of the video");
+    check("the bar of a video is dragged, right after the touch that shows it", "done".equals(out.get("status"))
+        && p.touches.equals(Arrays.asList("540,400", "60,600>700,600", "540,400")) && p.quicks == 2);
+    p = new Guided(tiles, null);
+    out = run(p, new Plan().add("irreversible", 0.9), "Drag 60,600 to 700,600: the slider Slide to pay 500");
+    check("slide to pay is not made without a yes", "needs_you".equals(out.get("status")) && p.touches.isEmpty() && out.get("x") == null);
+    p = new Guided(tiles, null);
+    p.floats = true;
+    out = run(p, new Plan(), "Close the floating video");
+    check("the floating video is closed", "done".equals(out.get("status")) && !p.floats && p.touches.isEmpty());
+    out = run(p, new Plan(), "Close the floating video");
+    check("with none there it says so", PhoneSteps.NO_FLOATING.equals(out.get("why")));
+    // Found on the pretend phone: the bar with Back and Home is a window of the launcher there.
+    check("a bar along an edge does not float, a bubble and a small video do", !PhoneSteps.floatsAt(0, 2274, 1080, 2400, 1080, 2400)
+        && !PhoneSteps.floatsAt(0, 0, 1080, 63, 1080, 2400) && !PhoneSteps.floatsAt(0, 0, 1080, 2400, 1080, 2400)
+        && PhoneSteps.floatsAt(900, 700, 1080, 880, 1080, 2400) && PhoneSteps.floatsAt(560, 1300, 1020, 1620, 1080, 2400)
+        && PhoneSteps.floatsAt(0, 900, 1080, 1300, 1080, 2400));
+    check("a card is no small player, and its cross is found in the corner only", PhoneSteps.isCard(1000, 1080) && !PhoneSteps.isCard(460, 1080)
+        && PhoneSteps.inCorner(930, 620, 1010, 700, 40, 600, 1040, 1000) && !PhoneSteps.inCorner(40, 600, 1040, 1000, 40, 600, 1040, 1000)
+        && !PhoneSteps.inCorner(800, 900, 1000, 980, 40, 600, 1040, 1000) && !PhoneSteps.inCorner(60, 620, 140, 700, 40, 600, 1040, 1000));
+    check("that one is the same as the one", PhoneSteps.FLOATING.matcher("close that floating window please").matches()
+        && PhoneSteps.FLOATING.matcher("close that small video").matches() && !PhoneSteps.FLOATING.matcher("close the video").matches());
+    check("a window of any app is meant", PhoneSteps.FLOATING.matcher("Close the floating chat bubble").matches()
+        && PhoneSteps.FLOATING.matcher("Dismiss the small floating window").matches() && !PhoneSteps.FLOATING.matcher("Close the floating rates page").matches());
+    for (String name : new String[]{"Close", "Dismiss video", "\u00d7", "com.x:id/btn_close", "com.x:id/closeButton"}) check("closes: " + name, PhoneSteps.CLOSES.matcher(name).find());
+    for (String name : new String[]{"Exit full screen", "End call", "Disclosed", "com.x:id/closet", "Enclose"}) check("does not close: " + name, !PhoneSteps.CLOSES.matcher(name).find());
+    check("the player of an app is told from its other close buttons", PhoneSteps.CLOSES_PLAYER.matcher("Close mini player").find() && !PhoneSteps.CLOSES_PLAYER.matcher("Close search").find());
+    check("a running time is no movement", PhoneSteps.TICKS.matcher("1:02 / 3:40").matches() && !PhoneSteps.TICKS.matcher("Meet at 3:40").matches());
+    p = new Guided(tiles, null);
+    out = run(p, new Plan().add("action", "scroll_down").add("action", "scroll_down"), "Scroll down to the end of the list");
+    check("a page that does not move any more is said, and tried once", "handed_back".equals(out.get("status"))
+        && String.valueOf(out.get("why")).startsWith("after scrolling down the text is the same") && p.acts.size() == 1);
+
+    // Back is the phone's own key: no question, and it leaves a page without text too.
+    String drawn = page("<node class=\"android.view.View\" clickable=\"true\" bounds=\"[0,300][1080,400]\" />");
+    p = new Guided(drawn, tiles);
+    jev = new Plan().add("action", "tap", "target", "e2").add("step_done", 0.9);
+    out = run(p, jev, "Press Back to leave the list", "Tap History");
+    check("Back leaves a page that cannot be read", p.acts.get(0).equals("back") && p.acts.size() == 2 && jev.states.size() >= 1);
+    p = new Guided(tiles, contacts);
+    run(p, new Plan().add("action", "tap", "target", "e2"), "Press Back until History shows");
+    check("a step that is more than one Back is worked out", !p.acts.contains("back"));
+
+    // A payment app's tile: the app's own press does nothing, a finger does.
+    p = new Guided(tiles, null);
+    p.touched = contacts;
+    out = run(p, new Plan().add("action", "tap", "target", "e1").add("step_done", 0.9), "Tap To Mobile Number");
+    check("an ignored press is made again by a finger, once", "done".equals(out.get("status")) && p.acts.size() == 1
+        && p.touches.equals(Arrays.asList("To Mobile Number")) && p.onlyFinger.equals(Arrays.asList("com.example.clock")));
+    p = new Guided(tiles, null);
+    out = run(p, new Plan().add("action", "tap", "target", "e1").add("action", "tap", "target", "e1"), "Tap To Mobile Number");
+    check("neither worked: handed back after one of each", "handed_back".equals(out.get("status")) && p.acts.size() == 1 && p.touches.size() == 1
+        && p.onlyFinger.isEmpty());
+    p = new Guided(tiles, null);
+    p.finger = false;
+    out = run(p, new Plan().add("action", "tap", "target", "e1").add("action", "tap", "target", "e1"), "Tap To Mobile Number");
+    check("no finger for an ignored press: it says so at once", "tapping it changed nothing, and no finger".equals(out.get("why")) && p.acts.size() == 1);
+    plainPhone = new Pretend(tiles, null);
+    out = run(plainPhone, new Plan().add("action", "tap", "target", "e1").add("action", "tap", "target", "e1"), "Tap To Mobile Number");
+    check("without full access there is no finger", "handed_back".equals(out.get("status")) && plainPhone.acts.size() == 1);
+    p = new Guided(page(node("SeekBar", "Seek", "clickable=\"true\"", 300)), null);
+    run(p, new Plan().add("action", "tap", "target", "e1"), "Tap the slider");
+    check("a slider is never touched in its middle", p.touches.isEmpty());
+
+    // Nothing to read, or nothing that fits: the model has the picture, so nothing is guessed here.
+    p = new Guided(page("<node class=\"android.view.View\" clickable=\"true\" bounds=\"[0,300][1080,400]\" />"), null);
+    jev = new Plan();
+    out = run(p, jev, "Tap the account");
+    check("a page without text goes back at once", "handed_back".equals(out.get("status")) && jev.states.isEmpty() && p.snaps == 0);
+    p = new Guided(tiles, contacts);
+    jev = new Plan().add("action", "none");
+    out = run(p, jev, "Tap the account Work");
+    check("what is not there is not guessed", "handed_back".equals(out.get("status")) && jev.states.size() == 1 && p.acts.isEmpty() && p.snaps == 0);
+
+    // A note of 900 letters in four lines: the screen gives the first 300, in one line (18 Dec 2026: typed three times over).
+    StringBuilder lines = new StringBuilder("Big ideas\n");
+    while (lines.length() < 900) lines.append("- a thought worth keeping\n");
+    String note = lines.toString().trim();
+    check("a long note is known by its start", PhoneSteps.holds(note.substring(0, 300).replace('\n', ' '), note)
+        && !PhoneSteps.holds("Big ideas - another", note) && PhoneSteps.holds("say hello there", "hello") && !PhoneSteps.holds("", "hello"));
+    // 18 Dec 2026: Keep turned the dashes into bullets, and a list kept the first line in the box.
+    check("bullets and lists keep a text their own way", PhoneSteps.holds("Run plan \u2022 Gel at 18 km \u2022 Water", "Run plan\n- Gel at 18 km\n- Water")
+        && PhoneSteps.holds("Run plan", "Run plan\nGel at 18 km") && !PhoneSteps.holds("Run", "Run plan\nGel at 18 km")
+        && PhoneSteps.holds("\ud83d\udc4d", "\ud83d\udc4d") && !PhoneSteps.holds("", "\ud83d\udc4d"));
+
+    // Zomato's search: it looks like a box and only opens one.
+    String looks = page(node("Button", "Search for a dish to order", "clickable=\"true\"", 100), node("ImageButton", "Voice", "clickable=\"true\"", 300));
+    String box = page(node("EditText", "", "content-desc=\"Search\" clickable=\"true\" focused=\"true\"", 100));
+    final String typed = page(node("EditText", "sushi", "content-desc=\"Search\" clickable=\"true\" focused=\"true\"", 100));
+    Map<String, String> dish = values("dish", "sushi");
+    Guided food = new Guided(looks, box) {
+      @Override
+      public String act(String kind, PhoneSteps.Item item, String text) throws PhoneSteps.Stopped {
+        if ("type".equals(kind)) after = typed;
+        return super.act(kind, item, text);
+      }
+    };
+    out = run(food, new Plan().add("action", "type", "target", "e1", "value", "dish").add("action", "type", "target", "e1", "value", "dish"),
+        dish, plain(dish), "Type the dish in the search box");
+    check("a look-alike box is pressed once, then typed into", "done".equals(out.get("status"))
+        && food.acts.equals(Arrays.asList("tap e1@-1", "type e1@-1 sushi")));
+    p = new Guided(contacts, null);
+    p.cursor = true;
+    out = run(p, new Plan().add("action", "none"), dish, plain(dish), "Type the dish");
+    check("a box that is not listed is typed into at the cursor", "done".equals(out.get("status")) && p.acts.equals(Arrays.asList("typed sushi")));
+    p = new Guided(page(), null);
+    p.cursor = true;
+    out = run(p, new Plan(), dish, plain(dish), "Type the dish");
+    check("a typing step is typed at the cursor when the screen gives no text",
+        "done".equals(out.get("status")) && p.acts.equals(Arrays.asList("typed sushi")));
+    p = new Guided(page(), null);
+    out = run(p, new Plan(), dish, plain(dish), "Type the dish");
+    check("without a cursor a screen without text still hands back", "handed_back".equals(out.get("status")) && p.acts.isEmpty());
+    p = new Guided(box, typed);
+    out = run(p, new Plan().add("action", "type", "target", "e1", "value", "none"), dish, plain(dish), "Type the dish");
+    check("the only value there is needs no second guess", "done".equals(out.get("status")) && p.acts.equals(Arrays.asList("type e1@-1 sushi")));
+
+    check("a typing step names its value", "to_name".equals(PhoneSteps.meantValue("Type to_name in the box", values("name", "a", "to_name", "b").keySet()))
+        && PhoneSteps.meantValue("Type it", values("name", "a", "to_name", "b").keySet()) == null
+        && "name".equals(PhoneSteps.meantValue("Type it", values("name", "a").keySet())));
+    PhoneSteps.Screen two = PhoneSteps.readScreen(page(node("EditText", "", "content-desc=\"To\"", 100),
+        node("EditText", "", "content-desc=\"Subject\" focused=\"true\"", 300), node("EditText", "", "password=\"true\" content-desc=\"Key\"", 500)));
+    check("the box is the one with the cursor", "Subject".equals(PhoneSteps.boxFor(null, two.items).name)
+        && PhoneSteps.boxFor(null, PhoneSteps.readScreen(tiles).items) == null);
   }
 
   static Map<String, Object> run(Pretend phone, Plan jev, Map<String, String> values, Set<String> plain,
@@ -148,6 +448,10 @@ public final class PhoneStepsTest {
     city.put("city", "where to go");
     check("questions with a value match phone_steps.py",
         parity.get("q2").equals(MiniJson.write(PhoneSteps.questionsFor(s.items, city, plainText, ""))));
+    check("questions from the goal match phone_steps.py",
+        parity.get("q3").equals(MiniJson.write(PhoneSteps.missionQuestions(s.items, city, plainText))));
+    check("questions with going in circles match phone_steps.py",
+        parity.get("q4").equals(MiniJson.write(PhoneSteps.questionsFor(s.items, none, plainText, "", false, true))));
 
     // A row is found and pressed by its node.
     String indexed = home.replace("clickable=\"true\" bounds=\"[0,300]", "i=\"7\" clickable=\"true\" bounds=\"[0,300]");
@@ -271,6 +575,39 @@ public final class PhoneStepsTest {
         jev, "open Timer");
     check("password: handed back, nothing asked", "handed_back".equals(out.get("status")) && jev.states.isEmpty());
 
+    // Live mode waits at a PIN page itself; with full access a password box is filled in like any other.
+    final String locked = home.replace("content-desc=\"Label\"", "content-desc=\"Label\" password=\"true\"");
+    final String asksPin = "<hierarchy><node class=\"android.widget.FrameLayout\" package=\"com.example.clock\" bounds=\"[0,0][1080,2400]\">"
+        + "<node text=\"Enter your PIN\" bounds=\"[0,100][900,200]\" />"
+        + "<node class=\"android.widget.EditText\" password=\"true\" bounds=\"[0,300][900,400]\" /></node></hierarchy>";
+    jev = new Plan();
+    out = run(new Pretend(asksPin, next) {
+      @Override
+      public boolean stopsAtPin() {
+        return true;
+      }
+    }, jev, "open Timer");
+    check("a PIN page: live mode takes over", LivePin.WHY.equals(out.get("why")) && jev.states.isEmpty());
+    out = run(new Pretend(home, next) {
+      @Override
+      public boolean offLimits() {
+        return true;
+      }
+    }, jev, "open Timer");
+    check("a bank without full access: handed back, nothing asked", "this app is private".equals(out.get("why")) && jev.states.isEmpty());
+    Map<String, String> word = new LinkedHashMap<String, String>();
+    word.put("password", "mango7");
+    p = new Pretend(locked, locked) {
+      @Override
+      public boolean fullAccess() {
+        return true;
+      }
+    };
+    jev = new Plan().add("action", "type", "target", "e5", "value", "password").add("step_done", 0.9);
+    out = run(p, jev, word, new HashSet<String>(), "type the value named password into Label");
+    check("full access: a password is typed, and Jev does not read it", "done".equals(out.get("status"))
+        && p.acts.equals(Arrays.asList("type e5@-1 mango7")) && !MiniJson.write(jev.states).contains("mango7"));
+
     // Values: hidden unless plain; typed into the chosen box.
     String typed = home.replace("text=\"\" content-desc=\"Label\"", "text=\"Pune\" content-desc=\"Label\" focused=\"true\"");
     Map<String, String> values = new LinkedHashMap<String, String>();
@@ -286,6 +623,32 @@ public final class PhoneStepsTest {
     run(p, jev, values, new HashSet<String>(Arrays.asList("city")), "type the value named city into Label");
     check("a plain value stays readable", MiniJson.write(jev.states).contains("Pune soon"));
 
+    // Text that is gone a moment later is typed again, and handed back when it never stays.
+    final String empty = home.replace("Count down", "New note");
+    p = new Pretend(home, typed) {
+      @Override
+      public String look() {
+        if (acts.size() == 1) screen = empty;
+        return screen;
+      }
+    };
+    jev = new Plan().add("action", "type", "target", "e5", "value", "city").add("action", "type", "target", "e5", "value", "city");
+    out = run(p, jev, values, new HashSet<String>(), "type the value named city into Label");
+    check("text that did not stay is typed again", "done".equals(out.get("status")) && p.acts.size() == 2
+        && MiniJson.write(jev.states).contains("the text is not in the box"));
+    p = new Pretend(home, typed) {
+      @Override
+      public String look() {
+        if (!acts.isEmpty()) screen = home.replace("Count down", "Try " + acts.size());
+        return screen;
+      }
+    };
+    jev = new Plan();
+    for (int i = 0; i < 4; i++) jev.add("action", "type", "target", "e5", "value", "city");
+    out = run(p, jev, values, new HashSet<String>(), "type the value named city into Label");
+    check("text that never stays comes back", "handed_back".equals(out.get("status")) && p.acts.size() == PhoneSteps.TYPE_TRIES
+        && String.valueOf(out.get("why")).contains("did not stay"));
+
     // The step check also answers the next step: two steps, two questions.
     p = new Pretend(home, next);
     jev = new Plan().add("action", "tap", "target", "e1")
@@ -295,11 +658,300 @@ public final class PhoneStepsTest {
         && !jev.asked.get(0).containsKey("next_action") && jev.asked.get(1).containsKey("next_target")
         && !jev.states.get(1).containsKey("next_step"));
 
+    // The goal is the mission (operator, 18 Dec 2026): the step's element is missing, so one move toward the goal.
+    p = new Pretend(home, next);
+    jev = new Plan().add("action", "none").add("action", "tap", "target", "e1")
+        .add("step_done", 0.4, "action", "tap", "target", "e1").add("step_done", 0.9);
+    progress = new LinkedHashMap<String, Object>();
+    out = PhoneSteps.run("use the clock", Arrays.asList("tap Directions"), new LinkedHashMap<String, String>(),
+        new LinkedHashMap<String, String>(), new HashSet<String>(), p, jev, progress);
+    List<Object> history = (List<Object>) jev.states.get(2).get("history");
+    check("goal move: done, marked and remembered", "done".equals(out.get("status"))
+        && "tap Group \"Timer\" (toward the goal)".equals(((List<Object>) progress.get("did")).get(0))
+        && MiniJson.write(jev.asked.get(1)).contains("Set the step aside") && !jev.asked.get(1).containsKey("step_done")
+        && history.size() == 1 && "the goal".equals(((Map<String, Object>) history.get(0)).get("for")));
+    check("not on this screen: nothing leads toward the goal either", String.valueOf(run(new Pretend(home, next),
+        new Plan().add("action", "tap", "target", "none"), "open Timer").get("why"))
+        .equals("not on this screen; nothing here leads toward the goal either"));
+
+    // The history runs across steps.
+    p = new Pretend(home, next);
+    jev = new Plan().add("action", "tap", "target", "e1")
+        .add("step_done", 0.6, "next_action", "tap", "next_target", "e1").add("step_done", 0.9);
+    out = run(p, jev, "open Timer", "open Timer again");
+    history = (List<Object>) jev.states.get(2).get("history");
+    check("history across steps", "done".equals(out.get("status")) && history.size() == 2
+        && Integer.valueOf(1).equals(((Map<String, Object>) history.get(0)).get("step"))
+        && Integer.valueOf(2).equals(((Map<String, Object>) history.get(1)).get("step")));
+
+    // Going in circles: the same screen acted on a third time.
+    p = new Pretend(home, home);
+    out = run(p, new Plan().add("action", "scroll_down").add("action", "scroll_down").add("action", "scroll_down"),
+        "find the Alarm row");
+    check("same screen a third time: circles", "handed_back".equals(out.get("status"))
+        && String.valueOf(out.get("why")).contains("third time") && p.acts.size() == 2);
+
+    // Jev's own "going in circles", asked once the job has four actions.
+    p = new Pretend(home, null) {
+      int moved = 0;
+
+      @Override
+      public String act(String kind, PhoneSteps.Item item, String text) throws PhoneSteps.Stopped {
+        acts.add(kind);
+        screen = home.replace("Count down", "Page " + (++moved));
+        return screen;
+      }
+    };
+    jev = new Plan().add("action", "scroll_down").add("action", "scroll_down").add("action", "scroll_down")
+        .add("action", "scroll_down").add("circles", 0.9);
+    out = run(p, jev, "find the Alarm row");
+    check("Jev says circles: handed back", "handed_back".equals(out.get("status"))
+        && String.valueOf(out.get("why")).contains("no closer") && p.acts.size() == 4
+        && !jev.asked.get(3).containsKey("circles") && jev.asked.get(4).containsKey("circles"));
+
+    // A long job: up to 25 actions in full, then the oldest five at a time as a short summary.
+    p = new Pretend(home, null) {
+      int moved = 0;
+
+      @Override
+      public String act(String kind, PhoneSteps.Item item, String text) throws PhoneSteps.Stopped {
+        acts.add(kind);
+        screen = home.replace("Count down", "Page " + (++moved));
+        return screen;
+      }
+    };
+    jev = new Plan();
+    for (int i = 0; i < 26; i++) jev.add("action", "scroll_down");
+    jev.add("step_done", 0.9);
+    out = run(p, jev, "find the Alarm row");
+    Map<String, Object> earlier = (Map<String, Object>) jev.states.get(26).get("earlier");
+    check("long job: 25 in full, then 5 summed up", "done".equals(out.get("status"))
+        && ((List<Object>) jev.states.get(25).get("history")).size() == 25 && !jev.states.get(25).containsKey("earlier")
+        && ((List<Object>) jev.states.get(26).get("history")).size() == 21 && earlier != null
+        && Integer.valueOf(5).equals(earlier.get("actions")));
+    check("folding five at a time", PhoneSteps.folded(25) == 0 && PhoneSteps.folded(26) == 5
+        && PhoneSteps.folded(30) == 5 && PhoneSteps.folded(31) == 10);
+
+    // About three minutes alone: a check-in with the assistant.
+    p = new Pretend(home, next) {
+      int clock = 0;
+
+      @Override
+      public long now() {
+        return clock++ == 0 ? 0 : PhoneSteps.MAX_MS + 1;
+      }
+    };
+    out = run(p, new Plan(), "open Timer");
+    check("three minutes: check-in", "handed_back".equals(out.get("status"))
+        && String.valueOf(out.get("why")).startsWith("check-in"));
+
     // Stop ends it at once.
     p = new Pretend(home, next);
     p.stopAt = true;
     out = run(p, new Plan().add("action", "tap", "target", "e1"), "open Timer");
     check("stop: stopped", "stopped".equals(out.get("status")));
+
+    // Every move a hand can make (operator, 18 Dec 2026): the same words and the same swipes as phone_steps.py.
+    check("drop questions match phone_steps.py",
+        parity.get("q5").equals(MiniJson.write(PhoneSteps.dropQuestions(s.items, plainText))));
+    check("the look question matches phone_steps.py",
+        parity.get("q6").equals(MiniJson.write(PhoneSteps.chosenQuestion(PhoneSteps.describe(s.items.get(0))))));
+    check("results read as in phone_steps.py", parity.get("results").equals(
+        Arrays.asList(PhoneSteps.CHANGED, PhoneSteps.NOTHING, PhoneSteps.CHOSEN)));
+    check("hand-backs read as in phone_steps.py", parity.get("pressed").equals(Arrays.asList(
+        PhoneSteps.pressedWhy(PhoneSteps.CHOSEN), PhoneSteps.pressedWhy(PhoneSteps.NOTHING),
+        PhoneSteps.pressedWhy("unseen"))));
+
+    // A press that leaves the text as it was (District's times, 18 Dec 2026): a picture decides.
+    Snapping still = new Snapping(home, new byte[]{1});
+    jev = new Plan().add("action", "tap", "target", "e1").add("chosen", 0.98).add("step_done", 0.4);
+    out = run(still, jev, "open Timer");
+    check("chosen by its look alone: done, pressed once", "done".equals(out.get("status")) && still.acts.size() == 1
+        && still.snaps == 1 && jev.asked.get(1).keySet().equals(new HashSet<String>(Arrays.asList("chosen")))
+        && "screen".equals(jev.states.get(1).get("screen_picture"))
+        && MiniJson.write(jev.states.get(2)).contains("chosen now") && !jev.states.get(2).containsKey("screen_picture"));
+    still = new Snapping(home, new byte[]{1});
+    out = run(still, new Plan().add("action", "tap", "target", "e1").add("chosen", 0.98)
+        .add("action", "tap", "target", "e1"), "open Timer");
+    check("already chosen: never pressed again", String.valueOf(out.get("why")).startsWith("already chosen")
+        && still.acts.size() == 1);
+    still = new Snapping(home, new byte[]{1});
+    jev = new Plan().add("action", "tap", "target", "e1").add("chosen", 0.02).add("action", "tap", "target", "e1");
+    out = run(still, jev, "open Timer");
+    check("a failed press: a picture was looked at", PhoneSteps.pressedWhy(PhoneSteps.NOTHING).equals(out.get("why"))
+        && still.acts.size() == 1 && still.snaps == 1 && jev.states.get(2).containsKey("screen_picture"));
+    still = new Snapping(home, null);
+    out = run(still, new Plan().add("action", "tap", "target", "e1").add("action", "tap", "target", "e1"), "open Timer");
+    check("no picture: not called a failure", PhoneSteps.pressedWhy("unseen").equals(out.get("why"))
+        && still.acts.size() == 1);
+    still = new Snapping(home, new byte[]{1}) {
+      @Override
+      public String look() throws PhoneSteps.Stopped {
+        looks++;
+        return looks == 1 ? screen : (screen = next);
+      }
+    };
+    jev = new Plan().add("action", "tap", "target", "e1").add("step_done", 0.6);
+    out = run(still, jev, "open Timer");
+    check("a page that comes late is a change", "done".equals(out.get("status")) && still.snaps == 0
+        && MiniJson.write(jev.states.get(1)).contains("screen changed"));
+
+    boolean swipesSame = true;
+    for (Object c : (List<Object>) parity.get("swipes")) {
+      List<Object> sw = (List<Object>) c;
+      List<Object> b = (List<Object>) sw.get(1);
+      int[] box = b == null ? null : new int[]{num(b.get(0)), num(b.get(1)), num(b.get(2)), num(b.get(3))};
+      int[] got = PhoneSteps.swipePoints((String) sw.get(0), box, num(sw.get(2)), num(sw.get(3)));
+      List<Object> want = (List<Object>) sw.get(4);
+      for (int i = 0; i < 4; i++) swipesSame &= got[i] == num(want.get(i));
+    }
+    check("swipe points match phone_steps.py", swipesSame && ((List<Object>) parity.get("swipes")).size() >= 9);
+    Map<String, Object> lineOf = new LinkedHashMap<String, Object>();
+    lineOf.put("step", 2);
+    lineOf.put("action", "tap");
+    lineOf.put("item", "Button \"Directions\"");
+    lineOf.put("result", "screen changed");
+    lineOf.put("for", "the goal");
+    check("action line matches phone_steps.py", parity.get("line").equals(PhoneSteps.actionLine(lineOf)));
+    lineOf.remove("for");
+    lineOf.put("item", "");
+    check("action line without an element", "step 2: tap -> screen changed".equals(PhoneSteps.actionLine(lineOf)));
+    PhoneSteps.Screen boxed = PhoneSteps.readScreen(home);
+    check("an element knows its box", Arrays.equals(new int[]{0, 300, 1080, 500}, boxed.items.get(0).box));
+
+    p = new Pretend(home, next);
+    out = run(p, new Plan().add("action", "long_press", "target", "e1").add("step_done", 0.9), "hold Timer");
+    check("press and hold: on the element", "done".equals(out.get("status"))
+        && p.acts.equals(Arrays.asList("long_press e1@-1")));
+    check("press and hold needs an element", "handed_back".equals(run(new Pretend(home, next),
+        new Plan().add("action", "long_press", "target", "none"), "hold Timer").get("status")));
+    p = new Pretend(home, next);
+    out = run(p, new Plan().add("action", "swipe_left").add("step_done", 0.9), "next page");
+    check("swipe with no element: across the screen", "done".equals(out.get("status"))
+        && p.acts.equals(Arrays.asList("swipe_left")));
+    p = new Pretend(home, next);
+    progress = new LinkedHashMap<String, Object>();
+    out = PhoneSteps.run("use the clock", Arrays.asList("pull the panel up"), new LinkedHashMap<String, String>(),
+        new LinkedHashMap<String, String>(), new HashSet<String>(), p,
+        new Plan().add("action", "swipe_up", "target", "e1").add("step_done", 0.9), progress);
+    check("swipe across an element", "done".equals(out.get("status")) && p.acts.equals(Arrays.asList("swipe_up e1@-1"))
+        && "swipe_up Group \"Timer\"".equals(((List<Object>) progress.get("did")).get(0)));
+    for (String key : new String[]{"home", "recent_apps", "notifications", "quick_settings"}) {
+      p = new Pretend(home, next);
+      out = run(p, new Plan().add("action", key).add("step_done", 0.9), "go there");
+      check(key + ": made with no element", "done".equals(out.get("status")) && p.acts.equals(Arrays.asList(key)));
+    }
+    // Pressed again, a phone key closes what it opened: once it has landed, the step is done.
+    p = new Pretend(home, next);
+    out = run(p, new Plan().add("action", "recent_apps").add("action", "recent_apps"), "show recent apps");
+    check("a phone key is not pressed twice", "done".equals(out.get("status"))
+        && p.acts.equals(Arrays.asList("recent_apps")));
+    // A swipe that may be final (slide to pay, swipe to delete) stays with the assistant.
+    p = new Pretend(home, next);
+    out = run(p, new Plan().add("action", "swipe_right", "irreversible", 0.7), "slide to pay");
+    check("final swipe: needs_you", "needs_you".equals(out.get("status")) && p.acts.isEmpty()
+        && String.valueOf(out.get("why")).contains("swipe"));
+    p = new Pretend(home, next);
+    out = run(p, new Plan().add("action", "swipe_left", "target", "e2"), "swipe it away");
+    check("swipe on a final word: needs_you", "needs_you".equals(out.get("status")) && p.acts.isEmpty());
+    // A drag asks where to drop, in one more question.
+    p = new Pretend(home, next);
+    jev = new Plan().add("action", "drag", "target", "e1").add("drop", "e3").add("step_done", 0.9);
+    progress = new LinkedHashMap<String, Object>();
+    out = PhoneSteps.run("use the clock", Arrays.asList("move Timer below Vibrate"), new LinkedHashMap<String, String>(),
+        new LinkedHashMap<String, String>(), new HashSet<String>(), p, jev, progress);
+    check("drag: dropped where Jev said", "done".equals(out.get("status"))
+        && p.acts.equals(Arrays.asList("drag e1@-1 onto e3")) && jev.asked.get(1).size() == 1
+        && jev.asked.get(1).containsKey("drop")
+        && "drag Group \"Timer\" onto Group \"Vibrate\" (off)".equals(((List<Object>) progress.get("did")).get(0))
+        && Integer.valueOf(3).equals(progress.get("jev_calls")));
+    p = new Pretend(home, next);
+    out = run(p, new Plan().add("action", "drag", "target", "e1"), "move Timer");
+    check("drag with nowhere to drop: handed back", "handed_back".equals(out.get("status")) && p.acts.isEmpty()
+        && "not sure where to drop it".equals(out.get("why")));
+    p = new Pretend(home, next);
+    out = run(p, new Plan().add("action", "drag", "target", "e1").add("drop", "e2"), "move Timer");
+    check("drop on a final word: needs_you", "needs_you".equals(out.get("status")) && p.acts.isEmpty());
+    // A finger gesture nobody can make: the step goes back, and nothing is claimed as done.
+    final Pretend base = new Pretend(home, next);
+    PhoneSteps.Phone noFinger = new PhoneSteps.Phone() {
+      @Override
+      public String look() throws PhoneSteps.Stopped {
+        return base.look();
+      }
+
+      @Override
+      public String app() {
+        return base.app();
+      }
+
+      @Override
+      public String act(String kind, PhoneSteps.Item item, String text) throws PhoneSteps.Unable {
+        throw new PhoneSteps.Unable("this move needs a finger gesture");
+      }
+
+      @Override
+      public void pause(long ms) {}
+
+      @Override
+      public long now() {
+        return 0;
+      }
+    };
+    progress = new LinkedHashMap<String, Object>();
+    out = PhoneSteps.run("use the clock", Arrays.asList("pull the panel up"), new LinkedHashMap<String, String>(),
+        new LinkedHashMap<String, String>(), new HashSet<String>(), noFinger,
+        new Plan().add("action", "swipe_up", "target", "e1"), progress);
+    check("a gesture nobody can make: handed back", "handed_back".equals(out.get("status"))
+        && "this move needs a finger gesture".equals(out.get("why")) && ((List<Object>) progress.get("did")).isEmpty());
+
+    // The server's running summary rides in the state; the one made here fills the gap (operator, 18 Dec 2026).
+    final List<Integer> offered = new ArrayList<Integer>();
+    final Map<String, Object>[] made = new Map[]{null};
+    PhoneSteps.Notes notes = new PhoneSteps.Notes() {
+      @Override
+      public void offer(String goal, List<Map<String, Object>> history) {
+        offered.add(history.size());
+      }
+
+      @Override
+      public Map<String, Object> latest() {
+        return made[0];
+      }
+    };
+    p = new Pretend(home, null) {
+      int moved = 0;
+
+      @Override
+      public String act(String kind, PhoneSteps.Item item, String text) throws PhoneSteps.Stopped {
+        acts.add(kind);
+        screen = home.replace("Count down", "Page " + (++moved));
+        if (moved == 7) {
+          Map<String, Object> m = new LinkedHashMap<String, Object>();
+          m.put("text", "Scrolled five pages; no Alarm row yet.");
+          m.put("actions", 5);
+          made[0] = m;
+        }
+        return screen;
+      }
+    };
+    jev = new Plan();
+    for (int i = 0; i < 31; i++) jev.add("action", "scroll_down");
+    jev.add("step_done", 0.9);
+    out = PhoneSteps.run("find the Alarm row", Arrays.asList("find the Alarm row"), new LinkedHashMap<String, String>(),
+        new LinkedHashMap<String, String>(), new HashSet<String>(), p, jev, new LinkedHashMap<String, Object>(), notes);
+    Map<String, Object> late = jev.states.get(31);
+    check("summary: offered every five actions", "done".equals(out.get("status"))
+        && offered.equals(Arrays.asList(5, 10, 15, 20, 25, 30)));
+    check("summary: rides in the state once it has come", !jev.states.get(6).containsKey("summary")
+        && "Scrolled five pages; no Alarm row yet.".equals(((Map<String, Object>) jev.states.get(7).get("summary")).get("text")));
+    check("summary: covers the folded actions, so the one made here is left out",
+        ((List<Object>) jev.states.get(26).get("history")).size() == 21 && !jev.states.get(26).containsKey("earlier")
+            && jev.states.get(26).containsKey("summary"));
+    check("summary: a late one leaves the gap to the one made here", late.containsKey("summary")
+        && Integer.valueOf(10).equals(((Map<String, Object>) late.get("earlier")).get("actions")));
+
+    guided();
 
     // Answers that were not offered are refused.
     Map<String, Object> qs = PhoneSteps.questionsFor(s.items, none, plainText, "");

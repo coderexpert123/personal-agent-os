@@ -50,6 +50,7 @@ export function shadowConversation(input: Pick<RouteTurnInput, 'store' | 'conver
 /** Earlier turns read back per conversation: enough to tell how long it has grown
  *  and which models have read it. The ratchet itself looks at the newest few. */
 const RECENT_TURNS = 12;
+const WHOLE_LOG = 32 * 1024 * 1024;
 
 export interface RouteTurnInput {
   topicKey: string;
@@ -469,6 +470,11 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
     const k = Math.min(10, Math.max(1, Number.isFinite(kRaw) ? Math.trunc(kRaw as number) : 2));
     const history = (input.readEffortHistory ?? readEffortHistory)(
       shadowPath, input.topicKey, input.store, Math.max(k, RECENT_TURNS), shadowConversation(input).conversation);
+    // A model the person named stands for the whole conversation, so one that lay
+    // idle past the short read above is looked up in the whole log.
+    const conversation = shadowConversation(input).conversation;
+    const askedBefore = conversation === undefined ? undefined
+      : (history[0] ?? (input.readEffortHistory ?? readEffortHistory)(shadowPath, input.topicKey, input.store, 1, conversation, WHOLE_LOG)[0])?.wish;
     const ratchet = resolveEffortMove(needs.score, history, k);
     const effectiveScore = ratchet.effective;
     const move: EffortMove = ratchet.move;
@@ -629,6 +635,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
       ...(sel !== undefined && pinned !== undefined ? { fixedModel: { worker: sel.cli, model: pinned } } : {}),
       ...(input.ask ? { ask: input.ask } : {}),
       ...(input.askedUp ? { askedUp: true } : {}),
+      ...(askedBefore !== undefined ? { askedBefore } : {}),
     });
     const { hops, raised, lastAnswer } = judgment;
     // The brain chooses a model, and its assistant comes with it: the chain
@@ -740,6 +747,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
       ...(judgment.pick ? { pick: judgment.pick } : {}),
       ...(lastAnswer ? { lastAnswer } : {}),
       ...(raised ? { raised } : {}),
+      ...(judgment.wish !== undefined ? { wish: judgment.wish } : {}),
       ...(input.askedUp ? { askedUp: true as const } : {}),
       ...shadowExtras(needs, chain),
       ...scoringExtras,

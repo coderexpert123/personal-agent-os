@@ -8,6 +8,7 @@ import { tmpdir } from 'os';
 import { exclusiveLockKey } from '../src/commands/run.js';
 import { repoRootFromModule } from '../src/lib/git-root.js';
 import { updateBuildDirs, updateCommand, type GitCallResult, type UpdateDeps } from '../src/commands/update.js';
+import type { PageArgs } from '../src/lib/flow/page.js';
 
 // ---- fake git: canned results keyed by `args.join(' ')`, every call logged ----
 
@@ -486,6 +487,31 @@ describe('pa update', () => {
         assert.strictEqual((await runUpdate(good.deps, ['--from', 'peers'])).code, 0);
         const st3 = JSON.parse(readFileSync(statePath, 'utf8'));
         assert.strictEqual(st3.ok, true); assert.strictEqual(st3.failingSince, null);
+      } finally {
+        if (prevHome === undefined) delete process.env.PA_HOME; else process.env.PA_HOME = prevHome;
+        rmSync(home, { recursive: true, force: true });
+      }
+    });
+
+    it('--from peers: a failed check after a good build pages the check, not the build, and the exchange counts as done', async () => {
+      const prevHome = process.env.PA_HOME;
+      const home = mkdtempSync(join(tmpdir(), 'update-peers-'));
+      process.env.PA_HOME = home;
+      try {
+        const pages: PageArgs[] = [];
+        const { deps } = fromDeps({ code: 0, lines: [`SYNC-IN DONE tip=${tip} recorded=0 merged=1`] }, {
+          gitWorkflowFn: async () => ({ enabled: true, refs: REFS, flow: { machines: ['mac', 'windows'] } }),
+          verifyFn: async () => ({ verdict: 'FAIL' as const, problems: ['health: pa health did not finish within 600 s'] }),
+          pageFn: (p) => { pages.push(p); return true; },
+          shareFn: () => ({ ok: true, tip, err: '' }),
+        });
+        assert.strictEqual((await runUpdate(deps, ['--from', 'peers'])).code, 1);
+        assert.deepStrictEqual(pages.map((p) => p.dedupKey), ['flow-exchange-check:mac']);
+        assert.doesNotMatch(pages[0]!.subject, /rebuild failed/);
+        assert.match(pages[0]!.body, /- health: pa health did not finish within 600 s\n/);
+        assert.match(pages[0]!.body, /was built and is in place/);
+        const st = JSON.parse(readFileSync(join(home, 'flow', 'exchange-state.json'), 'utf8'));
+        assert.deepStrictEqual([st.ok, st.word, st.failingSince], [true, 'DONE', null]);
       } finally {
         if (prevHome === undefined) delete process.env.PA_HOME; else process.env.PA_HOME = prevHome;
         rmSync(home, { recursive: true, force: true });

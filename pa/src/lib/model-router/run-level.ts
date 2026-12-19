@@ -61,7 +61,7 @@ const DEAR_PRICE = 30;
 export const RUN_INSTRUCTIONS =
   'One of these will do this turn: a model at a thinking level. Each option says what the model and the level are for, how ' +
   'good it is (score: independent tests and real users, about 20 to 70), how often this person had to correct it, and what ' +
-  'it uses up. Choose the one that uses the least and will still get the turn right the first time: a wrong or shallow ' +
+  'it uses up. If the person asks for a level of thinking, follow that. Choose the one that uses the least and will still get the turn right the first time: a wrong or shallow ' +
   'answer costs more than a stronger option. Judge the work that has to be done, not the length of the message. Read ' +
   'context_digest and running_now. A short go-ahead, answer or correction ("yes, do it", "fix everything", "continue") is ' +
   'as hard as the work it starts or continues; only passing on finished work (posting, sending, saving it) is light. What ' +
@@ -74,11 +74,25 @@ export const LAST_ANSWER_INSTRUCTIONS =
   'text is the person\'s new message. context_digest holds their messages in this conversation, newest first (text itself ' +
   'may be the first of them). Does text show that the assistant\'s last answer got it wrong?';
 export const LAST_ANSWER_OPTIONS = [
-  ['fine', 'No sign of that: a new request, a question, a go-ahead, an answer to a question, a new detail, comments or questions on parts of an answer, an automatic or relayed message that the person did not write, or the person changing their own mind or adding a wish they had not said before.'],
+  ['fine', 'No sign of that: a new request, a question, a go-ahead, an answer to a question, a new detail, comments or questions on parts of an answer, an automatic or relayed message that the person did not write, the person only saying which model to use, or the person changing their own mind or adding a wish they had not said before.'],
   ['missed', 'Yes: the person is annoyed, says it is wrong or not what they asked, has to repeat or re-explain something they already said, or asks for the same piece of work to be fixed or redone because it was done badly.'],
 ] as const;
 /** How sure the brain must be that the last answer missed. */
 const MISSED_SURE = 0.7;
+
+/** A run asked to hand its turn up (operator, 2026-12-18, vi-a0f71b3162bc): the
+ *  run exits with its reason and notes, and the brain, not the run, decides
+ *  whether the same setting carries on or a stronger one takes over. */
+export const HAND_UP_INSTRUCTIONS =
+  'The run working on this request at running_now stopped and asked for a stronger model or more thinking; text starts with its reason ' +
+  'and notes on what it did and what is left. Judge from the work, the notes and what each option is for, not from the run\'s own worry: ' +
+  'does what is left need more than running_now is for?';
+export const HAND_UP_OPTIONS = [
+  ['stay', 'The same setting can do it well: the work is long or has many steps but each is within what it is for, the hard part is already done, or the doubt is about facts the run can check itself.'],
+  ['raise', 'It needs more: deep reasoning, a hard fault or proof, careful review across many parts, a costly decision beyond what the setting is for, or the run already tried and failed.'],
+] as const;
+/** How sure the brain must be that a hand-up needs more. */
+export const RAISE_SURE = 0.6;
 
 /** Asked only while the conversation is on an expensive model: it was brought in
  *  for one hard answer, so it has to earn the next turn too. */
@@ -91,6 +105,21 @@ export const STAY_OPTIONS = [
 ] as const;
 /** How sure the brain must be that the expensive model is still needed. */
 const STAY_SURE = 0.6;
+
+/** Asked on every turn (operator, 2026-12-18, vi-32016c0664eb): "No need to come to
+ *  Fable, stick to Opus" was read as an answer that missed, which only ever moves
+ *  up, so it ran on Fable. A model the person names is its own question, and what
+ *  they name comes before every rule below. */
+export const WISH_INSTRUCTIONS =
+  'Which model does the person want to do the work in this conversation? text is their new message; context_digest holds their ' +
+  'earlier ones, newest first; asked_before is a wish they already gave, if any. Count only their own words about which model ' +
+  'should answer or do this work, in any wording ("stick to Opus", "no need for Fable here"); speech to text may misspell a ' +
+  'name ("fables"). The newest wish wins.';
+const WISH_NONE = 'No wish about it. Also when models are only the subject: asking which model ran, comparing, testing, training or ' +
+  'switching models on or off, how models get chosen in general, or which model a tool or a product being built should use.';
+const WISH_OVER = 'They gave a wish earlier and it no longer holds: they leave the choice open again, or it was only for an earlier piece of work that is done.';
+/** How sure the brain must be of a wish, or of its end. */
+const WISH_SURE = 0.6;
 
 /** One model a worker can run, with the levels it can run at. */
 export interface RunModel {
@@ -277,9 +306,13 @@ export interface RunLevelInput {
   hold?: boolean;
   /** lastRun was itself a raise of the same model's effort. */
   effortTried?: boolean;
+  /** The wish that stands from earlier turns ("use:<model>" or "not:<model>"). */
+  askedBefore?: string;
   /** The run working on this turn asked to hand it to a stronger model or more
-   *  thinking (voice-inbox step_up.py): treated like an answer that missed, so
-   *  only something above lastRun is offered, and the turn is stamped raised. */
+   *  thinking (voice-inbox step_up.py). The brain first judges whether it needs
+   *  more (HAND_UP_OPTIONS): "stay" keeps lastRun; "raise" or no answer is
+   *  treated like an answer that missed, so only something above lastRun is
+   *  offered, and the turn is stamped raised. */
   askedUp?: boolean;
   /** This conversation's earlier turns, newest first. */
   recent?: readonly RecentRun[];
@@ -305,6 +338,31 @@ export interface RunLevelResult {
   lastAnswer?: { model: string; effort?: string; missed: number; score?: number };
   /** The last answer missed, so this turn was moved above the run that gave it. */
   raised?: true;
+  /** The model the person wants ("use:<model>") or does not want ("not:<model>")
+   *  in this conversation; the next turn gets it back as `askedBefore`. */
+  wish?: string;
+}
+
+/** "claude-opus-5-5" -> "claude-opus": people name the family, and older versions
+ *  of it are on offer beside the newest. */
+const family = (key: string): string => scoreKey(key).replace(/-\d+(?=-|$)/g, '');
+const newer = (a: string, b: string): boolean => {
+  const [x, y] = [a, b].map((k) => (scoreKey(k).match(/\d+/g) ?? []).map(Number));
+  const i = x.findIndex((n, at) => n !== y[at]);
+  return i >= 0 && x[i] > (y[i] ?? -1);
+};
+/** "use" is that one model; "not" is its whole family. */
+const wishAllows = (wish: string, o: RunOption): boolean =>
+  wish.startsWith('use:') ? scoreKey(o.key) === scoreKey(wish.slice(4)) : family(o.key) !== family(wish.slice(4));
+
+function wishOptions(models: readonly RunOption[]): Array<readonly [string, string]> {
+  return models.flatMap((o): Array<readonly [string, string]> => {
+    const older = models.some((x) => family(x.key) === family(o.key) && newer(x.key, o.key));
+    return older ? [[`use:${o.key}`, `They want this older version and say its number: ${o.key}.`]] : [
+      [`use:${o.key}`, `They want ${o.key} (on ${o.worker}) to do the work; also when they say only the name, without a version.`],
+      [`not:${o.key}`, `They do not want ${family(o.key)} for it and name no other model.`],
+    ];
+  });
 }
 
 const choice = (instructions: string, options: ReadonlyArray<readonly [string, string]>): TypeSafeQuestion => ({
@@ -355,7 +413,14 @@ export function withFloor(options: readonly RunOption[], last: RunOption, floor:
 }
 
 export async function decideRunLevels(input: RunLevelInput): Promise<RunLevelResult> {
-  const unchanged: RunLevelResult = { hops: [...input.hops] };
+  return decide(input, input.askedBefore, false);
+}
+
+/** `wish` limits the options. A message that changes it is decided again under
+ *  the new one (`settled`), so only that turn costs a second request. */
+async function decide(input: RunLevelInput, wish: string | undefined, settled: boolean): Promise<RunLevelResult> {
+  const standing = wish !== undefined ? { wish } : {};
+  const unchanged: RunLevelResult = { hops: [...input.hops], ...standing };
   try {
     if (input.text.trim() === '') return unchanged;
     const { deps, home } = input;
@@ -374,6 +439,21 @@ export async function decideRunLevels(input: RunLevelInput): Promise<RunLevelRes
       if (known.length > 0) byWorker.set(hop.worker, known);
     }
     if (byWorker.size === 0 || (input.homeFixed && home !== undefined && !byWorker.has(home))) return unchanged;
+    const models = new Map([...byWorker.values()].flat().map((o) => [scoreKey(o.key), o] as const));
+    // What the person named, where it can run at all. An assistant without it stays
+    // as the backup; a model they do not want is nobody's backup.
+    const reach = input.homeFixed && home !== undefined ? byWorker.get(home)! : [...byWorker.values()].flat();
+    const limit = wish !== undefined && !input.fixedModel && reach.some((o) => wishAllows(wish, o)) ? wish : undefined;
+    const named = input.fixedModel !== undefined || limit?.startsWith('use:') === true;
+    const backups = new Map<string, RunOption[]>();
+    if (limit !== undefined) {
+      for (const [w, all] of [...byWorker]) {
+        const left = all.filter((o) => wishAllows(limit, o));
+        if (left.length > 0) { byWorker.set(w, left); continue; }
+        byWorker.delete(w);
+        if (named) backups.set(w, all);
+      }
+    }
 
     // 2. Where this turn may run: home while something there is good enough.
     const every = [...byWorker.values()].flat();
@@ -382,7 +462,7 @@ export async function decideRunLevels(input: RunLevelInput): Promise<RunLevelRes
     // On an expensive model this message's own difficulty counts, not the one held
     // from earlier: "post it" after the hardest work is not hard. Never under 3,
     // since a short message says little; whether the hard part goes on is asked.
-    const difficulty = last && isDear(last) && !input.fixedModel ? Math.min(held, Math.max(input.needs.score, 3)) : held;
+    const difficulty = last && isDear(last) && !named ? Math.min(held, Math.max(input.needs.score, 3)) : held;
     const bar = scored ? DIFFICULTY_BAR[difficulty - 1] : undefined;
     const clears = (o: RunOption): boolean => bar === undefined || o.strength >= bar - BAR_SLACK;
     const rested = every.filter((o) => !input.avoid?.has(o.worker));
@@ -397,9 +477,9 @@ export async function decideRunLevels(input: RunLevelInput): Promise<RunLevelRes
 
     // 3. The shortlist, light to strong.
     const cheap = [...pool].sort(byCost);
-    const good = input.fixedModel ? cheap : cheap.filter((o) => clears(o) && (o === last || !beaten(o, cheap)));
+    const good = named ? cheap : cheap.filter((o) => clears(o) && (o === last || !beaten(o, cheap)));
     const offered = new Set<RunOption>(scored ? good.slice(0, OFFER) : good);
-    if (scored && !input.fixedModel) {
+    if (scored && !named) {
       const next = DIFFICULTY_BAR.find((b) => b > (bar ?? 0));
       const add = (want: (o: RunOption) => boolean): void => {
         for (const o of cheap.filter((x) => !offered.has(x) && want(x) && !beaten(x, cheap)).slice(0, Math.max(0, OFFER_STRONGER - [...offered].filter(want).length))) offered.add(o);
@@ -415,7 +495,7 @@ export async function decideRunLevels(input: RunLevelInput): Promise<RunLevelRes
     }
     // An expensive model is for an answer that missed, for the hardest work, or
     // for when nothing else is good enough (operator, 2026-12-17, vi-b1a481c5979f).
-    const careful = scored && !input.fixedModel && difficulty < 5 && [...offered].some((o) => !isDear(o) && clears(o));
+    const careful = scored && !named && difficulty < 5 && [...offered].some((o) => !isDear(o) && clears(o));
     const judgesLast = input.lastRun !== undefined && (input.contextDigest ?? '').trim() !== '';
     const list = [...offered].filter((o) => !careful || judgesLast || input.askedUp === true || !isDear(o)).sort(byStrength);
     if (list.length === 0) return unchanged;
@@ -426,6 +506,10 @@ export async function decideRunLevels(input: RunLevelInput): Promise<RunLevelRes
     if (list.length > 1) questions.run = choice(RUN_INSTRUCTIONS, list.map((o) => [o.id, optionText(o)] as const));
     // A hand-up has no finished answer to judge: the run asked for more itself.
     if (judgesLast && input.askedUp !== true) questions.last_answer = choice(LAST_ANSWER_INSTRUCTIONS, LAST_ANSWER_OPTIONS);
+    if (input.askedUp === true && last !== undefined) questions.hand_up = choice(HAND_UP_INSTRUCTIONS, HAND_UP_OPTIONS);
+    if (!settled && !input.fixedModel) {
+      questions.wish = choice(WISH_INSTRUCTIONS, [['none', WISH_NONE], ['over', WISH_OVER], ...wishOptions([...models.values()])]);
+    }
     if (onDear) questions.stay = choice(STAY_INSTRUCTIONS, STAY_OPTIONS);
     const allowance = Object.fromEntries([...new Set(list.map((o) => o.worker))].flatMap((w) => {
       const t = allowanceText(input.allowance?.get(w));
@@ -437,6 +521,7 @@ export async function decideRunLevels(input: RunLevelInput): Promise<RunLevelRes
         context_digest: (input.contextDigest ?? '').slice(0, CONTEXT_CHARS),
         kind_of_work: input.needs.tier,
         difficulty,
+        ...(input.askedBefore !== undefined ? { asked_before: input.askedBefore.replace(':', ' ') } : {}),
         ...(input.runningNow ? { running_now: input.runningNow } : {}),
         ...(Object.keys(allowance).length > 0 ? { allowance } : {}),
       },
@@ -448,11 +533,17 @@ export async function decideRunLevels(input: RunLevelInput): Promise<RunLevelRes
       if (!scored) return unchanged;
     }
     const answers = result?.ok ? result.answers : {};
+    const said = answers.wish?.type === 'choice' && (answers.wish.probabilities?.[answers.wish.choice] ?? 0) >= WISH_SURE ? answers.wish.choice : 'none';
+    if (said !== 'none' && (said === 'over' ? undefined : said) !== wish) return await decide(input, said === 'over' ? undefined : said, true);
 
     // 5. Choose, above the run that missed when one did.
     const verdict = answers.last_answer;
     const missedP = verdict?.type === 'choice' ? verdict.probabilities?.missed : undefined;
-    const missed = input.askedUp === true || (missedP ?? 0) >= MISSED_SURE;
+    // A hand-up the brain did not answer still goes up: the run asked.
+    const handUp = answers.hand_up;
+    const raiseP = handUp?.type === 'choice' ? handUp.probabilities?.raise ?? (handUp.choice === 'raise' ? 1 : 0) : undefined;
+    const handUpStays = input.askedUp === true && last !== undefined && raiseP !== undefined && raiseP < RAISE_SURE;
+    const missed = (input.askedUp === true && !handUpStays) || (missedP ?? 0) >= MISSED_SURE;
     const stay = answers.stay?.type === 'choice' ? answers.stay.probabilities?.still_hard ?? 0 : 0;
     // Off the expensive model again, unless its answer missed or the work is still
     // that hard. A recent raise then holds at the run from before it, which has most
@@ -462,7 +553,8 @@ export async function decideRunLevels(input: RunLevelInput): Promise<RunLevelRes
     const allowed = noDear ? list.filter((o) => !isDear(o)) : list;
     const base = !noDear || !last || !isDear(last) ? last
       : (input.recent ?? []).map((r) => (r.model !== undefined ? findRun(pool, { model: r.model, effort: r.effort }) : undefined)).find((o) => o && !isDear(o));
-    const floor = missed ? (input.effortTried ? 'model' : 'above') : input.hold ? 'hold' : undefined;
+    // A wish that left the last run's model out leaves nothing to stay above.
+    const floor = limit !== undefined && !base ? undefined : missed ? (input.effortTried ? 'model' : 'above') : input.hold ? 'hold' : undefined;
     const options = floor === 'hold' && base && base !== last && !allowed.includes(base) ? [...allowed, base].sort(byStrength) : allowed;
     const left = floor && base && !(input.fixedModel && floor === 'model') ? withFloor(options, base, floor) : options;
     const run = answers.run;
@@ -472,12 +564,13 @@ export async function decideRunLevels(input: RunLevelInput): Promise<RunLevelRes
     const chosenId = run?.type === 'choice' && (!floor || votes >= VOTES_MIN) ? lightestEnough(run.probabilities ?? {}, left.map((o) => o.id), SURE) ?? left.find((o) => o.id === run.choice)?.id : undefined;
     const fallback = floor ? left[0] : (last && left.includes(last) && clears(last) ? last : [...left].sort(byCost).find(clears) ?? left[left.length - 1]);
     if (chosenId === undefined && !scored && left.length > 1 && !floor) return unchanged;
-    const won = left.find((o) => o.id === chosenId) ?? fallback;
+    // The brain kept the setting that asked: it carries on with its notes.
+    const won = handUpStays && last !== undefined && pool.includes(last) ? last : left.find((o) => o.id === chosenId) ?? fallback;
     const raised = missed && last !== undefined && won !== last;
 
     // 6. The winner's assistant first, then the others at about the same strength.
     const others = input.hops.filter((h) => h.worker !== won.worker).map((h): DispatchHop => {
-      const own = byWorker.get(h.worker);
+      const own = byWorker.get(h.worker) ?? backups.get(h.worker);
       if (!own || !scored) return h;
       const same = own.filter((o) => o.strength >= won.strength - 3).sort(byCost)[0] ?? [...own].sort(byStrength)[own.length - 1];
       return same.hop;
@@ -494,6 +587,7 @@ export async function decideRunLevels(input: RunLevelInput): Promise<RunLevelRes
       },
       ...(lastAnswer ? { lastAnswer } : {}),
       ...(raised ? { raised: true as const } : {}),
+      ...standing,
     };
   } catch (err) {
     logger.warn('run-level', `the choice failed (${err instanceof Error ? err.message : String(err)}); the fixed rules decide`);

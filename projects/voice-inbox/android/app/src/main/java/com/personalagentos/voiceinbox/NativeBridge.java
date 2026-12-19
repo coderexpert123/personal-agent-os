@@ -233,6 +233,27 @@ public class NativeBridge {
     }
   }
 
+  /** Live mode may read bank, payment and password screens and type a PIN it is told. Off until switched on here. */
+  @JavascriptInterface
+  public boolean liveModeFullAccess() {
+    try {
+      return LiveModeService.fullAccess(activity);
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  /** The settings row's switch; returns what is in force now. Never throws back into the page. */
+  @JavascriptInterface
+  public boolean setLiveModeFullAccess(boolean on) {
+    try {
+      LiveModeService.setFullAccess(activity, on);
+    } catch (Exception e) {
+      Log.w(TAG, "setLiveModeFullAccess failed", e);
+    }
+    return liveModeFullAccess();
+  }
+
   /** The installed app's version name, for the Settings about-row. Never throws. */
   @JavascriptInterface
   public String appVersion() {

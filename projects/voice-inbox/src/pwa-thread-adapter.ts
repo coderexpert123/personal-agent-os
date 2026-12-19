@@ -579,21 +579,27 @@ export function makePwaThreadAdapter(key: string, d: PwaThreadDeps): LaneThreadA
       // item continues the work it changes — the stopped turn's live tasks
       // (resumable: not terminal, not awaiting an answer) join the item ids,
       // stopped turn first, so the change or addition and the work are ONE
-      // turn: one marker, one log, one close (--covers). The item tasks are
-      // still `received` here and task_steer.py marks only routed/running
-      // members, so they are stamped running first (synchronous). Only the
-      // taken items' own ids are stamped: the drained text also carries the
-      // operator's words, and an id quoted there must never move a row.
+      // turn: one marker, one log, one close (--covers).
       const takenThisRun = (input.rec.pendingItems ?? []).filter((i) => i.takenRunSeq === input.rec.runSeq);
       const redirectTurn = drainedIds !== undefined && takenThisRun.some((i) => i.kind === 'redirect');
       const takenIds = new Set(takenThisRun.flatMap((i) => i.taskIds));
       const carried = redirectTurn
         ? selectResumableTaskIds((input.rec.voiceTaskIds ?? []).filter((id) => !takenIds.has(id) && !drainedIds!.includes(id)))
         : [];
-      if (carried.length > 0) markLaneTasksRunning(drainedIds!.filter((id) => takenIds.has(id)), input.resource, undefined, { from: ['received', 'routed'] });
       const turnIds = selectNonTerminalTaskIds(
         drainedIds !== undefined ? [...carried, ...drainedIds] : input.rec.voiceTaskIds ?? [],
       );
+      // The item tasks can still be `received` here and task_steer.py marks only
+      // routed/running members, so a turn of two or more stamps them running
+      // first (synchronous). Any such turn, not only one that carries a stopped
+      // turn's tasks: two redirects sent one after the other (the second stops
+      // the run that had just taken the first) and two waiting messages taken
+      // together are all items, got no marker, and showed as two turns in
+      // progress (vi-b46e5a623fa8, 2026-12-18). Only the taken items' own ids
+      // are stamped: the drained text also carries the operator's words, and an
+      // id quoted there must never move a row.
+      const takenHere = (drainedIds ?? []).filter((id) => takenIds.has(id));
+      if (turnIds.length >= 2 && takenHere.length > 0) markLaneTasksRunning(takenHere, input.resource, undefined, { from: ['received', 'routed'] });
       if (turnIds.length >= 2 && laneDeps.pa.recordConversationOps) {
         void Promise.resolve(
           laneDeps.pa.recordConversationOps([{ op: 'turn', taskIds: turnIds, turnId: `${input.resource}@${new Date().toISOString()}` }]),
@@ -852,6 +858,35 @@ export function pwaDispatchFn(key: string, rec: ThreadRecord, d: PwaThreadDeps):
       heartbeat?.stop();
     }
   };
+}
+
+/** Restart survival: follow a run that outlived the previous server. The record
+ *  stays the same record and the run the same process; only its host is new. */
+export function reattachPwaRun(
+  key: string,
+  rec: ThreadRecord,
+  run: import('../../../pa/dist/src/lib/lane-engine/reattach.js').ReattachableRun,
+  d: PwaThreadDeps,
+  onLost: (rec: ThreadRecord) => Promise<void>,
+): void {
+  d.engine.fireLaneThread({
+    key,
+    thread: rec,
+    adapter: makePwaThreadAdapter(key, d),
+    dispatch: pwaDispatchFn(key, rec, d),
+    reattach: {
+      ...(run.durable.contextId !== undefined ? { contextId: run.durable.contextId } : {}),
+      dispatch: async (opts) => {
+        const heartbeat = startRunHeartbeat(key, rec, d);
+        try {
+          return await d.engine.followReattachedRun(run, opts);
+        } finally {
+          heartbeat?.stop();
+        }
+      },
+      onLost,
+    },
+  });
 }
 
 /** The lane store's per-input band (`queueThreadInput`, pa thread-store.ts:

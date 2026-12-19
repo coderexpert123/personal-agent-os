@@ -14,6 +14,31 @@ unlabelled buttons). A screen with no text at all gets the picture straight
 away. The question that checks a step is done also asks about the next step,
 so a step that finishes costs no extra question (18 Dec 2026).
 
+The steps are the assistant's plan and the goal is the mission (operator,
+18 Dec 2026). When a step's own element is not on the screen, Jev is asked
+once more from the goal and may make any move toward it that is not final,
+with no cap on moves. Every question carries the whole job's history, each
+action with what it did. Doubt ("several fit") still comes back, and so does a
+final press. The run checks in with the assistant after about three minutes,
+and stops at once when it goes in circles: the same screen acted on a third
+time, or Jev itself saying the last actions got no closer to the goal.
+
+Jev may make every move a hand can (operator, 18 Dec 2026): besides taps,
+typing, switches and scrolling it can press and hold, swipe in four
+directions across an element or the screen, drag one element onto another
+(the place to drop it is one more question), and open the home screen, the
+recent apps, the notifications and the quick settings. A swipe that may be
+final (slide to pay, swipe to delete) stays with the assistant like a final
+press. Every five actions the job's action lines may go to a summariser
+(notes: the assistant's server asks a small model), and the running summary
+it sends back rides in the state; until one covers them, the folded actions
+go as the short summary made here.
+
+A press that leaves the text as it was is not yet a press that failed: some apps
+show a chosen time or size by its look alone (District, 18 Dec 2026). The
+screen is read once more, then Jev is asked over a small picture whether the
+pressed item now looks chosen; a hand-back says what was really seen.
+
 What leaves the machine: the goal, the step, the app's package name and the
 text on screen, in every app the phone script may use (the operator's decision,
 2026-12-17), and as a second try that half-size picture. Never: a screen with a
@@ -54,8 +79,15 @@ FINAL = re.compile(
     r"sign out|log out|call|install|clear|block|force stop|disable)\b", re.I)
 
 MAX_STEPS = 12
-MAX_ACTS = 4        # for one step
-MAX_SECONDS = 120
+# No cap on moves (operator, 18 Dec 2026): about three minutes alone, then a check-in
+# with the assistant, which reads the history and sends it on or stops it.
+MAX_SECONDS = 180
+SAME_SCREEN = 3     # acting on the very same screen a third time is going in circles
+CIRCLES_AFTER, CIRCLES_BAR = 4, 0.8  # Jev's own "going in circles", asked once the job has this many actions
+# The latest actions go to Jev in full, piling up to 25; then the oldest 5 at a time fold into a
+# short summary made here, so 21 to 25 stay in full (operator, 18 Dec 2026). No model makes it:
+# each entry is one short line, and the run already checks in after about three minutes.
+HISTORY_KEPT, HISTORY_PILE, HISTORY_FOLD = 20, 25, 5
 MAX_ELEMENTS = 120
 DONE_BAR, DONE_AFTER_LANDED_ACT = 0.85, 0.3
 ERROR_BAR = 0.5
@@ -77,6 +109,37 @@ FOCUS = "The state's step is the part of the goal to do now; decide for that ste
 # Jev's answers for the current step toward the next one (measured 18 Dec 2026).
 AHEAD = ("Ignore the state's step here. Decide for the step that comes after it, as if the state's step were "
          "already completed. That later step is: ")
+# The step's element is not on the screen: decide for the goal (operator, 18 Dec 2026).
+MISSION = ("The state's step cannot be done on this screen as it is. Set the step aside and decide for the state's "
+           "goal: the move that brings the screen closest to where the step can be done, or to the goal itself.")
+# Maps, 18 Dec 2026: Jev tapped the arrow that copies a suggestion into the search box, not the row.
+ROW_NOT_ARROW = ("A small button beside a suggestion that only copies it into the search box does not open it; "
+                 "the suggestion's own row does.")
+CIRCLES = ("Judging from the action history and this screen, are the recent actions going in circles or getting "
+           "no closer to the goal?")
+IRREVERSIBLE = ("Would the next action toward the goal commit something that cannot be undone, such as submitting, "
+                "paying, sending, deleting, posting or accepting terms?")
+DROP = "The next action drags an element. Which listed element should it be dropped onto?"
+# These need a listed element; a swipe may use one, or the whole screen.
+TOUCHES = ("tap", "type", "turn_on", "turn_off", "long_press", "drag")
+SWIPES = ("swipe_left", "swipe_right", "swipe_up", "swipe_down")
+# The phone's own keys. Pressed again, recent apps, notifications and quick settings close
+# what they opened: on the phone, recent apps went back and forth four times (18 Dec 2026).
+PHONE_KEYS = ("home", "recent_apps", "notifications", "quick_settings")
+# The server's summary is asked for every this many actions (operator, 18 Dec 2026).
+SUMMARY_EVERY = 5
+# What an action did, as Jev and the assistant read it.
+CHANGED, NOTHING = "screen changed", "nothing changed"
+CHOSEN = "chosen now: its look shows it, the screen's text does not"
+# Measured 18 Dec 2026 on 39 made-up screens, 78 answers: chosen 0.98 up, not chosen 0.03 down.
+CHOSEN_BAR = 0.5
+RECHECK_SECONDS = 0.5  # a slow page: read again before calling the screen unchanged
+# Why the same press is not made again on the same screen.
+PRESSED = {
+    CHOSEN: "already chosen: its look shows it, the screen's text does not; go on with what comes after it",
+    NOTHING: "tapping it changed nothing, in the text or in a picture of the screen",
+    "unseen": "the screen's text stayed the same after it, and no picture could check it; look before calling it failed",
+}
 ACTIONS = {
     "tap": "Tap a button, link, tab, list item or menu item",
     "type": "Type one of the supplied values into a text field",
@@ -84,7 +147,18 @@ ACTIONS = {
     "turn_off": "Turn off a switch or checkbox that is on",
     "scroll_down": "Scroll down to reveal more of the screen",
     "scroll_up": "Scroll up to reveal an earlier part of the screen",
+    "long_press": "Press and hold an element, to open its menu or to select it",
+    "swipe_left": "Swipe left across an element or the screen, to bring in the next page, tab, picture or card",
+    "swipe_right": "Swipe right across an element or the screen, to bring back the previous page, tab, picture or card",
+    "swipe_up": "Swipe up across an element, such as a bottom panel to pull it open or a map to move it",
+    "swipe_down": "Swipe down across an element, such as a panel to close it, a map to move it or the top of a list "
+                  "to refresh it",
+    "drag": "Drag one element onto another, to move or reorder it",
     "back": "Go back to the previous screen",
+    "home": "Go to the phone's home screen",
+    "recent_apps": "Open the list of recently used apps",
+    "notifications": "Open the phone's notifications",
+    "quick_settings": "Open the phone's quick settings, such as Wi-Fi, Bluetooth and the torch",
     "enter": "Press Enter to search or go, after typing",
     "wait": "Wait, because the screen is still loading",
     "none": "No action is needed or possible",
@@ -290,8 +364,12 @@ class Jev:
         return answers
 
 
-def questions_for(elements: list[dict], notes: dict, hide, ahead: str = "", picture: bool = False) -> dict:
-    """The questions for the state's step; with ahead (the next step), the same again for it, as next_*."""
+def questions_for(elements: list[dict], notes: dict, hide, ahead: str = "", picture: bool = False,
+                  circles: bool = False) -> dict:
+    """The questions for the state's step; with ahead (the next step), the same again for it, as next_*.
+
+    circles adds Jev's own "going in circles?" (never with a picture: the picture counts once per question).
+    """
     seen = f" {SEEN}" if picture else ""
 
     def choice(text: str, criteria: dict, focus: str) -> dict:
@@ -313,11 +391,9 @@ def questions_for(elements: list[dict], notes: dict, hide, ahead: str = "", pict
             "action": choice("Which kind of action moves the screen closest to the goal right now?", actions, focus),
             "target": choice("Which listed element should the next action use to move toward the goal? Choose an "
                              "element only if it is what the step asks for, perhaps under another name, or the way "
-                             "to it. An element that is merely similar or nearby does not fit: choose none.",
-                             target, focus),
-            "irreversible": yes(("" if focus == FOCUS else focus + " ") + "Would the next action toward the goal "
-                                "commit something that cannot be undone, such as submitting, paying, sending, "
-                                "deleting, posting or accepting terms?"),
+                             "to it. An element that is merely similar or nearby does not fit: choose none. "
+                             + ROW_NOT_ARROW, target, focus),
+            "irreversible": yes(("" if focus == FOCUS else focus + " ") + IRREVERSIBLE),
         }
         if notes:
             asked["value"] = choice("If the next action types a value, which supplied value does the step ask for? "
@@ -332,10 +408,102 @@ def questions_for(elements: list[dict], notes: dict, hide, ahead: str = "", pict
     # Jev counts the picture once per question and refuses past about 30,000 tokens
     # (max_tokens_exceeded, 18 Dec 2026: six questions with a 540x1200 picture), so
     # with a picture the later step's questions are left out.
+    if circles and not picture:
+        asked["circles"] = yes(CIRCLES)
     if ahead and not picture:
         later = json.dumps(hide(ahead)) + "."
         asked.update({"next_" + k: v for k, v in for_step(AHEAD + later, "the later step " + later).items()})
     return asked
+
+
+def mission_questions(elements: list[dict], notes: dict, hide) -> dict:
+    """The step's element is not on the screen: which move brings it closer to the goal (no picture)."""
+    def choice(text: str, criteria: dict) -> dict:
+        return {"type": "choice", "instructions": f"{text} {MISSION} {UNTRUSTED}", "criteria": criteria}
+
+    target = {item["id"]: hide(item["line"]) for item in elements}
+    target["none"] = "Nothing listed leads toward the goal"
+    target["ambiguous"] = "Several listed elements lead toward the goal equally and the screen does not tell them apart"
+    asked = {
+        "action": choice("Which kind of action moves the screen closest to the goal right now?",
+                         {k: v for k, v in ACTIONS.items() if k != "type" or notes}),
+        "target": choice("Which listed element should the next action use to move toward the goal? " + ROW_NOT_ARROW,
+                         target),
+        "irreversible": {"type": "noul", "instructions": f"{MISSION} {IRREVERSIBLE} {UNTRUSTED}"},
+    }
+    if notes:
+        names = {name: f"{name}: {note}" for name, note in notes.items()}
+        names["none"] = "None of the supplied values fits"
+        asked["value"] = choice("If the next action types a value, which supplied value fits? Only its description "
+                                "is shown here, never the text itself.", names)
+    return asked
+
+
+def chosen_question(label: str) -> dict:
+    """Asked alone over a picture, when a press left the text as it was: does the item look chosen now?"""
+    return {"chosen": {"type": "noul", "instructions": (
+        f"The last action was to tap {label}, and the screen's text stayed the same. In the state's screen_picture, "
+        "does that element now look chosen, compared with the similar elements around it: filled in, outlined, "
+        f"coloured, underlined, ticked or switched on where they are not? {UNTRUSTED} {SEEN}")}}
+
+
+def drop_questions(elements: list[dict], hide) -> dict:
+    """A drag was chosen: where the dragged element goes."""
+    target = {item["id"]: hide(item["line"]) for item in elements}
+    target["none"] = "No listed element is the place to drop it"
+    return {"drop": {"type": "choice", "instructions": f"{DROP} {FOCUS} {UNTRUSTED}", "criteria": target}}
+
+
+def swipe_points(kind: str, box: tuple | None, width: int, height: int) -> tuple[int, int, int, int]:
+    """Where a swipe starts and ends: across the element's box, or across the screen without one.
+
+    A box too small to swipe inside is swiped out of, from its middle.
+    """
+    left, top, right, bottom = box or (0, 0, width, height)
+    left, top, right, bottom = max(left, 0), max(top, 0), min(right, width), min(bottom, height)
+    x, y = (left + right) // 2, (top + bottom) // 2
+    if kind in ("swipe_left", "swipe_right"):
+        span, room = right - left, width
+        low, high = left + span // 5, right - span // 5
+        mid = x
+    else:
+        span, room = bottom - top, height
+        low, high = top + span // 5, bottom - span // 5
+        mid = y
+    back = kind in ("swipe_left", "swipe_up")  # the finger moves toward the smaller number
+    if span < 300:
+        start, stop = mid, max(20, mid - room * 2 // 5) if back else min(room - 20, mid + room * 2 // 5)
+    else:
+        start, stop = (high, low) if back else (low, high)
+    return (start, y, stop, y) if kind in ("swipe_left", "swipe_right") else (x, start, x, stop)
+
+
+def action_line(entry: dict) -> str:
+    """One action as a line for the summariser: the step, what was done, and what it did."""
+    return (f"step {entry['step']}: {entry['action']} {entry['item']}".rstrip() + f" -> {entry['result']}"
+            + (" (toward the goal)" if "for" in entry else ""))
+
+
+def folded(count: int) -> int:
+    """How many of the oldest actions go only as the summary: none up to the pile, then five at a time."""
+    return 0 if count <= HISTORY_PILE else HISTORY_FOLD * ((count - HISTORY_KEPT - 1) // HISTORY_FOLD)
+
+
+def earlier_summary(older: list[dict]) -> dict:
+    """The folded actions: how many, how they went, and what was pressed."""
+    return {"actions": len(older), "toward_goal": sum(1 for h in older if "for" in h),
+            "changed_nothing": sum(1 for h in older if h["result"] == NOTHING),
+            "used": list(dict.fromkeys(h["item"] for h in older if h["item"]))[:10]}
+
+
+def why_stuck(kind: str, answers: dict, item: dict | None) -> str:
+    """Why this answer cannot be acted on, or "" when it can."""
+    if kind == "none":
+        return "nothing on this screen fits the step"
+    if kind in TOUCHES and item is None:
+        return ("several fit and the screen does not tell them apart" if answers["target"]["choice"] == "ambiguous"
+                else "not on this screen")
+    return ""
 
 
 def best(answer: dict, elements: list[dict]) -> dict | None:
@@ -349,12 +517,43 @@ def best(answer: dict, elements: list[dict]) -> dict | None:
     return next((item for item in elements if item["id"] == answer["choice"]), None)
 
 
+def meant_value(step: str, values: dict) -> str | None:
+    """The value a typing step means: the one it names, else the only one there is; None when that is open."""
+    said = " " + re.sub(r"[^a-z0-9]+", " ", step.lower()) + " "
+    named = [name for name in values if f" {name.replace('_', ' ')} " in said]
+    return max(named, key=len) if named else next(iter(values)) if len(values) == 1 else None
+
+
+def holds(box: str, text: str) -> bool:
+    """Known by its start, since the phone cuts a text at 300 characters. Signs and line breaks do not count: a notes
+    app turns "- " into a bullet, and a list keeps one line in each box."""
+    def words(t: str) -> str:
+        return " ".join(re.sub(r"[\W_]+", " ", t).split())
+    have, want, first = words(box), words(text), words(text.strip().split("\n", 1)[0])
+    if not want:
+        return text.strip() in box
+    return want[:150].strip() in have or (first != "" and have == first)
+
+
+def box_for(item: dict, elements: list[dict]) -> dict | None:
+    """The text box meant by something that is none: the one it lies over, the one with the cursor, or the only one."""
+    boxes = [e for e in elements if e["field"] and not e["password"]]
+    x1, y1, x2, y2 = item["box"]
+    over = [e for e in boxes if e["box"][0] < x2 and x1 < e["box"][2] and e["box"][1] < y2 and y1 < e["box"][3]]
+    cursor = [e for e in boxes if e["focused"]]
+    return over[0] if len(over) == 1 else cursor[-1] if cursor else boxes[0] if len(boxes) == 1 else None
+
+
 # --- Working through the steps -----------------------------------------------------
 
 
 def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, progress: dict, notes: dict,
-              snap=None, plain: frozenset = frozenset()) -> dict:
+              snap=None, plain: frozenset = frozenset(), summariser=None) -> dict:
     """look() and act(kind, item, text) return (screen xml or None, app in front).
+
+    For a drag the item carries "to", the element it is dropped onto.
+    summariser, when given, has offer(goal, history), called every SUMMARY_EVERY actions and
+    never waited for, and latest(), the newest {"text", "actions"} it has, or None.
 
     snap(), when given, returns a small PNG of the screen as it is now (longest side 800), or None.
     plain names values that may leave as they are (a search word): hiding one hid
@@ -379,12 +578,40 @@ def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, p
         jev = Jev(home)
     except Unavailable as exc:
         return back("handed_back", str(exc))
+    named = {n: notes.get(n, n) for n in values}
+    history: list[dict] = []  # the whole job's actions, each with what it did (operator, 18 Dec 2026)
+    acted_on: dict[str, int] = {}  # how often each screen was acted on
+    pressed: dict[tuple, str] = {}  # presses that left the text as it was, by step, screen and item
+
+    def state_for(app: str, outline: str, step: str, number: int) -> dict:
+        state = {"app": app, "text": hide(outline)[:MAX_TREE], "goal": hide(goal), "step": hide(step),
+                 "step_number": number, "steps_total": len(steps), "history": history[folded(len(history)):]}
+        summary = summariser.latest() if summariser is not None else None
+        if summary:
+            state["summary"] = summary
+        # The summary made here fills the gap until the server's covers the folded actions.
+        if folded(len(history)) > (summary["actions"] if summary else 0):
+            state["earlier"] = earlier_summary(history[:folded(len(history))])
+        return state
+
+    def log_odds(number: int, answers: dict, elements: list[dict], *marks: str) -> None:
+        ranked = sorted(answers["target"]["probabilities"].items(), key=lambda kv: -kv[1])[:3]
+        names = {i["id"]: describe(i) for i in elements}
+        progress.setdefault("odds", []).append(
+            [number, answers["action"]["choice"], [[names.get(k, k), round(p, 2)] for k, p in ranked],
+             "final", round(float(answers["irreversible"]["noul"]), 2)] + list(marks))
+
+    def nearest(answers: dict, elements: list[dict]) -> list[str]:
+        return [describe(i) for i in sorted(
+            elements, key=lambda i: -answers["target"]["probabilities"].get(i["id"], 0))[:3]]
+
     screen, app = look()
     carried = None  # this step's first answers, asked with the last step's check
     for number, step in enumerate(steps, 1):
-        history: list[dict] = []
+        here = 0  # this step's actions
         waits = loads = 0
-        picture, pictured = None, False  # pictured: this step has used its one picture
+        picture, pictured = None, False  # pictured: this screen has used its one picture
+        asked_goal = None  # the screen already asked about from the goal
         while True:
             if screen is None:
                 return back("handed_back", "this screen can only be read as a picture", step=step)
@@ -401,47 +628,43 @@ def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, p
                 if picture is None:
                     return back("handed_back", "the screen has no text to read; look at a picture", step=step)
             if time.time() - began > MAX_SECONDS:
-                return back("handed_back", "out of time", step=step)
-            ahead = steps[number] if number < len(steps) and history else ""
+                return back("handed_back", "check-in: about three minutes of working alone are up", step=step)
+            ahead = steps[number] if number < len(steps) and here else ""
             if carried is not None:
                 answers, carried = carried, None
             else:
-                state = {"app": app, "text": hide(outline)[:MAX_TREE], "goal": hide(goal), "step": hide(step),
-                         "step_number": number, "steps_total": len(steps), "history": history}
                 try:
-                    answers = jev.ask(state, questions_for(elements, {n: notes.get(n, n) for n in values}, hide,
-                                                           ahead=ahead, picture=picture is not None), picture)
+                    answers = jev.ask(state_for(app, outline, step, number),
+                                      questions_for(elements, named, hide, ahead=ahead, picture=picture is not None,
+                                                    circles=len(history) >= CIRCLES_AFTER), picture)
                 except Unavailable as exc:
                     return back("handed_back", str(exc), step=step)
                 finally:
                     progress["jev_calls"], progress["jev_seconds"] = jev.calls, round(jev.seconds, 2)
 
-            ranked = sorted(answers["target"]["probabilities"].items(), key=lambda kv: -kv[1])[:3]
-            names = {i["id"]: describe(i) for i in elements}
-            progress.setdefault("odds", []).append(
-                [number, answers["action"]["choice"], [[names.get(k, k), round(p, 2)] for k, p in ranked],
-                 "final", round(float(answers["irreversible"]["noul"]), 2)] + (["picture"] if picture else []))
+            log_odds(number, answers, elements, *(["picture"] if picture else []))
             done = float(answers["step_done"]["noul"])
-            landed = bool(history) and history[-1]["result"] == "screen changed"
+            landed = here > 0 and history[-1]["result"] in (CHANGED, CHOSEN)
             broken = landed and float(answers["error"]["noul"]) >= ERROR_BAR
             if broken:
                 return back("handed_back", "the last action led to an error on screen", step=step)
             kind = answers["action"]["choice"]
-            if done >= DONE_BAR or (landed and history[-1]["action"] in ("tap", "enter", "back")
-                                    and done >= DONE_AFTER_LANDED_ACT):
+            # The step's own phone key has landed: asked for again, it is done, never pressed twice.
+            again = landed and kind in PHONE_KEYS and history[-1]["action"] == kind and "for" not in history[-1]
+            # The lower bar holds only after the step's own action: a move toward the goal was not it.
+            if again or done >= DONE_BAR or (landed and history[-1]["action"] in ("tap", "enter", "back", *PHONE_KEYS)
+                                             and "for" not in history[-1] and done >= DONE_AFTER_LANDED_ACT):
                 if "next_action" in answers:
                     carried = {k[5:]: v for k, v in answers.items() if k.startswith("next_")}
                     carried["error"] = {"noul": 0.0}
                     progress["carried"] = progress.get("carried", 0) + 1
                 break
+            if float(answers.get("circles", {}).get("noul", 0)) >= CIRCLES_BAR:
+                return back("handed_back", "going in circles: the last actions got no closer to the goal", step=step)
             item = best(answers["target"], elements)
-            near = [describe(i) for i in sorted(
-                elements, key=lambda i: -answers["target"]["probabilities"].get(i["id"], 0))[:3]]
-            if len(history) >= MAX_ACTS:
-                return back("handed_back", "this step is taking too many tries", step=step, candidates=near)
-            stuck = ("nothing on this screen fits the step" if kind == "none" else
-                     "not sure which one to use" if kind in ("tap", "type", "turn_on", "turn_off") and item is None
-                     else "")
+            near = nearest(answers, elements)
+            stuck = why_stuck(kind, answers, item)
+            toward = False
             if stuck:
                 # Still loading? Read again while the screen keeps changing.
                 if loads < LOAD_TRIES:
@@ -459,7 +682,25 @@ def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, p
                     progress["pictures"] = progress.get("pictures", 0) + 1
                     if picture is not None:
                         continue
-                return back("handed_back", stuck, step=step, candidates=near)
+                # Doubt comes back; a missing element gets one question from the goal per screen.
+                if answers["target"]["choice"] == "ambiguous" or asked_goal == outline:
+                    return back("handed_back", stuck, step=step, candidates=near)
+                asked_goal = outline
+                try:
+                    answers = jev.ask(state_for(app, outline, step, number),
+                                      mission_questions(elements, named, hide))
+                except Unavailable as exc:
+                    return back("handed_back", str(exc), step=step)
+                finally:
+                    progress["jev_calls"], progress["jev_seconds"] = jev.calls, round(jev.seconds, 2)
+                log_odds(number, answers, elements, "goal")
+                kind = answers["action"]["choice"]
+                item = best(answers["target"], elements)
+                near = nearest(answers, elements)
+                if why_stuck(kind, answers, item):
+                    return back("handed_back", stuck + "; nothing here leads toward the goal either", step=step,
+                                candidates=near)
+                toward = True
             if kind == "wait":
                 waits += 1
                 if waits > WAIT_TRIES:
@@ -469,7 +710,8 @@ def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, p
                 picture = None
                 continue
             text = None
-            if kind in ("tap", "type", "turn_on", "turn_off"):
+            uses = kind in TOUCHES or (kind in SWIPES and item is not None)
+            if kind in TOUCHES:
                 if kind in ("turn_on", "turn_off"):
                     if "on" not in item:
                         return back("handed_back", "the chosen item is not a switch", step=step, candidates=near)
@@ -477,39 +719,109 @@ def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, p
                         break  # already as asked
                 if kind == "type":
                     name = answers["value"]["choice"]
-                    if not item["field"] or name == "none":
+                    if name not in values:
+                        name = meant_value(step, values)
+                    field = item if item["field"] else box_for(item, elements)
+                    if name is None or field is None:
                         return back("handed_back", "not sure what to type where", step=step, candidates=near)
-                    text = values[name]
-                elif any(h["item"] == describe(item) and h["result"] == "nothing changed" for h in history):
-                    return back("handed_back", "tapping it changed nothing", step=step, candidates=near)
+                    item, text = field, values[name]
+                elif (number, outline, kind, item["id"]) in pressed:
+                    return back("handed_back", PRESSED[pressed[number, outline, kind, item["id"]]], step=step,
+                                candidates=near)
             # A tap that only opens or selects is free; a final one is the assistant's to make.
-            if (kind != "type" and item is not None and kind in ("tap", "turn_on", "turn_off")
-                    and (FINAL.search(item["name"]) or float(answers["irreversible"]["noul"]) >= 0.5)):
+            final = float(answers["irreversible"]["noul"]) >= 0.5
+            if kind != "type" and item is not None and uses and (FINAL.search(item["name"]) or final):
                 return back("needs_you", "this press may be final; press it yourself only if the yes covers it",
                             step=step, button=describe(item), x=item["x"], y=item["y"])
+            # Slide to pay, swipe to delete: a swipe can be final too.
+            if kind in SWIPES and final:
+                return back("needs_you", "this swipe may be final; make it yourself only if the yes covers it",
+                            step=step)
+            to = None
+            if kind == "drag":
+                try:
+                    drop = jev.ask(state_for(app, outline, step, number), drop_questions(elements, hide))
+                except Unavailable as exc:
+                    return back("handed_back", str(exc), step=step)
+                finally:
+                    progress["jev_calls"], progress["jev_seconds"] = jev.calls, round(jev.seconds, 2)
+                to = next((i for i in elements if i["id"] == drop["drop"]["choice"]), None)
+                if to is None or to is item:
+                    return back("handed_back", "not sure where to drop it", step=step, candidates=near)
+                if FINAL.search(to["name"]):
+                    return back("needs_you", "this drop may be final; make it yourself only if the yes covers it",
+                                step=step, button=describe(to), x=to["x"], y=to["y"])
             if kind == "enter" and (apps | {app}) & CHAT_APPS:
                 return back("needs_you", "pressing Enter here may send", step=step)
             if kind == "enter" and float(answers["irreversible"]["noul"]) >= (
                     ENTER_SEARCH_BAR if SEARCH_STEP.search(step) else 0.5):
                 return back("needs_you", "pressing Enter here may be final", step=step)
+            # Going in circles: the very same screen acted on a third time.
+            if acted_on.get(outline, 0) + 1 >= SAME_SCREEN:
+                return back("handed_back", "going in circles: this screen came up a third time", step=step,
+                            candidates=near)
+            acted_on[outline] = acted_on.get(outline, 0) + 1
 
             before = outline
-            label = describe(item) if item is not None and kind in ("tap", "type", "turn_on", "turn_off") else ""
-            progress["did"].append(f"{kind} {label}".strip())
+            label = describe(item) if item is not None and uses else ""
+            if to is not None:
+                label += " onto " + describe(to)
+            progress["did"].append(f"{kind} {label}".strip() + (" (toward the goal)" if toward else ""))
             try:
-                screen, app = act(kind, item, text)
+                screen, app = act(kind, {**item, "to": to} if to is not None else item if uses else None, text)
             except Covered as exc:
                 progress["did"].pop()
                 return back("handed_back", str(exc), step=step, candidates=near)
             picture = None
             after = read_screen(screen) if screen is not None else ([], "", set())
-            history.append({"action": kind, "item": hide(label),
-                            "result": "screen changed" if after[1] != before else "nothing changed"})
+            result = CHANGED if after[1] != before else NOTHING
+            if result == NOTHING and kind in TOUCHES and kind != "type":
+                # The text is the same: a slow page, a choice shown by its look alone, or a press that failed.
+                time.sleep(RECHECK_SECONDS)
+                screen, app = look()
+                after = read_screen(screen) if screen is not None else ([], "", set())
+                result, seen = CHANGED if after[1] != before else NOTHING, "unseen"
+                # Only an item Jev can point at: named, and the only one of that name.
+                if result == NOTHING and kind in ("tap", "long_press") and showable and item["name"] \
+                        and sum(1 for i in elements if i["name"] == item["name"]) == 1:
+                    shot = snap()
+                    progress["pictures"] = progress.get("pictures", 0) + 1
+                    if shot is not None:
+                        try:
+                            look_of_it = jev.ask({"app": app, "text": hide(before)[:MAX_TREE]},
+                                                 chosen_question(hide(label)), shot)
+                            seen = CHOSEN if float(look_of_it["chosen"]["noul"]) >= CHOSEN_BAR else NOTHING
+                        except Unavailable:
+                            pass  # unseen: the hand-back says so
+                        finally:
+                            progress["jev_calls"], progress["jev_seconds"] = jev.calls, round(jev.seconds, 2)
+                    if seen != CHOSEN:
+                        # The picture took a moment: one last read for a page that was still coming.
+                        screen, app = look()
+                        after = read_screen(screen) if screen is not None else ([], "", set())
+                        result = CHANGED if after[1] != before else NOTHING
+                        if result == NOTHING and seen == NOTHING:
+                            picture, pictured = shot, True  # the next question may as well see it
+                if result == NOTHING:
+                    pressed[number, before, kind, item["id"]] = seen
+                    if seen == CHOSEN:
+                        result = CHOSEN
+                        progress["did"][-1] += " (chosen, seen in a picture)"
+                        acted_on.pop(before, None)  # this screen did move on
+            entry = {"step": number, "action": kind, "item": hide(label), "result": result}
+            if toward:
+                entry["for"] = "the goal"
+            history.append(entry)
+            here += 1
+            if summariser is not None and len(history) % SUMMARY_EVERY == 0:
+                summariser.offer(hide(goal), list(history))
+            if result in (CHANGED, CHOSEN):
+                pictured, loads = False, 0  # a new screen gets its own second looks
             if kind == "type":
                 # The text must sit in the box that was chosen, not just somewhere.
-                if any(i["field"] and i["focused"] and text in i["holds"] for i in after[0]):
+                if any(i["field"] and i["focused"] and holds(i["holds"], text) for i in after[0]):
                     break
-                if any(i["field"] and text in i["holds"] for i in after[0]):
+                if any(i["field"] and holds(i["holds"], text) for i in after[0]):
                     return back("handed_back", "the text may have landed in another box; check it", step=step)
             if kind in ("turn_on", "turn_off") and any(
                     i["name"] == item["name"] and i.get("on") == (kind == "turn_on") for i in after[0]):

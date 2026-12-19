@@ -161,17 +161,30 @@ describe('WP-B4 turn marker at dispatch', () => {
     assert.ok(prepared.prompt.endsWith(steerCompose.oneTurnContract([A, B])));
   });
 
-  it('TG6: queue-only items keep their ids from the drained text, carry nothing and stamp nothing', async () => {
+  it('TG6: queue-only items keep their ids from the drained text and carry nothing; two or more are stamped running before the op', async () => {
     const rec = await seed([A], 'sess-1');
     const withItems = { ...rec, voiceTaskIds: [A, B, C], pendingItems: [item(B, 'queue', rec.runSeq), item(C, 'queue', rec.runSeq)] } as typeof rec;
     const calls: string[] = [];
     const ops: OpsArg[] = [];
     _setLaneLedgerSyncResumableForTest((ids) => [...ids]);
-    _setLaneLedgerSyncMarkForTest((ids) => { calls.push('mark'); return ids.length; });
-    const deps = makeDeps(makePa(ops));
+    _setLaneLedgerSyncMarkForTest((ids) => { calls.push(`mark:${ids.join(',')}`); return ids.length; });
+    const deps = makeDeps(makePa(ops, { recordConversationOps: async (o) => { calls.push('turn'); ops.push(o); } }));
     await makePwaThreadAdapter('0_5', deps).prepareDispatch(input(withItems, 'resumed', `[Voice task ${B}] one\n\n[Voice task ${C}] two`));
-    assert.deepEqual(calls, []);
+    assert.deepEqual(calls, [`mark:${B},${C}`, 'turn']);
     assert.equal(ops.length, 1);
+    assert.deepEqual((ops[0][0] as { taskIds: string[] }).taskIds, [B, C]);
+  });
+
+  it('TG9: two redirects re-delivered together with no other live work are stamped, then joined by ONE op (vi-b46e5a623fa8)', async () => {
+    const rec = await seed([A], 'sess-1');
+    const withItems = { ...rec, voiceTaskIds: [C, B, A], pendingItems: [item(B, 'redirect', rec.runSeq), item(C, 'redirect', rec.runSeq)] } as typeof rec;
+    const calls: string[] = [];
+    const ops: OpsArg[] = [];
+    _setLaneLedgerSyncResumableForTest(() => []); // the older turn was already closed
+    _setLaneLedgerSyncMarkForTest((ids, _r, _d, opts) => { calls.push(`mark:${ids.join(',')}:${(opts?.from ?? []).join('|')}`); return ids.length; });
+    const deps = makeDeps(makePa(ops, { recordConversationOps: async (o) => { calls.push('turn'); ops.push(o); } }));
+    await makePwaThreadAdapter('0_5', deps).prepareDispatch(input(withItems, 'resumed', `[Voice task ${B}] no rotation\n\n[Voice task ${C}] switch it off when you quit`));
+    assert.deepEqual(calls, [`mark:${B},${C}:received|routed`, 'turn']);
     assert.deepEqual((ops[0][0] as { taskIds: string[] }).taskIds, [B, C]);
   });
 

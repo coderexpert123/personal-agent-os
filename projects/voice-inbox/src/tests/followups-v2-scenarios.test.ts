@@ -1667,6 +1667,195 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     }
   });
 
+  // --- a message a lost run took (picked_up, task still pre-running) goes back in the queue ---
+  /** Live state of 18 Dec: a queued message whose turn took it without ever stamping its task,
+   *  so the row reads `picked_up` (the real engine moved it) once the record that took it has settled. */
+  async function takenButNeverStamped(): Promise<{ conv: string; f: TaskRow }> {
+    const { conv, run } = await startWork('Clean the mailing list');
+    brainSays('bounced', 'queue');
+    const f = send(conv, 'and drop the bounced addresses');
+    await settle();
+    world.skipStamp = true;
+    world.skipClose = true;
+    _setPwaThreadAdapterLiveTrackedForTest(async () => new Set<string>([conv, f.task_id]));
+    world.finish(run);
+    await waitFor(() => world.runs.length === 2, 'the next turn');
+    world.finish(world.runs[1]);
+    await waitFor(async () => (await rec()).status === 'done', 'the turn to settle');
+    await settle();
+    assert.equal(state(f.task_id), 'picked_up');
+    assert.equal(taskState(f.task_id), 'received', 'the stamp never landed');
+    assert.ok(((await rec()).voiceTaskIds ?? []).includes(f.task_id));
+    return { conv, f };
+  }
+  const RESTART_DROP = 'restart-dropped: no captured session; the placement fallback re-delivers';
+  const dropRun = (id = 't-1'): Promise<void> => store.updateThread(KEY, id, { status: 'cancelled', lastError: RESTART_DROP });
+  const liveHolders = async (taskId: string): Promise<ThreadRecord[]> =>
+    (await store.listThreads(KEY)).filter((r: ThreadRecord) => r.status !== 'cancelled'
+      && ((r.pendingItems ?? []).some((i) => i.id === taskId) || (r.voiceTaskIds ?? []).includes(taskId)));
+  const GRACE_PLUS = 3 * 60_000;
+
+  it('S46b a run lost after taking a message (restart-dropped, no successor): the row re-opens as a QUEUE item and goes out again; nothing is stopped', async () => {
+    try {
+      const { f } = await takenButNeverStamped();
+      await dropRun();
+      clockOffsetMs += GRACE_PLUS;
+      await settle();
+      const row = getFollowup(db, tenantId, f.task_id)!;
+      // The row may already read picked_up again: the engine re-homed it onto a freshly minted record
+      // that has started. What matters is that a NEW live record carries it, as a queue turn.
+      assert.notEqual(row.kind, 'redirect');
+      assert.notEqual(row.target_record, 't-1', 'it no longer points at the dead record');
+      const holders = await liveHolders(f.task_id);
+      assert.equal(holders.length, 1, 'exactly one live record carries the message');
+      assert.notEqual(holders[0].id, 't-1', 'a new record, not the dead one');
+      assert.equal(row.target_record, holders[0].id);
+      assert.ok(holders[0].status === 'queued' || holders[0].status === 'running');
+      for (const r of await store.listThreads(KEY)) {
+        assert.ok(!(r.pendingItems ?? []).some((i) => i.kind === 'redirect'), 'never placed as a redirect');
+      }
+      assert.equal(taskState(f.task_id), 'received', 'the engine never stamps the task');
+      assert.equal(world.stops.length, 0);
+    } finally {
+      _setPwaThreadAdapterLiveTrackedForTest(undefined);
+    }
+  });
+
+  it('S46c a restart-resume successor still carries the message (the t-885 -> t-887 -> t-889 chain): nothing changes', async () => {
+    try {
+      const { conv, f } = await takenButNeverStamped();
+      await dropRun();
+      const made = await store.createThread(KEY, {
+        title: 'successor', goal: 'resume', workdir: workdirOf(KEY), voiceTaskIds: [f.task_id], conversationId: conv, startQueued: true,
+      });
+      assert.ok(made.ok);
+      await store.updateThread(KEY, made.thread.id, { status: 'running' });
+      const before = (await store.listThreads(KEY)).length;
+      clockOffsetMs += GRACE_PLUS;
+      await settle();
+      const row = getFollowup(db, tenantId, f.task_id)!;
+      assert.equal(row.state, 'picked_up');
+      assert.equal(row.target_record, 't-1');
+      const after = await store.listThreads(KEY);
+      assert.equal(after.length, before, 'no record minted');
+      assert.equal(after.flatMap((r: ThreadRecord) => r.pendingItems ?? []).length, 0, 'no item placed anywhere');
+    } finally {
+      _setPwaThreadAdapterLiveTrackedForTest(undefined);
+    }
+  });
+
+  it('S46d inside the 2-minute grace the row is left alone', async () => {
+    try {
+      const { f } = await takenButNeverStamped();
+      await dropRun();
+      const v0 = getFollowup(db, tenantId, f.task_id)!.version;
+      clockOffsetMs += 60_000;
+      await settle();
+      assert.equal(state(f.task_id), 'picked_up');
+      assert.equal(getFollowup(db, tenantId, f.task_id)!.version, v0, 'the row was never touched');
+      assert.equal((await liveHolders(f.task_id)).length, 0);
+    } finally {
+      _setPwaThreadAdapterLiveTrackedForTest(undefined);
+    }
+  });
+
+  it('S46e a task that did start (running, or done) is never re-opened', async () => {
+    try {
+      const { f } = await takenButNeverStamped();
+      await dropRun();
+      db.prepare('UPDATE tasks SET state = ? WHERE task_id = ?').run('running', f.task_id);
+      const v0 = getFollowup(db, tenantId, f.task_id)!.version;
+      clockOffsetMs += GRACE_PLUS;
+      await settle();
+      assert.equal(state(f.task_id), 'picked_up', 'running');
+      assert.equal(getFollowup(db, tenantId, f.task_id)!.version, v0, 'running: the row was never touched (not even re-opened and put back)');
+      db.prepare('UPDATE tasks SET state = ? WHERE task_id = ?').run('done', f.task_id);
+      await settle();
+      assert.equal(state(f.task_id), 'picked_up', 'done');
+      assert.equal(getFollowup(db, tenantId, f.task_id)!.version, v0, 'done: the row was never touched');
+      assert.equal((await liveHolders(f.task_id)).length, 0);
+    } finally {
+      _setPwaThreadAdapterLiveTrackedForTest(undefined);
+    }
+  });
+
+  it('S46g a holder that settled inside the grace still counts as in hands (restart-resume cancels the old record before it mints the successor)', async () => {
+    try {
+      const { f } = await takenButNeverStamped();
+      // The ROW is old (it was picked up long ago); the holder's cancel is fresh.
+      db.prepare('UPDATE followups SET updated_at = ? WHERE tenant_id = ? AND task_id = ?').run(new Date(Date.now() - 3_600_000).toISOString(), tenantId, f.task_id);
+      await dropRun();
+      const v0 = getFollowup(db, tenantId, f.task_id)!.version;
+      await settle();
+      assert.equal(state(f.task_id), 'picked_up');
+      assert.equal(getFollowup(db, tenantId, f.task_id)!.version, v0, 'not re-opened while the cancel is fresh');
+      assert.equal((await liveHolders(f.task_id)).length, 0, 'nothing was placed');
+      clockOffsetMs += GRACE_PLUS;
+      await settle();
+      assert.equal((await liveHolders(f.task_id)).length, 1, 'once the cancel is older than the grace the message goes out again');
+    } finally {
+      _setPwaThreadAdapterLiveTrackedForTest(undefined);
+    }
+  });
+
+  it('S46h a record that just finished (its close-resume nudge is armed a few awaits later) is not stranded yet', async () => {
+    try {
+      const { f } = await takenButNeverStamped();
+      db.prepare('UPDATE followups SET updated_at = ? WHERE tenant_id = ? AND task_id = ?').run(new Date(Date.now() - 3_600_000).toISOString(), tenantId, f.task_id);
+      const v0 = getFollowup(db, tenantId, f.task_id)!.version;
+      await settle();
+      assert.equal(getFollowup(db, tenantId, f.task_id)!.version, v0, 'a done record that settled just now is not a lost run');
+      clockOffsetMs += GRACE_PLUS;
+      await settle();
+      assert.notEqual(getFollowup(db, tenantId, f.task_id)!.version, v0, 'after the grace a done record that never closed the task is re-delivered');
+    } finally {
+      _setPwaThreadAdapterLiveTrackedForTest(undefined);
+    }
+  });
+
+  it('S46i a task the ledger touched inside the grace (the fallback flipping it back to routed for a re-send) is not stranded yet', async () => {
+    try {
+      const { f } = await takenButNeverStamped();
+      await dropRun();
+      clockOffsetMs += GRACE_PLUS;
+      const v0 = getFollowup(db, tenantId, f.task_id)!.version;
+      db.prepare('UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ?').run('routed', new Date(now()).toISOString(), f.task_id);
+      await settle();
+      assert.equal(getFollowup(db, tenantId, f.task_id)!.version, v0, 'the task was touched just now: the re-send owns it');
+      clockOffsetMs += GRACE_PLUS;
+      await settle();
+      assert.equal((await liveHolders(f.task_id)).length, 1, 'untouched for the grace: the message goes out again');
+    } finally {
+      _setPwaThreadAdapterLiveTrackedForTest(undefined);
+    }
+  });
+
+  it('S46f another record of the conversation is running its own message: the lost one joins it as a queue item and the run is not stopped', async () => {
+    const prior = engineOwnsOrphans;
+    engineOwnsOrphans = false;
+    try {
+      const { conv, f } = await takenButNeverStamped();
+      const other = createTask(db, tenantId, { source: 'text', requestText: 'a different follow-up', conversationId: conv, supersedeAtJoin: false });
+      db.prepare('UPDATE tasks SET state = ? WHERE task_id = ?').run('running', other.task_id);
+      const made = await store.createThread(KEY, {
+        title: 'second', goal: 'second', workdir: workdirOf(KEY), voiceTaskIds: [other.task_id], conversationId: conv, startQueued: true,
+      });
+      assert.ok(made.ok);
+      await store.updateThread(KEY, made.thread.id, { status: 'running' });
+      await dropRun();
+      clockOffsetMs += GRACE_PLUS;
+      await settle();
+      const second = (await store.getThread(KEY, made.thread.id))!;
+      assert.equal(second.status, 'running');
+      assert.deepEqual((second.pendingItems ?? []).map((i) => [i.id, i.kind]), [[f.task_id, 'queue']]);
+      assert.notEqual(state(f.task_id), 'picked_up');
+      assert.equal(world.stops.length, 0, 'the running record was never interrupted');
+    } finally {
+      engineOwnsOrphans = prior;
+      _setPwaThreadAdapterLiveTrackedForTest(undefined);
+    }
+  });
+
   it('S47 a conversation placed on another channel\'s lane after the message was sent: released to ordinary placement, never stuck', async () => {
     const root = createTask(db, tenantId, { source: 'text', requestText: 'Check the shipment' });
     transitionTask(db, tenantId, root.task_id, 'routed', { eventKind: 'task.routed', routedTo: '-1001234567890_77' });
@@ -2014,6 +2203,64 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     assert.equal(taskState(conv), 'done');
     assert.equal(taskState(f.task_id), 'done');
     world.finish(world.runs[1]);
+  });
+
+  /** The turn markers the REAL task_steer.py wrote on a task: their member lists, oldest first. */
+  const markersOf = (id: string): string[][] => {
+    const rows = db.prepare("SELECT payload_json FROM events WHERE task_id = ? AND kind = 'task.progress' ORDER BY event_id").all(id) as Array<{ payload_json: string | null }>;
+    return rows.map((r) => JSON.parse(r.payload_json ?? '{}') as { turn_group?: unknown; turn_tasks?: string[] })
+      .filter((p) => typeof p.turn_group === 'string').map((p) => p.turn_tasks ?? []);
+  };
+  const recordRealMarkers = (): void => {
+    const paSurface = threadDeps.laneDeps.pa as unknown as Record<string, unknown>;
+    paSurface.recordConversationOps = (o: unknown) =>
+      (conversationEvents as unknown as { recordConversationOps: (x: unknown, d: unknown) => unknown }).recordConversationOps(o, { repoRoot: REPO_ROOT });
+    paSurface.oneTurnContract = steerCompose.oneTurnContract;
+  };
+
+  it('S61b two redirects sent one after the other are ONE turn: the second stops the run that had just taken the first, and the marker joins both (vi-b46e5a623fa8)', async () => {
+    recordRealMarkers();
+    const { conv, run } = await startWork('Try the open mission again');
+    // The run asked the operator something and ended, so nothing of it is live work.
+    createInputRequest(db, tenantId, conv, { kind: 'choice', prompt: 'Start now?', params: { options: ['Yes', 'No'] } });
+    world.skipClose = true;
+    world.skipStamp = true; // a real worker reports "started" only seconds later
+    try {
+      world.finish(run);
+      await new Promise((r) => setTimeout(r, 5));
+      const a = send(conv, 'rotation switches itself on', 'redirect');
+      await settle();
+      await waitFor(() => world.runs.length === 2, 'the run that takes the first redirect');
+      const b = send(conv, 'turn it off when you quit', 'redirect');
+      await settle();
+      await waitFor(() => world.runs.length === 3, 'the continued run with both');
+      const p = world.runs[2].prompt;
+      assert.ok(p.includes(a.task_id) && p.includes(b.task_id), 'one run carries both messages');
+      assert.ok(p.includes(steerCompose.oneTurnContract([a.task_id, b.task_id])), 'the run is told they are one turn');
+      const both = JSON.stringify([a.task_id, b.task_id]);
+      await waitFor(() => [a, b].every((t) => markersOf(t.task_id).some((m) => JSON.stringify(m) === both)), 'the turn marker on both messages');
+    } finally {
+      world.skipClose = false;
+      world.skipStamp = false;
+    }
+  });
+
+  it('S61c waiting messages delivered together are ONE turn too: the marker joins them before the worker reports started', async () => {
+    recordRealMarkers();
+    const { conv, run } = await startWork('Write the quarterly report');
+    const a = send(conv, 'step one please', 'queue');
+    await new Promise((r) => setTimeout(r, 5)); // the marker lists members by send time
+    const b = send(conv, 'then step two', 'queue');
+    await settle();
+    world.skipStamp = true;
+    try {
+      world.finish(run);
+      await waitFor(() => world.runs.length === 2, 'the batched turn');
+      const both = JSON.stringify([a.task_id, b.task_id]);
+      await waitFor(() => [a, b].every((t) => markersOf(t.task_id).some((m) => JSON.stringify(m) === both)), 'the turn marker on both messages');
+    } finally {
+      world.skipStamp = false;
+    }
   });
 
   it('S62 a widened Ask whose reader fell back to the legacy answerer and cannot answer goes to the worker', async () => {

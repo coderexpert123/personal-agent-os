@@ -186,6 +186,10 @@ The simplest way uses [Tailscale](https://tailscale.com/download), a free app th
 
 Your laptop must be on and awake, because that is where the work happens.
 
+### Live mode on Android
+
+Talk to your Android phone, and your assistant uses your apps for you: it opens them, reads the screens and presses the buttons, and asks before anything that sends, pays or books. It needs Google sign-in, Tailscale, Cloudflare and an app you build on your own computer. All of it is free and in one guide: [set up live mode](docs/LIVE-MODE.md).
+
 ## Good to know
 
 - **Your data.** Conversations are stored on your computer, in the `.pa` folder. What you ask is sent to the AI tool that does the work, the same as when you use that tool directly.
@@ -196,6 +200,7 @@ Your laptop must be on and awake, because that is where the work happens.
 ## Learn more
 
 - [Step-by-step setup](docs/QUICKSTART.md)
+- [Live mode on Android](docs/LIVE-MODE.md)
 - [Everything it can do](docs/FEATURES.md)
 - [AI tools, models and limits](docs/WORKERS_GUIDE.md)
 - [Make it do something every day](docs/SKILLS_GUIDE.md)

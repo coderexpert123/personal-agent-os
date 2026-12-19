@@ -16,7 +16,7 @@ import { paHome } from '../paths.js';
 import type { ChildProcess, SpawnOptions } from 'child_process';
 import { join } from 'path';
 import { repoRootFromModule } from '../lib/git-root.js';
-import { runVerifyInstall } from './verify-install.js';
+import { problemChecks, runVerifyInstall } from './verify-install.js';
 import { blackboard } from '../blackboard.js';
 import { loadConfig } from '../config.js';
 import { resolveTrunkRefs, isDegenerate } from '../lib/git-cadence.js';
@@ -41,6 +41,11 @@ export interface GitCallResult {
   stderr: string;
 }
 
+export interface VerifyOutcome {
+  verdict: 'PASS' | 'DEGRADED' | 'FAIL';
+  problems?: string[];
+}
+
 export interface UpdateDeps {
   /** Every git invocation, run in the repo root (fetch, rev-parse, diff,
    *  status, merge, merge --abort). Default: real git, windowsHide, piped. */
@@ -51,8 +56,9 @@ export interface UpdateDeps {
    *  Returns the build exit code. */
   buildFn?: () => Promise<number>;
   /** Step 6 verify-install probe. Default: runVerifyInstall in-process,
-   *  printing the same report the command prints. */
-  verifyFn?: () => Promise<{ verdict: 'PASS' | 'DEGRADED' | 'FAIL' }>;
+   *  printing the same report the command prints. `problems` names the checks
+   *  behind a verdict other than PASS, one line each. */
+  verifyFn?: () => Promise<VerifyOutcome>;
   /** Step 7 integrations refresh (default: `pa integration sync`, inherited
    *  stdio, NOT detached). Returns the exit code; failure only warns. */
   syncFn?: () => Promise<number>;
@@ -198,7 +204,7 @@ function makeDefaultSyncFn(repoRoot: string, doSpawn: NonNullable<UpdateDeps['sp
  *  requires a DEGRADED verdict to abort too, which verifyInstallCommand (the
  *  prose entry) cannot report — it only sets exitCode on FAIL — so this uses
  *  the shared runner and prints the same checks report itself. */
-async function defaultVerifyFn(): Promise<{ verdict: 'PASS' | 'DEGRADED' | 'FAIL' }> {
+async function defaultVerifyFn(): Promise<VerifyOutcome> {
   const result = await runVerifyInstall({});
   console.log('\nVerify install\n' + '─'.repeat(50));
   for (const c of result.checks) {
@@ -206,7 +212,10 @@ async function defaultVerifyFn(): Promise<{ verdict: 'PASS' | 'DEGRADED' | 'FAIL
   }
   console.log('─'.repeat(50));
   console.log(`verdict: ${result.verdict}  degradedFloor: ${result.degradedFloor}`);
-  return { verdict: result.verdict };
+  return {
+    verdict: result.verdict,
+    problems: problemChecks(result.checks).map((c) => `${c.id}: ${c.detail.split('\n')[0]}`),
+  };
 }
 
 async function defaultTrunk(repoRoot: string): Promise<string> {
@@ -296,24 +305,28 @@ async function updateFromSyncIn(a: FromArgs): Promise<number> {
     }
     if (word !== undefined) console.log(`UPDATE FROM ${from} ${word}`);
     if (res.code !== 0 || merged === 0 || a.dryRun) return res.code;
-    return await rebuildAfterMerge(a);
+    return (await rebuildAfterMerge(a)).outcome === 'ok' ? 0 : 1;
   } finally {
     if (!held) await release(lockKey, FROM_LOCK_AGENT).catch(() => {});
   }
 }
 
+/** `build-failed`: the install still runs the older build. `check-failed`: the new build is in place and the
+ *  install check after it found a problem. */
+interface RebuildResult { outcome: 'ok' | 'build-failed' | 'check-failed'; problems: string[] }
+
 /** The rebuild + verify-install + integrations of today's path, after a sync-in that merged commits. */
-async function rebuildAfterMerge(a: FromArgs): Promise<number> {
+async function rebuildAfterMerge(a: FromArgs): Promise<RebuildResult> {
   const { deps } = a;
   const buildCode = await (deps.buildFn ?? makeDefaultBuildFn(a.repoRoot, a.doSpawn))();
   if (buildCode !== 0) {
     console.error('pa update: the merge landed but the build failed — fix or revert');
-    return 1;
+    return { outcome: 'build-failed', problems: [] };
   }
   const v = await (deps.verifyFn ?? defaultVerifyFn)();
   if (v.verdict === 'DEGRADED' || v.verdict === 'FAIL') {
     console.error('pa update: verify-install reported problems above');
-    return 1;
+    return { outcome: 'check-failed', problems: v.problems ?? [] };
   }
   try {
     const syncCode = await (deps.syncFn ?? makeDefaultSyncFn(a.repoRoot, a.doSpawn))();
@@ -321,7 +334,7 @@ async function rebuildAfterMerge(a: FromArgs): Promise<number> {
   } catch (err) {
     console.error(`pa update: integration sync failed — run it manually (${String(err)})`);
   }
-  return 0;
+  return { outcome: 'ok', problems: [] };
 }
 
 /** <PA_HOME>/flow/exchange-state.json: the last exchange's outcome, and since when exchanges have failed without a
@@ -429,23 +442,36 @@ async function exchangeOnce(a: FromArgs, peers: string[]): Promise<number> {
       console.error(`pa update: could not push ${refs.machine_branch} to ${refs.private_remote}: ${shared.err.split('\n')[0]}`);
     }
     // New code from any machine is rebuilt, even when another machine's branch could not come in this round.
-    let built = 0;
+    let built: RebuildResult['outcome'] = 'ok';
     if (merged > 0) {
-      built = await rebuildAfterMerge(a);
-      if (built !== 0) {
+      const r = await rebuildAfterMerge(a);
+      built = r.outcome;
+      if (built === 'build-failed') {
         // The next round finds nothing new to merge, so it would never rebuild again: say it now.
         (deps.pageFn ?? page)({
           subject: `Machine exchange: rebuild failed on ${refs.machine}`,
-          body: `check: machine exchange (pa update --from peers) on ${refs.machine}\nreason: the merged code did not build or verify-install failed\n` +
+          body: `check: machine exchange (pa update --from peers) on ${refs.machine}\nreason: the merged code did not build\n` +
             'state: the trunk holds the new code; the running install is older until a rebuild passes\n',
           severity: 'warn',
           dedupKey: `flow-exchange-build:${refs.machine}`,
         });
+      } else if (built === 'check-failed') {
+        (deps.pageFn ?? page)({
+          subject: `Machine exchange: updated ${refs.machine}, but a check after it failed`,
+          body: `check: machine exchange (pa update --from peers) on ${refs.machine}\n` +
+            `reason: the install check after the rebuild found a problem\n` +
+            r.problems.map((p) => `- ${p}\n`).join('') +
+            'state: the new code was built and is in place; only the check needs a look\n',
+          severity: 'warn',
+          dedupKey: `flow-exchange-check:${refs.machine}`,
+        });
       }
     }
-    recordExchange(code === 0 && shared.ok && built === 0, built !== 0 ? 'BUILD-FAILED' : word, shared.ok);
+    // A failed check is not a failed exchange: the code came in, was shared and was built. Counting it would
+    // later page the exchange as stuck.
+    recordExchange(code === 0 && shared.ok && built !== 'build-failed', built === 'build-failed' ? 'BUILD-FAILED' : word, shared.ok);
     if (code !== 0) return code;
-    if (built !== 0) return built;
+    if (built !== 'ok') return 1;
     return shared.ok ? 0 : 1;
   }
 }

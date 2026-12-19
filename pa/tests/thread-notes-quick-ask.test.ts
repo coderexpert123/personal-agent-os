@@ -5,6 +5,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { glanceWriterArgs, glanceWriterEnv, neutraliseMentions } from '../src/lib/model-router/glance-writer.js';
 import { quickText, resolveCheapestToolLessModel, toolLessModelCall, type FamilyRunner, type QuickPromptParts } from '../src/lib/model-router/quick-ask.js';
 import type { ModelResolutionDeps } from '../src/lib/model-router/model-resolution.js';
@@ -378,5 +381,68 @@ describe('quick-ask rung 2: cheapest tool-less resolve', () => {
       nowFn: () => new Date('2026-12-04T07:00:00Z'), // Fri 07:00 UTC — inside the window
     });
     assert.equal(r, undefined);
+  });
+
+  // 2026-12-19 wave: a COOLING worker (live cooldown or a fresh 100%-spent
+  // provider window) must leave the rung-2 pick, or every notes refresh spawns
+  // a worker that answers HTTP 429 usage_limit_reached.
+  const bothOn: ModelPrefs = { cli: {}, model: {} };
+
+  it('QA3 a cooling worker is skipped and the next eligible worker is picked', async () => {
+    const queried: string[][] = [];
+    const r = await resolveCheapestToolLessModel(undefined, {
+      loadConfigFn: config,
+      prefs: bothOn,
+      resolution,
+      nowFn: () => new Date('2026-12-04T14:00:00Z'), // outside the peak window
+      healthFn: async (names) => {
+        queried.push(names);
+        return new Map(names.map((n) => [n, { isCoolingDown: n === 'claude' }]));
+      },
+    });
+    assert.deepEqual(queried, [['claude', 'zclaude']]);
+    assert.deepEqual(r, { cli: 'zclaude', command: 'C:/fake/zclaude.cmd', model: 'glm-5.3-flash' });
+  });
+
+  it('QA4 a fresh 100%-spent weekly quota benches claude through the real health snapshot', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pa-qa4-'));
+    const prevHome = process.env.PA_HOME;
+    try {
+      await mkdir(join(dir, 'quota-state'), { recursive: true });
+      const now = new Date();
+      const quota = {
+        schemaVersion: 1,
+        worker: 'claude',
+        at: now.toISOString(),
+        source: 'provider-api',
+        windows: [{ minutes: 10080, label: 'seven_day', usedPct: 100, resetsAt: new Date(now.getTime() + 60 * 60_000).toISOString() }],
+        headroom: 0,
+        confidence: 'measured',
+      };
+      await writeFile(join(dir, 'quota-state', 'claude.json'), JSON.stringify(quota));
+      process.env.PA_HOME = dir;
+      const r = await resolveCheapestToolLessModel(undefined, {
+        loadConfigFn: config,
+        prefs: { cli: { zclaude: false }, model: {} },
+        resolution,
+        nowFn: () => new Date('2026-12-04T14:00:00Z'),
+      });
+      assert.equal(r, undefined);
+    } finally {
+      if (prevHome === undefined) delete process.env.PA_HOME;
+      else process.env.PA_HOME = prevHome;
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('QA5 a rejecting health reader fails open and claude still resolves', async () => {
+    const r = await resolveCheapestToolLessModel(undefined, {
+      loadConfigFn: config,
+      prefs: bothOn,
+      resolution,
+      nowFn: () => new Date('2026-12-04T14:00:00Z'),
+      healthFn: async () => { throw new Error('store unreadable'); },
+    });
+    assert.deepEqual(r, { cli: 'claude', command: 'C:/fake/claude.exe', model: 'haiku' });
   });
 });

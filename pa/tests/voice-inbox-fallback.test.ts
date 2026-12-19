@@ -4337,6 +4337,29 @@ describe('voice-inbox-fallback — supervised-dispatch skip (AI-221 heartbeat)',
     assert.equal(skips[0].livePids, 1);
   });
 
+  it('a run that outlived its app server waits for the next one: not replayed, whether it still works or has finished', async () => {
+    const now = Date.now();
+    writeConfigYaml();
+    writeTopicsJson();
+    const durable = { stdoutPath: '', stdoutOffset: 0, stderrPath: '', exitPath: '', promptPath: '', spawnedAtMs: now };
+    for (const [i, alive] of [[12345], []].entries()) {
+      const taskId = `vi-00000000007${i}`;
+      await buildStaleRunningTask(taskId, 't-awaiting-server', 'dispatch-cccccccccccc', now);
+      const kr = killRecorder(alive);
+      await runVoiceInboxFallback({ now, everyMs: 300_000 }, {
+        // the dead pid stands for a server that is gone; the entry's own pid is
+        // dead too, so the short "finished" bound applies
+        listWorkerPidsFn: async () => [{ ...fakePidEntry('dispatch-cccccccccccc', { heartbeatAt: now - 60_000 }), spawnedBy: 999_999, durable }],
+        ...cannedOsReads(alive),
+        ...kr,
+        loadVoiceInboxModules: async () => { throw new Error('must not be called'); },
+      });
+      assert.deepEqual(kr.killed, []);
+      assert.equal(readTaskRow(taskId).state, 'running');
+      assert.equal(readRouteQueueLines().filter((l) => l.task_id === taskId).length, 0);
+    }
+  });
+
   it('known-bad: a stale heartbeat (20 min) does NOT block kill-before-replay — the guard can fail', async () => {
     const now = Date.now();
     writeConfigYaml();

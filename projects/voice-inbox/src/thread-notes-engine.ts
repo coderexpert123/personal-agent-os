@@ -86,6 +86,7 @@ export interface ThreadNotesEngineDeps {
   deepSearch?: (tenantId: string, conversationId: string, question: string, askTaskId?: string) => Promise<{ text: string; topKind: 'conversation' | 'session'; excerpts: number } | undefined>;
   readRunningHistory?: (tenantId: string, conversationId: string) => Promise<{ digest: string; source: string } | undefined>;
   raiseAttention?: (key: string, subject: string, body: string) => void;
+  clearAttention?: (key: string) => void;
   spokenSave: boolean; historyMaxChars: number;
   quietMs: number; answerBudgetMs: number; refreshBudgetMs: number; dailyCap: number;
   startWatermark?: number;
@@ -148,6 +149,9 @@ export function createThreadNotesEngine(deps: ThreadNotesEngineDeps): ThreadNote
   const busyConversations = new Set<string>();
   let consecutiveFailures = 0;
   let pausedUntil = 0;
+  // Starts true so the first successful refresh also clears an alert left by a
+  // previous process; a pause re-arms it and the next success clears it once.
+  let shouldClearAttention = true;
   let callsToday = 0;
   let callsDay = new Date(clock()).toISOString().slice(0, 10);
   let capWarnedDay = '';
@@ -468,6 +472,14 @@ export function createThreadNotesEngine(deps: ThreadNotesEngineDeps): ThreadNote
         nowDate(),
       );
       consecutiveFailures = 0;
+      if (shouldClearAttention) {
+        shouldClearAttention = false;
+        try {
+          deps.clearAttention?.(ATTENTION_KEY);
+        } catch {
+          /* the alert clear is best-effort */
+        }
+      }
       if (batch.more) markRefreshDue(db, t, c, nowIso());
       else if (hasClosedTurnsAfter(db, t, c, batch.lastEventId)) markRefreshDue(db, t, c, iso(clock() + deps.quietMs));
       return;
@@ -477,6 +489,7 @@ export function createThreadNotesEngine(deps: ThreadNotesEngineDeps): ThreadNote
     if (consecutiveFailures >= PAUSE_AFTER_FAILURES) {
       pausedUntil = clock() + PAUSE_MS;
       consecutiveFailures = 0;
+      shouldClearAttention = true;
       try {
         deps.raiseAttention?.(ATTENTION_KEY, ATTENTION_SUBJECT, ATTENTION_BODY);
       } catch {

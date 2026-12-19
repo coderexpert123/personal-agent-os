@@ -8,13 +8,17 @@ the turn needs a stronger model or more thinking than it has:
         --reason "the proof needs a careful check across three files" \\
         [--notes "read the spec and found the two call sites; the fix is left"]
 
-It leaves one request file, ``PA_HOME/voice-inbox/step-up/<task_id>.json``,
+The run does not decide the hand-up itself (operator, 2026-12-18,
+vi-a0f71b3162bc): it leaves its request and exits, and the routing brain
+decides whether the same setting carries on or a stronger one takes over. It
+leaves one request file, ``PA_HOME/voice-inbox/step-up/<task_id>.json``,
 and posts a plain progress line. The worker then ENDS its turn without
 task_complete.py. When its run settles with the task still open, the app takes
 the request (src/step-up.ts) and queues the hand-up as the next turn of the
 same task (pa close-resume.ts armStepUp, at most two per task); that turn asks
-the routing brain afresh, offering only a stronger model or more thinking
-than the run that asked (run-level.ts ``askedUp``). An operator-picked model
+the routing brain afresh (run-level.ts ``askedUp``): it first judges whether the
+work needs more than the setting that asked; if not, the same setting carries
+on with the notes, else it picks a stronger model or more thinking. An operator-picked model
 stays; only its thinking level can rise. Already at the top, the same setting
 runs again with the notes. The script never opens the ledger and never chats.
 """

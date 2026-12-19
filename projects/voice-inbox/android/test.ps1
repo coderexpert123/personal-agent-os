@@ -58,7 +58,14 @@ $sources = @(
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\PhoneControlSession.java'),
   # on-phone steps (2026-12-18): the step rules and their JSON, no Android types
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\MiniJson.java'),
-  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\PhoneSteps.java')
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\PhoneSteps.java'),
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\PhonePorts.java'),
+  # 2026-12-18: live voice control - cutting speech, the words on the screen and how long they stay
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveVad.java'),
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveTurn.java'),
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveWords.java'),
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveText.java'),
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LivePin.java')
 )
 $sources += @(Get-ChildItem -Recurse -Filter *.java (Join-Path $root 'test\java') | ForEach-Object FullName)
 
@@ -110,7 +117,9 @@ $testClasses = @(
   'QuestionAlertWiringTest',
   # 2026-12-16: phone control with permission - session rules + banner pins
   'PhoneControlTest',
-  'PhoneStepsTest'
+  'PhoneStepsTest',
+  'PhonePortsTest',
+  'LiveModeTest'
 )
 # GatewayContractPinTest reads <vi package>/relay/gateway-protocol.js (the WP-04
 # codec) through this property; the other suites ignore it.

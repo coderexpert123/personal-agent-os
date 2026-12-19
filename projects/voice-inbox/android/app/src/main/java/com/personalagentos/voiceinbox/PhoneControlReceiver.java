@@ -52,7 +52,12 @@ public class PhoneControlReceiver extends BroadcastReceiver {
   private static Layer base;
   private static Layer top;
   private static String purposeText = "";
+  /** The banner's second line reads "waiting" instead of the purpose (no command for a while). */
+  private static boolean waitingShown = false;
   private static int edge = Gravity.TOP;
+  /** Live voice control (LiveModeService) holds the session: no banner, its words are LiveCaption's. */
+  private static boolean heldByLive = false;
+  private static final int GROUND = Color.rgb(156, 39, 16);
   /** How long to wait for the banner to arrive where it was sent. */
   private static final long MOVE_LIMIT_MS = 1000;
 
@@ -61,12 +66,17 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     final Context host;
     final View view;
     final TextView purpose;
+    final TextView title;
+    final GradientDrawable ground = new GradientDrawable();
     final WindowManager.LayoutParams params;
 
-    Layer(Context host, int type, String title) {
+    Layer(Context host, int type, String windowTitle) {
       this.host = host;
       purpose = new FitText(host);
-      view = build(host, purpose);
+      title = new TextView(host);
+      view = build(host, purpose, title, ground);
+      title.setText(R.string.phone_control_title);
+      ground.setColor(GROUND);
       params = new WindowManager.LayoutParams(
           WindowManager.LayoutParams.MATCH_PARENT,
           WindowManager.LayoutParams.WRAP_CONTENT,
@@ -75,7 +85,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
               | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
               | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
           PixelFormat.TRANSLUCENT);
-      params.setTitle(title);
+      params.setTitle(windowTitle);
       // Both layers must land on the same spot. The top one sits above the
       // system bars, so Android never moves it clear of them; the camera cutout
       // is the only inset both follow (measured on the phone, held sideways).
@@ -83,12 +93,12 @@ public class PhoneControlReceiver extends BroadcastReceiver {
         params.setFitInsetsTypes(WindowInsets.Type.displayCutout());
       }
       params.gravity = edge | Gravity.FILL_HORIZONTAL;
-      purpose.setText(purposeText);
+      purpose.setText(shownText());
       host.getSystemService(WindowManager.class).addView(view, params);
     }
 
     void refresh() {
-      purpose.setText(purposeText);
+      purpose.setText(shownText());
       int gravity = edge | Gravity.FILL_HORIZONTAL;
       if (params.gravity == gravity) return;
       params.gravity = gravity;
@@ -116,6 +126,40 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     }
   };
 
+  /** No command for a while: the banner says it is waiting, until the next one comes. */
+  private static final Runnable WAIT_CHECK = new Runnable() {
+    @Override
+    public void run() {
+      long now = SystemClock.elapsedRealtime();
+      if (!SESSION.bannerDue(now) || heldByLive) return;
+      if (SESSION.waiting(now)) {
+        waitingShown = true;
+        showText();
+      } else {
+        MAIN.postDelayed(this, SESSION.waitingFrom() - now + 50);
+      }
+    }
+  };
+
+  private static String shownText() {
+    return waitingShown ? PhoneControlSession.WAITING_TEXT : purposeText;
+  }
+
+  private static void showText() {
+    if (base != null) base.purpose.setText(shownText());
+    if (top != null) top.purpose.setText(shownText());
+  }
+
+  /** A command just came (start or beat): the purpose is back, and the wait is counted afresh. Main thread. */
+  private static void commandCame() {
+    MAIN.removeCallbacks(WAIT_CHECK);
+    if (waitingShown) {
+      waitingShown = false;
+      showText();
+    }
+    MAIN.postDelayed(WAIT_CHECK, PhoneControlSession.WAITING_MS + 50);
+  }
+
   @Override
   public void onReceive(Context context, Intent intent) {
     if (intent == null) return;
@@ -140,6 +184,15 @@ public class PhoneControlReceiver extends BroadcastReceiver {
       reply(PhoneJobRunner.status(sid));
       return;
     }
+    // Live voice control without a voice, for a check over adb: switched on, told something, switched off.
+    if (op != null && op.startsWith("live-")) {
+      reply(LiveModeService.overAdb(context.getApplicationContext(), op, intent.getStringExtra("text")));
+      return;
+    }
+    if ("do-pointer".equals(op)) {
+      reply(PhoneJobRunner.pointerDone(sid, intent.getStringExtra("id")));
+      return;
+    }
     String result;
     if ("start".equals(op)) {
       if (!Settings.canDrawOverlays(context)) {
@@ -155,7 +208,9 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     } else {
       result = SESSION.status(sid, now);
     }
-    if (SESSION.bannerDue(now)) {
+    if (PhoneControlSession.ACTIVE.equals(result) && ("start".equals(op) || "beat".equals(op))) commandCame();
+    if (PhoneControlSession.ACTIVE.equals(result)) heldByLive = false; // the assistant's own session, with its banner
+    if (SESSION.bannerDue(now) && !heldByLive) {
       if (!show(context.getApplicationContext(), intent.getStringExtra("purpose"),
           "bottom".equals(intent.getStringExtra("edge")))) {
         SESSION.end(sid);
@@ -217,7 +272,9 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     } else {
       result = SESSION.status(sid, now);
     }
-    if (SESSION.bannerDue(now)) {
+    if (PhoneControlSession.ACTIVE.equals(result) && ("start".equals(op) || "beat".equals(op))) commandCame();
+    if (PhoneControlSession.ACTIVE.equals(result)) heldByLive = false;
+    if (SESSION.bannerDue(now) && !heldByLive) {
       if (!show(context.getApplicationContext(), purpose, bottom)) {
         SESSION.end(sid);
         result = "no-overlay";
@@ -226,6 +283,27 @@ public class PhoneControlReceiver extends BroadcastReceiver {
       hide();
     }
     return result;
+  }
+
+  /**
+   * Live voice control's side of the session (LiveModeService, 18 Dec 2026): the same one
+   * the assistant uses, so a job stops the moment its session is gone, but without the
+   * banner. "start" opens it, or moves a running live one to a new id, which stops the job
+   * of the old id; it never takes the phone from the assistant ("busy"). "beat" renews it.
+   * Main thread only.
+   */
+  static String live(String op, String sid) {
+    long now = SystemClock.elapsedRealtime();
+    if ("end".equals(op)) {
+      SESSION.end(sid);
+      if (!SESSION.bannerDue(now)) heldByLive = false;
+      return PhoneControlSession.NONE;
+    }
+    if (!"start".equals(op)) return SESSION.beat(sid, now);
+    if (SESSION.bannerDue(now) && !heldByLive) return "busy";
+    hide();
+    heldByLive = true;
+    return SESSION.start(sid, now);
   }
 
   /** The banner is laid out in the half of the screen it was last sent to. */
@@ -278,6 +356,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
       @Override
       public void run() {
         status[0] = SESSION.beat(sid, SystemClock.elapsedRealtime());
+        if (PhoneControlSession.ACTIVE.equals(status[0])) commandCame();
         done.countDown();
       }
     });
@@ -308,11 +387,25 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     return spot[0];
   }
 
+  /** What this app has lying over other apps goes out of the way for one touch under it, and comes back. Any thread. */
+  static void aside(final boolean on) {
+    MAIN.post(new Runnable() {
+      @Override
+      public void run() {
+        int how = on ? View.INVISIBLE : View.VISIBLE;
+        if (top != null) top.view.setVisibility(how);
+        if (base != null) base.view.setVisibility(how);
+        DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
+        if (service != null) service.bubbleAside(on);
+      }
+    });
+  }
+
   /** Where the banner is on the screen right now; empty when it is not up. */
   private static Rect bannerSpot() {
     Rect spot = new Rect();
     Layer layer = top != null ? top : base;
-    if (layer == null) return spot;
+    if (layer == null || layer.view.getVisibility() != View.VISIBLE) return spot;
     int[] at = new int[2];
     layer.view.getLocationOnScreen(at);
     spot.set(at[0], at[1], at[0] + layer.view.getWidth(), at[1] + layer.view.getHeight());
@@ -369,7 +462,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
 
   /** The dictation service (re)connected: put the top layer back if a session is on. */
   static void onServiceReady() {
-    if (SESSION.bannerDue(SystemClock.elapsedRealtime())) showTop();
+    if (!heldByLive && SESSION.bannerDue(SystemClock.elapsedRealtime())) showTop();
   }
 
   /** The dictation service is going away and takes its windows with it. */
@@ -379,6 +472,8 @@ public class PhoneControlReceiver extends BroadcastReceiver {
 
   private static void hide() {
     MAIN.removeCallbacks(LEASE_CHECK);
+    MAIN.removeCallbacks(WAIT_CHECK);
+    waitingShown = false;
     dropTop();
     Layer gone = base;
     base = null;
@@ -417,21 +512,17 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     }
   }
 
-  private static View build(Context app, TextView purposeView) {
+  private static View build(Context app, TextView purposeView, TextView title, GradientDrawable ground) {
     float d = app.getResources().getDisplayMetrics().density;
     int pad = Math.round(12 * d);
     LinearLayout row = new LinearLayout(app);
     row.setOrientation(LinearLayout.HORIZONTAL);
     row.setGravity(Gravity.CENTER_VERTICAL);
     row.setPadding(pad, pad / 2, pad / 2, pad / 2);
-    GradientDrawable ground = new GradientDrawable();
-    ground.setColor(Color.rgb(156, 39, 16));
     row.setBackground(ground);
 
     LinearLayout words = new LinearLayout(app);
     words.setOrientation(LinearLayout.VERTICAL);
-    TextView title = new TextView(app);
-    title.setText(R.string.phone_control_title);
     title.setTextColor(Color.WHITE);
     title.setTextSize(15);
     title.setTypeface(null, android.graphics.Typeface.BOLD);

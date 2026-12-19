@@ -14,7 +14,7 @@ import { resolveStateDir, scopeStateDirForCwd, getLatestStateMtime, analyzeAgent
 import { hasChildProcesses, killProcessTree, getDescendantPids, getCommandLines, areProcessesAlive, getProcessSnapshot, partitionVerifiedTreeMembers } from './process-tree.js';
 import type { ProcessRecord } from './process-tree.js';
 import { evaluateWorkerState } from './worker-evaluator.js';
-import { addWorkerPid, removeWorkerPid, updateWorkerPidDescendants, listWorkerPids, isProcessAlive, type WorkerPidEntry } from './worker-pids.js';
+import { addWorkerPid, addWorkerPidSync, removeWorkerPid, updateWorkerPidDescendants, listWorkerPids, isProcessAlive, workerPidsDir, type WorkerPidEntry } from './worker-pids.js';
 import { logger } from './lib/log.js';
 import { isSupervisorCmdline, isVerifiedWorkerCmdline } from './lib/worker-liveness.js';
 import { modelTag, modelFromArgs, claimModelSlot, claimCliScopeSlot, releaseModelSlot, noteModelRunSuccess, type ModelSlotClaim } from './lib/model-concurrency.js';
@@ -34,6 +34,7 @@ import { codexWindowsFromRateLimits, codexQuotaStateFromWindows, type CodexRateL
 import { loadConfig } from './config.js';
 import { redactSecrets } from './lib/redact.js';
 import { appendSessionCopy } from './lib/session-copies.js';
+import { attachDurable, durableRunPaths, failedDurable, removeDurableRunFiles, spawnDurable, startDurableOnWindows, type DurableRun } from './lib/durable-run.js';
 import { filterEnabledWorkers, isModelEnabled, loadAliasTargets, loadModelPrefs, type ModelPrefs } from './model-prefs.js';
 import {
   TraceCollector,
@@ -1040,7 +1041,12 @@ export async function executeWorker(
   const contextId = options.contextId;
   const maxTimeoutMs = (options.timeout || DEFAULT_TIMEOUT) * 1000;
   const runId = randomUUID();
-  const tsStartMs = Date.now();
+  // Restart survival (operator, 2026-12-18): `reattach` is a run an earlier
+  // host started and this one picks up. Everything below runs as for a new
+  // worker; only the steps that would start one are skipped.
+  const reattach = options.reattach;
+  const startedMs = reattach !== undefined ? Date.parse(reattach.startedAt) : NaN;
+  const tsStartMs = Number.isFinite(startedMs) ? startedMs : Date.now();
 
   // Codex Translation Layer: Translate /skill -> $skill for pass-through commands.
   // Skill list is loaded from ~/.pa/codex-skill-translations.json (scaffolded by `pa init`)
@@ -1099,7 +1105,10 @@ export async function executeWorker(
     const snapshot = entries.some((e) => e.skill === resource)
       ? await getProcessSnapshot().catch(() => null)
       : null;
-    const active = findActiveWorkerEntry(resource, entries, Date.now(), { snapshot });
+    const active = findActiveWorkerEntry(resource, entries, Date.now(), {
+      snapshot,
+      ...(reattach?.dispatchId !== undefined ? { excludeDispatchId: reattach.dispatchId } : {}),
+    });
     if (active) {
       await blackboard.releaseLock(resource, agentName, contextId);
       logger.warn('worker-exec', 'concurrent-dispatch-refused', {
@@ -1134,8 +1143,12 @@ export async function executeWorker(
   let lastWaitReason: 'slot' | 'memory' | undefined;
   let lastCommitFreeMb: number | undefined;
   let lastFloorMb: number | undefined;
+  // A picked-up worker is already running: it takes a slot when one is free
+  // (the dead host's slots are) and never waits for one.
   const slotHandle = options.isEvaluator
     ? ('disabled' as const)
+    : reattach !== undefined
+    ? (await acquireWorkerSlot(agentName, 0, blackboard, async () => {}) ?? ('disabled' as const))
     : await acquireWorkerSlot(agentName, maxTimeoutMs, blackboard, undefined, async (reason, detail) => {
         // Keep the already-held resource lock fresh while queued — a slot wait
         // can exceed HEARTBEAT_STALE_MS, and a purged topic lock would let a
@@ -1204,7 +1217,19 @@ export async function executeWorker(
   let claimedCapTag: string | undefined;
   // The ONE strip call (source-invariant pinned): reused below for argv assembly.
   const strippedWorkerArgs = stripConfiguredArgs(worker.args, options.stripArgs);
-  if (process.env.PA_MODEL_CONCURRENCY !== '0' && !options.isEvaluator) {
+  if (reattach !== undefined) {
+    // Same rule as the worker slot: counted when there is room, never waited for.
+    const tag = reattach.durable.capTag;
+    if (tag !== undefined && process.env.PA_MODEL_CONCURRENCY !== '0') {
+      try {
+        modelClaim = await claimModelSlot(tag, { writer: 'worker-exec', waitMs: 500, heartbeat: true });
+        cliClaim = await claimCliScopeSlot(worker.name, { writer: 'worker-exec', waitMs: 500, heartbeat: true });
+      } catch (err) {
+        logger.warn('worker-exec', 'model-cap governor failed for a picked-up run', { error: err instanceof Error ? err.message : String(err) });
+      }
+      claimedCapTag = tag;
+    }
+  } else if (process.env.PA_MODEL_CONCURRENCY !== '0' && !options.isEvaluator) {
     const releaseHeld = async () => {
       await blackboard.releaseLock(resource, agentName, contextId);
       if (slotHandle !== 'disabled') {
@@ -1290,7 +1315,7 @@ export async function executeWorker(
   // The pre-spawn step the deadline was waiting on when it fired — the error
   // message names it. Declared BEFORE the timer so the callback never reads a
   // binding that is not initialised yet.
-  let lastStep: 'window' | 'args' | 'tee' = 'window';
+  let lastStep: 'window' | 'args' | 'tee' | 'spawn' = 'window';
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   if (deadlineMs > 0) {
     deadlineTimer = setTimeout(() => {
@@ -1301,7 +1326,7 @@ export async function executeWorker(
     }, deadlineMs);
     deadlineTimer.unref?.();
   }
-  const beforeDeadline = <T>(p: Promise<T>, step: 'window' | 'args' | 'tee', onLate?: (v: T) => void): Promise<T> => {
+  const beforeDeadline = <T>(p: Promise<T>, step: 'window' | 'args' | 'tee' | 'spawn', onLate?: (v: T) => void): Promise<T> => {
     lastStep = step;
     if (deadlineMs === 0) return p;
     p.then((v) => { if (deadlineFired) onLate?.(v); }, () => {});
@@ -1310,7 +1335,9 @@ export async function executeWorker(
 
   // Minted at function scope so the settle `finally` can release reservations
   // tagged with it (see the dispatch-identity comment where mergedEnv is built).
-  const dispatchId = randomBytes(6).toString('hex');
+  const dispatchId = reattach?.dispatchId ?? randomBytes(6).toString('hex');
+  /** Set once this run's files exist; the settle `finally` removes them. */
+  let durable: DurableRun | undefined = reattach?.durable;
   emitPhase({ phase: 'starting', at: tSlot, worker: worker.name, dispatchId });
   // Phase-1 awareness publication (§4.6) — function-scoped so the settle
   // `finally` below can close it regardless of how this dispatch resolved.
@@ -1361,7 +1388,9 @@ export async function executeWorker(
     let args: string[];
     const extraArgs = options.extraArgs || [];
     const configuredArgs = strippedWorkerArgs;
-    if (useStdin) {
+    if (reattach !== undefined) {
+      args = []; // the command line was run by the earlier host
+    } else if (useStdin) {
       // Codex uses a trailing bare '-' as its stdin marker, and (on resume)
       // subcommand syntax ('resume', no dashes) ahead of it. Anything appended
       // AFTER that trailing '-' is not a valid position for codex args, so both
@@ -1448,6 +1477,9 @@ export async function executeWorker(
       PA_WORKER_RESOURCE: options.resource ?? '',
       PA_WORKER_DISPATCH_ID: dispatchId,
     } as NodeJS.ProcessEnv;
+    // The member fence reads these off the env; a picked-up run's are on its entry.
+    if (reattach?.tenantRole !== undefined) mergedEnv.PA_WORKER_TENANT_ROLE = reattach.tenantRole;
+    if (reattach?.tenantId !== undefined) mergedEnv.PA_VOICE_INBOX_TENANT = reattach.tenantId;
 
     // Lean evaluator spawn (C4, 2026-09-18 slow-machine RCA): drop the three
     // browserSessionEnvOverlay pointer keys (Playwright CDP endpoint, browser
@@ -1490,6 +1522,30 @@ export async function executeWorker(
     // the end of the run) copies only this hop's bytes.
     let teeStartOffset = 0;
     try { teeStartOffset = statSync(teePath).size; } catch { teeStartOffset = 0; }
+    let durableStdinPath = '';
+    if (reattach !== undefined) {
+      teePath = reattach.teePath ?? teePath;
+      teeStartOffset = reattach.durable.stdoutOffset;
+    } else if (options.outliveHost === true) {
+      const { stdinPath, ...paths } = durableRunPaths(dispatchId);
+      durableStdinPath = stdinPath;
+      // The worker appends to the tee file itself. agy's tee belongs to its
+      // shim, so its plain stdout gets a file of its own.
+      const stdoutPath = worker.name === 'agy' ? `${teeFilePath}.stdout` : teePath;
+      let stdoutOffset = 0;
+      try { stdoutOffset = statSync(stdoutPath).size; } catch { /* new file */ }
+      durable = {
+        ...paths,
+        stdoutPath,
+        stdoutOffset,
+        spawnedAtMs: Date.now(),
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        ...(options.contextId !== undefined ? { contextId: options.contextId } : {}),
+        ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+        ...(options.idleTimeout !== undefined ? { idleTimeout: options.idleTimeout } : {}),
+        ...(claimedCapTag !== undefined ? { capTag: claimedCapTag } : {}),
+      };
+    }
 
     // State dir for the post-spawn liveness/evaluator monitors. Claude-family
     // dirs (~/.claude/projects after resolveStateDir) are narrowed to THIS
@@ -1510,8 +1566,53 @@ export async function executeWorker(
     // Pre-spawn cancel (dispatch-durability 2026-10-22, WP-3): if this dispatch
     // was already superseded/cancelled by the time it reached the spawn gate,
     // bail with a failed result — no worker is started for abandoned work.
-    if ((() => { try { return options.isCancelled?.() === true; } catch { return false; } })()) {
+    if (reattach === undefined && (() => { try { return options.isCancelled?.() === true; } catch { return false; } })()) {
       return { success: false, output: '', error: WORKER_CANCELLED_BEFORE_SPAWN_ERROR, exitCode: -1, runId };
+    }
+
+    // Claude Code stream-json expects: {"type":"user","message":{"role":"user","content":"..."}}
+    const stdinText = !useStdin ? undefined : useStdinJson
+      ? JSON.stringify({ type: 'user', message: { role: 'user', content: prompt } }) + '\n'
+      : prompt;
+    // The worker-pids entry, all but the pid and the start time.
+    const registrationFields = {
+      spawnedBy: process.pid,
+      worker: worker.name,
+      skill: options.resource || 'unknown',
+      dispatchId,
+      ...(durable !== undefined ? { durable } : {}),
+      ...(options.harvestWindowMs
+        ? { harvestUntil: new Date(Date.now() + options.harvestWindowMs).toISOString() }
+        : {}),
+      ...(teePath ? { teePath } : {}),
+      ...(mergedEnv.PA_WORKER_TENANT_ROLE ? { tenantRole: String(mergedEnv.PA_WORKER_TENANT_ROLE) } : {}),
+      ...(mergedEnv.PA_VOICE_INBOX_TENANT ? { tenantId: String(mergedEnv.PA_VOICE_INBOX_TENANT) } : {}),
+    };
+    const durableArgs = reattach !== undefined || durable === undefined ? undefined : {
+      commandLine: [quoteCommandForShell(worker.command), ...args].join(' '),
+      run: durable,
+      stdinPath: durableStdinPath,
+      ...(stdinText !== undefined ? { stdinText } : {}),
+      prompt,
+      cwd: options.cwd || process.cwd(),
+      env: mergedEnv,
+    };
+    // On Windows a durable worker is started by its own runner, which registers
+    // it too (lib/durable-host.ts); by the time its pid is known, it runs.
+    let viaRunner: { pid: number } | { error: Error } | undefined;
+    if (durableArgs !== undefined && process.platform === 'win32') {
+      const dropLate = (pid: number): void => { killProcessTree(pid); void removeWorkerPid(pid).catch(() => {}); };
+      viaRunner = await beforeDeadline(
+        startDurableOnWindows({ ...durableArgs, entry: registrationFields, pidsDir: workerPidsDir() })
+          .then((pid) => ({ pid }), (error: Error) => ({ error })),
+        'spawn',
+        (late) => { if ('pid' in late) dropLate(late.pid); },
+      );
+      // A stop that came while the runner was starting it had nothing to stop.
+      if ('pid' in viaRunner && (() => { try { return options.isCancelled?.() === true; } catch { return false; } })()) {
+        dropLate(viaRunner.pid);
+        return { success: false, output: '', error: WORKER_CANCELLED_BEFORE_SPAWN_ERROR, exitCode: -1, runId };
+      }
     }
 
     const result = await new Promise<CommandResult>((resolve) => {
@@ -1782,7 +1883,17 @@ export async function executeWorker(
       const trace = new TraceCollector({ isAgyDialect: isAgyStreamWorker(worker) });
 
       lastKnownMtime = new Date();
-      const child = spawn(quoteCommandForShell(worker.command), args, {
+      // A durable run (lib/durable-run.ts) talks through files, so a restart of
+      // this process does not reach it. On POSIX it leads its own process group,
+      // stdin workers too: the reason below not to is a Windows console. On
+      // Windows the runner above has started it and it is followed by pid.
+      const child = reattach !== undefined
+        ? attachDurable(reattach.pid, reattach.durable, isProcessAlive)
+        : viaRunner !== undefined
+        ? ('pid' in viaRunner ? attachDurable(viaRunner.pid, durable!, isProcessAlive) : failedDurable(durable!, viaRunner.error))
+        : durableArgs !== undefined
+        ? spawnDurable(durableArgs)
+        : spawn(quoteCommandForShell(worker.command), args, {
         cwd: options.cwd || process.cwd(),
         shell: true,
         env: mergedEnv,
@@ -1818,7 +1929,9 @@ export async function executeWorker(
         // spawn; only detached children survived) is CEDED on Windows to the
         // resume machinery (capture-at-spawn + resume-all; a killed-mid-work
         // run is resumed, not re-spawned) and the agy tee's orphan-reaper (a
-        // partial tee file survives).
+        // partial tee file survives). A lane turn is the exception since
+        // 2026-12-18: it survives through its own runner (lib/durable-host.ts),
+        // which keeps the one hidden console for the chain below it.
         // No unref() — we still want this process tracked as a normal child
         // for waiting/reaping.
         detached: process.platform !== 'win32' && !useStdin,
@@ -1876,10 +1989,10 @@ export async function executeWorker(
       // AFTER spawn() returns, so it measures the child's whole life — not the
       // pre-lock setup that tsStartMs covers. The RCA's instant-crash exit-1
       // class was undiagnosable from excerpt-only rows.
-      const spawnedAtMs = Date.now();
+      const spawnedAtMs = reattach !== undefined || viaRunner !== undefined ? durable!.spawnedAtMs : Date.now();
       // AI-472: last stdout/stderr data seen — the close rows report how long
       // the child was silent before it died (the silent-then-gone diagnostic).
-      let lastActivityAtMs = spawnedAtMs;
+      let lastActivityAtMs = Date.now();
       // AI-472: set by every runner-side kill (idle, max timeout, linger,
       // evaluator verdict) so the close rows name WHO ended the run — a
       // self-exited crash leaves it undefined and the row reads as a crash.
@@ -1915,25 +2028,20 @@ export async function executeWorker(
       // here so the orphan reaper can recover the reply even when the
       // worker-pids registry entry is cleaned up by the worker's own
       // done() callback.
-      const teeWriteStream = (teePath && worker.name !== 'agy')
+      // A durable worker writes the tee file itself.
+      const teeWriteStream = (teePath && worker.name !== 'agy' && durable === undefined)
         ? createWriteStream(teePath, { flags: 'a' })
         : null;
 
-      pidTracked = child.pid
-        ? addWorkerPid({
-            pid: child.pid,
-            spawnedBy: process.pid,
-            worker: worker.name,
-            skill: options.resource || 'unknown',
-            dispatchId,
-            startedAt: new Date().toISOString(),
-            ...(options.harvestWindowMs
-              ? { harvestUntil: new Date(Date.now() + options.harvestWindowMs).toISOString() }
-              : {}),
-            ...(teePath ? { teePath } : {}),
-            ...(mergedEnv.PA_WORKER_TENANT_ROLE ? { tenantRole: String(mergedEnv.PA_WORKER_TENANT_ROLE) } : {}),
-            ...(mergedEnv.PA_VOICE_INBOX_TENANT ? { tenantId: String(mergedEnv.PA_VOICE_INBOX_TENANT) } : {}),
-          }).catch((err) => {
+      // A runner has registered its worker already.
+      const registration = !child.pid || viaRunner !== undefined ? undefined : reattach !== undefined
+        ? { ...reattach, spawnedBy: process.pid, heartbeatAt: Date.now(), adoptedAt: undefined }
+        : { pid: child.pid, ...registrationFields, startedAt: new Date().toISOString() };
+      pidTracked = registration
+        ? (durable !== undefined && reattach === undefined
+            ? new Promise<void>((res) => { addWorkerPidSync(registration); res(); })
+            : addWorkerPid(registration)
+          ).catch((err) => {
             logger.warn('worker-pids', 'Failed to register worker pid', {
               pid: child.pid, worker: worker.name, error: String(err),
             });
@@ -1947,20 +2055,7 @@ export async function executeWorker(
         // ('close') below already produce the correct failure CommandResult — this just stops
         // the stream-level error from escaping as an unhandled exception.
         child.stdin.on('error', () => {});
-        if (useStdinJson) {
-          // Claude Code stream-json expects: {"type":"user","message":{"role":"user","content":"..."}}
-          const message = JSON.stringify({
-            type: 'user',
-            message: {
-              role: 'user',
-              content: prompt,
-            },
-          });
-          child.stdin.write(message + '\n');
-        } else {
-          // Plain text injection (useStdinText)
-          child.stdin.write(prompt);
-        }
+        child.stdin.write(stdinText ?? '');
         child.stdin.end();
       }
 
@@ -3103,6 +3198,9 @@ export async function executeWorker(
         // sessionId to the linger kill. done()'s own clearTimeouts stay as
         // the no-op backstop.
         closeSeen = true;
+        // A picked-up run that died without writing its exit code after a
+        // successful final result (the earlier host's own linger kill) did finish.
+        if (code === null && reattach !== undefined && resultLingerTimer !== undefined) code = 0;
         clearTimeout(idleTimer);
         clearTimeout(maxTimer);
         clearTimeout(noProgressTimer);
@@ -3490,6 +3588,7 @@ export async function executeWorker(
     if (promptFile) {
       try { await unlink(promptFile); } catch {}
     }
+    if (durable !== undefined) removeDurableRunFiles(durable);
     // AI-255 B4: reservations a dispatched worker claimed (they carry
     // PA_WORKER_DISPATCH_ID via `pa claim`'s auto-fill) release on dispatch
     // settlement — claims must not outlive the work they guarded. Awaited

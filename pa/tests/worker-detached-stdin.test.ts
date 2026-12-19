@@ -178,7 +178,7 @@ describe('worker-exec spawn detached flag vs stdin mode (WP-4, 2026-10-19 silent
   // prose about the flag can never satisfy the pin.
   it('worker-exec spawn carries the WP-5 expression detached: platform!=="win32" && !useStdin (source pin)', () => {
     const src = readFileSync(join(__dirname, '..', '..', 'src', 'worker-exec.ts'), 'utf8');
-    const anchor = src.indexOf('const child = spawn(quoteCommandForShell(worker.command), args, {');
+    const anchor = src.indexOf(': spawn(quoteCommandForShell(worker.command), args, {');
     assert.ok(anchor !== -1, 'worker spawn call anchor moved — update this pin');
     const optsWindow = src.slice(anchor, anchor + 3000);
     const codeOnly = optsWindow.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');

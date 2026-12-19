@@ -273,6 +273,16 @@ export interface ExecuteLaneThreadArgs {
   adapter: LaneThreadAdapter;
   /** Dispatch seam; absent = pa's runWithFailover. */
   dispatch?: LaneDispatchFn;
+  /** The record's worker outlived the previous host (lib/durable-run.ts): the
+   *  first turn follows that run to its end instead of starting one. Everything
+   *  after it (settling, delivery, queued input) is the normal path. */
+  reattach?: {
+    contextId?: string;
+    dispatch: (opts: RunOptions) => Promise<LaneDispatchRun>;
+    /** The run ended without an answer (it died while no host was watching, or
+     *  it failed): the caller resumes the record as after any dead run. */
+    onLost: (rec: ThreadRecord) => Promise<void>;
+  };
 }
 
 /** Fire-and-forget executor start, tracked in activeThreadExecutions. */
@@ -359,13 +369,17 @@ async function executeLaneThreadLifecycle(
     }
   }
 
-  await adapter.onStart(args.thread);
+  // Set for the first pass only: that turn is already running.
+  let picked = args.reattach;
+  if (picked === undefined) await adapter.onStart(args.thread);
 
   // Wake entry: queued input arrives as pendingInput, so the FIRST turn is the
   // drained message, not the goal again.
   let mode: 'fresh' | 'resumed' = 'fresh';
   let drainedText = '';
-  const initial = await takePendingInput(key, id);
+  // A picked-up turn took its own input when it started; what waits now is the
+  // next turn's.
+  const initial = picked !== undefined ? [] : await takePendingInput(key, id);
   if (initial.length > 0) {
     drainedText = initial.join('\n\n');
     mode = 'resumed';
@@ -385,6 +399,8 @@ async function executeLaneThreadLifecycle(
   const resource = adapter.resourceFor(args.thread.n);
 
   for (;;) {
+    const attached = picked;
+    picked = undefined;
     let rec = await getThread(key, id).catch(() => undefined);
     if (!rec || rec.status === 'cancelled') {
       logger.warn(log, 'stale run discarded', { id, key, phase: 'pre-dispatch', status: rec?.status ?? 'absent' });
@@ -409,7 +425,7 @@ async function executeLaneThreadLifecycle(
       }
       return abandoned;
     };
-    if (await checkAbandoned()) {
+    if (attached === undefined && await checkAbandoned()) {
       // A task can join a live record between the probe's snapshot and this
       // close-out (the steer queue arm appends to running records) — re-read
       // before cancelling anything, mirroring the post-run settlement guard:
@@ -427,13 +443,14 @@ async function executeLaneThreadLifecycle(
     }
 
     // Ownership capture: bumpRunSeq returns the new value atomically with the bump.
-    const capturedRunSeq = await bumpRunSeq(key, id).catch(() => undefined);
+    // A picked-up run keeps its own number: it is the same run.
+    const capturedRunSeq = attached !== undefined ? rec.runSeq : await bumpRunSeq(key, id).catch(() => undefined);
     if (capturedRunSeq === undefined) {
       logger.warn(log, 'stale run discarded', { id, key, phase: 'bump' });
       return;
     }
     // Persist starting phase for this dispatch (dispatch-durability 2026-10-22, WP-6).
-    await updateThread(key, id, { runState: { runSeq: capturedRunSeq, phase: 'starting', since: new Date().toISOString() } }).catch(() => {});
+    if (attached === undefined) await updateThread(key, id, { runState: { runSeq: capturedRunSeq, phase: 'starting', since: new Date().toISOString() } }).catch(() => {});
     rec = (await getThread(key, id).catch(() => undefined)) ?? rec;
 
     // WP1 (2026-11-24): a throw here aborts the lifecycle before the release
@@ -441,14 +458,17 @@ async function executeLaneThreadLifecycle(
     // outlives its run with no cleaner (the pre-WP1 loop-start sweep was the
     // only orphan cleaner, and it is gone).
     let prepared: Awaited<ReturnType<typeof adapter.prepareDispatch>>;
+    const isCancelled = (): boolean => mirror.status !== 'running' || abandoned || isDispatchInterrupted(resource, capturedRunSeq);
     try {
-      prepared = await adapter.prepareDispatch({
+      prepared = attached !== undefined
+        ? { prompt: '', options: { resource, isCancelled, ...(attached.contextId !== undefined ? { contextId: attached.contextId } : {}) } }
+        : await adapter.prepareDispatch({
         rec,
         mode,
         drainedText,
         upstream,
         resource,
-        isCancelled: () => mirror.status !== 'running' || abandoned || isDispatchInterrupted(resource, capturedRunSeq),
+        isCancelled,
       });
     } catch (err) {
       // The dispatch never started — no cascade can poll this token again.
@@ -634,7 +654,8 @@ async function executeLaneThreadLifecycle(
 
     let run: LaneDispatchRun;
     try {
-      run = args.dispatch ? await args.dispatch(prompt, dispatchOptions) : await runWithFailover(prompt, dispatchOptions);
+      run = attached !== undefined ? await attached.dispatch(dispatchOptions)
+        : args.dispatch ? await args.dispatch(prompt, dispatchOptions) : await runWithFailover(prompt, dispatchOptions);
     } catch (err) {
       run = { worker: 'unknown', result: { success: false, output: '', error: (err as Error).message, exitCode: null } };
     } finally {
@@ -701,6 +722,12 @@ async function executeLaneThreadLifecycle(
     }
 
     const parsed = adapter.parseOutput(run.result.output);
+    if (attached !== undefined && (!run.result.success || parsed.premature)) {
+      logger.info(log, 'picked-up run ended without an answer; resuming the record', { id, key, worker: run.worker, error: run.result.error?.slice(0, 160) });
+      await attached.onLost(after);
+      await wakeQueue();
+      return;
+    }
     const emptyFailure = adapter.emptyOutputIsFailure && run.result.output.trim() === '';
     if (!run.result.success || emptyFailure || parsed.premature) {
       if (parsed.premature) {
@@ -879,3 +906,4 @@ async function executeLaneThreadLifecycle(
 }
 
 export * from './close-resume.js';
+export * from './reattach.js';

@@ -60,7 +60,7 @@ describe('AI-234 suggest-chips: renderTurnContent chip row', () => {
 
   it('renders one .chip button per suggested item', () => {
     const chipBlock = src.match(
-      /suggestedLabels\.length[\s\S]*?\)\)\)\);/
+      /suggestedLabels\.length[\s\S]*?\)\)\);/
     );
     assert.ok(chipBlock);
     assert.ok(
@@ -75,7 +75,7 @@ describe('AI-234 suggest-chips: renderTurnContent chip row', () => {
 
   it('a short tap calls sendSuggestedReply(label, conv), swallowing a long-press click', () => {
     const chipBlock = src.match(
-      /suggestedLabels\.length[\s\S]*?\)\)\)\);/
+      /suggestedLabels\.length[\s\S]*?\)\)\);/
     );
     assert.ok(chipBlock);
     assert.ok(
@@ -90,7 +90,7 @@ describe('AI-234 suggest-chips: renderTurnContent chip row', () => {
 
   it('a long-press/right-click opens the composer pre-filled for editing', () => {
     const chipBlock = src.match(
-      /suggestedLabels\.length[\s\S]*?\)\)\)\);/
+      /suggestedLabels\.length[\s\S]*?\)\)\);/
     );
     assert.ok(chipBlock);
     assert.ok(
@@ -119,7 +119,7 @@ describe('AI-234 suggest-chips: renderTurnContent chip row', () => {
 
   it('does not introduce a new submit route for chips', () => {
     const chipBlock = src.match(
-      /suggestedLabels\.length[\s\S]*?\)\)\)\);/
+      /suggestedLabels\.length[\s\S]*?\)\)\);/
     );
     assert.ok(chipBlock);
     assert.ok(

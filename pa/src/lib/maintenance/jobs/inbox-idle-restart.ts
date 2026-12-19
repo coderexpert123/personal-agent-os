@@ -4,7 +4,7 @@ import { configPath, paHome } from '../../../paths.js';
 import { parse as parseYaml } from 'yaml';
 import { repoRootFromModule } from '../../git-root.js';
 import { readActive } from '../../reservations.js';
-import { BUILD_LOCK_RESOURCE } from '../../build-lock.js';
+import { BUILD_LOCK_RESOURCE, isTestLockLabel } from '../../build-lock.js';
 import { readLiveAsyncWork } from '../../observations.js';
 import { getCommandLines, getProcessSnapshot, type ProcessRecord } from '../../../process-tree.js';
 import { svcCommand, voiceInboxServicePid, type SvcDeps } from '../../../commands/svc.js';
@@ -18,7 +18,7 @@ const HOUR = 60 * MINUTE;
 const IDLE_TICKS_REQUIRED = 2;
 const JOB_EVERY_MS = MINUTE;
 const COOLDOWN_MS = 10 * MINUTE;
-/** A restart pending this long takes the next tick with no build or test
+/** A restart pending this long takes the next tick with no build
  *  running, without waiting for a second one. */
 const PENDING_CAP_MS = 15 * MINUTE;
 const STALE_CEILING_MS = 6 * HOUR;
@@ -72,9 +72,9 @@ export interface InboxIdleRestartDeps {
   processStartTime?: (pid: number) => Promise<number | null> | number | null;
   /** The newest-dist mtime lookup (production: the two dist trees). */
   newestDistMtime?: () => Promise<number> | number;
-  hasBuildOrTestLock?: () => boolean | Promise<boolean>;
-  /** Is a tracked background run executing a build, test or gate right now? */
-  hasLiveBuildOrTestRun?: () => boolean | Promise<boolean>;
+  hasBuildLock?: () => boolean | Promise<boolean>;
+  /** Is a tracked background run executing a build right now? */
+  hasLiveBuildRun?: () => boolean | Promise<boolean>;
   /** The process table read behind the tracked-run check. */
   processSnapshot?: () => Promise<Map<number, ProcessRecord>>;
   /** The command-line read behind the tracked-run check. */
@@ -118,12 +118,12 @@ async function resolveNewestDistMtime(): Promise<number> {
   return getNewestDistMtime();
 }
 
-async function resolveHasBuildOrTestLock(now: number): Promise<boolean> {
-  return testDeps.hasBuildOrTestLock ? testDeps.hasBuildOrTestLock() : hasBuildOrTestLock(now);
+async function resolveHasBuildLock(now: number): Promise<boolean> {
+  return testDeps.hasBuildLock ? testDeps.hasBuildLock() : hasBuildLock(now);
 }
 
-async function resolveHasLiveBuildOrTestRun(): Promise<boolean> {
-  return testDeps.hasLiveBuildOrTestRun ? testDeps.hasLiveBuildOrTestRun() : hasLiveBuildOrTestRun();
+async function resolveHasLiveBuildRun(): Promise<boolean> {
+  return testDeps.hasLiveBuildRun ? testDeps.hasLiveBuildRun() : hasLiveBuildRun();
 }
 
 function resolveIsEnabled(): boolean {
@@ -174,14 +174,14 @@ function getProcessStartTime(pid: number, snapshot: Map<number, ProcessRecord>):
   return null;
 }
 
-/** Script names that are a build, test or gate by convention. */
-const BUILD_OR_TEST_SCRIPT_RE =
-  /^(?:run-build\.sh|run-verify\.sh|run-tests\.mjs|build\.mjs|gate[_-]\S*\.(?:ps1|sh|py|mjs|js)|test_\S*\.py|\S*_test\.py)$/i;
-/** Test and compile tools, as a program or as the script an interpreter runs. */
-const TOOL_RE = /^(?:tsc|vitest|jest|pytest)(?:\.(?:js|mjs|cjs))?$/i;
+/** Script names that are a build by convention. A build inside a gate or a test
+ *  run shows up as a process of its own. */
+const BUILD_SCRIPT_RE = /^(?:run-build\.sh|build\.mjs)$/i;
+/** The compiler, as a program or as the script an interpreter runs. */
+const TOOL_RE = /^tsc(?:\.(?:js|mjs|cjs))?$/i;
 /** Every file name that can end a script path containing spaces. */
 const KNOWN_SCRIPT_RE = new RegExp(
-  `${BUILD_OR_TEST_SCRIPT_RE.source}|${TOOL_RE.source}|^(?:npm-cli\\.js|npx-cli\\.js|pa(?:\\.js)?)$`,
+  `${BUILD_SCRIPT_RE.source}|${TOOL_RE.source}|^(?:npm-cli\\.js|npx-cli\\.js|pa(?:\\.js)?)$`,
   'i',
 );
 const SCRIPT_EXT_RE = /\.(?:sh|ps1|py|mjs|cjs|js|ts)$/i;
@@ -242,9 +242,7 @@ function scriptAt(tokens: string[], at: number): { script: string; args: string[
 
 type Invocation =
   | { script: string; args: string[] }
-  | { module: string }
   | { commandText: string }
-  | { nodeTest: true }
   | null;
 
 /** What does this interpreter run? Its own flags and their values are skipped. */
@@ -263,12 +261,10 @@ function invocation(program: string, tokens: string[]): Invocation {
       if (/^-[a-z]*c$/.test(flag)) return null;
       if (/^-o$/i.test(flag)) i++;
     } else if (NODE_RE.test(program)) {
-      if (flag === '--test') return { nodeTest: true };
-      if (/^(?:-e|-p|-pe|--eval|--print)$/.test(flag)) return null;
+      if (/^(?:--test|-e|-p|-pe|--eval|--print)$/.test(flag)) return null;
       if (NODE_VALUE_FLAGS.has(flag)) i++;
     } else if (PYTHON_RE.test(program)) {
-      if (flag === '-c') return null;
-      if (flag === '-m') return { module: unquote(tokens[i + 1] ?? '') };
+      if (flag === '-c' || flag === '-m') return null;
       if (flag === '-W' || flag === '-X') i++;
     }
   }
@@ -282,58 +278,56 @@ function isInterpreter(program: string): boolean {
 function isTool(name: string, args: string[]): boolean {
   if (!TOOL_RE.test(name)) return false;
   // A watching compiler never finishes, so it must not hold the restart.
-  return !(/^tsc/i.test(name) && args.some((a) => a === '-w' || a === '--watch'));
+  return !args.some((a) => a === '-w' || a === '--watch');
 }
 
 /** `npx <tool>` and `npm exec <tool>`. */
-function isNpxBuildOrTest(args: string[]): boolean {
+function isNpxBuild(args: string[]): boolean {
   let i = 0;
   while (i < args.length && args[i].startsWith('-')) i += ['-p', '--package'].includes(args[i]) ? 2 : 1;
-  return i < args.length && isBuildOrTestCommand(args.slice(i).join(' '));
+  return i < args.length && isBuildCommand(args.slice(i).join(' '));
 }
 
-function isNpmBuildOrTest(args: string[]): boolean {
+function isNpmBuild(args: string[]): boolean {
   const words: string[] = [];
   for (let i = 0; i < args.length && args[i] !== '--'; i++) {
     if (['--prefix', '-C', '--workspace', '-w'].includes(args[i])) i++;
     else if (!args[i].startsWith('-')) words.push(args[i]);
   }
   if (words[0] === 'exec' || words[0] === 'x') {
-    return isNpxBuildOrTest(args.slice(args.indexOf(words[0]) + 1).filter((a) => a !== '--'));
+    return isNpxBuild(args.slice(args.indexOf(words[0]) + 1).filter((a) => a !== '--'));
   }
-  const script = words[0] === 'run' || words[0] === 'run-script' ? words[1] : words[0] === 't' ? 'test' : words[0];
-  return /^(?:build|test)(?::.*)?$/.test(script ?? '');
+  const script = words[0] === 'run' || words[0] === 'run-script' ? words[1] : '';
+  return /^build(?::.*)?$/.test(script ?? '');
 }
 
-/** Is this process command line itself a build, test or gate? Decided by the
+/** Is this process command line itself a build? Decided by the
  *  program (first token) and, for a shell or interpreter, the script it runs.
- *  Arguments never count, so a worker whose prompt names `npm test` or a build
+ *  Arguments never count, so a worker whose prompt names a build
  *  script is not one. PowerShell `-Command` text is read as its own command. */
-export function isBuildOrTestCommand(cmdline: string): boolean {
+export function isBuildCommand(cmdline: string): boolean {
   const tokens = tokenize(cmdline);
   if (tokens.length === 0) return false;
   const program = programName(tokens[0]);
   const args = tokens.slice(1);
-  if (BUILD_OR_TEST_SCRIPT_RE.test(program) || isTool(program, args)) return true;
-  if (program === 'npm') return isNpmBuildOrTest(args);
-  if (program === 'npx') return isNpxBuildOrTest(args);
+  if (BUILD_SCRIPT_RE.test(program) || isTool(program, args)) return true;
+  if (program === 'npm') return isNpmBuild(args);
+  if (program === 'npx') return isNpxBuild(args);
   if (!isInterpreter(program)) return false;
 
   const run = invocation(program, args);
   if (run === null) return false;
-  if ('nodeTest' in run) return true;
-  if ('module' in run) return /^(?:pytest|unittest)$/.test(run.module);
   if ('commandText' in run) {
     const text = run.commandText.replace(/^["']|["']$/g, '').replace(/^\s*[&.]\s+/, '');
     return text.split(/[;|&]+/).some((part) => {
       const first = tokenize(part)[0];
-      return first !== undefined && !POWERSHELL_RE.test(programName(first)) && isBuildOrTestCommand(part.trim());
+      return first !== undefined && !POWERSHELL_RE.test(programName(first)) && isBuildCommand(part.trim());
     });
   }
   const name = baseName(run.script);
-  if (name === 'npm-cli.js') return isNpmBuildOrTest(run.args);
-  if (name === 'npx-cli.js') return isNpxBuildOrTest(run.args);
-  return BUILD_OR_TEST_SCRIPT_RE.test(name) || isTool(name, run.args);
+  if (name === 'npm-cli.js') return isNpmBuild(run.args);
+  if (name === 'npx-cli.js') return isNpxBuild(run.args);
+  return BUILD_SCRIPT_RE.test(name) || isTool(name, run.args);
 }
 
 /** Is this a `pa run-tracked` wrapper process? The program must be `pa`, or
@@ -352,7 +346,18 @@ export function isRunTrackedWrapper(cmdline: string): boolean {
  *  running under each tracked run's wrapper. A wrapper writes no row between
  *  start and exit, and the 6 h prune then deletes a still-running one, so the
  *  wrappers are also found in the process table itself. */
-async function hasLiveBuildOrTestRun(): Promise<boolean> {
+async function hasLiveBuildRun(): Promise<boolean> {
+  const first = await trackedBuild();
+  if (typeof first === 'boolean') return first;
+  // A test run starts many short processes, and one that ends between the two
+  // reads has no command line. Only one still unreadable on a second look
+  // could be the build.
+  const second = await trackedBuild();
+  return typeof second === 'boolean' ? second : second.some((pid) => first.includes(pid));
+}
+
+/** One look: true or false, or the processes whose command line is unreadable. */
+async function trackedBuild(): Promise<boolean | number[]> {
   const snapshot = testDeps.processSnapshot
     ? await testDeps.processSnapshot()
     : await getProcessSnapshot(undefined, true);
@@ -390,15 +395,16 @@ async function hasLiveBuildOrTestRun(): Promise<boolean> {
   }
   if (descendants.size === 0) return false;
 
-  const running = [...descendants].map((pid) => cmdlines.get(pid) ?? '');
-  // One unreadable descendant could be the build.
-  return running.some((cmd) => !cmd || isBuildOrTestCommand(cmd));
+  if ([...descendants].some((pid) => isBuildCommand(cmdlines.get(pid) ?? ''))) return true;
+  const unreadable = [...descendants].filter((pid) => !cmdlines.get(pid));
+  return unreadable.length > 0 && unreadable;
 }
 
-/** Builds and tests share the one `@build` reservation (build-lock.ts). */
-async function hasBuildOrTestLock(now: number): Promise<boolean> {
+/** Builds and tests share the one `@build` reservation (build-lock.ts). A test
+ *  run survives a restart (operator, 2026-12-19), so only its own label lets go. */
+async function hasBuildLock(now: number): Promise<boolean> {
   const active = await readActive(now);
-  return active.some((r) => r.paths.includes(BUILD_LOCK_RESOURCE));
+  return active.some((r) => r.paths.includes(BUILD_LOCK_RESOURCE) && !isTestLockLabel(r.session));
 }
 
 function getIdleRestartEnabled(): boolean {
@@ -464,7 +470,7 @@ export const inboxIdleRestartJob: MaintenanceJob = {
   name: 'inbox-idle-restart',
   host: 'pa',
   everyMs: JOB_EVERY_MS,
-  description: 'Restart voice-inbox server when dist is newer than server start and no build or test is running.',
+  description: 'Restart voice-inbox server when dist is newer than server start and no build is running.',
   destructive: false,
   shedWhenDegraded: true,
   targets: [],
@@ -525,11 +531,12 @@ export const inboxIdleRestartJob: MaintenanceJob = {
     };
     const firstStaleAt = (staleState.firstStaleAt ??= ctx.now);
 
-    // Conversations never block: they resume themselves after a restart.
-    const busyWith = (await resolveHasBuildOrTestLock(ctx.now))
+    // Conversations never block: their workers keep running through a restart
+    // and the next server picks them up (lib/durable-run.ts).
+    const busyWith = (await resolveHasBuildLock(ctx.now))
       ? '@build reservation'
-      : (await resolveHasLiveBuildOrTestRun())
-        ? 'tracked build/test run'
+      : (await resolveHasLiveBuildRun())
+        ? 'tracked build run'
         : hasFreshWatchdogPauseMarker(ctx.now)
           ? 'watchdog pause marker'
           : null;

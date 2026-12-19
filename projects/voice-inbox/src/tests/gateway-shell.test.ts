@@ -193,7 +193,7 @@ function makeShowLogin(state: Record<string, unknown>, windowObj: Record<string,
  * the settings-ui slice window). */
 function makeAbout(state: Record<string, unknown>, windowObj: Record<string, unknown>) {
   const factory = new Function('h', 'state', 'window', 'location', 'SHELL_VERSION', 'renderSettingsBody',
-    `${adapterBlock()}\nconst ANDROID_APP_VERSION = '9.9.9';\nfunction settingsDictationBubbleRow() { return null; }\nfunction settingsChevron() { return h('i', null); }\n${sliceFn('settingsLine')}\n${sliceFn('settingsAppVersion')}\n${sliceFn('settingsAboutPane')}\n; return settingsAboutPane;`);
+    `${adapterBlock()}\nconst ANDROID_APP_VERSION = '9.9.9';\nfunction settingsDictationBubbleRow() { return null; }\nfunction settingsLiveAccessRow() { return null; }\nfunction settingsChevron() { return h('i', null); }\n${sliceFn('settingsLine')}\n${sliceFn('settingsAppVersion')}\n${sliceFn('settingsAboutPane')}\n; return settingsAboutPane;`);
   // renderSettingsBody: the adapter's async re-render callback — the pane's
   // profileCount read passes it as nativeSyncValue's onAnswer, so an absent
   // identifier would throw inside the pane's try and read as count 0.

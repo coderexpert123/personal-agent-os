@@ -431,7 +431,7 @@ public class MainActivity extends Activity {
       ShortcutManager sm = getSystemService(ShortcutManager.class);
       if (sm == null) return;
       List<String[]> e = ProfileStore.shortcutEntries(
-          new ArrayList<Profile>(profiles), Math.min(4, sm.getMaxShortcutCountPerActivity()));
+          new ArrayList<Profile>(profiles), Math.min(4, sm.getMaxShortcutCountPerActivity() - 1)); // one is live mode's (res/xml/shortcuts.xml)
       StringBuilder sig = new StringBuilder();
       for (String[] en : e) sig.append(en[0]).append((char) 1).append(en[1]).append((char) 2);
       String signature = sig.toString();

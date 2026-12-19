@@ -52,7 +52,7 @@ function scrubDeploymentEnv(repoRoot, env) {
 async function withBuildLockOrRun(repoRoot, pkg, fn) {
   const bl = loadBuildLock(repoRoot);
   if (!bl) return await fn();
-  return await bl.withBuildLock(bl.buildLockLabel(pkg), fn);
+  return await bl.withBuildLock(bl.buildLockLabel(pkg, 'test'), fn);
 }
 
 // A `<name>` positional filter matches a dist test file's basename if it

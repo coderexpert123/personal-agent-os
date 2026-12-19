@@ -363,7 +363,7 @@ A follow-up's status is **one line** directly under the message, indented like t
 | deciding | `● Reading…` | faint | — |
 | queued | **no status line.** The message text is dimmed, with a one-word tag at the end of its own line: `🕓 Queued`. When it goes in, the tag simply disappears. | faint | — (tap the message) |
 | queued, no model reachable | same `🕓 Queued` tag; the reason ("assistant unavailable") is shown in the message's options sheet | faint | — |
-| auto redirect | `↪ Redirecting in 7 s  Undo` on one line; under it a thin countdown bar captioned with the brain's reason in ≤ 4 faint words (`sounds like a change`). The full reason is in the message's options. | amber | **Undo** |
+| auto redirect | `↪ Redirecting in 7 s` on one line; under it a thin countdown bar captioned with the brain's reason in ≤ 4 faint words (`sounds like a change`); under that `Undo` at the left edge and `Send now` (skips the wait) at the right edge, a wide gap between them, the first tap locks both. The full reason is in the message's options. | amber | **Undo** |
 | redirect in progress | `↪ Redirecting… · stopping the current step` | amber | — |
 | redirected | `↪ Redirected · being applied now` / `· Codex continues from Claude's session` | faint | — |
 | answering / answered | `💬 Answering…`, then the answer itself (§7.5) | purple | — |

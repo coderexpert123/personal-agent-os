@@ -249,8 +249,9 @@ export async function armCloseResume(a: {
 // (voice-inbox), which leaves a request, and ends its run without an answer.
 // The adapter's done arm then queues STEP_UP_NOTE (+ the reason and notes) as
 // the record's next turn instead of the close nudge; the dispatch that drains
-// it asks the routing brain afresh with `askedUp`, so only something above the
-// run that asked is offered (run-level.ts). The note rides the turn's own text,
+// it asks the routing brain afresh with `askedUp`, which first judges whether the
+// work needs more (run-level.ts HAND_UP_OPTIONS): the same setting carries on,
+// or only something above the run that asked is offered. The note rides the turn's own text,
 // so the signal cannot outlive the turn.
 
 export const STEP_UP_NOTE =
@@ -275,7 +276,7 @@ export function buildStepUpTurn(taskIds: readonly string[], reason: string, note
     `Why${from !== undefined && from.trim() !== '' ? ` (it ran on ${clip(from, 80)})` : ''}: ${clip(reason, STEP_UP_REASON_MAX)}`,
   ];
   if (notes !== undefined && notes.trim() !== '') parts.push(`What it did and what is left: ${clip(notes, STEP_UP_NOTES_MAX)}`);
-  parts.push(`Pick up from there for ${label}: check its work rather than trusting it, finish the work in this run, and close with task_complete.py. Never report this note as the result.`);
+  parts.push(`The routing brain chose this run's setting (the This run section names it): the same one when it judged that enough, else a stronger one. Pick up from there for ${label}: check its work rather than trusting it, finish the work in this run, and close with task_complete.py. Never report this note as the result.`);
   return parts.join('\n\n');
 }
 

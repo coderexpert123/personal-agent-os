@@ -55,15 +55,34 @@ describe('follow-ups v2 UI — one status per follow-up', () => {
     assert.deepEqual(render(fu({ state: 'queued', kind: 'queue' })), []);
   });
 
-  it('an automatic redirect counts down with Undo and the brain\'s reason; an operator pick shows no reason', () => {
+  it('an automatic redirect counts down with Undo, Send now and the brain\'s reason; an operator pick shows no reason', () => {
     const until = new Date(Date.now() + 7_400).toISOString();
     const auto = render(fu({ state: 'redirect_waiting', kind: 'redirect', decided_by: 'brain', reason: 'sounds like a change', undo_until: until }));
     const all = auto.map(text).join(' | ');
     assert.match(all, /Redirecting in 8 s/);
     assert.match(all, /sounds like a change/);
-    assert.deepEqual(auto.flatMap(buttons), ['Undo']);
+    assert.deepEqual(auto.flatMap(buttons), ['Undo', 'Send now']);
     const mine = render(fu({ state: 'redirect_waiting', kind: 'redirect', decided_by: 'operator', reason: 'sounds like a change', undo_until: until }));
     assert.doesNotMatch(mine.map(text).join(' '), /sounds like a change/);
+  });
+
+  it('Undo and Send now: the first tap sends its own action and locks both; a refused tap unlocks them', async () => {
+    const calls: string[] = [];
+    let accept = false;
+    const r2 = statusNodes(h, fuLine, undoLeft, cliName, (_t: unknown, a: string) => { calls.push(a); return Promise.resolve(accept); }) as (t: unknown) => FakeEl[];
+    const nodes = r2(fu({ state: 'redirect_waiting', kind: 'redirect', decided_by: 'brain', undo_until: new Date(Date.now() + 7_400).toISOString() }));
+    const row = nodes.find((n) => n.attrs.class === 'fu-choice')!;
+    const pair = [{ disabled: false }, { disabled: false }];
+    const tap = (i: number) => ((row.children[i] as FakeEl).attrs.onclick as (e: unknown) => void)({ stopPropagation() {}, currentTarget: { parentNode: { children: pair } } });
+    tap(0);
+    assert.deepEqual(pair.map((b) => b.disabled), [true, true]);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(pair.map((b) => b.disabled), [false, false], 'refused: both usable again');
+    accept = true;
+    tap(1);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(pair.map((b) => b.disabled), [true, true], 'accepted: both stay locked');
+    assert.deepEqual(calls, ['undo', 'redirect_now']);
   });
 
   it('redirected on another CLI names both; a picked-up After this needs no line', () => {

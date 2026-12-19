@@ -5,12 +5,16 @@ in a real shell with stand-ins for am, dumpsys, input and friends, so the
 "nothing is touched without a live banner" rule is tested as it executes.
 """
 
+import base64
+import gzip
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -66,6 +70,11 @@ if [ "$front" = none ]; then echo "mCurrentFocus=null"; else echo "mCurrentFocus
 cat "$PHONE/lock"
 """,
     "input": 'echo "input $*" >> "$PHONE/touched"',
+    "cmd": """
+case "$*" in *"resolve-activity --brief"*com.no.such*) echo "No activity found";;
+*"resolve-activity --brief"*) for a in "$@"; do last=$a; done; echo "priority=0"; echo "$last/.Home";; esac
+""",
+    "monkey": 'echo "monkey $*" >> "$PHONE/touched"',
     "sleep": "exit 0",
     "screencap": "printf '\\211PNG rest'",
 }
@@ -154,8 +163,18 @@ class Phone:
         line = done.stdout.strip().splitlines()[-1] if done.stdout.strip() else "{}"
         return json.loads(line)
 
-    def begin(self, request=REQUEST, task=TASK):
-        return self.run("begin", "--request", request, task=task)
+    def begin(self, request=REQUEST, task=TASK, handed_back=True):
+        opened = self.run("begin", "--request", request, task=task)
+        if handed_back and opened.get("ok"):
+            # Most tests drive the moves themselves, as after a step Jev handed back.
+            self.hand_back(True)
+        return opened
+
+    def hand_back(self, value):
+        path = self.home / "voice-inbox" / "phone-control" / "session.json"
+        state = json.loads(path.read_text())
+        state["jev_handed_back"] = value
+        path.write_text(json.dumps(state))
 
     @property
     def touched(self):
@@ -173,7 +192,8 @@ def phone(tmp_path):
 
 
 def test_begin_act_end(phone):
-    assert phone.begin()["ok"] and phone.banner
+    opened = phone.begin()
+    assert opened["ok"] and phone.banner and "do --goal" in opened["next"]
     assert phone.run("tap", "--x", "5", "--y", "2000")["ok"]
     assert "input tap 5 2000" in phone.touched
     assert phone.run("type", "--text", "it's a test")["ok"]
@@ -186,6 +206,22 @@ def test_begin_act_end(phone):
     before = phone.touched
     assert not phone.run("tap", "--x", "1", "--y", "1")["ok"]
     assert phone.touched == before
+
+
+def test_every_move_goes_through_jev_first(phone):
+    assert phone.begin(handed_back=False)["ok"]
+    for move in (("tap", "--x", "5", "--y", "5"), ("type", "--text", "hi"),
+                 ("swipe", "--from", "1,2", "--to", "3,4"), ("key", "--name", "back")):
+        assert "through Jev" in phone.run(*move)["error"]
+    assert phone.touched == ""
+    phone.set(**{"job-status": json.dumps({"finished": True, "status": "handed_back",
+                                            "why": "several fit", "done": [], "did": []})})
+    assert phone.run("do", "--goal", "open settings")["status"] == "handed_back"
+    assert phone.run("tap", "--x", "5", "--y", "5")["ok"]
+    phone.set(**{"job-status": json.dumps({"finished": True, "status": "done", "why": "every step is done",
+                                            "done": ["open settings"], "did": ["tap"]})})
+    assert phone.run("do", "--goal", "open settings")["status"] == "done"
+    assert "through Jev" in phone.run("tap", "--x", "5", "--y", "5")["error"]
 
 
 def test_tap_by_label_prefers_the_button_and_refuses_a_guess(phone):
@@ -357,6 +393,14 @@ def test_every_app_may_be_used_banks_and_password_apps_too(phone):
     assert phone.run("launch", "--package", "com.x8bit.bitwarden")["ok"]  # pii-scan:ignore-line (public app package id)
 
 
+def test_an_app_is_opened_without_switching_auto_rotate_on(phone):
+    phone.begin()
+    assert phone.run("launch", "--package", "com.example.maps")["launched"] == "com.example.maps"
+    assert "monkey" not in phone.touched  # it leaves auto-rotate on behind it
+    assert "-f 0x10200000 -n com.example.maps/.Home" in phone.touched
+    assert "not on the phone" in phone.run("launch", "--package", "com.no.such")["error"]
+
+
 def test_time_runs_out(phone):
     phone.begin()
     path = phone.home / "voice-inbox" / "phone-control" / "session.json"
@@ -370,6 +414,79 @@ def test_time_runs_out(phone):
 def test_unreachable_phone_is_never_asked_about(phone):
     phone.online = ""
     assert "not reachable" in phone.run("ask", "--purpose", "approve the sign-in")["error"]
+
+
+class App:
+    """The phone app on its own link: answers the queued steps while adb is down."""
+
+    def __init__(self, phone, **answers):
+        self.dir = phone.home / "voice-inbox" / "phone-control" / "remote"
+        self.answers = {"start": "active", "end": "none", "ping": "pong", **answers}
+        self.seen = []
+        self.on = True
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while self.on:
+            for path in self.dir.glob("*.op.json") if self.dir.exists() else []:
+                op = json.loads(path.read_text())
+                path.unlink()
+                self.seen.append(op)
+                (self.dir / (op["id"] + ".result.json")).write_text(
+                    json.dumps({"id": op["id"], "result": self.answers.get(op["op"], "done")}))
+            time.sleep(0.02)
+
+
+@pytest.fixture()
+def app(phone):
+    phone.online = ""
+    tree = "tree:5:" + base64.b64encode(gzip.compress(UI.encode())).decode()
+    pretend = App(phone, read=tree, picture="jpeg:" + base64.b64encode(b"\xff\xd8pic").decode())
+    yield pretend
+    pretend.on = False
+    pretend.thread.join()
+
+
+def test_every_move_works_over_the_apps_own_link(phone, app):
+    opened = phone.begin()
+    assert opened["ok"] and opened["via"] == "app"
+    assert phone.run("tap", "--text", "Authorize")["tapped"] == [540, 2050]
+    assert phone.run("type", "--text", "hello")["typed"] == 5
+    assert phone.run("key", "--name", "back")["key"] == "back"
+    assert phone.run("swipe", "--from", "500,1800", "--to", "500,600")["via"] == "app"
+    made = [{k: v for k, v in op.items() if k not in ("id", "sid")} for op in app.seen
+            if op["op"] in ("tap", "type", "key", "swipe")]
+    assert made == [
+        {"op": "tap", "x": "540", "y": "2050", "label": "Authorize"},
+        {"op": "type", "text": "hello"},
+        {"op": "key", "name": "back"},
+        {"op": "swipe", "x": "500", "y": "1800", "x2": "500", "y2": "600"}]
+    assert phone.touched == ""
+    assert phone.run("end")["session"] == "closed"
+
+
+def test_the_apps_link_gives_a_picture_when_asked_or_when_there_is_no_text(phone, app):
+    phone.begin()
+    assert "image" not in phone.run("screen")
+    seen = phone.run("screen", "--only", "image")
+    assert seen["image"].endswith("screen.jpg") and "items" not in seen
+    assert os.path.exists(seen["image"])
+    app.answers["read"] = "tree-none:no window"
+    assert phone.run("screen")["image"].endswith("screen.jpg")
+    assert "items" in phone.run("key", "--name", "back", "--then", "text")
+
+
+def test_a_move_the_app_could_not_make_is_an_error_and_jev_still_goes_first(phone, app):
+    phone.begin(handed_back=False)
+    assert "go through Jev" in phone.run("tap", "--x", "1", "--y", "1")["error"]
+    phone.hand_back(True)
+    for answer, words in (("nothing-there", "nothing to press"), ("needs-adb", "needs adb"), ("bad-op", "2.1.36")):
+        app.answers["tap"] = answer
+        assert words in phone.run("tap", "--x", "1", "--y", "1")["error"]
+    app.answers["tap"] = "stopped"
+    assert "pressed Stop" in phone.run("tap", "--x", "1", "--y", "1")["error"]
+    assert "no phone session" in phone.run("tap", "--x", "1", "--y", "1")["error"]
 
 
 def test_member_is_refused(phone):

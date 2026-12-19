@@ -3,6 +3,9 @@ package com.personalagentos.voiceinbox;
 import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
@@ -39,10 +42,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * over whichever path the profile already uses (direct, or the Cloudflare
  * gateway), runs them, and posts the answer to /api/v1/phone/result.
  *
- * Only what the app can do itself: the banner (start, beat, end), reading the
- * screen as text, a whole job of steps (PhoneJobRunner), and opening an app or
- * a web address. Taps by position, typing and swipes still need adb. The same
- * banner, Stop button and session rules apply as over adb.
+ * What the app can do itself: the banner (start, beat, end), reading the screen
+ * as text or as a picture, a whole job of steps (PhoneJobRunner), opening an app
+ * or a web address, and one press, text, key or scroll on the item at a spot
+ * (PhoneJobRunner.single, 18 Dec 2026: "make the backup link good enough"). A
+ * real finger gesture still needs adb. The same banner, Stop button and session
+ * rules apply as over adb.
  */
 final class PhoneRemote {
 
@@ -66,6 +71,10 @@ final class PhoneRemote {
   private static final AtomicBoolean PORT_BUSY = new AtomicBoolean(false);
   private static volatile long portLookedAt = 0;
   private static volatile String portSent = "";
+  /** The last port that answered as adb, and when the whole range was last tried. */
+  private static volatile int portKnown = -1;
+  private static volatile long portsTriedAt = 0;
+  private static final long PORTS_TRY_EVERY_MS = 5 * 60_000;
 
   static void reportAdbPort(final Context context, final String origin, final String token) {
     long now = SystemClock.elapsedRealtime();
@@ -92,8 +101,44 @@ final class PhoneRemote {
     }.start();
   }
 
-  /** The port Wireless debugging listens on now, or -1. */
+  /**
+   * The port Wireless debugging listens on now, or -1. After the restart of 18 Dec 2026
+   * Wireless debugging was on, but Android did not announce it on the network, so the
+   * lookup stayed silent and the computer never learned the port. So the port known from
+   * before is asked first, then the network, then every port a service can be given, on
+   * the phone itself (only on Wi-Fi, where Wireless debugging can run).
+   */
   static int findAdbPort(Context context) {
+    if (PhonePorts.speaksAdb(portKnown)) return portKnown;
+    int port = announcedPort(context);
+    if (port <= 0 && onWifi(context)) {
+      long now = SystemClock.elapsedRealtime();
+      if (portsTriedAt == 0 || now - portsTriedAt >= PORTS_TRY_EVERY_MS) {
+        portsTriedAt = now;
+        port = PhonePorts.find();
+        Log.i(TAG, "adb port tried by hand: " + (port > 0 ? "found" : "none"));
+      }
+    }
+    portKnown = port;
+    return port;
+  }
+
+  private static boolean onWifi(Context context) {
+    try {
+      ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
+      for (Network network : cm.getAllNetworks()) {
+        NetworkCapabilities can = cm.getNetworkCapabilities(network);
+        if (can != null && can.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            && !can.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true;
+      }
+    } catch (RuntimeException e) {
+      Log.w(TAG, "wifi check: " + e.getClass().getSimpleName());
+    }
+    return false;
+  }
+
+  /** The port Android itself names, by property or on the network, or -1. */
+  private static int announcedPort(Context context) {
     try {
       Class<?> props = Class.forName("android.os.SystemProperties");
       String value = (String) props.getMethod("get", String.class).invoke(null, "service.adb.tls.port");
@@ -156,9 +201,41 @@ final class PhoneRemote {
     return port[0];
   }
 
+  // --- The job's running summary, written by the assistant's server ------------------
+  /** Every assistant this phone is signed in to, as last polled: origin to session token. */
+  private static final Map<String, String> SERVERS =
+      Collections.synchronizedMap(new LinkedHashMap<String, String>());
+
+  /**
+   * Asks the assistant that started the job for its running summary (operator, 18 Dec
+   * 2026: the phone sends the action lines, the server asks a small model). Only the
+   * server whose machine handed the job over knows its id; the others answer 404, so
+   * one profile's lines never stay with another. Null when none answers. Blocks:
+   * PhoneJobRunner calls it off the job's own thread.
+   */
+  static String summary(String json) {
+    Map<String, String> servers;
+    synchronized (SERVERS) {
+      servers = new LinkedHashMap<String, String>(SERVERS);
+    }
+    for (Map.Entry<String, String> server : servers.entrySet()) {
+      try {
+        String body = http("POST", server.getKey() + "/api/v1/phone/summary", server.getValue(), json, 30000);
+        if (body == null) continue;
+        Object parsed = MiniJson.parse(body);
+        Object text = parsed instanceof Map ? ((Map<?, ?>) parsed).get("summary") : null;
+        if (text instanceof String && !((String) text).trim().isEmpty()) return ((String) text).trim();
+      } catch (IOException | RuntimeException e) {
+        Log.w(TAG, "job summary: " + e.getClass().getSimpleName());
+      }
+    }
+    return null;
+  }
+
   /** Called after each poll of a profile; returns at once. */
   static void check(final Context context, final String origin, final String token) {
     if (origin == null || origin.isEmpty() || token == null || token.isEmpty()) return;
+    SERVERS.put(origin, token);
     reportAdbPort(context, origin, token);
     if (!BUSY.compareAndSet(false, true)) return;
     final Context app = context.getApplicationContext();
@@ -245,6 +322,11 @@ final class PhoneRemote {
       }
       return last;
     }
+    if (PhoneJobRunner.SINGLE.contains(kind)) {
+      String made = PhoneJobRunner.single(sid, kind, op);
+      String after = banner(context, "status", sid, "", bottom);
+      return PhoneControlSession.ACTIVE.equals(after) ? made : after;
+    }
     if ("launch".equals(kind) || "open".equals(kind)) {
       Intent intent;
       String pkg = text(op, "package");
@@ -308,10 +390,14 @@ final class PhoneRemote {
 
   /** The body on 200, null on any other answer. */
   private static String http(String method, String url, String token, String json) throws IOException {
+    return http(method, url, token, json, 15000);
+  }
+
+  private static String http(String method, String url, String token, String json, int readMs) throws IOException {
     HttpURLConnection link = (HttpURLConnection) new URL(url).openConnection();
     try {
       link.setConnectTimeout(8000);
-      link.setReadTimeout(15000);
+      link.setReadTimeout(readMs);
       link.setRequestMethod(method);
       link.setRequestProperty("Authorization", "Bearer " + token);
       link.setRequestProperty("Accept", "application/json");

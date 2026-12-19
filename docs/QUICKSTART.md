@@ -231,6 +231,7 @@ The sample `daily-mail-brief` skill sends you a summary of your mail. It needs y
 
 ## Next steps
 
+- [Live mode: talk to your Android phone](LIVE-MODE.md)
 - [Everything it can do](FEATURES.md)
 - [AI tools, models and limits](WORKERS_GUIDE.md)
 - [Write your own skills](SKILLS_GUIDE.md)

@@ -10,6 +10,9 @@ it down at the end.
   2. begin  --task T --request ir-...      checks the yes, raises the banner
   3. screen --task T                       what is on screen as text; a picture only where
                                          there is no usable text (--only both for both)
+     Every move goes through Jev (operator, 18 Dec 2026): tap, type, swipe and key are
+     refused until a do hands a step back or leaves a final press to you, and they
+     only finish that step; the next do locks them again.
      (tap, type, swipe, key, open and launch take --then auto to
      return the new screen in the same trip: use it, it halves the waiting)
      open   --task T --url URL [--package com.android.chrome]
@@ -22,12 +25,19 @@ it down at the end.
             --step "type the value named city into the search box" --value "city:where to go=Pune"
             (--plain-value instead of --value for a search word: it may be sent out,
             and results that repeat it stay readable)
-            Use this first whenever you know the next two or more steps, in any
+            Use this first for every job, in any
             app: Jev finds each item and acts, all in one call. Name controls as
-            the app shows them, one action to a step. "needs_you" is a press that
-            may be final (send, pay, delete): make it yourself only if the yes
-            covers it. "handed_back" means it was not there or not clear: look
-            with screen, do that step yourself, then hand over the rest.
+            the app shows them, one action to a step. The goal is the mission and
+            the steps are your plan: when a step's control is not on screen, Jev
+            makes its own moves toward the goal, any number, never a final press.
+            Jev can also press and hold, swipe any way across an element or the
+            screen, drag one element onto another, and open home, recent apps,
+            notifications and quick settings; a swipe that may be final comes back.
+            With no --step at all, the goal is the only step. "needs_you" is a press
+            that may be final (send, pay, delete): make it yourself only if the yes
+            covers it. "handed_back" means doubt, nothing leading toward the goal,
+            going in circles, or the three-minute check-in: read "why" and "did",
+            then look with screen and send it on with do, or do the step yourself.
   4. end    --task T                       always, also after a failure
 
 Every step re-checks the session on the phone in the same shell call as the
@@ -273,8 +283,10 @@ def remote_step(state: dict, op: str, wait: float = 25, **extras: str) -> str:
     return answer
 
 
-APP_ONLY = ("the phone is reached through the app right now (adb is down): use do, screen, launch, open or end; "
-            "taps by position, typing, swipes and keys need adb")
+JEV_FIRST = ("every move goes through Jev: do --goal \"<the whole mission>\" with your planned steps; "
+             "tap, type, swipe and key work only to finish a step Jev handed back or left to you")
+APP_ONLY = ("the phone is reached through the app right now (adb is down): everything works, except that a swipe only "
+            "scrolls what can scroll by itself, and drag, pinch, tab and delete need adb")
 
 
 def phone_sh(config: dict, serial: str, script: str) -> str:
@@ -378,7 +390,7 @@ def save_state(state: dict) -> None:
 
 def drop_screens() -> None:
     for name in os.listdir(state_dir()):
-        if name.endswith(".png"):
+        if name.endswith((".png", ".jpg")):
             os.remove(os.path.join(state_dir(), name))
 
 
@@ -471,6 +483,8 @@ def act(task_id: str, action: str, y: int | None = None, check_front: bool = Tru
     if "PA_HIDDEN" in out:
         fail("this screen hides the banner, so nothing was touched. Run end; if the dictation "
              "service is off in the phone's accessibility settings, protected screens stay out of reach", 5)
+    if "PA_NO_APP" in out:
+        fail("that app is not on the phone, or has no icon to open it with")
     if "PA_NO_FRONT" in out:
         fail("the phone did not say which app is in front, so nothing was touched; try again")
     if "PA_DONE" not in out:
@@ -678,7 +692,7 @@ def cmd_begin(args: argparse.Namespace) -> None:
             fail(f"the banner did not come up ({answer}), so the phone was not touched")
         save_state(state)
         emit({"session": "open", "purpose": state["purpose"], "seconds": SESSION_SECONDS, "via": "app",
-              "note": APP_ONLY})
+              "note": APP_ONLY, "next": JEV_FIRST})
         return
     out = phone_sh(config, serial, "\n".join([
         # Checked before the banner goes up, so a locked phone does not use up the yes.
@@ -694,7 +708,7 @@ def cmd_begin(args: argparse.Namespace) -> None:
     save_state(state)
     width, height = screen_size(out)
     emit({"session": "open", "purpose": state["purpose"], "seconds": SESSION_SECONDS,
-          "width": width, "height": height})
+          "width": width, "height": height, "next": JEV_FIRST})
 
 
 def seen_screen(out: str, what: str) -> dict:
@@ -709,12 +723,54 @@ def seen_screen(out: str, what: str) -> dict:
     if match:
         image = base64.b64decode("".join(match.group(1).split()))
         if image.startswith(b"\x89PNG"):
-            path = os.path.join(state_dir(), "screen.png")
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(image)
-            result["image"] = path
+            result["image"] = keep_picture("screen.png", image)
     return result
+
+
+def keep_picture(name: str, image: bytes) -> str:
+    path = os.path.join(state_dir(), name)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(image)
+    return path
+
+
+def app_screen(state: dict, what: str) -> dict:
+    """The screen over the app's own link: text, and the app's own picture as over adb."""
+    result: dict = {}
+    if what == "image":
+        drop_screens()
+    else:
+        result = seen_screen(f'data="{remote_step(state, "read")}"', "text")
+    if what in ("image", "both") or (what == "auto" and sum(1 for i in result["items"] if i["text"]) < 3):
+        answer = remote_step(state, "picture")
+        if answer.startswith("jpeg:"):
+            result["image"] = keep_picture("screen.jpg", base64.b64decode(answer[5:]))
+            result["image_note"] = "a smaller picture of the app alone; tap by the positions in items, not by this picture"
+        else:
+            result["note"] = f"the phone gave no picture of this screen ({answer})"
+    return result
+
+
+# What the phone app answers when it could not make a single move (PhoneJobRunner.single).
+APP_REFUSALS = {
+    "nothing-there": "there is nothing to press at that spot, or it no longer reads the same; run screen again",
+    "not-done": "the item did not take it; nothing changed as far as the phone app knows",
+    "no-field": "no text field is focused; press the field first",
+    "password": "that is a password field; the operator types passwords",
+    "busy": "Jev is still working on the phone; wait for do to end",
+    "needs-adb": "nothing there can make this move by itself; a real finger gesture or that key needs adb",
+    "no-service": "the phone's dictation service is off, so the app cannot read or press anything",
+    "bad-op": "the phone app is too old for this; it needs version 2.1.36 or later",
+}
+
+
+def app_move(args: argparse.Namespace, state: dict, done: dict, op: str, **extras: str) -> None:
+    """One move over the app's own link, with the same --then as over adb."""
+    answer = remote_step(state, op, **extras)
+    if answer != "done":
+        fail(APP_REFUSALS.get(answer, f"the phone did not do it ({answer})"))
+    emit({**done, "via": "app", **(app_screen(state, args.then) if args.then else {})})
 
 
 def step(args: argparse.Namespace, done: dict, action: str, **how) -> None:
@@ -732,10 +788,7 @@ def step(args: argparse.Namespace, done: dict, action: str, **how) -> None:
 def cmd_screen(args: argparse.Namespace) -> None:
     state = live_session(args.task)
     if via_app(state):
-        if args.only == "image":
-            fail("a picture of the screen needs adb; through the app the screen is read as text")
-        tree = remote_step(state, "read")
-        emit(seen_screen(f'data="{tree}"', "text"))
+        emit(app_screen(state, args.only))
         return
     emit(seen_screen(act(args.task, READS[args.only]), args.only))
 
@@ -785,9 +838,18 @@ def mac_steps(args: argparse.Namespace, steps: list[str], values: dict, notes: d
             return None
 
     def move(kind: str, item: dict | None, text: str | None) -> tuple[str | None, str]:
-        if kind in ("back", "enter"):
+        if kind in ("back", "enter", "home"):
             return seen(timed(f"input keyevent {KEYS[kind]}; sleep 0.4", then=read))
+        if kind == "recent_apps":
+            return seen(timed(f"input keyevent {KEYS['recents']}; sleep 0.6", then=read))
+        if kind in SHADES:
+            return seen(timed(f"cmd statusbar {SHADES[kind]}; sleep 0.6", then=read))
         over = covers(last["out"])
+        if kind in phone_steps.SWIPES:
+            width, height = screen_size(last["out"].rpartition("PA_COVERS")[2])
+            x1, y1, x2, y2 = phone_steps.swipe_points(kind, item["box"] if item else None, width, height)
+            return seen(timed(pointer_command({"kind": "swipe", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "ms": 300}),
+                              y=y1, then=read))
         if kind in ("scroll_down", "scroll_up"):
             # The middle of what the keyboard leaves free: a swipe over the keys types.
             width, height = screen_size(last["out"].rpartition("PA_COVERS")[2])
@@ -805,6 +867,13 @@ def mac_steps(args: argparse.Namespace, steps: list[str], values: dict, notes: d
             raise phone_steps.Covered(next(
                 (name for name, (left, top, right, bottom) in over if left <= x < right and top <= y < bottom),
                 "something else") + " covers it")
+        if kind == "long_press":
+            hold = {"kind": "hold", "x1": spot[0], "y1": spot[1], "x2": spot[0], "y2": spot[1], "ms": 800}
+            return seen(timed(pointer_command(hold), y=spot[1], then=read))
+        if kind == "drag":
+            drop = free_spot(item["to"]["box"], over) or (item["to"]["x"], item["to"]["y"])
+            drag = {"kind": "drag", "x1": spot[0], "y1": spot[1], "x2": drop[0], "y2": drop[1], "ms": 1500}
+            return seen(timed(pointer_command(drag), y=spot[1], then=read))
         press = f"sleep 0.2; input tap {spot[0]} {spot[1]}; sleep 0.4"
         if kind == "type":
             # Select what is there first, so the value replaces it.
@@ -814,6 +883,46 @@ def mac_steps(args: argparse.Namespace, steps: list[str], values: dict, notes: d
 
     return phone_steps.run_steps(pa_home(), args.goal, steps, values, look, move, PROGRESS, notes, snap,
                                  frozenset(plain))
+
+
+# The notification shade and the quick settings, opened as the status bar itself does.
+SHADES = {"notifications": "expand-notifications", "quick_settings": "expand-settings"}
+POINTER_KINDS = {"swipe": "swipe", "hold": "swipe", "drag": "draganddrop"}
+
+
+def pointer_command(ask: dict) -> str:
+    """One finger gesture as the phone's own input command: a swipe, a press and hold, or a drag.
+
+    The phone app asks for these while it runs a job (PhoneJobRunner): making them itself would
+    need the gesture permission, part of the screen-reader signature banks reacted to.
+    """
+    kind = POINTER_KINDS.get(str(ask.get("kind")))
+    try:
+        x1, y1, x2, y2, ms = (int(ask[name]) for name in ("x1", "y1", "x2", "y2", "ms"))
+    except (KeyError, TypeError, ValueError):
+        kind = None
+    if kind is None or min(x1, y1, x2, y2) < 0 or max(x1, y1, x2, y2) > 20000 or not 50 <= ms <= 5000:
+        fail("the phone app asked for a gesture that makes no sense; nothing was touched")
+    return f"sleep 0.2; input {kind} {x1} {y1} {x2} {y2} {ms}; sleep 0.4"
+
+
+def summary_job(job_id: str) -> None:
+    """Lets this machine's server write the job's running summary (POST /api/v1/phone/summary).
+
+    The server answers only for a job named here, so the phone app finds the right
+    assistant among its profiles and nobody else's lines reach this one.
+    """
+    folder = os.path.join(state_dir(), "jobs")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if time.time() - os.path.getmtime(path) > 3600:
+                os.remove(path)
+        with open(os.path.join(folder, job_id + ".json"), "w", encoding="utf-8") as handle:
+            json.dump({"at": datetime.now(timezone.utc).isoformat()}, handle)
+    except OSError:
+        pass  # no summary from the server then; the one made on the phone still goes
 
 
 def job_call(op: str, sid: str, **extras: str) -> str:
@@ -846,6 +955,21 @@ def cmd_jev_key(args: argparse.Namespace) -> None:
     emit({"key": "stored on the phone"})
 
 
+def after_hand_back(task_id: str) -> None:
+    """Every phone move goes through Jev (operator, 18 Dec 2026): a direct move only finishes
+    a step the last do handed back or left to the assistant, until the next do."""
+    if not live_session(task_id).get("jev_handed_back"):
+        fail("phone moves go through Jev: run do with the goal and your steps first; "
+             "tap, type, swipe and key work only after Jev hands a step back")
+
+
+def note_outcome(task_id: str, result: dict) -> None:
+    state = load_state()
+    if state.get("task") == task_id and not state.get("closed"):
+        state["jev_handed_back"] = result.get("status") in ("handed_back", "needs_you")
+        save_state(state)
+
+
 def cmd_do(args: argparse.Namespace) -> None:
     """Hand a goal and its steps to the phone app, which runs them itself (PhoneJobRunner, 18 Dec 2026).
 
@@ -865,12 +989,20 @@ def cmd_do(args: argparse.Namespace) -> None:
                 or not text.isprintable() or not text or "%s" in text:
             fail("--value must be name=text or name:what it is=text, one line of plain ASCII")
         values[name] = text
-    if not 1 <= len(args.step) <= phone_steps.MAX_STEPS:
-        fail(f"give 1 to {phone_steps.MAX_STEPS} steps")
+    # No steps: the goal is the only step, and Jev finds its own way (operator, 18 Dec 2026).
+    args.step = args.step or [args.goal]
+    if len(args.step) > phone_steps.MAX_STEPS:
+        fail(f"give at most {phone_steps.MAX_STEPS} steps")
 
     state = live_session(args.task)
+    state["jev_handed_back"] = False
+    save_state(state)
+    job_id = secrets.token_hex(8)
+    summary_job(job_id)
+    # pointer: this side makes the finger gestures the app asks for; that needs adb.
     job = base64.b64encode(json.dumps({"goal": args.goal, "steps": args.step, "values": values, "notes": notes,
-                                       "plain": sorted(plain)}).encode("utf-8")).decode("ascii")
+                                       "plain": sorted(plain), "id": job_id,
+                                       "pointer": not via_app(state)}).encode("utf-8")).decode("ascii")
     began = time.time()
     if via_app(state):
         answer = remote_step(state, "do", phone_steps.MAX_SECONDS + 60, job=job)
@@ -885,6 +1017,7 @@ def cmd_do(args: argparse.Namespace) -> None:
         result["via"] = "app"
         if result.pop("picture_may_help", False):
             result["note"] = "a picture from here needs adb; look with screen and finish the step with do"
+        note_outcome(args.task, result)
         emit(result)
         return
     answer = job_answer(act(args.task, job_call("do", state["sid"], job=job)))
@@ -895,6 +1028,7 @@ def cmd_do(args: argparse.Namespace) -> None:
     if answer != "started":
         fail(f"the phone app did not take the job ({answer}); it needs version 2.1.22 or later")
     result: dict = {}
+    served = None
     while time.time() - began < phone_steps.MAX_SECONDS + 30:
         time.sleep(0.5)
         raw = job_answer(act(args.task, job_call("do-status", state["sid"])))
@@ -904,9 +1038,17 @@ def cmd_do(args: argparse.Namespace) -> None:
         PROGRESS.update({k: v for k, v in result.items() if k in ("done", "did", "odds", "jev_calls", "steps_total")})
         if result.get("finished"):
             break
+        ask = result.get("pointer")
+        if isinstance(ask, dict) and ask.get("id") != served:
+            # A finger gesture the app asked for, made here under the same banner rules as any tap.
+            served = ask.get("id")
+            act(args.task, pointer_command(ask) + "\n" + job_call("do-pointer", state["sid"], id=str(served)),
+                y=int(ask["y1"]))
+            PROGRESS["gestures"] = PROGRESS.get("gestures", 0) + 1
     else:
         fail("the phone app did not finish in time")
     result.pop("finished", None)
+    result.pop("pointer", None)
     result["seconds"] = round(time.time() - began, 1)
     if result.get("status") == "handed_back" and result.pop("picture_may_help", False):
         # Go on from here with a picture, from the step the app stopped at.
@@ -915,12 +1057,15 @@ def cmd_do(args: argparse.Namespace) -> None:
         PROGRESS["done"] = result.get("done", []) + PROGRESS.get("done", [])
         PROGRESS["did"] = result.get("did", []) + PROGRESS.get("did", [])
         result = {**result, **here, "on_phone": {k: result[k] for k in ("why", "jev_calls", "phone_ms") if k in result}}
+    note_outcome(args.task, result)
     emit({**result, **{k: v for k, v in PROGRESS.items() if k not in result or k in ("done", "did")}})
 
 
 def cmd_tap(args: argparse.Namespace) -> None:
+    after_hand_back(args.task)
+    state = live_session(args.task)
     if args.text is not None:
-        items = parse_ui(act(args.task, TEXT))
+        items = (app_screen(state, "text")["items"] if via_app(state) else parse_ui(act(args.task, TEXT)))
         if not items:
             fail("this screen can only be read as a picture; run screen and tap by position")
         spot = pick(items, args.text)
@@ -929,15 +1074,23 @@ def cmd_tap(args: argparse.Namespace) -> None:
         x, y = args.x, args.y
     else:
         fail("tap needs --text, or --x and --y")
+    if via_app(state):
+        app_move(args, state, {"tapped": [x, y]}, "tap", x=str(x), y=str(y), label=args.text or "")
+        return
     step(args, {"tapped": [x, y]}, f"sleep 0.2; input tap {x} {y}; sleep 0.4", y=y)
 
 
 def cmd_type(args: argparse.Namespace) -> None:
+    after_hand_back(args.task)
     if not args.text or not args.text.isascii() or not args.text.isprintable():
         fail("--text must be one line of plain ASCII")
     # "input text" reads %s as a space.
     if "%s" in args.text:
         fail("--text cannot hold the pair %s")
+    state = live_session(args.task)
+    if via_app(state):
+        app_move(args, state, {"typed": len(args.text)}, "type", text=args.text)
+        return
     step(args, {"typed": len(args.text)},
          "input text " + shlex.quote(args.text.replace(" ", "%s")) + "; sleep 0.2")
 
@@ -950,12 +1103,23 @@ def point(raw: str) -> tuple[int, int]:
 
 
 def cmd_swipe(args: argparse.Namespace) -> None:
+    after_hand_back(args.task)
     (x1, y1), (x2, y2) = args.start, args.to
+    state = live_session(args.task)
+    if via_app(state):
+        app_move(args, state, {"swiped": [x1, y1, x2, y2]}, "swipe",
+                 x=str(x1), y=str(y1), x2=str(x2), y2=str(y2))
+        return
     step(args, {"swiped": [x1, y1, x2, y2]},
          f"sleep 0.2; input swipe {x1} {y1} {x2} {y2} 300; sleep 0.4", y=y1)
 
 
 def cmd_key(args: argparse.Namespace) -> None:
+    after_hand_back(args.task)
+    state = live_session(args.task)
+    if via_app(state):
+        app_move(args, state, {"key": args.name}, "key", name=args.name)
+        return
     step(args, {"key": args.name}, f"input keyevent {KEYS[args.name]}; sleep 0.4")
 
 
@@ -991,8 +1155,13 @@ def cmd_launch(args: argparse.Namespace) -> None:
             fail(f"the phone did not open {name} ({answer})")
         emit({"launched": name, "via": "app"})
         return
+    # As the home screen opens it. Not with "monkey": that switches the phone's auto-rotate on
+    # every time it ends (operator, 18 Dec 2026: "I don't want rotation").
+    home = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
     step(args, {"launched": name},
-         f"monkey -p {name} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 1.5",
+         f"c=$(cmd package resolve-activity --brief {home} {name} | tail -n 1)\n"
+         "case \"$c\" in */*) ;; *) echo PA_NO_APP; exit 0;; esac\n"
+         f"am start {home} -f 0x10200000 -n \"$c\" >/dev/null 2>&1; sleep 1.5",
          check_front=False)
 
 
@@ -1043,7 +1212,8 @@ def main(argv: list[str] | None = None) -> None:
     launch.add_argument("--package", required=True)
     steps = command("do", cmd_do, "hand over a goal and its steps; Jev picks each element")
     steps.add_argument("--goal", required=True)
-    steps.add_argument("--step", action="append", required=True, help="one action, naming the control as shown; repeat")
+    steps.add_argument("--step", action="append",
+                       help="one action, naming the control as shown; repeat; leave out to give only the goal")
     steps.add_argument("--value", action="append",
                        help="text to type, as name:what it is=text; only name and description are sent out; repeat")
     steps.add_argument("--plain-value", action="append",

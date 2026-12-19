@@ -135,7 +135,7 @@ function literalViolations(rest: string): string[] {
     if (!COLOUR_PROPS.has(prop)) continue;
     const residue = m[2]
       .replace(/var\(--[a-z0-9-]+\)/g, ' ')
-      .replace(/\bcalc\b/g, ' ')
+      .replace(/\b(calc|linear-gradient)\b/g, ' ')
       .replace(/-?\d*\.?\d+(px|em|rem|%|s|ms|deg)?/g, ' ')
       .replace(/[(),!/]/g, ' ')
       .replace(/\bimportant\b/g, ' ')

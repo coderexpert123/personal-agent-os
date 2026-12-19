@@ -13,9 +13,9 @@
  *
  * Dispatch contract (frozen §1.6): fresh headless turns — no CLI session
  * resume (the conversation briefing inside the injection text carries the
- * context; D-session). `harvestWindowMs` is deliberately unset: server death
- * ⇒ spawnedBy-dead ⇒ orphan reaper kills the tree ⇒ the fallback's
- * dead-dispatch arm redelivers (the thin-engine doctrine).
+ * context; D-session). The worker outlives this server (`outliveHost`): a
+ * restart's next server follows the same process to its end. A run that did
+ * not survive is resumed by restart adoption; `harvestWindowMs` stays unset.
  *
  * Who runs is NOT decided here (unified-routing-brain phase A, WP-A4a):
  * `decideLaneDispatch` (pa core) answers once per dispatch, and this file only
@@ -259,6 +259,9 @@ export interface LaneExecutorPa {
    *  prompt stays byte-identical to the pre-seam skeleton (the red/green
    *  contract). loadEnginePa always fills it, fail-open (any error → ''). */
   standingRulesSection?: (threadKey: string) => string;
+  /** The running model's own setting (2026-12-18, vi-fc9b2a6e57e7): the
+   *  "## This run" section. OPTIONAL; absent or '' leaves the prompt as is. */
+  runSettingSection?: (model: string | undefined, effort: string | undefined) => string;
   /** Earlier-conversations search (brief 02, 2026-12-16): conversations that
    *  may already cover the matter of one task, found by pa's recall
    *  (`pa recall --related <task_id>`, run in a child process by
@@ -1507,6 +1510,20 @@ ${resume.drainedText}`,
       });
     }
   }
+  // The running model's own setting (operator, 2026-12-18): the step-up rule
+  // asks a run to judge its own model and thinking level, so it is told them.
+  // The head hop is the first choice; a backup hop reads its env instead.
+  // Not on a member lane: members have no step up.
+  if (!memberLane && deps.pa.runSettingSection !== undefined) {
+    const headWorker = bag?.candidateOrder[0] ?? preferredWorker;
+    const head = headWorker !== undefined ? effectiveHopFor({ name: headWorker }) : undefined;
+    const headModel = head?.model ?? pickApplied?.model ?? tunables.model;
+    const headEffort = head?.effort ?? pickApplied?.effort ?? tunables.effort;
+    try {
+      const section = deps.pa.runSettingSection(headModel, headEffort);
+      if (section !== '') prompt = `${prompt}\n\n${section}`;
+    } catch { /* fail-open: the prompt stays as built */ }
+  }
   if (carriedAsks.ids.length > 0 && deps.markAsksPassed !== undefined) {
     try {
       await deps.markAsksPassed(carriedAsks.ids, turnTaskIds);
@@ -1754,8 +1771,9 @@ ${resume.drainedText}`,
       // consult in workers.ts can consult the async-work registry when this dispatch
       // is a voice-inbox task.
       ...(job.task_ids?.length ? { voiceTaskIds: job.task_ids } : {}),
-      // harvestWindowMs deliberately UNSET (§5.2 thin-engine doctrine): server
-      // death ⇒ spawnedBy-dead ⇒ orphan reaper ⇒ fallback's dead-dispatch arm.
+      // A restart of this server does not stop the worker: the next one picks
+      // it up (restart-adoption.ts; pa lib/durable-run.ts).
+      outliveHost: true,
     };
     return { prompt, options };
   }

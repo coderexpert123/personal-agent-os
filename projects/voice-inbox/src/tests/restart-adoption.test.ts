@@ -584,6 +584,69 @@ describe('restart adoption scan — arm (a) with liveWorkerPid evidence', () => 
   });
 });
 
+describe('restart adoption scan — arm (0): the run outlived the restart', () => {
+  const started = { runSeq: 1, phase: 'worker-started' as const, since: '2026-10-18T10:00:00Z', dispatchId: 'dispatch-123' };
+  const session = { session_id: 'sess-abc', worker: 'claude', started_at: '2026-10-18T10:00:00Z' };
+  const states = (state: string) => async (ids: readonly string[]) => new Map(ids.map((id) => [id, { state }]));
+
+  it('RO-1: a run that is still there is followed; the record is not touched and no second run starts', async () => {
+    const store = fakeStore([makeRec(1, { session, voiceTaskIds: ['vi-aaaaaaaaaaaa'], runState: started })]);
+    const picked: string[] = [];
+    const outcome = await scanRunningPwaThreads(depsWith(store, deadDispatch(), {
+      taskStates: states('running'),
+      liveWorkerPid: async () => 4242,
+      reattach: async (key, rec) => { picked.push(`${key}/${rec.id}`); return true; },
+    }));
+    assert.deepEqual(outcome, { scanned: 1, reattached: 1, watched: 0, resumed: 0, dropped: 0, closed: 0 });
+    assert.deepEqual(picked, ['0_0/t-1']);
+    assert.equal((store as any).map.get('t-1').status, 'running');
+    assert.equal((store as any).created.length, 0);
+    assert.equal(isAdoptionWatched('0_0', 't-1'), false, 'followed, not watched');
+  });
+
+  it('RO-2: its tasks finished just before the restart: the run still says its last words', async () => {
+    const store = fakeStore([makeRec(1, { session, voiceTaskIds: ['vi-aaaaaaaaaaaa'], runState: started })]);
+    const outcome = await scanRunningPwaThreads(depsWith(store, deadDispatch(), { taskStates: states('done'), reattach: async () => true }));
+    assert.equal(outcome.reattached, 1);
+    assert.equal((store as any).map.get('t-1').status, 'running');
+  });
+
+  it('RO-3: stopped by the operator while no server was up: closed, never followed', async () => {
+    const store = fakeStore([makeRec(1, { session, voiceTaskIds: ['vi-aaaaaaaaaaaa'], runState: started })]);
+    const outcome = await scanRunningPwaThreads(depsWith(store, deadDispatch(), {
+      taskStates: states('cancelled'),
+      reattach: async () => { throw new Error('must not be asked'); },
+    }));
+    assert.equal(outcome.closed, 1);
+    assert.equal((store as any).map.get('t-1').status, 'cancelled');
+  });
+
+  it('RO-4: nothing to pick up, or a pick-up that fails, takes the resume arm', async () => {
+    for (const reattach of [async () => false, async () => { throw new Error('unreadable'); }]) {
+      const store = fakeStore([makeRec(1, { session, runState: started })]);
+      const outcome = await scanRunningPwaThreads(depsWith(store, deadDispatch(), { reattach }));
+      assert.equal(outcome.resumed, 1);
+      assert.equal((store as any).created.length, 1);
+    }
+  });
+
+  it('RO-5: a turn whose worker had not started is sent again at once, without resume wording', async () => {
+    const store = fakeStore([makeRec(1, { runState: { runSeq: 1, phase: 'waiting-slot', since: '2026-10-18T10:00:00Z' } })]);
+    const outcome = await scanRunningPwaThreads(depsWith(store, nothingLive(), { bootTimeMs: 0 }));
+    assert.equal(outcome.resumed, 1);
+    assert.equal((store as any).created.length, 1);
+    assert.equal((store as any).created[0].goal, 'do the original task thoroughly');
+    assert.ok(String((store as any).created[0].title).startsWith('re-dispatch: '));
+  });
+
+  it('RO-6: a started worker without a session keeps the fallback', async () => {
+    const store = fakeStore([makeRec(1, { runState: started })]);
+    const outcome = await scanRunningPwaThreads(depsWith(store, nothingLive()));
+    assert.equal(outcome.dropped, 1);
+    assert.equal((store as any).created.length, 0);
+  });
+});
+
 describe('dropRunningPwaThreads (the blanket drop restart adoption falls back to)', () => {
   it('MG6: every running record is cancelled and the warn line names its pwa resource', async () => {
     const realStore = await import('../../../../pa/dist/src/lib/lane-engine/thread-store.js');
