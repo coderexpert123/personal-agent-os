@@ -56,8 +56,6 @@ Every sign-in to the app goes through Google. Only the Google accounts you list 
    ```yaml
    voice_inbox:
      sso:
-       google:
-         client_id: 1234-abcd.apps.googleusercontent.com
        redirect_origins:
          - http://127.0.0.1:8787
        allowlist:
@@ -67,7 +65,7 @@ Every sign-in to the app goes through Google. Only the Google accounts you list 
 
 7. Restart the app and open <http://127.0.0.1:8787>. Choose **Sign in with Google**.
 
-To let someone else in with their own separate space, add their email with `role: member`.
+The client ID and secret are read only from `secrets.env`. To let someone else in with their own separate space, add their email with `role: member`.
 
 ## 3. Tailscale
 
@@ -96,6 +94,8 @@ node scripts/relay_setup.mjs
 
 It opens the browser so you can sign in to Cloudflare, then prints your address, such as `https://voice-inbox-relay.you.workers.dev`. If it stops and names something to turn on, do that and run it again. Add the address in the same two places as in step 3.
 
+The address works only while the relay's connection runs on your computer. On a Mac and on Windows the setup starts it by itself, also after a restart. On Linux, run `node scripts/relay_poller.mjs` and leave it running.
+
 ## 5. The sign-in gateway
 
 The Android app signs in through one more small Cloudflare service, the gateway. It sends you to Google and back into the app.
@@ -115,7 +115,7 @@ node scripts/gateway_setup.mjs enrol --instance home --owner you@gmail.com \
 node scripts/gateway_setup.mjs keys
 ```
 
-The last command prints a few lines. Add them to `config.yaml` like this, and restart the app:
+`enrol` saves a token in `secrets.env` and works once. To change the addresses later, run it again with `--origins-only` instead of `--owner`. The last command prints a few lines. Add them to `config.yaml` like this, and restart the app:
 
 ```yaml
 voice_inbox:
@@ -144,7 +144,7 @@ It takes under a minute. The first build makes your own signing key and keeps it
 node scripts/gateway_setup.mjs deploy --name my-pa-gateway --app-package com.personalagentos.voiceinbox --app-cert <the fingerprint>
 ```
 
-To install it, open `https://my-laptop.tail1234.ts.net/download/VoiceInbox-1.0.0.apk` on the phone (your own address), and allow the install when Android asks. Open the app and choose **Sign in with Google**.
+Wait for that second deploy to finish: until then the app cannot sign in. Then, with Tailscale on and the app running on the computer, open `https://my-laptop.tail1234.ts.net/download/VoiceInbox-1.0.0.apk` on the phone (your own Tailscale address), and allow the install when Android asks. Open the app and choose **Sign in with Google**.
 
 The app then asks for two permissions. Allow both: **Display over other apps** (for the words on screen), and the **accessibility service** (to read and press on screens). On Android 13 and newer, Android first hides it: open **Settings**, **Apps**, **Voice Inbox**, the menu at the top right, then **Allow restricted settings**.
 
@@ -154,14 +154,17 @@ The app presses most buttons itself. Some apps ignore those presses, so live mod
 
 1. On the phone, turn on **Developer options**: **Settings**, **About phone**, tap **Build number** seven times.
 2. In **Developer options**, turn on **Wireless debugging**. Tap it, then **Pair device with pairing code**.
-3. On the computer, install Android's [platform tools](https://developer.android.com/tools/releases/platform-tools) (Android Studio already has them) and pair, with the address and code the phone shows:
+3. On the computer, install Android's [platform tools](https://developer.android.com/tools/releases/platform-tools) (Android Studio already has them). With the phone on the same Wi-Fi, pair with the address and code the pairing window shows:
 
    ```bash
-   adb pair 100.101.102.103:41234
-   adb connect 100.101.102.103:<the port shown under Wireless debugging>
+   adb pair 192.168.1.20:41234
    ```
 
-   Use the phone's Tailscale address (in the Tailscale app) so it also works away from home.
+   Then connect through the phone's Tailscale address (in the Tailscale app), so it also works away from home. The port is the one under **Wireless debugging**, not the pairing port:
+
+   ```bash
+   adb connect 100.101.102.103:38411
+   ```
 4. Give the app the right to keep debugging on after a restart:
 
    ```bash
@@ -171,8 +174,10 @@ The app presses most buttons itself. Some apps ignore those presses, so live mod
 5. Tell the assistant where the phone is. Make `~/.pa/voice-inbox/phone-control.json`:
 
    ```json
-   {"adb": "adb", "devices": ["100.101.102.103:5555"]}
+   {"adb": "adb", "devices": ["100.101.102.103:38411"]}
    ```
+
+   Use the same address and port you gave `adb connect`. The port changes when wireless debugging restarts; the app reports the new one to the computer by itself.
 
    In the Tailscale app on the phone, if **split tunneling** is on, include **Shell**, or the link times out on mobile data.
 

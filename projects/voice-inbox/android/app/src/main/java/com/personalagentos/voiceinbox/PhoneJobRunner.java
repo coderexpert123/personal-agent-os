@@ -1122,12 +1122,32 @@ final class PhoneJobRunner {
         AccessibilityNodeInfo field = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
         if (field != null) field.getBoundsInScreen(is);
         if (field == null || !field.isEditable() || field.isPassword() || !Rect.intersects(was, is)) field = node;
-        boolean keyed = PhoneKeyboard.type(service, app, field, text, true);
-        Log.i(TAG, "phone job: typed " + (keyed ? "as a keyboard" : "from outside"));
+        // A note, a mail or a message body keeps what it holds: the text goes after it, never over it (19 Dec 2026:
+        // typing into Keep replaced a list that was there). A one-line box, such as a search, is replaced.
+        String old = field.isShowingHintText() || field.getText() == null ? "" : field.getText().toString();
+        boolean adds = field.isMultiLine() && !old.trim().isEmpty() && !PhoneSteps.holds(old, text);
+        String put = adds && !old.endsWith("\n") ? "\n" + text : text;
+        if (adds) {
+          Bundle end = new Bundle();
+          end.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, old.length());
+          end.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, old.length());
+          field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, end);
+          SystemClock.sleep(100);
+        }
+        boolean keyed = PhoneKeyboard.type(service, app, field, put, !adds);
+        Log.i(TAG, "phone job: typed " + (keyed ? "as a keyboard" : "from outside") + (adds ? ", after what was there" : ""));
         if (!keyed) {
           Bundle args = new Bundle();
-          args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+          args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, adds ? old + put : text);
           if (!field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) Log.w(TAG, "phone job: the box refused the text");
+        }
+        // Read back: what was there must still be there, and the new text with it.
+        if (adds && field.refresh()) {
+          String now = field.getText() == null ? "" : field.getText().toString();
+          if (!PhoneSteps.holds(now, old.trim()) || !PhoneSteps.holds(now, text)) {
+            Log.w(TAG, "phone job: the box lost what it held or the new text");
+            throw new PhoneSteps.Unable("typing did not keep what the box held; it now reads: " + (now.length() > 200 ? now.substring(0, 200) : now));
+          }
         }
       } else if (node != null) {
         // tap, turn_on, turn_off: the item itself, or the nearest clickable one holding it.

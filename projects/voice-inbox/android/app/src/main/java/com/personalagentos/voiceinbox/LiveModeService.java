@@ -814,6 +814,10 @@ public class LiveModeService extends Service {
   /** A media key, as a headset has one: it works in every app that plays, at once, beside whatever runs. */
   private void press(final Map<String, Object> reply) {
     final String key = LiveText.text(reply, "key");
+    if ("seek".equals(key) || "volume".equals(key)) {
+      moveMedia(reply, key);
+      return;
+    }
     final int code = "pause".equals(key) ? KeyEvent.KEYCODE_MEDIA_PAUSE : "play".equals(key) ? KeyEvent.KEYCODE_MEDIA_PLAY
         : "next".equals(key) ? KeyEvent.KEYCODE_MEDIA_NEXT : KeyEvent.KEYCODE_MEDIA_PREVIOUS;
     try {
@@ -853,6 +857,54 @@ public class LiveModeService extends Service {
       });
     } catch (RejectedExecutionException e) {
       Log.w(TAG, "live mode is over, no key pressed");
+    }
+  }
+
+  private static double num(Map<?, ?> from, String name, double none) {
+    Object v = from == null ? null : from.get(name);
+    return v instanceof Number ? ((Number) v).doubleValue() : none;
+  }
+
+  /**
+   * A move of what plays, or of the sound, without a press (LiveMedia). When the playing app takes no position, or
+   * notification access is off, Jev does it on the screen as before.
+   */
+  private void moveMedia(final Map<String, Object> reply, final String key) {
+    try {
+      work.execute(new Runnable() {
+        @Override
+        public void run() {
+          Object m = reply.get("move");
+          Map<?, ?> move = m instanceof Map ? (Map<?, ?>) m : null;
+          Object inner = move == null ? null : move.get(key);
+          Map<?, ?> it = inner instanceof Map ? (Map<?, ?>) inner : null;
+          if ("volume".equals(key)) {
+            Object mute = it == null ? null : it.get("mute");
+            LiveMedia.volume(LiveModeService.this, num(it, "to", -1), (int) num(it, "by", 0),
+                Boolean.TRUE.equals(mute) ? 1 : Boolean.FALSE.equals(mute) ? 0 : -1);
+            show(LiveText.text(reply, "show"));
+            return;
+          }
+          if (hushed) {
+            loudAgain();
+            SystemClock.sleep(150);
+          }
+          String made = LiveMedia.seek(LiveModeService.this, (long) num(it, "to", -1), (long) num(it, "by", 0), num(it, "share", -1));
+          Log.i(TAG, "live mode seek: " + made);
+          if (!on) return;
+          if ("done".equals(made)) {
+            show(LiveText.text(reply, "show"));
+          } else if (!working) {
+            startWork(reply);
+          } else {
+            synchronized (added) {
+              added.add(LiveText.text(reply, "heard"));
+            }
+          }
+        }
+      });
+    } catch (RejectedExecutionException e) {
+      Log.w(TAG, "live mode is over, nothing moved");
     }
   }
 

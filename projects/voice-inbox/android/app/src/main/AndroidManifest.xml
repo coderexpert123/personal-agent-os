@@ -83,6 +83,19 @@
           android:value="Voice control the person switches on: listens for spoken instructions and carries them out on the phone, with a banner on screen the whole time." />
     </service>
 
+    <!-- Live mode moves what plays (seek) through the playing app's own media
+         controls; Android hands those only to a notification listener. It reads
+         no notification. Off until notification access is given (19 Dec 2026). -->
+    <service
+        android:name=".LiveMedia"
+        android:exported="false"
+        android:label="Live mode media controls"
+        android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+      <intent-filter>
+        <action android:name="android.service.notification.NotificationListenerService" />
+      </intent-filter>
+    </service>
+
     <!-- specialUse: a persistent connection to the operator's own inbox so
          questions and answers arrive as notifications. No daily time limit
          (unlike dataSync) and no Firebase dependency. -->
