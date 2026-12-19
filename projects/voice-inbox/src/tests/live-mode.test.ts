@@ -12,7 +12,7 @@ import {
   LIVE_ENGAGED_MS, LIVE_MISSION_TURNS, LIVE_PIN_QUIET, LIVE_QUIET, LIVE_SECRET_MS, LIVE_LOOK_ANYWAY, LIVE_TRAIL_MOST, LIVE_WAITS_LONG, TALK_STABLE, remembered, type LiveAnswers, type LiveDeps, type LiveMission, type LiveOutcome, type LivePending, type LiveReply,
   mediaMove, spokenApp,
 } from '../live-mode.js';
-import { brainNotes, defaultLiveDeps, devinAnswered, groqAnswered, groqReady, handleVoiceLiveRoute, holdRestart, nameGroups, withNames } from '../live-mode-route.js';
+import { brainNotes, defaultLiveDeps, devinAnswered, groqAnswered, groqReady, handleVoiceLiveRoute, holdRestart, LIVE_UNHEARD_BYTES, nameGroups, withNames } from '../live-mode-route.js';
 import { WarmModel } from '../live-warm.js';
 
 const APPS = [{ label: 'WhatsApp', package: 'com.whatsapp' }, { label: 'YouTube', package: 'com.google.android.youtube' }];
@@ -1651,6 +1651,24 @@ describe('live voice control: the route', () => {
     assert.equal((await post('ready', { session: fresh() }, deps, 'member')).status, 403);
     for (const mic of ['recognition level=812 room=60', '<script>']) await post('utterance', { session: fresh(), text: 'go back', mic, apps: APPS }, w.deps);
     assert.deepEqual(w.logged.map((entry) => entry.mic), ['recognition level=812 room=60', undefined]);
+  });
+
+  it('notes how loud a session was, and keeps the sound of one that heard nothing', async () => {
+    const w = world();
+    const kept: Buffer[] = [];
+    let used = 0;
+    const deps = { ...w.deps, keepUnheard: (_session: string, wav: Buffer) => { kept.push(wav); return 'one.wav'; }, inUse: () => { used++; } };
+    const wav = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(100)]);
+    const stats = { seconds: 150, pieces: 0, room: 612.4, room_most: 1300, loud_seconds: 140, hinted: true };
+    assert.equal((await post('noise', { session: fresh(), ...stats, audio: wav.toString('base64') }, deps)).status, 200);
+    assert.equal(kept.length, 1);
+    assert.deepEqual(w.logged.at(-1), { kind: 'noise', session: w.logged.at(-1)!.session, ...stats, room: 612, sound: 'one.wav' });
+    await post('noise', { session: fresh(), pieces: 3, audio: Buffer.from('not a wav file').toString('base64') }, deps);
+    await post('noise', { session: fresh(), audio: Buffer.concat([wav, Buffer.alloc(LIVE_UNHEARD_BYTES)]).toString('base64') }, deps);
+    assert.equal(kept.length, 1, 'only a sound file, and no longer than 30 s');
+    assert.equal(w.logged.at(-2)!.pieces, 3);
+    assert.equal(used, 0, 'an ended session does not count as live mode in use');
+    assert.equal((await post('noise', { session: fresh(), seconds: 5 }, deps, 'member')).status, 403);
   });
 
   it('takes full access and a page that asks for a PIN from the app, and gives the PIN back to it', async () => {

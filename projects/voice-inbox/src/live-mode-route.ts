@@ -9,13 +9,14 @@
  *   POST /api/v1/voice-live/give       from live mode with the other profile: a request for this one's assistant
  *   POST /api/v1/voice-live/back       the same: the person wants that one back
  *   POST /api/v1/voice-live/news       while the assistant has something of live mode's: is it done, or does it ask something
+ *   POST /api/v1/voice-live/noise      live mode ended: how loud it was there, and its last 30 s of sound when it heard nothing
  * Operator only, below the session gate. The answer tells the app what to do next.
  *
  * defaultLiveDeps wires the real world: Deepgram for the words (Groq behind it), quick-ask's ladder
  * for the one sorting ask (Jev first), a Claude model started ahead that decides everything else
  * (live-warm.ts, Groq behind it), and a log line per call in <voice-inbox>/live-mode/log.jsonl.
  */
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { Agent, request } from 'node:https';
 import { delimiter, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
@@ -37,6 +38,12 @@ export const LIVE_MAX_AUDIO_BYTES = 1_500_000;
 /** A screen of 360x800 is 60 to 130 KB in base64. */
 export const LIVE_MAX_PICTURE = 800_000;
 const SESSION = /^[a-z0-9-]{6,40}$/;
+/**
+ * 30 s of sound from a session that heard nothing (operator, 19 Dec 2026: three tries outside on 4G sent not one word, and
+ * nothing was left to check why). The newest this many are kept, in <voice-inbox>/live-mode/unheard.
+ */
+export const LIVE_UNHEARD_BYTES = 30 * 16_000 * 2 + 44;
+const LIVE_UNHEARD_KEEP = 20;
 const CONVERSATION = /^[\w-]{4,64}$/;
 /**
  * Deepgram hears live mode first: Groq's free speech allows 100 clips a day, shared
@@ -146,7 +153,7 @@ export async function handleVoiceLiveRoute(
 ): Promise<ApiResponse> {
   const err = (status: number, error: string): ApiResponse => ({ status, body: { ok: false, error } });
   if (role !== 'operator') return err(403, 'forbidden');
-  if (rest.length !== 2 || !['utterance', 'answer', 'send', 'step', 'ready', 'finger', 'news', 'give', 'back'].includes(rest[1])) return err(404, 'not found');
+  if (rest.length !== 2 || !['utterance', 'answer', 'send', 'step', 'ready', 'finger', 'news', 'give', 'back', 'noise'].includes(rest[1])) return err(404, 'not found');
   if (method !== 'POST') return err(405, 'method not allowed');
   let body: Record<string, unknown>;
   try { body = JSON.parse(req.body.toString('utf8')) as Record<string, unknown>; } catch { return err(400, 'invalid json'); }
@@ -161,6 +168,18 @@ export async function handleVoiceLiveRoute(
   }
   if (rest[1] === 'back') return { status: 200, body: { ok: true, stopped: await giveBack(body.session, deps) } };
   if (rest[1] === 'news' && mine) return { status: 200, body: await news(body.session, deps, false, mine) };
+  // After the session, so it does not count as live mode in use.
+  if (rest[1] === 'noise') {
+    const whole = (value: unknown): number | undefined => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined);
+    const coded = typeof body.audio === 'string' && body.audio.length <= Math.ceil(LIVE_UNHEARD_BYTES / 3) * 4 && /^[A-Za-z0-9+/]+=*$/.test(body.audio) ? body.audio : '';
+    const wav = coded ? Buffer.from(coded, 'base64') : null;
+    const sound = wav && wav.subarray(0, 4).toString('latin1') === 'RIFF' && wav.length <= LIVE_UNHEARD_BYTES ? deps.keepUnheard?.(body.session, wav) : undefined;
+    deps.log({
+      kind: 'noise', session: body.session, seconds: whole(body.seconds), pieces: whole(body.pieces), room: whole(body.room),
+      room_most: whole(body.room_most), loud_seconds: whole(body.loud_seconds), hinted: body.hinted === true || undefined, sound,
+    });
+    return { status: 200, body: { ok: true } };
+  }
   deps.inUse?.(full);
   if (rest[1] === 'ready') {
     const [, last] = await Promise.all([deps.ready?.(full).catch(() => undefined), news(body.session, deps, true)]);
@@ -779,6 +798,15 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       void warm.start().catch(() => undefined);
       if (earsNudge) earsUsedAt = Date.now(); // a long job keeps the line open too
       holdRestart(join(dir, '..', 'watchdog-pause'));
+    },
+    keepUnheard: (session, wav) => {
+      const at = join(dir, 'unheard');
+      mkdirSync(at, { recursive: true });
+      const name = new Date().toISOString().replace(/[:.]/g, '-') + '-' + session + '.wav';
+      writeFileSync(join(at, name), wav);
+      const all = readdirSync(at).filter((file) => file.endsWith('.wav')).sort();
+      for (const old of all.slice(0, Math.max(0, all.length - LIVE_UNHEARD_KEEP))) rmSync(join(at, old), { force: true });
+      return name;
     },
     wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     log,

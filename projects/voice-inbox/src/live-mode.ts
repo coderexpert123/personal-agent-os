@@ -371,6 +371,8 @@ export interface LiveDeps {
   inUse?: (full?: boolean) => void;
   /** A real finger on the phone (live-finger.ts). */
   finger?: (finger: Finger) => Promise<FingerMade>;
+  /** A session that heard nothing: its last 30 s of sound, kept on this computer so a failed try can be listened to. The file's name. */
+  keepUnheard?: (session: string, wav: Buffer) => string;
   wait?: (ms: number) => Promise<void>;
   log: (entry: Record<string, unknown>) => void;
   now: () => number;
