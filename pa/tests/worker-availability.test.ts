@@ -18,6 +18,7 @@ import {
   recordRateLimit,
   recordWorkerFault,
   isWorkerCoolingDown,
+  isWorkerQuotaExhaustedWithNoSuccess,
   autoDispatchEligibility,
   getWorkerHealthSnapshot,
   getWorkerFaultStreak,
@@ -379,6 +380,24 @@ describe('retireNegative (the ONE retirement funnel)', () => {
     assert.ok(state['w1'], 'non-matching class kept');
     const r2 = await retireNegative({ worker: 'w1', onlyClassification: 'quota-exhausted' }, 'operator');
     assert.deepEqual(r2.retired, ['w1']);
+  });
+
+  it('operator targeted quota-exhausted and measured clear a stale quota-exhausted outcome even when rate-limit-state entry is absent', async () => {
+    await recordRateLimit('w1', 120, 'quota', 'quota-exhausted');
+    // Remove cooldown entry directly (simulating natural expiry / prior untargeted clear),
+    // leaving only the stale last_outcome in worker-fault-streaks.json.
+    await seedState({});
+    assert.equal(await isWorkerQuotaExhaustedWithNoSuccess('w1'), true);
+
+    await retireNegative({ worker: 'w1', onlyClassification: 'quota-exhausted' }, 'operator', { source: 'test' });
+    assert.equal(await isWorkerQuotaExhaustedWithNoSuccess('w1'), false);
+
+    // Same contract for kind 'measured'
+    await recordRateLimit('w1', 120, 'quota', 'quota-exhausted');
+    await seedState({});
+    assert.equal(await isWorkerQuotaExhaustedWithNoSuccess('w1'), true);
+    await retireNegative({ key: 'w1', onlyClassification: 'quota-exhausted' }, 'measured', { source: 'measured-quota' });
+    assert.equal(await isWorkerQuotaExhaustedWithNoSuccess('w1'), false);
   });
 
   it('expiredCooldownKeys lists expired keys lock-free, skips unparseable; retireExpiredKey retires one', async () => {

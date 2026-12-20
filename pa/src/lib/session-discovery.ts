@@ -7,7 +7,7 @@
  * - devin: plain-text output only (no JSON mode), but it records every prompt
  *   in `prompt_history(session_id, content, timestamp)` next to
  *   `sessions(id, working_directory, ...)`.
- * - claude-family workers (claude/zclaude/kgzclaude/kgqclaude): the id
+ * - claude-family workers (claude/aclaude/zclaude/kgzclaude/kgqclaude): the id
  *   normally arrives in the stream-json init event, but a wrapper configured
  *   without `--output-format stream-json` — or a stream parse that missed it —
  *   leaves nothing on stdout. The CLI still writes
@@ -44,9 +44,11 @@ const TRANSCRIPT_HEAD_BYTES = 128 * 1024;
  *  the same cwd would otherwise cost a read per file). */
 const MAX_TRANSCRIPT_CANDIDATES = 5;
 
-/** Workers that ARE Claude Code (the real binary or a wrapper over it) and
- *  therefore share `~/.claude/projects/<slug>/<session>.jsonl`. */
+/** Workers that ARE Claude Code (the real binary or an auth-only wrapper over
+ *  it — aclaude is plain claude billed to API credits) and therefore share
+ *  `~/.claude/projects/<slug>/<session>.jsonl`. */
 export const CLAUDE_FAMILY_WORKERS: ReadonlySet<string> = new Set([
+  'aclaude',
   'claude',
   'zclaude',
   'kgzclaude',
@@ -98,10 +100,12 @@ export function expandHomeDir(dir: string): string {
   return dir.replace(/^~(?=$|[\\/])/, homedir());
 }
 
-/** Devin's CLI state directory (holds `sessions.db`). */
+/** Devin's CLI state directory (holds `sessions.db`). macOS stores it under
+ *  `~/.local/share/devin/cli` (live-verified on the Mac, 2026-12-20: 666
+ *  sessions there; `~/Library/Application Support/devin` does not exist). */
 export function devinStateDir(homeDir: string = homedir()): string {
   if (process.platform === 'win32') return join(homeDir, 'AppData', 'Roaming', 'devin', 'cli');
-  if (process.platform === 'darwin') return join(homeDir, 'Library', 'Application Support', 'devin', 'cli');
+  if (process.platform === 'darwin') return join(homeDir, '.local', 'share', 'devin', 'cli');
   return join(homeDir, '.config', 'devin', 'cli');
 }
 

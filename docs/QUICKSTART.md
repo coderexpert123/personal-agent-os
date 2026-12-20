@@ -146,7 +146,7 @@ node scripts/relay_setup.mjs
 
 The command opens your browser so you can sign in to Cloudflare. At the end it prints your web address. If it stops and names something to turn on, do that and run it again. For a missing subdomain, follow [this one-time step](../projects/voice-inbox/README.md#if-the-deploy-reports-a-missing-subdomain).
 
-On Windows and Mac the connection starts by itself from then on. On Linux, run `node scripts/relay_poller.mjs` and leave it running.
+On Windows and Mac the connection starts by itself from then on. On Linux, run `set -a; . ~/.pa/secrets.env; set +a; node scripts/relay_poller.mjs` and leave it running.
 
 Then do steps 4 and 5 above with the new address. Anyone who has this address can open the sign-in page, but they cannot get in without a code, so do not share codes. More detail: [the app's own guide](../projects/voice-inbox/README.md#use-it-from-your-phone).
 

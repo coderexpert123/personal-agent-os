@@ -113,6 +113,27 @@ describe('lane session resume (WP-1)', () => {
     assert.equal(resumeArgsForWorker(session({ worker: 'kilo', session_id: 'k1' }), 'opencode'), undefined);
     assert.deepEqual(resumeArgsForWorker(session({ worker: 'opencode', session_id: 'o1' }), 'opencode'), ['-s', 'o1']);
     assert.equal(resumeArgsForWorker(session({ worker: 'opencode', session_id: 'o1' }), 'kilo'), undefined);
+    // aclaude shares the claude transcript store but is billing-isolated: own
+    // worker only, never handed to claude/zclaude (or the other way round).
+    assert.deepEqual(resumeArgsForWorker(session({ worker: 'aclaude', session_id: 's5' }), 'aclaude'), ['--resume', 's5']);
+    assert.equal(resumeArgsForWorker(session({ worker: 'aclaude', session_id: 's5' }), 'claude'), undefined);
+    assert.equal(resumeArgsForWorker(session({ worker: 'aclaude', session_id: 's5' }), 'zclaude'), undefined);
+    assert.equal(resumeArgsForWorker(session({ worker: 'claude', session_id: 's1' }), 'aclaude'), undefined);
+    assert.equal(resumeArgsForWorker(session({ worker: 'aclaude', session_id: 's5' }), 'devin'), undefined);
+    assert.equal(resumeArgsForWorker(session({ worker: 'aclaude', session_id: 's5' }), 'kilo'), undefined);
+    assert.equal(resumeArgsForWorker(session({ worker: 'aclaude', session_id: 's5' }), 'opencode'), undefined);
+  });
+
+  it('aclaude: captures and validates through the claude transcript store (its follow-ups resume)', async () => {
+    const uuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    seedTranscript(uuid, workdir);
+    assert.equal(await isLaneSessionValid(session({ worker: 'aclaude', session_id: uuid }), workdir), true);
+    assert.equal(await isLaneSessionValid(session({ worker: 'aclaude', session_id: 'sess-absent' }), workdir), false);
+    assert.equal(await sessionFileExists(session({ worker: 'aclaude', session_id: uuid }), workdir), true);
+    const got = await captureLaneSession('aclaude', result({ sessionId: uuid }), 'pwa-0_4-th1');
+    assert.deepEqual(got, { session_id: uuid, worker: 'aclaude', started_at: got?.started_at });
+    assert.ok(got?.started_at);
+    assert.equal(await captureLaneSession('aclaude', result({ sessionId: undefined }), 'r'), undefined);
   });
 
   it('isLaneSessionExpired: fresh session false; past the 24h TTL true', () => {

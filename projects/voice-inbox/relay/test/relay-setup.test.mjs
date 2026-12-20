@@ -711,6 +711,57 @@ test('runSetup step 5 with no relay secret appends EXACTLY one VOICE_INBOX_RELAY
   });
 });
 
+test('runSetup step 3 writes the v1 Mailbox migration block on a fresh relayDir', async () => {
+  await withoutCfProcessEnv(async () => {
+    const world = makeRelayWorld();
+    try {
+      const calls = await runSetupThroughStep5(world);
+      const toml = readFileSync(join(world.relayDir, 'wrangler.toml'), 'utf8');
+      assert.equal(
+        (toml.match(/^\[\[migrations\]\]/gm) ?? []).length,
+        1,
+        'exactly one [[migrations]] block'
+      );
+      assert.ok(toml.includes('tag = "v1"'));
+      assert.ok(toml.includes('new_sqlite_classes = ["Mailbox"]'));
+      assert.equal(
+        /must not be added/.test(toml),
+        false,
+        'the stale no-migration comment must not survive'
+      );
+      assert.ok(
+        toml.includes('A fresh deployment REQUIRES the [[migrations]] block'),
+        'the migration block requirement is present'
+      );
+    } finally {
+      rmSync(world.home, { recursive: true, force: true });
+      rmSync(world.relayDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('runSetup step 3 reuses an existing wrangler.toml byte-identically', async () => {
+  await withoutCfProcessEnv(async () => {
+    const world = makeRelayWorld();
+    const customToml = [
+      'name = "kept-relay"',
+      'bucket_name = "kept-bucket"',
+      '# distinctive comment line',
+      '\n',
+    ].join('\n');
+    writeFileSync(join(world.relayDir, 'wrangler.toml'), customToml);
+    const before = readFileSync(join(world.relayDir, 'wrangler.toml'), 'utf8');
+    try {
+      await runSetupThroughStep5(world);
+      const after = readFileSync(join(world.relayDir, 'wrangler.toml'), 'utf8');
+      assert.equal(after, before, 'wrangler.toml is byte-identical after re-run');
+    } finally {
+      rmSync(world.home, { recursive: true, force: true });
+      rmSync(world.relayDir, { recursive: true, force: true });
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Code-only update mode (AI-609 WP-C): `--update-code --name <worker>`.
 // Every case uses a stubbed runWrangler and an injected probeHealthz — no real
@@ -1073,7 +1124,7 @@ for (const platform of ['darwin', 'linux']) {
       const text = out.join('');
       assert.match(text, /Setup complete/);
       assert.match(text, /node pa\/dist\/bin\/pa\.js pair/);
-      assert.equal(/relay_poller\.mjs` and leave it running/.test(text), platform === 'linux');
+      assert.equal(/set -a; \. ~\/\.pa\/secrets\.env; set \+a; node scripts\/relay_poller\.mjs/.test(text), platform === 'linux');
     });
   });
 }

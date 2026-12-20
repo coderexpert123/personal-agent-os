@@ -38,6 +38,17 @@ import type { ThreadSessionInfo } from './thread-store.js';
  * incident). */
 export const RESUME_COMPATIBLE: Record<string, string> = { claude: 'zclaude', zclaude: 'claude' };
 
+/** Workers that run plain Claude Code and write the same `~/.claude/projects`
+ *  JSONL transcript store, alongside the CLAUDE_FAMILY_WORKERS set. `deepseek`
+ *  is the dsclaude wrapper (the plain claude CLI with DeepSeek's endpoint and
+ *  key): it captures, validates and resumes its own sessions like any
+ *  claude-family worker. It is NOT a RESUME_COMPATIBLE sibling, so a Claude
+ *  session is never handed across providers. */
+const EXTRA_CLAUDE_TRANSCRIPT_WORKERS: ReadonlySet<string> = new Set(['deepseek']);
+export function isClaudeTranscriptWorker(worker: string): boolean {
+  return CLAUDE_FAMILY_WORKERS.has(worker) || EXTRA_CLAUDE_TRANSCRIPT_WORKERS.has(worker);
+}
+
 /** The 24 h resume TTL. TWIN of bot `session.ts` `SESSION_TTL_MS`. This is
  * the RESUME validity window, NOT session-gc's 30 d retention
  * (`../session-gc.ts` `GC_RETENTION_MS`) — never merge the two. */
@@ -87,7 +98,7 @@ function configuredWorker(name: string): WorkerConfig | undefined {
 function storeFamilyFor(worker: string): StoreFamily | undefined {
   if (worker === 'kilo') return { cli: 'kilo', dbPath: kiloSessionsDbPath(sessionHomeDir()) };
   if (worker === 'opencode') return { cli: 'opencode', dbPath: opencodeSessionsDbPath(sessionHomeDir()) };
-  if (CLAUDE_FAMILY_WORKERS.has(worker) || worker === 'codex' || worker === 'agy' || worker === 'devin') return undefined;
+  if (isClaudeTranscriptWorker(worker) || worker === 'codex' || worker === 'agy' || worker === 'devin') return undefined;
   try {
     const config = configuredWorker(worker);
     if (config?.stream_dialect !== 'kilo') return undefined;
@@ -143,7 +154,7 @@ export async function laneSessionTranscriptPath(
   cwd?: string,
 ): Promise<string | undefined> {
   try {
-    if (CLAUDE_FAMILY_WORKERS.has(session.worker)) {
+    if (isClaudeTranscriptWorker(session.worker)) {
       return claudeSessionPath(session.session_id, cwd);
     }
     if (session.worker === 'codex') {
@@ -200,7 +211,7 @@ async function codexSessionExists(sessionId: string): Promise<boolean> {
  * (fail to "no session"). */
 export async function sessionFileExists(session: ThreadSessionInfo, cwd?: string): Promise<boolean> {
   try {
-    if (CLAUDE_FAMILY_WORKERS.has(session.worker)) {
+    if (isClaudeTranscriptWorker(session.worker)) {
       await stat(claudeSessionPath(session.session_id, cwd));
       return true;
     } else if (session.worker === 'codex') {
@@ -240,7 +251,7 @@ export async function isLaneSessionValid(session: ThreadSessionInfo, cwd?: strin
   if (!(await sessionFileExists(session, cwd))) return false;
   // Code Mode guard (2026-12-02): the sibling gate in resumeArgsForWorker
   // reads this fact. Non-claude-family sessions record nothing.
-  if (CLAUDE_FAMILY_WORKERS.has(session.worker)) await rememberCodeMode(session, cwd);
+  if (isClaudeTranscriptWorker(session.worker)) await rememberCodeMode(session, cwd);
   return true;
 }
 
@@ -269,7 +280,7 @@ const CODE_MODE_PROBE_BYTES = 256 * 1024;
  * blank id, a missing file, a blank or unparsable head → false.
  */
 export async function isLaneSessionCodeMode(session: ThreadSessionInfo, cwd?: string): Promise<boolean> {
-  if (!CLAUDE_FAMILY_WORKERS.has(session.worker) || !session.session_id) return false;
+  if (!isClaudeTranscriptWorker(session.worker) || !session.session_id) return false;
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(claudeSessionPath(session.session_id, cwd), 'r');
@@ -395,7 +406,7 @@ export async function captureLaneSession(
 ): Promise<ThreadSessionInfo | undefined> {
   void resource;
   let sessionId: string | undefined;
-  if (CLAUDE_FAMILY_WORKERS.has(worker) || worker === 'codex' || worker === 'devin' || storeFamilyFor(worker) !== undefined) {
+  if (isClaudeTranscriptWorker(worker) || worker === 'codex' || worker === 'devin' || storeFamilyFor(worker) !== undefined) {
     sessionId = result.sessionId;
   } else if (worker === 'agy' && result.success && result.sessionId) {
     const agyDir = join(sessionHomeDir(), '.gemini', 'antigravity-cli', 'conversations');

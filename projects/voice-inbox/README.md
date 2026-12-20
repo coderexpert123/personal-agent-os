@@ -62,7 +62,7 @@ The command signs you in to Cloudflare, sets everything up there and prints your
 **Keep the connection running:**
 
 - **Windows and Mac:** it starts by itself.
-- **Linux:** run `node scripts/relay_poller.mjs` and leave it running.
+- **Linux:** run `set -a; . ~/.pa/secrets.env; set +a; node scripts/relay_poller.mjs` and leave it running.
 
 **Who can get in.** Anyone with the address can see the sign-in page. Only someone with a sign-in code can go further. For extra protection, you can put Cloudflare Access in front of the address.
 

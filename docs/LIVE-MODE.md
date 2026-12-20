@@ -94,7 +94,7 @@ node scripts/relay_setup.mjs
 
 It opens the browser so you can sign in to Cloudflare, then prints your address, such as `https://voice-inbox-relay.you.workers.dev`. If it stops and names something to turn on, do that and run it again. Add the address in the same two places as in step 3.
 
-The address works only while the relay's connection runs on your computer. On a Mac and on Windows the setup starts it by itself, also after a restart. On Linux, run `node scripts/relay_poller.mjs` and leave it running.
+The address works only while the relay's connection runs on your computer. On a Mac and on Windows the setup starts it by itself, also after a restart. On Linux, load your secrets file and leave the connection running: `set -a; . ~/.pa/secrets.env; set +a; node scripts/relay_poller.mjs`.
 
 ## 5. The sign-in gateway
 
@@ -146,7 +146,12 @@ node scripts/gateway_setup.mjs deploy --name my-pa-gateway --app-package com.per
 
 Wait for that second deploy to finish: until then the app cannot sign in. Then, with Tailscale on and the app running on the computer, open `https://my-laptop.tail1234.ts.net/download/VoiceInbox-1.0.0.apk` on the phone (your own Tailscale address), and allow the install when Android asks. Open the app and choose **Sign in with Google**.
 
-The app then asks for two permissions. Allow both: **Display over other apps** (for the words on screen), and the **accessibility service** (to read and press on screens). On Android 13 and newer, Android first hides it: open **Settings**, **Apps**, **Voice Inbox**, the menu at the top right, then **Allow restricted settings**.
+The app asks for several permissions as you set it up and start using it. Allow them:
+
+- **Notifications** (Android 13 and newer, on first open), so replies and prompts reach you.
+- **Battery optimisation exemption** (once you sign in), so Android does not pause the connection in the background.
+- **Display over other apps** (for the words on screen) and the **accessibility service** (to read and press on screens). On Android 13 and newer, Android first hides the accessibility switch: open **Settings**, **Apps**, **Voice Inbox**, the menu at the top right, then **Allow restricted settings**.
+- **Microphone**, the first time you switch on live mode in step 8.
 
 ## 7. The phone link
 

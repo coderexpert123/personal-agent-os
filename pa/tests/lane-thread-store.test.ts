@@ -15,6 +15,9 @@ import {
   getThread,
   selectThreadClaims,
   updateThread,
+  queueThreadInput,
+  addPendingItem,
+  updatePendingItem,
   _clearThreadsForTest,
   _resetThreadStoreConfigForTest,
   _setStoreDirForTest,
@@ -482,5 +485,46 @@ describe('lane thread store (phase D)', () => {
     ]);
     const ids = (await getThread(TG_KEY, created.thread.id))?.voiceTaskIds ?? [];
     assert.deepEqual([...ids].sort(), [A, B, C]);
+  });
+
+  it('S22: default maxInputChars (4000) still rejects a 4,001-char input', async () => {
+    assert.equal(threadStoreConfig().maxInputChars, 4000);
+    const created = await createThread(TG_KEY, { title: 't', goal: 'g', workdir: home });
+    if (!created.ok) throw new Error('create failed');
+    assert.deepEqual(
+      await queueThreadInput(TG_KEY, created.thread.id, 'x'.repeat(4001)),
+      { ok: false, reason: 'message must be 1..4000 chars' },
+    );
+    assert.deepEqual(
+      await addPendingItem(TG_KEY, created.thread.id, { id: 'p1', kind: 'queue', text: 'x'.repeat(4001), taskIds: ['vi-000000000001'] }),
+      { ok: false, reason: 'item text must be 1..4000 chars' },
+    );
+    assert.deepEqual(await queueThreadInput(TG_KEY, created.thread.id, 'x'.repeat(4000)), { ok: true }, 'the band edge stays inclusive');
+  });
+
+  it('S23: pwa maxInputChars 100_000 accepts a 4,263-char message and rejects over the cap', async () => {
+    pwaConfig(join(home, 'pwa'));
+    configureThreadStore({ ...threadStoreConfig(), maxInputChars: 100_000 });
+    const created = await createThread(PWA_KEY, { title: 't', goal: 'g', workdir: home });
+    if (!created.ok) throw new Error('create failed');
+    const long = 'x'.repeat(4263);
+    assert.deepEqual(await queueThreadInput(PWA_KEY, created.thread.id, long), { ok: true });
+    assert.deepEqual(
+      await addPendingItem(PWA_KEY, created.thread.id, { id: 'p1', kind: 'queue', text: long, taskIds: ['vi-000000000001'] }),
+      { ok: true, added: true },
+    );
+    assert.equal(await updatePendingItem(PWA_KEY, created.thread.id, 'p1', { text: 'y'.repeat(4263) }), 'done');
+    assert.equal(await updatePendingItem(PWA_KEY, created.thread.id, 'p1', { text: 'x'.repeat(100_001) }), 'invalid');
+    assert.deepEqual(
+      await queueThreadInput(PWA_KEY, created.thread.id, 'x'.repeat(100_001)),
+      { ok: false, reason: 'message must be 1..100000 chars' },
+    );
+    assert.deepEqual(
+      await addPendingItem(PWA_KEY, created.thread.id, { id: 'p2', kind: 'queue', text: 'x'.repeat(100_001), taskIds: [] }),
+      { ok: false, reason: 'item text must be 1..100000 chars' },
+    );
+    const back = await getThread(PWA_KEY, created.thread.id);
+    assert.deepEqual(back?.pendingInput, [long]);
+    assert.equal(back?.pendingItems?.[0]?.text.length, 4263);
   });
 });

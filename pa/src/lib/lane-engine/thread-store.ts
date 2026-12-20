@@ -72,7 +72,7 @@ export interface PendingItem {
   /** 'redirect' items are delivered first (a correction to the current work);
    *  'queue' items ride the same turn after them, or the next turn. */
   kind: 'queue' | 'redirect';
-  /** Delivery-ready text (1..4000 chars), composed per item by the channel. */
+  /** Delivery-ready text (1..4000 chars, configurable via storeConfig.maxInputChars), composed per item by the channel. */
   text: string;
   /** Voice task ids this item closes; they join `voiceTaskIds` when taken. */
   taskIds: string[];
@@ -118,7 +118,7 @@ export interface ThreadRecord {
   attempts: number; // failed attempts on the current goal
   lastError?: string; // redactSecrets'd, <=300 chars
   lastResult?: string; // redactSecrets'd, uncapped (since 2026-09-13), set on done
-  pendingInput: string[]; // steer messages awaiting delivery, each 1..4000 chars
+  pendingInput: string[]; // steer messages awaiting delivery, each 1..4000 chars (configurable via storeConfig.maxInputChars)
   voiceTaskIds?: string[]; // voice-inbox task ids (vi-...) this spawn is routed from — the ask-mirroring stamp; best-effort, additive (old stores load fine)
   /** AI-232: ids of threads in THIS topic that must reach 'done' before this record
    *  may start. Optional and additive (old stores load fine). Written only at
@@ -556,6 +556,8 @@ export interface ThreadStoreConfig {
   /** Follow-ups v2: renders the items ONE dispatch takes into one turn text.
    *  Default: the item texts joined by blank lines. */
   composePendingItems?: (items: readonly PendingItem[]) => string;
+  /** Largest accepted queued/pending input message (telegram 4000; pwa transcripts are larger). */
+  maxInputChars: number;
   /** Follow-ups v2: whether a TAKEN item's work is still unanswered — true =
    *  deliver it again to the next dispatch (the run that took it never
    *  settled). Default: true. */
@@ -568,6 +570,7 @@ function defaultStoreConfig(): ThreadStoreConfig {
     rootDir: () => storeDirOverride ?? join(paHome(), 'topic-threads'),
     maxRunning: MAX_RUNNING_THREADS_PER_TOPIC,
     maxGoalChars: 4000,
+    maxInputChars: 4000,
     maxVoiceTaskIds: MAX_VOICE_TASK_IDS,
     emitTopicEvents: true,
   };
@@ -762,8 +765,8 @@ export type QueueInputResult = { ok: true } | { ok: false; reason: string };
  */
 export async function queueThreadInput(key: string, id: string, text: string): Promise<QueueInputResult> {
   const trimmed = text.trim();
-  if (trimmed.length < 1 || trimmed.length > 4000) {
-    return { ok: false, reason: 'message must be 1..4000 chars' };
+  if (trimmed.length < 1 || trimmed.length > storeConfig.maxInputChars) {
+    return { ok: false, reason: `message must be 1..${storeConfig.maxInputChars} chars` };
   }
   return withKeyLock(key, async () => {
     const map = await load(key);
@@ -814,7 +817,7 @@ export async function addPendingItem(
   item: { id: string; kind: PendingItem['kind']; text: string; taskIds: readonly string[]; at?: string; seq?: number },
 ): Promise<AddPendingItemResult> {
   const text = item.text.trim();
-  if (text.length < 1 || text.length > 4000) return { ok: false, reason: 'item text must be 1..4000 chars' };
+  if (text.length < 1 || text.length > storeConfig.maxInputChars) return { ok: false, reason: `item text must be 1..${storeConfig.maxInputChars} chars` };
   return withKeyLock(key, async () => {
     const map = await load(key);
     const rec = map.get(id);
@@ -863,7 +866,7 @@ export async function updatePendingItem(
   patch: { text?: string; kind?: PendingItem['kind'] },
 ): Promise<PendingItemEditResult> {
   const text = patch.text?.trim();
-  if (text !== undefined && (text.length < 1 || text.length > 4000)) return 'invalid';
+  if (text !== undefined && (text.length < 1 || text.length > storeConfig.maxInputChars)) return 'invalid';
   return withKeyLock(key, async () => {
     const map = await load(key);
     const rec = map.get(id);

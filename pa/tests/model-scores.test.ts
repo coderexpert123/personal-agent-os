@@ -128,3 +128,38 @@ describe('computeAllowance', () => {
   });
   it('an old reading says nothing', () => assert.equal(computeAllowance(state(42, 5, { at: new Date(now - 3 * 3_600_000).toISOString() }), now), undefined));
 });
+
+describe('scoreKey date normalization and monotonic estimates', () => {
+  it('normalizes -YYYYMMDD to -MMDD so split feed keys merge in combineScores', () => {
+    assert.equal(scoreKey('deepseek-v4-1-flash-20261214'), 'deepseek-v4-1-flash-1214');
+    const merged = combineScores(
+      [{ key: 'sample-flash-1214', level: 'max', value: 38 }, { key: 'sample-flash-1214', level: 'high', value: 36 }],
+      [{ key: 'sample-flash-20261214', level: 'max', value: 0.05 }],
+    );
+    assert.ok(merged['sample-flash-1214'], 'merged under -MMDD key');
+    assert.equal(merged['sample-flash-20261214'], undefined, 'no split -YYYYMMDD key');
+    assert.equal(typeof merged['sample-flash-1214'].max.users, 'number');
+    assert.equal(typeof merged['sample-flash-1214'].high.users, 'number');
+  });
+
+  it('clamps estimated intermediate levels monotonically between adjacent measured levels', () => {
+    const scores = {
+      version: 1 as const,
+      at: '2026-12-20T00:00:00Z',
+      sources: {},
+      models: {
+        'sample-grok': {
+          low: { tests: 28, users: 24.6 },
+          high: { tests: 33, users: 29.6 },
+          xhigh: { tests: 34, users: 30.6 },
+        },
+      },
+    };
+    const med = modelScore('sample-grok', 'medium', { scores, own: null });
+    const high = modelScore('sample-grok', 'high', { scores, own: null });
+    const low = modelScore('sample-grok', 'low', { scores, own: null });
+    assert.ok(med && high && low);
+    assert.equal(med.basis, 'estimate');
+    assert.ok(med.score >= low.score && med.score <= high.score, `expected ${low.score} <= ${med.score} <= ${high.score}`);
+  });
+});

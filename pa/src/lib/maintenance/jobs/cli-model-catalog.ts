@@ -1511,9 +1511,9 @@ export function applyRelativeCost(workers: Record<string, CatalogWorkerEntry>): 
 }
 
 /** Parse agy `models` output: `Fetching available models...` banner, then `<id>\t<label>` per line. */
-export function parseAgyModels(stdout: string): { live: string[]; details: Record<string, { label: string }> } {
+export function parseAgyModels(stdout: string): { live: string[]; details: Record<string, { label: string; family?: string }> } {
   const live: string[] = [];
-  const details: Record<string, { label: string }> = {};
+  const details: Record<string, { label: string; family?: string }> = {};
   const seen = new Set<string>();
   for (const line of stdout.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -1526,7 +1526,9 @@ export function parseAgyModels(stdout: string): { live: string[]; details: Recor
     if (seen.has(id)) continue; // first-seen order
     seen.add(id);
     live.push(id);
-    details[id] = { label };
+    const familyMatch = /^(.+?)\s*\((?:Minimal|Low|Medium|High|XHigh|Max|None)\)\s*$/i.exec(label);
+    const family = familyMatch ? familyMatch[1].trim() : '';
+    details[id] = family ? { label, family } : { label };
   }
   return { live, details };
 }

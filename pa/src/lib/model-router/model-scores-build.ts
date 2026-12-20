@@ -84,19 +84,24 @@ function fitVotes(pairs: ReadonlyArray<readonly [number, number]>): { a: number;
 export function combineScores(tests: readonly RawRow[], users: readonly RawRow[]): ModelScoresFile['models'] {
   const models: Record<string, Record<string, ScoreRow>> = {};
   for (const r of tests) {
-    const rows = (models[r.key] ??= {});
+    const k = scoreKey(r.key);
+    const rows = (models[k] ??= {});
     if (rows[r.level]) continue; // the first row of a level is the current one
     rows[r.level] = { tests: r.value, ...(r.cost !== undefined ? { cost: r.cost } : {}), ...(r.wait !== undefined ? { wait: r.wait } : {}) };
   }
-  const testAt = (v: RawRow): number | undefined => (models[v.key]?.[v.level] ?? (v.level === '' ? models[v.key]?.max : undefined))?.tests;
+  const testAt = (v: RawRow): number | undefined => {
+    const k = scoreKey(v.key);
+    return (models[k]?.[v.level] ?? (v.level === '' ? models[k]?.max : undefined))?.tests;
+  };
   const { a, b } = fitVotes(users.flatMap((v) => { const t = testAt(v); return t === undefined ? [] : [[v.value, t] as const]; }));
   const gaps = new Map<string, number[]>();
   for (const v of users) {
+    const k = scoreKey(v.key);
     const value = a + b * v.value;
     const t = testAt(v);
-    if (t !== undefined) gaps.set(v.key, [...(gaps.get(v.key) ?? []), value - t]);
-    else if (!models[v.key] || Object.values(models[v.key]).every((r) => r.tests === undefined)) {
-      const rows = (models[v.key] ??= {});
+    if (t !== undefined) gaps.set(k, [...(gaps.get(k) ?? []), value - t]);
+    else if (!models[k] || Object.values(models[k]).every((r) => r.tests === undefined)) {
+      const rows = (models[k] ??= {});
       rows[v.level] = { users: value };
     }
   }

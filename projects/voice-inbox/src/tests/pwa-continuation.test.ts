@@ -495,6 +495,28 @@ describe('pwa continuation (WP-2) — the adapter resume arm', () => {
     assert.equal(back.status, 'done');
   });
 
+  it('V7c: with maxInputChars 100_000 a 4263-char follow-up wakes the incumbent instead of spawning a second record', async () => {
+    const inc = await seedIncumbent();
+    ledger();
+    const storeConfig = store.threadStoreConfig();
+    try {
+      store.configureThreadStore({ ...storeConfig, maxInputChars: 100_000 });
+      const long = 'x'.repeat(4263); // over 4000 but under 100000
+      const deps = makeDeps({ isActiveFn: () => false });
+      await enqueueRouteRecord(entry(VI_B, long, carryFor(['claude'])), deps);
+
+      const all = await store.listThreads(KEY);
+      assert.equal(all.length, 1, `no second record minted with maxInputChars=100_000: ${JSON.stringify(all.map((r) => r.id))}`);
+      const back = (await store.getThread(KEY, inc.id))!;
+      assert.equal(back.status, 'queued', 'the wake parks the record queued');
+      assert.deepEqual(back.voiceTaskIds, [VI_B, VI_A], 'new task id first, wakes incumbent');
+      assert.deepEqual(back.pendingInput, [long], 'the 4,263-char follow-up is queued in full');
+      assert.ok(back.pwa?.decision, 'the validated carry rides the record');
+    } finally {
+      store.configureThreadStore(storeConfig);
+    }
+  });
+
   it('V7b: a throwing decider fails open to today\'s createThread with a warn', async () => {
     const pa = makeSurface({ continueLaneConversation: async () => { throw new Error('boom'); } });
     const deps = makeDeps({ isActiveFn: () => false }, pa);

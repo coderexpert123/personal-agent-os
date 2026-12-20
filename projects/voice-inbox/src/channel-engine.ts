@@ -827,6 +827,7 @@ export async function markAsksPassedInLedger(viDir: string, askIds: readonly str
 
 /** N-D1 / N-D2: the pwa thread store's caps (phase-D spec D-D4). */
 export const PWA_MAX_GOAL_CHARS = 1_000_000;
+export const PWA_MAX_INPUT_CHARS = 100_000;
 export const PWA_MAX_VOICE_TASK_IDS = 200;
 
 export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<ChannelEngine> {
@@ -924,6 +925,7 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
     rootDir: () => join(viDir, 'lane-threads'),
     maxRunning: deps.maxConcurrentPerLane ?? laneConcurrency(),
     maxGoalChars: PWA_MAX_GOAL_CHARS,
+    maxInputChars: PWA_MAX_INPUT_CHARS,
     maxVoiceTaskIds: PWA_MAX_VOICE_TASK_IDS,
     emitTopicEvents: false,
     // Follow-ups v2: how taken follow-up items read to the worker (the

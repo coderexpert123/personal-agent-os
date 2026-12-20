@@ -235,7 +235,7 @@ read of the home page.
 
 The gateway Worker (`relay/gateway.js`, codec `relay/gateway-protocol.js`) fronts Google sign-in and the pass door — the short-lived sign-in pass each enrolled machine verifies — for every enrolled instance. Its contracts and ops live in `relay/GATEWAY.md`. The codec is shared with vi: vi's public pass door imports it.
 
-Known gap: a fresh `relay_setup.mjs` run on a NEW Cloudflare account deploys without the SQLite Durable Object (DO) migration — `16d043a` removed the block from the deploy template, and self-setup still needs it added back. Tracked as an open item in `BACKLOG.md`.
+Fresh `relay_setup.mjs` runs include the v1 SQLite Durable Object (DO) migration via `buildProvisionLiveConfig` when generating a new `relay/wrangler.toml` (existing `relay/wrangler.toml` files are reused untouched, and `wrangler.toml.example` keeps its original shape for compatibility).
 
 Setup gotchas:
 

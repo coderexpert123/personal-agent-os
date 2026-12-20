@@ -42,6 +42,14 @@ A routing row is healed only when exactly one level-matched next-generation cand
   `grok usage` fails headlessly (*"can't show your plan's usage here yet. Run /usage inside
   grok instead"*), so there is no `quota-state/grok.json` source yet. `grok` also reads
   `~/.claude/settings.json` and logs harmless warnings for Windows `PowerShell(...)` deny rules.
+- **Score key merging & monotonic effort estimates (2026-12-20, `028b5efb`)**: `scoreKey()`
+  (`model-scores.ts`) normalizes `-YYYYMMDD` → `-MMDD` (and `combineScores()` re-applies
+  `scoreKey()`) so Artificial Analysis (`-1214`) and Arena (`-20261214`) rows merge instead of
+  dropping `users` (fixed `deepseek-v4-1-flash`). `atLevel()` clamps scaled estimates
+  monotonically between adjacent measured levels so an estimated lower level (e.g.
+  `grok-4.7@medium`) never outranks a measured higher level (`high`). `parseAgyModels`
+  (`cli-model-catalog.ts`, `ecd20d53`) also emits `family` with the trailing `(Low|Medium|High|XHigh|...)`
+  stripped so `pickerEffortGroups` in `voice-inbox` does not label collapsed Gemini rows `(Low)`.
 - **The candidate pool is bench-aware (devin quota scope corrected 2026-12-08)**: `resolveHopModel`
   R1 drops candidates whose CLI carries an ACTIVE rate-limit bench (whole pool → the R2
   ineligible return), whose own `modelTag(cli, id)` is benched, or — for devin's shared

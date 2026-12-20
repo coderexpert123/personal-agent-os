@@ -143,6 +143,9 @@ describe('session discovery (devin)', () => {
       join(homedir(), 'AppData/Roaming/devin/cli').replace(/\\/g, '/'),
     );
     assert.equal(expandHomeDir('C:/already/absolute'), 'C:/already/absolute');
+    if (process.platform === 'darwin') {
+      assert.equal(devinStateDir(home), join(home, '.local', 'share', 'devin', 'cli'));
+    }
   });
 });
 
@@ -181,7 +184,7 @@ describe('session discovery (claude-family wrappers)', () => {
   }
 
   it('the claude-family set is every worker that runs the claude binary', () => {
-    assert.deepEqual([...CLAUDE_FAMILY_WORKERS].sort(), ['claude', 'kgqclaude', 'kgzclaude', 'zclaude']);
+    assert.deepEqual([...CLAUDE_FAMILY_WORKERS].sort(), ['aclaude', 'claude', 'kgqclaude', 'kgzclaude', 'zclaude']);
   });
 
   it('cwdToClaudeProjectDir is the live-verified slug rule', () => {
@@ -230,7 +233,7 @@ describe('session discovery (claude-family wrappers)', () => {
 
   it('discoverSessionId routes claude-family workers to the transcript store', () => {
     seedTranscript(uuid, 'routed prompt');
-    for (const worker of ['claude', 'zclaude', 'kgzclaude', 'kgqclaude']) {
+    for (const worker of ['claude', 'aclaude', 'zclaude', 'kgzclaude', 'kgqclaude']) {
       assert.equal(
         discoverSessionId({ worker, prompt: 'routed prompt', sinceMs: nowMs, cwd, homeDir: home }),
         uuid,

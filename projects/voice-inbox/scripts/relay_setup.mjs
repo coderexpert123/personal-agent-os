@@ -94,7 +94,7 @@ const MSG_SECRET_REUSE = 'using the existing relay secret';
 const MSG_LOGIN_BROWSER =
   'Your browser will open to log in to Cloudflare — choose the free plan account you want to use';
 const MSG_NO_AUTOSTART =
-  'This system has no auto-start for the connection. After setup, run `node scripts/relay_poller.mjs` and leave it running.';
+  'This system has no auto-start for the connection. After setup, run `set -a; . ~/.pa/secrets.env; set +a; node scripts/relay_poller.mjs` and leave it running.';
 
 // --- Small pure helpers ------------------------------------------------------
 
@@ -946,7 +946,7 @@ export async function runSetup(args, deps = {}) {
   if (liveText === null) {
     const exampleText = readFileSync(join(relayDirFn, 'wrangler.toml.example'), 'utf8');
     bucketName = `${args.name}-relay-bucket`;
-    liveText = buildLiveConfig(exampleText, { name: args.name, bucketName });
+    liveText = buildProvisionLiveConfig(exampleText, { name: args.name, bucketName });
     writeFileSync(liveConfigPathCache, liveText);
     workerName = args.name;
     step(3, `Wrote relay/${LIVE_CONFIG_NAME} (worker "${workerName}", bucket "${bucketName}")`);

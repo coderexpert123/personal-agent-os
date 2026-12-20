@@ -366,9 +366,11 @@ export type RetireTarget =
  *    unparseable timestamps (fail closed) — other kinds have no expiry guard;
  *  - `onlyClassification` clears only entries of that class (the targeted
  *    clear contract, verbatim incl. the 'cooldown kept' log);
- *  - `onlyClassification === 'quota-exhausted'` ALSO forgets the streak
- *    outcome memory — the ONLY outcome-touching path (preserved exactly as
- *    clearWorkerCooldown did it; untargeted clears never forget, WP-16).
+ *  - `onlyClassification === 'quota-exhausted'` (or `kind === 'measured'`) ALSO
+ *    forgets a stale `quota-exhausted` streak outcome memory — including when
+ *    the cooldown entry has already expired from `rate-limit-state.json` (only
+ *    for `operator` + `onlyClassification === 'quota-exhausted'`, or `measured`).
+ *    `expiry`, `success` and untargeted clears never forget (WP-16).
  * One audit log line per retirement call: worker, keys, kind, priors, source.
  */
 export async function retireNegative(
@@ -398,7 +400,16 @@ export async function retireNegative(
 
     for (const key of keys) {
       const entry = state[key];
+      const mayClearOutcomeOnly =
+        kind === 'measured' || (kind === 'operator' && onlyClassification === 'quota-exhausted');
       if (!entry) {
+        if (mayClearOutcomeOnly) {
+          if (streaks === null) streaks = await loadFaultStreaks();
+          if (streaks[key]?.last_outcome?.kind === 'quota-exhausted') {
+            delete streaks[key].last_outcome;
+            streaksTouched = true;
+          }
+        }
         keptKeys.push(key);
         continue;
       }
@@ -421,7 +432,7 @@ export async function retireNegative(
       priorUntils.push(entry.cooldown_until);
       delete state[key];
       retiredKeys.push(key);
-      if (onlyClassification === 'quota-exhausted') {
+      if (onlyClassification === 'quota-exhausted' || kind === 'measured') {
         if (streaks === null) streaks = await loadFaultStreaks();
         if (streaks[key]?.last_outcome?.kind === 'quota-exhausted') {
           delete streaks[key].last_outcome;
@@ -430,16 +441,25 @@ export async function retireNegative(
       }
     }
 
-    if (retiredKeys.length > 0) {
-      await saveState(state);
+    if (retiredKeys.length > 0 || streaksTouched) {
+      if (retiredKeys.length > 0) await saveState(state);
       if (streaksTouched && streaks !== null) await saveFaultStreaks(streaks);
-      log('info', 'rate-limits', `retired (${kind}): ${retiredKeys.join(', ')} (prior until ${priorUntils.join(', ')})`, {
-        worker: worker ?? retiredKeys[0],
-        keys: retiredKeys,
-        kind,
-        prior_untils: priorUntils,
-        source: detail?.source,
-      });
+      if (retiredKeys.length > 0) {
+        log('info', 'rate-limits', `retired (${kind}): ${retiredKeys.join(', ')} (prior until ${priorUntils.join(', ')})`, {
+          worker: worker ?? retiredKeys[0],
+          keys: retiredKeys,
+          kind,
+          prior_untils: priorUntils,
+          source: detail?.source,
+        });
+      } else {
+        log('info', 'rate-limits', `retired (${kind}): stale quota-exhausted outcome cleared for ${keys.join(', ')}`, {
+          worker: worker ?? keys[0],
+          keys,
+          kind,
+          source: detail?.source,
+        });
+      }
     }
     return { retired: retiredKeys, kept: keptKeys };
   });
@@ -564,6 +584,22 @@ export async function consultMeasuredRetirement(
         else kept.push(key);
       } catch {
         kept.push(key); // lock contention — the entry stands, next consult retries
+      }
+    }
+    // Even if the cooldown entry already expired from rate-limit-state.json, a
+    // fresh measured quota with recovered headroom clears a stale
+    // quota-exhausted outcome older than measuredAtMs (2026-12-20 agy stuck
+    // threads incident: quota reset at 11:19Z, operator turns kept skipping).
+    if (!eligible.includes(worker)) {
+      try {
+        const streaks = await loadFaultStreaks();
+        const outcome = streaks[worker]?.last_outcome;
+        const outcomeMs = outcome ? Date.parse(outcome.at) : NaN;
+        if (outcome?.kind === 'quota-exhausted' && Number.isFinite(outcomeMs) && outcomeMs < measuredAtMs) {
+          await retireNegative({ key: worker, onlyClassification: 'quota-exhausted' }, 'measured', { source: 'measured-quota' });
+        }
+      } catch {
+        // non-fatal — next consult retries
       }
     }
     return { retired, kept };

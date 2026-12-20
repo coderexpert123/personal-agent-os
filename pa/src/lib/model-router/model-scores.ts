@@ -82,7 +82,8 @@ const SCORE_ALIASES: Readonly<Record<string, string>> = {
  *  "kilo/anthropic/claude-opus-5.5:free" and "claude-opus-5-5[1m]" are the same. */
 export function scoreKey(id: string): string {
   return id.toLowerCase().replace(/^.*\//, '').replace(/:[^:]*$/, '').replace(/\[[^\]]*\]$/, '')
-    .replace(/[._\s]+/g, '-').replace(/-(free|preview)$/, '').replace(/-+/g, '-').replace(/^-|-$/g, '');
+    .replace(/[._\s]+/g, '-').replace(/-(free|preview)$/, '').replace(/-+/g, '-').replace(/^-|-$/g, '')
+    .replace(/-20(\d{2})(\d{4})$/, '-$2'); // normalize -YYYYMMDD to -MMDD so AA and Arena date tags merge
 }
 
 const nameParts = (key: string): { family: string; version: number[] } => {
@@ -117,22 +118,36 @@ function rowsFor(key: string, file: ModelScoresFile): { rows: Record<string, Sco
 
 const round1 = (n: number): number => Math.round(n * 10) / 10;
 
-/** A value for `level`: its own row, else the nearest tested level scaled along `curve`. */
+/** A value for `level`: its own row, else the nearest tested level scaled along `curve`,
+ *  clamped monotonically between adjacent measured levels so an estimated lower level
+ *  never outranks a measured higher level (e.g. grok-4.7 medium vs high). */
 function atLevel(rows: Record<string, ScoreRow>, level: string, pick: (r: ScoreRow) => number | undefined, curve: Readonly<Record<string, number>>): { value: number; exact: boolean } | undefined {
   const own = rows[level] ? pick(rows[level]) : undefined;
   if (own !== undefined) return { value: own, exact: true };
   const rank = (l: string): number => (EFFORT_RANK as readonly string[]).indexOf(l);
   const target = level === '' ? 'max' : level;
+  const targetRank = rank(target);
   let best: { value: number; gap: number } | undefined;
+  let lower: { value: number; gap: number } | undefined;
+  let upper: { value: number; gap: number } | undefined;
   for (const [l, r] of Object.entries(rows)) {
     const v = pick(r);
     if (v === undefined) continue;
     const from = l === '' ? 'max' : l;
     if (curve[from] === undefined || curve[target] === undefined) continue;
-    const gap = Math.abs(rank(from) - rank(target));
+    const fromRank = rank(from);
+    const gap = Math.abs(fromRank - targetRank);
     if (!best || gap < best.gap) best = { value: (v * curve[target]) / curve[from], gap };
+    if (targetRank >= 0 && fromRank >= 0) {
+      if (fromRank < targetRank && (!lower || gap < lower.gap)) lower = { value: v, gap };
+      if (fromRank > targetRank && (!upper || gap < upper.gap)) upper = { value: v, gap };
+    }
   }
-  return best ? { value: best.value, exact: false } : undefined;
+  if (!best) return undefined;
+  let value = best.value;
+  if (lower !== undefined) value = Math.max(value, lower.value);
+  if (upper !== undefined) value = Math.min(value, upper.value);
+  return { value, exact: false };
 }
 
 export interface ModelScore {

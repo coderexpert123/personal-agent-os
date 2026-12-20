@@ -1672,8 +1672,11 @@ describe('live probes', () => {
     const out = mod.parseAgyModels(agyOutput);
     assert.deepEqual(out.live, ['gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-low'], 'banner and TAB-less lines dropped');
     assert.equal(out.details['gemini-3.8-flash-high'].label, 'Gemini 3.8 Flash (High)', 'label parsed correctly');
+    assert.equal(out.details['gemini-3.8-flash-high'].family, 'Gemini 3.8 Flash', 'family strips trailing effort word');
     assert.deepEqual(out.details['gemini-3.8-flash-medium'].label, 'Gemini 3.8 Flash (Medium)', 'medium label');
+    assert.equal(out.details['gemini-3.8-flash-medium'].family, 'Gemini 3.8 Flash', 'medium family');
     assert.deepEqual(out.details['gemini-3.8-flash-low'].label, 'Gemini 3.8 Flash (Low)', 'low label');
+    assert.equal(out.details['gemini-3.8-flash-low'].family, 'Gemini 3.8 Flash', 'low family');
     const ws = mod.parseAgyModels('Fetching available models...\nbad id\tLabel\ngood-id\tGood');
     assert.deepEqual(ws.live, ['good-id'], 'an id containing whitespace is dropped');
     const ws2 = mod.parseAgyModels('Fetching available models...\nbad id\tLabel\ngood-id\tGood');
