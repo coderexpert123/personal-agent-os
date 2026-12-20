@@ -337,7 +337,20 @@ describe('budget-pressure doctrine: same-file-trim counter', () => {
   describe('fixture repo instrument', () => {
     let repo: string;
     const git = async (args: string[], extraEnv: Record<string, string> = {}): Promise<void> => {
-      await gitLog(repo, args, extraEnv);
+      // Hosted CI (windows-latest, 2026-12-20) saw a one-off `git add` exit 1
+      // with empty stderr in a fixture repo whose identical shape passed
+      // before/after on the same runner image and git build. A bounded retry
+      // absorbs that transient setup failure; a persistent failure still
+      // throws the last error after the final attempt.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await gitLog(repo, args, extraEnv);
+          return;
+        } catch (err) {
+          if (attempt >= 2) throw err;
+          await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+        }
+      }
     };
 
     beforeEach(async () => {
