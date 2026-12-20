@@ -15,6 +15,68 @@ function sliceSnippet(text: string, idx: number, len = 200): string {
 // doctrine; retired by the devin quota hotfix (operator-directed 2026-11-12).
 const DEVIN_EXHAUSTED_BENCH_MINUTES = 4 * 60;
 
+// Bounded re-probe cadence for a free-model allowance hit whose reset wording
+// is NOT parseable (mirror of opencode's FREE_TIER_COOLDOWN_MINUTES): long
+// enough to stop the every-2-minutes retry loop, short enough that a real
+// reset is picked up on the next probe. When the wording IS parseable the
+// stated reset wins — the bench then runs exactly to the provider's boundary.
+const DEVIN_FREE_REPROBE_MINUTES = 2 * 60;
+export { DEVIN_FREE_REPROBE_MINUTES };
+
+/**
+ * Parse the reset window Devin states in its quota/rate-limit texts, from
+ * either shape the provider emits:
+ *  - absolute UTC wall clock: "… will reset in 1 hour 40 minutes (at 13:01
+ *    UTC)" — the exact boundary.
+ *  - relative duration: "will reset in X hours Y minutes", also the compact
+ *    "Resets in 3h31m52s" shape.
+ * Returns minutes until the reset (>= 1), or null when neither shape parses.
+ *
+ * When BOTH figures are stated, the SMALLER one wins. The two describe the
+ * same reset emitted at the same instant: for a fresh message the absolute
+ * clock is the truer figure (it absorbs dispatch drift); once the stated
+ * boundary has passed (a replayed/aged text), the absolute parse would roll
+ * to tomorrow and park ~24 h, while the relative figure still bounds the
+ * wait — the minimum never overshoots the true wait by more than rounding.
+ */
+export function parseDevinResetMinutes(text: string, nowMs: number = Date.now()): number | null {
+  if (!text) return null;
+  let best: number | null = null;
+  // Absolute UTC: "(at 13:01 UTC)". Lazy scan from the reset wording so a
+  // stray "at <time>" elsewhere in agent prose is not picked up first.
+  const abs = text.match(/(?:reset|resets)\s[^]*?at\s+(\d{1,2}):(\d{2})\s*(?:UTC|GMT)/i);
+  if (abs) {
+    const h = parseInt(abs[1], 10);
+    const m = parseInt(abs[2], 10);
+    if (h <= 23 && m <= 59) {
+      const now = new Date(nowMs);
+      const target = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), h, m, 0, 0));
+      if (target.getTime() <= nowMs) target.setUTCDate(target.getUTCDate() + 1);
+      const minutes = Math.ceil((target.getTime() - nowMs) / 60_000);
+      if (minutes >= 1) best = minutes;
+    }
+  }
+  // Relative duration after "reset(s) in": scan a bounded tail so the hour /
+  // minute / second tokens cannot pick up unrelated figures far downstream.
+  const rel = text.match(/(?:reset|resets)\s+in\s+([^.;]{0,40})/i);
+  if (rel) {
+    const tail = rel[1].split('(')[0];
+    let minutes = 0;
+    // Spelled-out units end at a non-letter (the \b analogue), compact
+    // units (3h31m52s) only need no letter glued on — digits after them are
+    // the next token, not a longer unit word.
+    for (const m of tail.matchAll(/(\d+)\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?|[hms])(?![a-z])/gi)) {
+      const value = parseInt(m[1], 10);
+      const unit = m[2].toLowerCase();
+      if (unit.startsWith('h')) minutes += value * 60;
+      else if (unit.startsWith('m')) minutes += value;
+      else minutes += Math.ceil(value / 60);
+    }
+    if (minutes >= 1 && (best === null || minutes < best)) best = minutes;
+  }
+  return best;
+}
+
 /**
  * Classify Devin CLI / Codeium cloud rate-limit and quota errors from plain
  * stderr/stdout text. Devin does not emit a structured error channel, so this
@@ -45,6 +107,29 @@ export function classifyDevinError(stderr: string): RateLimitParseResult | null 
     };
   }
 
+  // Free-model allowance hit (2026-12-20 routing incident): "Reached free
+  // model rate limit. Upgrade to Max for higher limits, or switch to a
+  // different model. Your limit will reset in 1 hour 40 minutes (at 13:01
+  // UTC)." The free allowance is one shared per-account pool (every swe-2-1
+  // row reported the same reset boundary), so this classifies
+  // free-tier-exhausted and recordRateLimit benches the shared free-model
+  // pool — positively-free rows drop until the stated reset while paid rows
+  // stay dispatchable. Before this branch the text fell through to the
+  // generic 'rate limit' marker, was classified 'unknown' and benched for
+  // only 2 minutes — the every-2-minutes free-SWE retry loop. The stated
+  // reset is parsed from either wording; an unrecognized wording falls back
+  // to the bounded re-probe cadence.
+  const freeModelLimitPattern = /free model rate limit/i;
+  if (freeModelLimitPattern.test(stderr)) {
+    const markerIdx = stderr.search(freeModelLimitPattern);
+    return {
+      minutes: parseDevinResetMinutes(stderr) ?? DEVIN_FREE_REPROBE_MINUTES,
+      classification: 'free-tier-exhausted',
+      source: 'devin-text',
+      raw: sliceSnippet(stderr, markerIdx),
+    };
+  }
+
   // Explicit "retry after N minutes/seconds" hint. Classify as quota-per-minute;
   // the caller's burst logic may shorten the effective cooldown when no end time is
   // stated, but a stated duration is recorded verbatim.
@@ -62,6 +147,26 @@ export function classifyDevinError(stderr: string): RateLimitParseResult | null 
       source: 'devin-text',
       raw: sliceSnippet(stderr, markerIdx),
     };
+  }
+
+  // A stated reset window with no "free model" wording (e.g. a non-free
+  // usage limit that names its own boundary): the burst doctrine says a
+  // CLEARLY stated end time is trusted and recorded verbatim. Sits BELOW the
+  // retry-hint branch (an explicit provider retry window is the more
+  // specific burst evidence) and ABOVE the RESOURCE_EXHAUSTED enum (a stated
+  // window beats the bare enum's 4 h guess — same reasoning as the
+  // retry-hint branch's precedence).
+  if (/(?:limit|quota)\s+(?:will\s+)?(?:reset|resets)\s+in/i.test(stderr)) {
+    const resetMinutes = parseDevinResetMinutes(stderr);
+    if (resetMinutes !== null) {
+      const markerIdx = stderr.search(/(?:reset|resets)\s+in/i);
+      return {
+        minutes: resetMinutes,
+        classification: 'usage-limit-session',
+        source: 'devin-text',
+        raw: sliceSnippet(stderr, markerIdx),
+      };
+    }
   }
 
   // gRPC RESOURCE_EXHAUSTED status enum, surfaced verbatim or snake_cased by

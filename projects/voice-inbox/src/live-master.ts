@@ -7,7 +7,7 @@
  * at a quiet moment, with the older events shortened and the newest kept word for word.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import type { WarmCommand } from './live-warm.js';
+import { formatWarmInput, parseWarmLine, type WarmCommand, type WarmDialect, type WarmStreamEvent } from './live-warm.js';
 
 export type MasterDo = 'ignore' | 'note' | 'next' | 'instead' | 'stop' | 'answer' | 'plan' | 'ask';
 export interface MasterDecision { do: MasterDo; text: string; brief: string; then: string[]; why: string; by: string; ms: number }
@@ -76,17 +76,26 @@ const OLDER_CHARS = 8_000;
 const IDLE_MS = 15 * 60_000;
 /** How long a decision may take: a first word within quiet, all of it within most. */
 export const MASTER_LIMIT = { quiet: 6_000, most: 20_000 };
+/** A conversation's first turn: the session so far, or a model's own warm-up (20 Dec 2026: Antigravity 7.9 s cold). */
+const FIRST_LIMIT = { quiet: 30_000, most: 60_000 };
+/**
+ * After the model failed a conversation's first turn (out of quota, signed out, down), the older rules decide for this long.
+ * Trying again costs the whole wait for the failure (18 s on Antigravity, 20 Dec 2026), once a minute without this.
+ */
+const DOWN_MS = 300_000;
 
-interface Result { type?: string; event?: { delta?: { text?: unknown } }; result?: unknown; is_error?: boolean }
-
-/** One conversation: a claude process that takes message after message. */
+/** One conversation: a model's process that takes message after message. */
 class Conversation {
   readonly at = Date.now();
   sent = 0;
   over = false;
-  private answer: ((line: Result | null) => void) | undefined;
+  /** It answered at least one message. */
+  answered = false;
+  /** Its last message ended in an error or a dead process, as against no answer in time. */
+  failed = false;
+  private answer: ((line: WarmStreamEvent | null) => void) | undefined;
   private writes: ((more: string) => void) | undefined;
-  constructor(private readonly child: ChildProcess) {
+  constructor(private readonly child: ChildProcess, private readonly dialect: WarmDialect = 'claude') {
     let rest = '';
     child.stdout?.on('data', (part: Buffer) => {
       rest += part.toString('utf8');
@@ -94,9 +103,9 @@ class Conversation {
         const line = rest.slice(0, at);
         rest = rest.slice(at + 1);
         try {
-          const message = JSON.parse(line) as Result;
-          if (message.type === 'result') this.answer?.(message);
-          else if (message.type === 'stream_event') this.writes?.(typeof message.event?.delta?.text === 'string' ? message.event.delta.text : '');
+          const ev = parseWarmLine(line, this.dialect);
+          if (ev?.kind === 'result') this.answer?.(ev);
+          else if (ev?.kind === 'delta') this.writes?.(ev.text ?? '');
         } catch { /* not a message */ }
       }
     });
@@ -120,6 +129,7 @@ class Conversation {
         this.answer = undefined;
         this.writes = undefined;
         if (answer === null) this.close();
+        else this.answered = true;
         resolve(answer);
       };
       let quiet = setTimeout(() => finish(null), limit.quiet);
@@ -130,9 +140,12 @@ class Conversation {
         written += more;
         if (more !== '') onText?.(written);
       };
-      this.answer = (line) => finish(line !== null && line.is_error !== true && typeof line.result === 'string' && line.result.trim() !== '' ? line.result.trim() : null);
+      this.answer = (line) => {
+        if (line === null || line.isError === true) this.failed = true;
+        finish(line !== null && line.isError !== true && typeof line.text === 'string' && line.text.trim() !== '' ? line.text.trim() : null);
+      };
       this.sent += text.length;
-      this.child.stdin?.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n');
+      this.child.stdin?.write(formatWarmInput(text, this.dialect));
     });
   }
 
@@ -160,6 +173,7 @@ const stamp = (at: number): string => new Date(at).toLocaleTimeString('en-GB', {
 export class LiveMaster implements LiveMasterDeps {
   private readonly sessions = new Map<string, Session>();
   private name = 'claude';
+  private downUntil = 0;
 
   /** command: how to start the model with MASTER_STABLE as its rules, and its name; undefined where it cannot be started. */
   constructor(
@@ -186,12 +200,15 @@ export class LiveMaster implements LiveMasterDeps {
     if (how === undefined) return undefined;
     if (how.name) this.name = how.name;
     const child = spawn(how.command, how.args, { cwd: how.cwd, env: how.env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
-    const talk = new Conversation(child);
-    if (primer === undefined) return talk;
+    const talk = new Conversation(child, how.dialect ?? 'claude');
+    // A model that is slowest on its first answer (WarmCommand.primer) has it here, where nobody waits.
+    const first = primer ?? how.primer;
+    if (first === undefined) return talk;
     // The session so far, read once: from here on only new events are sent.
-    const ok = await talk.say(primer, { quiet: 20_000, most: 60_000 });
+    const ok = await talk.say(first, FIRST_LIMIT);
     if (ok === null) {
       talk.close();
+      if (primer === undefined) this.downUntil = this.now() + DOWN_MS;
       return undefined;
     }
     return talk;
@@ -220,6 +237,11 @@ export class LiveMaster implements LiveMasterDeps {
     const s = this.of(session);
     const run = async (): Promise<MasterDecision | null> => {
       const began = this.now();
+      // It failed a moment ago: starting it again would only cost the wait.
+      if (began < this.downUntil) {
+        this.log({ kind: 'master', session, by: this.name, ms: 0, do: null, rest: true });
+        return null;
+      }
       const ready = s.talk ? await s.talk : undefined;
       // Long enough: a fresh one takes over, between two decisions, once it has read the session.
       if (ready && !ready.over && (ready.sent > MASTER_CARRY.chars || began - ready.at > MASTER_CARRY.ms) && s.next === undefined) {
@@ -249,6 +271,8 @@ export class LiveMaster implements LiveMasterDeps {
       const text = first + news + 'DECIDE ' + event;
       const answer = await talk.say(text, MASTER_LIMIT, onText);
       const ms = this.now() - began;
+      // A conversation that fails its first turn shows a model that is down, not one slow on this event.
+      if (answer === null && !talk.answered && talk.failed) this.downUntil = this.now() + DOWN_MS;
       s.waiting = [];
       const decision = answer === null ? null : parseDecision(answer);
       this.tell(session, 'To decide: ' + event.split('\n')[0] + (decision ? ' -> you decided ' + decision.do + (decision.text ? ': ' + decision.text : decision.brief ? ': ' + decision.brief : '') : ' -> no decision came'));
@@ -273,5 +297,11 @@ export class LiveMaster implements LiveMasterDeps {
     this.sessions.delete(session);
     void s?.talk?.then((one) => one?.close());
     void s?.next?.then((one) => one?.close());
+  }
+
+  /** Every session's conversation: the model they were started as is no longer the one picked (live-mode-route.ts). */
+  endAll(): void {
+    this.downUntil = 0;
+    for (const session of [...this.sessions.keys()]) this.end(session);
   }
 }

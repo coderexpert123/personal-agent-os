@@ -33,6 +33,12 @@ const REAL = [
 
 const REFUSAL = 'Error: Agent error: Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage';
 
+// The REAL free-model allowance text (2026-12-20), relative-only wording so
+// the parsed bench is deterministic at any test time.
+const FREE_LIMIT_REFUSAL =
+  'Error: Agent error: Reached free model rate limit. Upgrade to Max for higher limits, ' +
+  'or switch to a different model. Your limit will reset in 2 hours 15 minutes.';
+
 let tempDir: string;
 let scriptDir: string;
 
@@ -69,6 +75,22 @@ async function devinWorker(model: string | null): Promise<WorkerConfig> {
     input_mode: 'arg',
     check_timeout: 5,
     tunables: { model: { args: ['--model', '{value}'], values: ['fable', 'swe-2-high'] } },
+  } as unknown as WorkerConfig;
+}
+
+async function devinFreeLimitWorker(model: string): Promise<WorkerConfig> {
+  const script = join(scriptDir, 'devin-free-limit.js');
+  await writeFile(script, `process.stderr.write(${JSON.stringify(FREE_LIMIT_REFUSAL)}); process.exit(1);`, 'utf8');
+  return {
+    name: 'devin',
+    command: 'node',
+    args: [script, '--model', model],
+    check: 'echo ok',
+    priority: 1,
+    rate_limit_patterns: ['rate limit'],
+    input_mode: 'arg',
+    check_timeout: 5,
+    tunables: { model: { args: ['--model', '{value}'], values: ['swe-2-high'] } },
   } as unknown as WorkerConfig;
 }
 
@@ -135,5 +157,31 @@ describe('devin credit refusal — bench scope', () => {
     assert.equal(await isWorkerCoolingDown('devin'), true);
     assert.equal(await benchPageAttempts(), 1);
     assert.ok(payloads.every((p) => !p.silent));
+  });
+
+  it('DB6: a free-limit refusal benches the shared FREE pool + claimed model, never the worker (2026-12-20)', async () => {
+    // "Reached free model rate limit … will reset in 2 hours 15 minutes." —
+    // positive evidence the shared free allowance is spent, so the bench
+    // lands on the free-model pool key at the stated reset (135 min), paid
+    // rows stay dispatchable (no cli-wide bench, no page — self-healing),
+    // and the claimed free model still carries its own bench.
+    await createTempConfig(tempDir, [await devinFreeLimitWorker('swe-2-high'), await backup()]);
+    const { result, worker } = await runWithFailover('hello', { timeout: 30, resource: 'devin-bench-6' });
+    assert.equal(worker, 'w2');
+    assert.ok(result.output.includes('backup answered'));
+    assert.equal(await isWorkerCoolingDown('devin'), false, 'a free-limit refusal must not lock out paid rows');
+    const poolBench = await getModelCooldown('devin', '__free__');
+    assert.ok(poolBench, 'the shared free-model pool carries the bench');
+    assert.ok(await getModelCooldown('devin', 'swe-2-high'), 'the refused free model carries its own bench key');
+    assert.equal(await getWorkerCooldown('devin'), null, 'no cli-wide bench for a free-limit refusal');
+    const minutes = (new Date(poolBench!.cooldown_until).getTime() - Date.now()) / 60_000;
+    assert.ok(minutes > 130 && minutes <= 136, `stated 2h15m reset expected, got ~${minutes.toFixed(0)} min`);
+    const benchPage = await (async () => {
+      await flushLog();
+      let raw = '';
+      try { raw = await readFile(join(tempDir, 'app.log.jsonl'), 'utf8'); } catch { return 0; }
+      return raw.split('\n').filter((l) => l.includes('"attempting"') && l.includes('worker-account-exhausted:devin')).length;
+    })();
+    assert.equal(benchPage, 0, 'a free-limit refusal self-heals — no operator page');
   });
 });

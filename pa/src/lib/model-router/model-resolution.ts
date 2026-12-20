@@ -30,7 +30,7 @@ import type { ModelCatalogFile } from '../model-catalog.js';
 import { readModelCapabilitiesFile, modelCapabilitiesPath } from '../model-capabilities.js';
 import type { ModelCapabilitiesFile } from '../model-capabilities.js';
 import { modelTag } from '../model-concurrency.js';
-import { peekActiveBenches, paidModelBenchTag } from '../availability-store.js';
+import { peekActiveBenches, paidModelBenchTag, freeModelBenchTag } from '../availability-store.js';
 import { spentPaidWorkers } from './quota-headroom.js';
 import { loadModelPrefs, isModelEnabled } from '../../model-prefs.js';
 import type { ModelPrefs } from '../../model-prefs.js';
@@ -56,7 +56,8 @@ export interface ModelResolutionDeps {
    *  availability store's peekActiveBenches (the ONE sync bench reader —
    *  WP-C1 import swap; rate-limits' re-export stays compat-only) plus the
    *  paid-pool tag of every worker with a spent plan window; hand-built deps
-   *  omit it. */
+   *  omit it. The free-model pool tag (`<cli>-__free__`, 2026-12-20) drops
+   *  every positively-free row of that cli the same way. */
   benches?: { cli: ReadonlySet<string>; models: ReadonlySet<string> };
   /** Model id -> the provider's recommended starting effort, from the daily
    *  research layer. Optional: absent = the overlay and the shipped seed only. */
@@ -204,10 +205,22 @@ export function resolveHopModel(
       return targets !== undefined && targets.length > 0
         && targets.every((target) => entry.details?.[target]?.free === false);
     };
+    // Free-model pool bench (2026-12-20, mirror of the paid pool): a spent
+    // free allowance drops every positively-FREE row while paid rows — and
+    // rows with no positive evidence either way — stay dispatchable.
+    const freePoolBenched = deps.benches !== undefined && deps.benches.models.has(freeModelBenchTag(worker));
+    const positivelyFree = (id: string): boolean => {
+      const detail = entry.details?.[id];
+      if (detail?.free !== undefined) return detail.free === true;
+      const targets = entry.aliasTargets?.[id];
+      return targets !== undefined && targets.length > 0
+        && targets.every((target) => entry.details?.[target]?.free === true);
+    };
     const benchDrops = (id: string): boolean =>
       deps.benches !== undefined
       && (deps.benches.cli.has(worker) || deps.benches.models.has(modelTag(worker, id))
-        || (paidPoolBenched && positivelyPaid(id)));
+        || (paidPoolBenched && positivelyPaid(id))
+        || (freePoolBenched && positivelyFree(id)));
     const pool = enabled.filter((id) => !benchDrops(id));
     const candidates: string[] = [
       ...pool.filter((id) => !aliases.has(id)),

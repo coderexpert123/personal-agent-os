@@ -12,9 +12,9 @@ import {
   LIVE_ENGAGED_MS, LIVE_MISSION_TURNS, LIVE_PIN_QUIET, LIVE_QUIET, LIVE_SECRET_MS, LIVE_LOOK_ANYWAY, LIVE_TRAIL_MOST, LIVE_WAITS_LONG, TALK_STABLE, remembered, type LiveAnswers, type LiveDeps, type LiveMission, type LiveOutcome, type LivePending, type LiveReply,
   mediaMove, spokenApp, spokenNames, masterEvent, screenNames, relativeVolume,
 } from '../live-mode.js';
-import { parseDecision, type MasterDecision } from '../live-master.js';
-import { brainNotes, defaultLiveDeps, devinAnswered, groqAnswered, groqReady, handleVoiceLiveRoute, holdRestart, LIVE_UNHEARD_BYTES, nameGroups, withNames } from '../live-mode-route.js';
-import { WarmModel } from '../live-warm.js';
+import { LiveMaster, parseDecision, type MasterDecision } from '../live-master.js';
+import { AGY_DEFAULT_MODEL, agyModel, agySwitch, brainNotes, defaultLiveDeps, devinAnswered, groqAnswered, groqReady, handleVoiceLiveRoute, holdRestart, liveKind, LIVE_UNHEARD_BYTES, nameGroups, withNames } from '../live-mode-route.js';
+import { WarmModel, formatWarmInput, parseWarmLine } from '../live-warm.js';
 
 const APPS = [{ label: 'WhatsApp', package: 'com.whatsapp' }, { label: 'YouTube', package: 'com.google.android.youtube' }];
 const TUBE = APPS.map((a) => (a.label === 'YouTube' ? { ...a, search: true as const } : a));
@@ -1287,6 +1287,179 @@ describe('live voice control: the real world behind it', () => {
       assert.equal(await model.ask('long', { quiet: 2_000, most: 200 }), null, 'but not for ever');
     } finally { await model.start(); model.end(); }
     assert.equal(await new WarmModel(async () => undefined).ask('x', { quiet: 50, most: 50 }), null, 'not on a machine where it cannot be started ahead');
+  });
+
+  // Stands in for Antigravity (agy), whose stream-json has an `event` on every line. The first line it gets is the warm-up
+  // turn, which fails with FAIL_FIRST set (out of quota). What it was told is written to SEEN_FILE. A turn that says "bad"
+  // ends as a failed one does there: with the last good answer still under "response".
+  const agyScript = 'const fs = require("fs"), nl = String.fromCharCode(10); let last = ""; let first = true; process.stdin.setEncoding("utf8"); let rest = "";'
+    + 'process.stdin.on("data", (d) => { rest += d; for (let at = rest.indexOf(nl); at >= 0; at = rest.indexOf(nl)) { const line = rest.slice(0, at); rest = rest.slice(at + 1);'
+    + ' if (line === "") continue; const m = JSON.parse(line); const c = m.message.content; const bad = String(typeof c === "string" ? c : "").includes("bad") || (first && process.env.FAIL_FIRST === "1");'
+    + ' fs.appendFileSync(process.env.SEEN_FILE, JSON.stringify([m.event, m.message.role, typeof c === "string" ? "text" : c.map((b) => b.type).join("+"), process.env.MARK || ""]) + nl);'
+    + ' if (!first) process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "" } }) + nl);'
+    + ' const out = first ? "READY" : bad ? last : c + " " + process.pid; if (!bad) last = out; first = false;'
+    + ' process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", state: "DONE" } }) + nl);'
+    + ' process.stdout.write(JSON.stringify({ event: "result", result: { status: bad ? "ERROR" : "SUCCESS", response: out, usage: { output_tokens: 3 } } }) + nl); } });'
+    + ' setInterval(() => {}, 1000);';
+  const settled = (ms = 400): Promise<void> => new Promise((done) => setTimeout(done, ms));
+  it('reads what each model writes: Claude Code\'s lines and Antigravity\'s', () => {
+    assert.deepEqual(parseWarmLine('not json', 'agy'), null);
+    assert.deepEqual(parseWarmLine('null'), null);
+    assert.deepEqual(parseWarmLine(JSON.stringify({ type: 'system', subtype: 'init' })), null);
+    assert.deepEqual(parseWarmLine(JSON.stringify({ type: 'result', result: 'ok', usage: { output_tokens: 7 } })), { kind: 'result', text: 'ok', isError: false, out: 7 });
+    assert.deepEqual(parseWarmLine(JSON.stringify({ type: 'result', is_error: true, result: 'API Error' })), { kind: 'result', text: 'API Error', isError: true, out: undefined });
+    assert.deepEqual(parseWarmLine(JSON.stringify({ type: 'stream_event', event: { delta: { text: 'he' } } })), { kind: 'delta', text: 'he' });
+    assert.deepEqual(parseWarmLine(JSON.stringify({ type: 'stream_event', event: { delta: { type: 'thinking_delta' } } })), { kind: 'delta', text: '' }, 'alive, no words');
+    assert.deepEqual(parseWarmLine(JSON.stringify({ event: 'init', init: { tools: [] } }), 'agy'), null);
+    assert.deepEqual(parseWarmLine(JSON.stringify({ event: 'step_update', step_update: { step_type: 'user_input', state: 'DONE' } }), 'agy'), { kind: 'delta', text: '' });
+    assert.deepEqual(parseWarmLine(JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'OPEN' } }), 'agy'), { kind: 'delta', text: 'OPEN' });
+    assert.deepEqual(parseWarmLine(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '{"do": "plan"}', usage: { output_tokens: 12 } } }), 'agy'), { kind: 'result', text: '{"do": "plan"}', isError: false, out: 12 });
+    // 20 Dec 2026: a turn that ran out of quota ended with the answer of the turn before it.
+    assert.deepEqual(parseWarmLine(JSON.stringify({ event: 'result', result: { status: 'ERROR', response: '{"do": "plan"}', error: 'Individual quota reached.', usage: { output_tokens: 0 } } }), 'agy'), { kind: 'result', text: '{"do": "plan"}', isError: true, out: 0 });
+    assert.equal(formatWarmInput('hello'), JSON.stringify({ type: 'user', message: { role: 'user', content: 'hello' } }) + '\n');
+    assert.equal(formatWarmInput('hello', 'agy'), JSON.stringify({ event: 'user', message: { role: 'user', content: 'hello' } }) + '\n');
+  });
+
+  it('a model that is slowest on its first answer is warmed up first, takes no picture, and a failed turn is never taken for an answer', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'live-agy-'));
+    const seen = join(home, 'seen.txt');
+    let started = 0;
+    const model = new WarmModel(async () => {
+      started++;
+      return { command: process.execPath, args: ['-e', agyScript], env: { ...process.env, SEEN_FILE: seen, MARK: 'p' + started }, cwd: home, dialect: 'agy', primer: 'Nothing to decide yet. Reply READY.', noPictures: true };
+    });
+    try {
+      await model.start();
+      assert.equal(started, 2, 'two started ahead');
+      await settled();
+      const soon = { quiet: 10_000, most: 10_000 };
+      const one = await model.ask('hello', soon, 'a picture of the screen');
+      assert.match(one?.text ?? '', /^hello \d+$/, 'only the answer to what was asked, never the warm-up');
+      assert.equal(one?.out, 3);
+      await settled();
+      const two = await model.ask('hello', soon);
+      assert.notEqual(one?.text, two?.text, 'no turn sees another');
+      assert.equal(await model.ask('that was bad', soon), null, 'a failed turn repeats the last answer: not taken');
+      await settled(150);
+      const lines = readFileSync(seen, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as string[]);
+      for (const name of ['p1', 'p2']) assert.deepEqual(lines.filter((line) => line[3] === name).map((line) => line[2]), ['text', 'text'], name + ' gave its warm-up first, then one message');
+      for (const [event, role, kind] of lines) {
+        assert.equal(event, 'user', 'the line Antigravity reads');
+        assert.equal(role, 'user');
+        assert.equal(kind, 'text', 'the picture was left out');
+      }
+    } finally { model.end(); rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it('a model that says how long to keep it is kept that long once live mode is quiet', async () => {
+    let started = 0;
+    const model = new WarmModel(async () => { started++; return { command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000);'], env: process.env, cwd: tmpdir(), idleMs: 150 }; });
+    try {
+      await model.start();
+      await settled(400);
+      assert.equal(started, 2);
+      await model.start();
+      assert.equal(started, 4, 'the two that were kept for 150 ms were let go, and two new ones stand ready');
+    } finally { model.end(); }
+  });
+
+  it('a model that did not answer its first turn is left alone for a while', async () => {
+    let started = 0;
+    const model = new WarmModel(async () => {
+      started++;
+      return { command: process.execPath, args: ['-e', 'process.stdin.on("data", () => process.exit(3));'], env: process.env, cwd: tmpdir(), primer: 'Nothing to decide yet. Reply READY.' };
+    });
+    try {
+      // A message that comes while the first turn of the ones started ahead is still failing (20 Dec 2026: Antigravity took 10 s to say so).
+      const early = model.ask('open YouTube', { quiet: 10_000, most: 10_000 });
+      await model.start();
+      assert.equal(started, 3, 'one more for the message waiting');
+      assert.equal(await early, null, 'none at once once the model is known to be down, not after a second try');
+      assert.equal(await model.ask('open YouTube', { quiet: 50, most: 50 }), null, 'at once: nothing is started that would only fail');
+      await model.start();
+      assert.equal(started, 3, 'not started again so soon');
+    } finally { model.end(); }
+    await model.start();
+    assert.equal(started, 5, 'after the model was replaced, it is tried again');
+    model.end();
+  });
+
+  // Claude Code's lines, as the master reads them: one JSON decision per message; one that says "bad" ends in an error.
+  const claudeScript = 'const nl = String.fromCharCode(10); process.stdin.setEncoding("utf8"); let rest = "";'
+    + 'process.stdin.on("data", (d) => { rest += d; for (let at = rest.indexOf(nl); at >= 0; at = rest.indexOf(nl)) { const line = rest.slice(0, at); rest = rest.slice(at + 1); if (line === "") continue;'
+    + ' const c = JSON.parse(line).message.content; process.stdout.write(JSON.stringify({ type: "stream_event", event: { delta: { text: "{" } } }) + nl);'
+    + ' process.stdout.write(JSON.stringify(c.includes("bad") ? { type: "result", is_error: true, result: "API Error: 402" } : { type: "result", result: JSON.stringify({ do: "answer", text: c, why: "the session" }) }) + nl); } });'
+    + ' setInterval(() => {}, 1000);';
+  it('the master speaks both, and a model that fails a conversation\'s first turn is left alone for a while', async () => {
+    // Only the last 40 characters matter: what went before is the session riding along, and it names the bad turn.
+    const agy = agyScript.replace('").includes("bad")', '").slice(-40).includes("bad")')
+      .replace('const out = first ? "READY" : bad ? last : c + " " + process.pid;', 'const out = first ? "READY" : bad ? last : JSON.stringify({ do: "answer", text: c, why: "the session" });');
+    assert.notEqual(agy, agyScript, 'both changes took');
+    let started = 0;
+    let kind: 'agy' | 'claude' | 'out of quota' = 'agy';
+    const logged: Array<Record<string, unknown>> = [];
+    const master = new LiveMaster(async () => {
+      started++;
+      return {
+        name: 'test ' + kind, command: process.execPath, cwd: tmpdir(), env: { ...process.env, SEEN_FILE: join(tmpdir(), 'live-agy-master-seen.txt'), MARK: 'm' + started, FAIL_FIRST: kind === 'out of quota' ? '1' : '' },
+        args: ['-e', kind === 'claude' ? claudeScript : agy], ...(kind === 'claude' ? {} : { dialect: 'agy' as const, primer: 'Nothing to decide yet: reply {"do": "ignore"}.' }),
+      };
+    }, (entry) => logged.push(entry));
+    const none = (made: MasterDecision | null): unknown => made?.do ?? null;
+    try {
+      master.start('one');
+      const made = await master.decide('one', 'Person: "what is it?"');
+      assert.equal(made?.do, 'answer');
+      assert.equal(made?.text, 'DECIDE Person: "what is it?"');
+      assert.equal(made?.by, 'test agy', 'warmed up first, then asked');
+      assert.equal(none(await master.decide('one', 'a bad one')), null, 'a failed turn is no decision, whatever it repeats');
+      assert.equal((await master.decide('one', 'what else?'))?.do, 'answer', 'a conversation that answered before is started again at once');
+      // Claude Code's lines, no warm-up: its first turn ends in an error, as with no credit left.
+      kind = 'claude';
+      assert.equal(none(await master.decide('two', 'a bad start')), null);
+      const had = started;
+      assert.equal(none(await master.decide('two', 'and now?')), null);
+      assert.equal(started, had, 'not started again so soon');
+      assert.deepEqual(logged.filter((entry) => entry.rest === true).map((entry) => [entry.do, entry.by]), [[null, 'test claude']], 'and the log says so');
+      master.endAll();
+      assert.equal((await master.decide('three', 'what is it?'))?.by, 'test claude', 'a new pick starts it again');
+      // Antigravity out of quota: its warm-up fails.
+      kind = 'out of quota';
+      assert.equal(none(await master.decide('four', 'what is it?')), null);
+      const again = started;
+      assert.equal(none(await master.decide('four', 'and now?')), null);
+      assert.equal(started, again, 'not started again so soon');
+      assert.deepEqual(logged.filter((entry) => entry.rest === true).map((entry) => entry.by), ['test claude', 'test out of quota']);
+    } finally { master.endAll(); }
+  });
+
+  it('which model live mode thinks with: Antigravity while it is switched on and installed, then DeepSeek, API credits, the plan', () => {
+    const home = mkdtempSync(join(tmpdir(), 'live-kind-'));
+    const had = { home: process.env.PA_HOME, path: process.env.PATH };
+    try {
+      process.env.PA_HOME = home;
+      mkdirSync(join(home, 'live-mode'));
+      assert.equal(liveKind({ DEEPSEEK_API_KEY: 'a key' }, home), 'deepseek');
+      writeFileSync(join(home, 'live-mode', 'api-credit-claude.on'), '');
+      assert.equal(liveKind({}, home), 'credit');
+      assert.equal(liveKind({ DEEPSEEK_API_KEY: 'a key' }, home), 'deepseek', 'a DeepSeek key comes first');
+      writeFileSync(agySwitch(), '');
+      assert.equal(liveKind({ DEEPSEEK_API_KEY: 'a key' }, home), 'deepseek', 'switched on where Antigravity is not installed');
+      const bin = join(home, 'bin');
+      mkdirSync(bin);
+      writeFileSync(join(bin, process.platform === 'win32' ? 'agy.exe' : 'agy'), '');
+      assert.equal(liveKind({ DEEPSEEK_API_KEY: 'a key', PATH: bin }, home), 'agy', 'ahead of a DeepSeek key while it is on');
+      assert.equal(agyModel(), AGY_DEFAULT_MODEL);
+      writeFileSync(agySwitch(), 'gemini-4-hydrogen-low\r\n\n');
+      assert.equal(agyModel(), 'gemini-4-hydrogen-low', 'the first line may name another model');
+      writeFileSync(agySwitch(), 'gemini-x; rm -rf /');
+      assert.equal(agyModel(), AGY_DEFAULT_MODEL, 'anything else is the default: it goes on a command line');
+      assert.equal(agyModel(join(home, 'not-there')), AGY_DEFAULT_MODEL);
+    } finally {
+      if (had.home === undefined) delete process.env.PA_HOME; else process.env.PA_HOME = had.home;
+      process.env.PATH = had.path ?? '';
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 

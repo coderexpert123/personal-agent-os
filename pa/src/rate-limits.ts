@@ -10,10 +10,15 @@ import { log } from './lib/log.js';
 import { noteQuotaBurst } from './lib/dynamic-slots.js';
 import { noteRateLimitClassification } from './lib/quota-contract-drift-hook.js';
 import { modelTag, noteModelRateLimit } from './lib/model-concurrency.js';
+// Static edge is safe: rate-limits-generic imports only this module's TYPES
+// (erased at compile), so no runtime require cycle — same shape as
+// rate-limits-devin.ts's type-only back-edge.
+import { classifyGenericRateLimitText } from './rate-limits-generic.js';
 import type { WorkerConfig } from './types.js';
 import {
   benchModelFromCapTag,
   paidModelCooldownKey,
+  freeModelCooldownKey,
   loadFaultStreaks,
   loadState,
   modelCooldownKey,
@@ -77,6 +82,9 @@ export type RateLimitSource =
   | 'devin-text'
   // opencode's own stderr (via --print-logs): free-tier and rate-limit text.
   | 'opencode-text'
+  // The universal last-stage classifier for workers with no dedicated family
+  // (grok free usage limit, deepseek/aclaude balance faults — rate-limits-generic.ts).
+  | 'generic-text'
   // The rate-limit-interpreter maintenance job's TypeSafe verdict on an
   // unparseable-ledger entry (WP-B1, 2026-09-21).
   | 'llm-interpret'
@@ -207,6 +215,8 @@ export async function alertAccountExhausted(worker: string, result: RateLimitPar
     agy: 'Check the Antigravity account: if the message names quota, renew or wait for the reset; if it names Authentication required / oauth-callback, re-auth in your own terminal (`pa auth relogin --provider agy` (phone) or interactive `agy` on the PC).',
     devin: 'Check the Devin (Codeium) account usage page — the weekly quota resets on its own schedule.',
     codex: 'Check the Codex plan/usage page and renew or wait for the reset.',
+    aclaude: 'Add Anthropic API credits (clau.de/add-funds).',
+    deepseek: 'Top up the DeepSeek API account.',
   };
   const action = actionByWorker[worker] ?? 'Check the provider account/billing page and renew or wait for the reset.';
   try {
@@ -466,8 +476,20 @@ async function classifyRateLimitInner(
   }
 
   // Unknown/custom worker: isRateLimited already confirmed a pattern match before
-  // classifyRateLimit is called for these workers. Return a default short cooldown
-  // so the worker gets a brief rest and we fail over to the next one.
+  // classifyRateLimit is called for these workers. Confirm the universal
+  // provider signatures first (rate-limits-generic.ts): a terminal billing
+  // fault earns the 4 h bench + operator alert instead of a 2-minute rest,
+  // and a free-usage-limit text earns the bounded re-probe bench — without
+  // these, grok / deepseek / aclaude looped on 2-minute 'unknown' rests
+  // (2026-12-20 routing incident). Anything else keeps the default short
+  // cooldown so the worker gets a brief rest and we fail over to the next one.
+  const generic = classifyGenericRateLimitText(`${stdout}\n${stderr}`);
+  if (generic) {
+    if (generic.classification === 'account-exhausted') {
+      await alertAccountExhausted(worker, generic);
+    }
+    return generic;
+  }
   return { minutes: DEFAULT_COOLDOWN_MINUTES, classification: 'unknown', source: 'default' };
 }
 
@@ -532,13 +554,26 @@ export async function recordRateLimit(
     // outage: a positively-paid refusal benches that pool while Free rows
     // remain dispatchable. Free/default/unknown refusals keep the worker-wide
     // bench because there is no evidence the free path still serves.
+    // The mirror holds for the FREE allowance (2026-12-20): a
+    // free-tier-exhausted refusal is positive evidence the shared free-model
+    // pool is spent — the provider text names the free-model limit and one
+    // reset boundary for every free row — so it benches the free-model pool
+    // key while paid rows stay dispatchable. Devin-family only; opencode's
+    // free-tier bench keeps its worker-wide scope.
     let paidPoolScoped = false;
-    if (workerRateLimitFamily(worker) === 'devin' && classification === 'account-exhausted') {
-      const { isDevinPaidModelRefusal } = await import('./rate-limits-devin.js');
-      paidPoolScoped = isDevinPaidModelRefusal(modelCapTag);
+    let freePoolScoped = false;
+    if (workerRateLimitFamily(worker) === 'devin') {
+      if (classification === 'account-exhausted') {
+        const { isDevinPaidModelRefusal } = await import('./rate-limits-devin.js');
+        paidPoolScoped = isDevinPaidModelRefusal(modelCapTag);
+      } else if (classification === 'free-tier-exhausted') {
+        freePoolScoped = true;
+      }
     }
     if (paidPoolScoped) {
       state[paidModelCooldownKey(worker)] = entry;
+    } else if (freePoolScoped) {
+      state[freeModelCooldownKey(worker)] = entry;
     } else {
       state[worker] = entry;
     }
@@ -548,7 +583,7 @@ export async function recordRateLimit(
     // are invisible to every worker-name reader.
     const benchModel = benchModelFromCapTag(worker, modelCapTag);
     if (benchModel) state[modelCooldownKey(worker, benchModel)] = entry;
-    console.log(`[rate-limit] ${worker}${paidPoolScoped ? ' paid-model pool' : ''} cooling down until ${cooldownUntil} (${reason})`);
+    console.log(`[rate-limit] ${worker}${paidPoolScoped ? ' paid-model pool' : ''}${freePoolScoped ? ' free-model pool' : ''} cooling down until ${cooldownUntil} (${reason})`);
     await saveState(state);
     // Last-outcome memory for the operator-turn skip (survives cooldown
     // eviction). A quota-exhausted classification creates/refreshes it; any

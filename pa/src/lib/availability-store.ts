@@ -223,6 +223,22 @@ export function paidModelBenchTag(cli: string): string {
   return `${cli}-${PAID_MODEL_BENCH_TOKEN}`;
 }
 
+/** Devin's FREE-model allowance is likewise one shared pool: the provider's
+ *  "Reached free model rate limit … will reset in … (at HH:MM UTC)" names a
+ *  per-account free window that every positively-free row draws from (same
+ *  reset boundary across swe-2-1 rows, 2026-12-20). A free-limit refusal
+ *  benches this pool key, never the whole CLI: paid rows stay dispatchable
+ *  once the paid quota returns while every positively-free catalog row
+ *  drops until the stated reset. */
+export const FREE_MODEL_BENCH_TOKEN = '__free__';
+export function freeModelCooldownKey(cli: string): string {
+  return modelCooldownKey(cli, FREE_MODEL_BENCH_TOKEN);
+}
+/** The governor-tag spelling `peekActiveBenches` derives for the free pool. */
+export function freeModelBenchTag(cli: string): string {
+  return `${cli}-${FREE_MODEL_BENCH_TOKEN}`;
+}
+
 /**
  * The model a dispatch CLAIMED, derived from its governor tag
  * (`CommandResult.modelCapTag` = `modelTag(cli, model)`). `default` tags and

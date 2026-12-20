@@ -381,6 +381,34 @@ describe('resolveHopModel — bench-aware candidate pool', () => {
     assert.deepEqual(r.candidates, []);
     assert.equal(r.allDisabled, true);
   });
+
+  it('MB5: a free-pool bench drops positively-free rows and keeps paid rows dispatchable (2026-12-20)', () => {
+    const deps = benchDeps({ cli: new Set(), models: new Set(['devin-__free__']) });
+    const r = resolveHopModel('devin', { tier: 'deep_reasoning', score: 5 }, deps);
+    assert.deepEqual(r.candidates, ['claude-fable-5-2-high'], 'the paid row survives, the free row drops');
+    assert.equal(r.model, 'claude-fable-5-2-high');
+    assert.equal(r.allDisabled, false);
+    // Mirror of MB2's shape: the same fixture with the PAID pool benched keeps
+    // the free row — the two pool benches never overlap.
+    const paid = resolveHopModel('devin', { tier: 'deep_reasoning', score: 5 }, benchDeps({ cli: new Set(), models: new Set(['devin-__paid__']) }));
+    assert.deepEqual(paid.candidates, ['swe-2-flash-medium']);
+  });
+
+  it('MB6: an all-free pool under a free-pool bench empties => the R2 ineligible return', () => {
+    // Only the free row is enabled (prefs gate the paid row out): the
+    // free-pool bench empties the pool, so the worker is ineligible for new
+    // routing instead of re-picking a spent free lane.
+    const prefs: ModelPrefs = { cli: {}, model: { 'devin/claude-fable-5-2-high': false } };
+    const deps: ModelResolutionDeps = {
+      catalog: devinBenchCatalog(),
+      prefs,
+      runtime: devinBenchOverlay(),
+      benches: { cli: new Set(), models: new Set(['devin-__free__']) },
+    };
+    const r = resolveHopModel('devin', { tier: 'deep_reasoning', score: 5 }, deps);
+    assert.deepEqual(r.candidates, []);
+    assert.equal(r.allDisabled, true);
+  });
 });
 
 describe('loadModelResolutionDeps — wires the bench seam (end-to-end)', () => {
@@ -406,6 +434,28 @@ describe('loadModelResolutionDeps — wires the bench seam (end-to-end)', () => 
       const r2 = resolveHopModel('devin', { tier: 'deep_reasoning', score: 5 }, deps2);
       assert.deepEqual(r2.candidates, ['swe-2-flash-medium']);
       assert.equal(r2.model, 'swe-2-flash-medium');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('a free-model pool bench reaches resolveHopModel and drops only the free rows (2026-12-20)', () => {
+    const home = mkdtempSync(join(tmpdir(), 'mr-res-free-bench-'));
+    try {
+      writeFileSync(join(home, 'model-catalog.json'), JSON.stringify(devinBenchCatalog()));
+      const until = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+      // The recordRateLimit free-pool shape: devin::__free__ (+ the claimed
+      // model), no bare devin key — paid rows stay dispatchable.
+      writeFileSync(join(home, 'rate-limit-state.json'), JSON.stringify({
+        'devin::__free__': { cooldown_until: until, last_event: until, reason: '[free-tier-exhausted] devin-text', classification: 'free-tier-exhausted' },
+        'devin::swe-2-flash-medium': { cooldown_until: until, last_event: until, reason: '[free-tier-exhausted] devin-text', classification: 'free-tier-exhausted' },
+      }));
+      const deps = loadModelResolutionDeps(home);
+      assert.ok(deps.benches!.models.has('devin-__free__'), 'peekActiveBenches derives the free-pool tag from the :: key');
+      assert.equal(deps.benches!.cli.has('devin'), false, 'no cli-wide bench');
+      const r = resolveHopModel('devin', { tier: 'deep_reasoning', score: 5 }, deps);
+      assert.deepEqual(r.candidates, ['claude-fable-5-2-high'], 'the paid row survives through the real read path');
+      assert.equal(r.model, 'claude-fable-5-2-high');
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

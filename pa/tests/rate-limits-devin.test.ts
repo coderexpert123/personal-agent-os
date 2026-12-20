@@ -9,7 +9,7 @@ const PA_HOME = join(tmpdir(), `rate-limits-devin-test-${process.pid}`);
 process.env.PA_HOME = PA_HOME;
 process.env.PA_NOTIFY_DISABLED = '1';
 
-import { classifyDevinError } from '../src/rate-limits-devin.js';
+import { classifyDevinError, parseDevinResetMinutes, DEVIN_FREE_REPROBE_MINUTES } from '../src/rate-limits-devin.js';
 import { DEFAULT_COOLDOWN_MINUTES } from '../src/rate-limits.js';
 
 describe('classifyDevinError', () => {
@@ -163,5 +163,68 @@ describe('classifyDevinError', () => {
     assert.ok(result);
     assert.equal(result!.classification, 'unknown');
     assert.equal(result!.minutes, DEFAULT_COOLDOWN_MINUTES);
+  });
+
+  // ── 2026-12-20 routing incident: the free-model allowance text fell through
+  // to the generic 'rate limit' marker → 'unknown' → 2-minute bench, so the
+  // router re-picked free SWE-2.1 every 2 minutes instead of waiting for the
+  // provider's stated reset (the same window at 13:01 UTC across rows). ──
+
+  describe('free-model rate limit (2026-12-20)', () => {
+    // REAL captured stderr (rate-limit-state rows 2026-12-20, swe-2-1-low/xhigh/max).
+    const REAL_FREE_LIMIT =
+      'Error: Agent error: Reached free model rate limit. Upgrade to Max for higher limits, ' +
+      'or switch to a different model. Your limit will reset in 1 hour 40 minutes (at 13:01 UTC).';
+
+    it('classifies the real free-limit text as free-tier-exhausted with the parsed reset', () => {
+      const result = classifyDevinError(REAL_FREE_LIMIT);
+      assert.ok(result, 'the real free-limit stderr must classify');
+      assert.equal(result!.classification, 'free-tier-exhausted');
+      assert.equal(result!.source, 'devin-text');
+      assert.ok(result!.minutes >= 1, 'the stated reset is recorded, never the 2-minute default');
+      assert.notEqual(result!.minutes, DEFAULT_COOLDOWN_MINUTES);
+      assert.match(result!.raw ?? '', /free model rate limit/i);
+    });
+
+    it('beats the generic rate-limit marker (free-limit wording is the stronger evidence)', () => {
+      const result = classifyDevinError('Reached free model rate limit. Upgrade to Max.');
+      assert.ok(result);
+      assert.equal(result!.classification, 'free-tier-exhausted');
+      assert.equal(result!.minutes, DEVIN_FREE_REPROBE_MINUTES, 'unparseable reset → bounded re-probe');
+    });
+
+    it('parseDevinResetMinutes: the absolute UTC boundary is truer on a fresh message', () => {
+      const now = Date.UTC(2026, 11, 20, 12, 47, 0); // 12:47 UTC
+      assert.equal(parseDevinResetMinutes('Your limit will reset in 1 hour 40 minutes (at 13:01 UTC).', now), 14, 'absolute (14) beats the stale-relative figure (100)');
+    });
+
+    it('parseDevinResetMinutes: an aged text trusts the relative figure over a passed boundary (no ~24 h park)', () => {
+      const after = Date.UTC(2026, 11, 20, 14, 0, 0); // 13:01 already passed
+      assert.equal(parseDevinResetMinutes('Your limit will reset in 10 minutes (at 13:01 UTC).', after), 10, 'the rolled-over absolute (~24 h) loses to the stated 10 minutes');
+      const justBefore = Date.UTC(2026, 11, 20, 12, 58, 0); // 2 min before the boundary
+      assert.equal(parseDevinResetMinutes('Your limit will reset in 10 minutes (at 13:01 UTC).', justBefore), 3, 'inside the window the absolute boundary is truer');
+    });
+
+    it('parseDevinResetMinutes: relative durations parse in prose and compact shapes', () => {
+      assert.equal(parseDevinResetMinutes('Your limit will reset in 2 hours 15 minutes.'), 135);
+      assert.equal(parseDevinResetMinutes('Your limit will reset in 14 minutes.'), 14);
+      assert.equal(parseDevinResetMinutes('Resets in 3h31m52s.'), 212, 'compact agy-style duration');
+      assert.equal(parseDevinResetMinutes('no window here'), null);
+    });
+
+    it('a NON-free stated reset window classifies usage-limit-session (stated window wins)', () => {
+      const result = classifyDevinError('Error: usage limit reached. Your limit will reset in 2 hours 5 minutes.');
+      assert.ok(result);
+      assert.equal(result!.classification, 'usage-limit-session');
+      assert.equal(result!.minutes, 125);
+      assert.equal(result!.source, 'devin-text');
+    });
+
+    it('an explicit retry window still beats the reset-window branch', () => {
+      const result = classifyDevinError('rate limit exceeded, retry after 3 minutes; resets in 2 hours');
+      assert.ok(result);
+      assert.equal(result!.classification, 'quota-per-minute');
+      assert.equal(result!.minutes, 3);
+    });
   });
 });

@@ -664,6 +664,12 @@ export function holdRestart(marker: string, now = Date.now()): void {
  * quarter more words written. Without a key it is the Claude model below, Opus, at low effort.
  * On 26 moments from his own sessions, each asked twice (18 Dec 2026), Opus had 50 right in a median 1.9 s, Sonnet 50
  * in 2.3 s and Haiku 47 in 3.7 s, since Haiku thinks three times as long first; told not to think it had 15 of 26.
+ * Light at every level (operator, 20 Dec 2026: "I hope all the harnesses are super super light for live mode ... at all
+ * levels, global, repository, all those things"): nothing of the person's own setup goes along. Claude Code runs with
+ * its customizations off (safe mode, restricted, no settings, no session kept) and, on DeepSeek and API credits where a
+ * key is all it needs, in bare mode too, which leaves out the description of this computer (1,015 of the 1,151
+ * characters that were left around the rules). The Claude plan needs its sign-in from the keychain, which bare mode never
+ * reads, so it keeps that one block. Antigravity runs as an agent made of the rules alone (agyCommand).
  */
 async function warmCommand(): Promise<WarmCommand | undefined> {
   return claudeCommand(TALK_STABLE, 'live-mode.md');
@@ -676,10 +682,14 @@ export async function masterCommand(): Promise<(WarmCommand & { name: string }) 
 }
 
 async function claudeCommand(stable: string, file: string): Promise<WarmCommand | undefined> {
-  const [quick, writer, judge, profiles, models] = await Promise.all([
+  const [quick, writer, judge, profiles, models, secrets] = await Promise.all([
     loadQuickAsk(), import('../../../pa/dist/src/lib/model-router/glance-writer.js'), import('../../../pa/dist/src/lib/typesafe-judge-eval.js'), import('../../../pa/dist/src/lib/profiles.js'),
     import('../../../pa/dist/src/lib/model-router/model-resolution.js'),
+    // Secrets a wrapper may read at launch (glanceWriterEnv adds them all); a missing list strips nothing.
+    import('../../../pa/dist/src/lib/member-env.js').then((m) => [...m.MEMBER_SECRET_ALLOWLIST]).catch((): string[] => []),
   ]);
+  const agy = liveKind() === 'agy' ? agyCommand(stable, file, writer, secrets) : undefined;
+  if (agy) return agy;
   const deepseek = deepseekKey();
   warmKind = liveKind();
   // With the switch on, API credits are used even while the Claude plan is switched off (19 Dec 2026: plan out till 22 Dec).
@@ -699,7 +709,7 @@ async function claudeCommand(stable: string, file: string): Promise<WarmCommand 
     for (const key of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX']) delete env[key];
     return {
       command, cwd, env,
-      args: [...fence, '--system-prompt-file', rules, '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
+      args: ['--bare', ...fence, '--system-prompt-file', rules, '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
     };
   }
   if (credit === undefined && (choice === undefined || /\.(cmd|bat)$/i.test(choice.command))) return undefined;
@@ -712,9 +722,64 @@ async function claudeCommand(stable: string, file: string): Promise<WarmCommand 
   const fence = writer.glanceWriterArgs(model).filter((arg: string, i: number, all: string[]) => arg !== '--output-format' && all[i - 1] !== '--output-format');
   return {
     command: credit ?? choice!.command, cwd, env: { ...judge.labelerEnv(profiles.resolveProfileCliEnvSync()), ...writer.glanceWriterEnv(process.env) },
-    args: [...fence, '--system-prompt-file', rules, '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
+    args: [...(credit !== undefined ? ['--bare'] : []), ...fence, '--system-prompt-file', rules, '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
   };
 }
+
+/**
+ * Antigravity (agy) with nothing of its own (operator, 20 Dec 2026: "add agy as option for live mode"). It stands in for
+ * the Claude model above while `agy.on` exists. An agent made of the rules alone is written into a folder of its own:
+ * with `excludeDefaultComponents` Antigravity leaves out its default prompt, its tools, and the global rules, skills,
+ * plugins and hooks (15,193 tokens a turn as started from a terminal; about 700 this way, 20 Dec 2026). Strict settings
+ * go on top: nothing outside that folder, and a question before any tool, which nobody is there to answer. It takes text
+ * only, so the screen's picture is left out, and slash commands are off, so nothing that is said can be one.
+ */
+function agyCommand(stable: string, file: string, writer: { neutraliseMentions: (text: string) => string; glanceWriterEnv: (base: NodeJS.ProcessEnv) => NodeJS.ProcessEnv }, secrets: string[]): WarmCommand | undefined {
+  const command = agyCommandPath();
+  if (command === undefined) return undefined;
+  const model = agyModel();
+  const master = file === 'live-master.md';
+  const agent = master ? 'live-master' : 'live-planner';
+  const cwd = join(paHome(), 'quick-ask', 'live-agy');
+  const folder = join(cwd, '.agents', 'agents');
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, agent + '.md'), [
+    '---',
+    'name: ' + agent,
+    'description: Decides what was said to a phone in live voice mode. It has no tools.',
+    'excludeDefaultComponents: true',
+    'mainAgent: true',
+    'subagent: false',
+    'tools: []',
+    'mcpServers: []',
+    '---',
+    '',
+    writer.neutraliseMentions(stable),
+    '',
+  ].join('\n'), { mode: 0o600 });
+  const env = writer.glanceWriterEnv(process.env);
+  // It is signed in on its own: no key of another service belongs in its environment.
+  for (const key of secrets) delete env[key];
+  if (process.env.TMPDIR !== undefined) env.TMPDIR = process.env.TMPDIR;
+  warmKind = 'agy';
+  warmName = 'Antigravity ' + model;
+  return {
+    command, cwd, env,
+    args: ['--agent', agent, '--model', model, '--disable-slash-commands', '--settings', AGY_FENCE_SETTINGS, '--input-format', 'stream-json', '--output-format', 'stream-json'],
+    dialect: 'agy',
+    primer: master ? 'Nothing to decide yet: reply {"do": "ignore"}.' : 'Nothing to decide yet. Reply READY.',
+    noPictures: true,
+    // Six seconds of its own before the first answer (signing in again, opening the conversation), so the next session should find them waiting.
+    idleMs: 600_000,
+  };
+}
+const AGY_FENCE_SETTINGS = JSON.stringify({
+  agentMode: '', allowNonWorkspaceAccess: false, toolPermission: 'strict',
+  permissions: { deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'read_url(*)', 'execute_url(*)', 'download_url(*)', 'mcp(*)'] },
+});
+/** Antigravity's model for live mode; the first line of `agy.on` may name another Gemini model. */
+export const AGY_DEFAULT_MODEL = 'gemini-helium-low';
+const AGY_MODEL_RE = /^gemini-[a-z0-9.-]+$/;
 let warmName = 'claude';
 /** Which kind the ready ones were started as; a flip of the switch, or a DeepSeek key found or gone, replaces them. */
 let warmKind: string | undefined;
@@ -730,8 +795,33 @@ export function deepseekKey(env: NodeJS.ProcessEnv = process.env, home = homedir
     return /^DEEPSEEK_API_KEY=(.+)$/m.exec(readFileSync(join(home, '.config', 'deepseek', 'env'), 'utf8'))?.[1].trim() || undefined;
   } catch { return undefined; }
 }
-function liveKind(): string {
-  return deepseekKey() ? 'deepseek' : existsSync(apiCreditSwitch()) ? 'credit' : 'plan';
+/** Which model live mode thinks with (agyCommand, then claudeCommand): Antigravity while its switch is on and it is installed, DeepSeek where a key is, Claude on API credits while that switch is on, else the Claude plan. */
+export function liveKind(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
+  if (existsSync(agySwitch()) && agyCommandPath(env.PATH ?? '', home) !== undefined) return 'agy';
+  return deepseekKey(env, home) ? 'deepseek' : existsSync(apiCreditSwitch()) ? 'credit' : 'plan';
+}
+
+/**
+ * Antigravity (agy) thinks for live mode only while this file exists (operator, 20 Dec 2026: "add agy as option for live
+ * mode"), as with Claude on API credits below: he says when to switch it on or off. Its first line may name another
+ * Gemini model (what `agy models` lists); anything else, or nothing, means AGY_DEFAULT_MODEL.
+ */
+export function agySwitch(): string {
+  return join(paHome(), 'live-mode', 'agy.on');
+}
+export function agyModel(switchFile: string = agySwitch()): string {
+  try {
+    const first = readFileSync(switchFile, 'utf8').split(/\r?\n/, 1)[0]?.trim() ?? '';
+    return AGY_MODEL_RE.test(first) ? first : AGY_DEFAULT_MODEL;
+  } catch {
+    return AGY_DEFAULT_MODEL;
+  }
+}
+/** The agy program where it can be started from here (agy.exe on Windows; never a .cmd or .bat); undefined otherwise. */
+export function agyCommandPath(path = process.env.PATH ?? '', home = homedir()): string | undefined {
+  const bin = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  const places = [...path.split(delimiter).filter((at) => at !== ''), join(home, '.local', 'bin')];
+  return places.map((at) => join(at, bin)).find((at) => existsSync(at));
 }
 
 /**
@@ -794,11 +884,11 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       if (!clean) return null;
       // What is on the screen leaves the computer only with keys and passwords blanked, as quick-ask does it.
       const turn = clean(parts.turn);
-      // The API-credit switch was flipped, or a DeepSeek key came or went: the ones started ahead are of the other kind.
-      if (warm === warmModel && warmKind !== undefined && warmKind !== liveKind()) warmModel.end();
+      // A switch was flipped, or a DeepSeek key came or went: the ones started ahead are of the other kind.
+      if (warm === warmModel && warmKind !== undefined && warmKind !== liveKind()) { warmModel.end(); liveMaster?.endAll(); }
       // The claude CLI reads "@name" in a prompt as a file to attach, so it gets "(at)" and gives it back.
       const made = await warm.ask(turn.replace(/@/g, '(at)'), THINK_BUDGET_MS.warm, parts.picture, parts.onText && ((text) => parts.onText!(text.replace(/\(at\)/g, '@')))).catch(() => null);
-      log({ kind: 'model', by: warmName, ms: made?.ms, out: made?.out, picture: parts.picture ? true : undefined, ok: made !== null });
+      log({ kind: 'model', by: warmName, ms: made?.ms, out: made?.out, picture: parts.picture ? true : undefined, ...(parts.picture && warmKind === 'agy' ? { pictureLeftOut: true } : {}), ok: made !== null });
       if (made) return { text: made.text.replace(/\(at\)/g, '@'), by: warmName };
       const key = await secret('GROQ_API_KEY');
       const unnamed = turn.replace(new RegExp('^(?:' + NAMES_LINE + '|' + ASSISTANT_LINE + ').*\n', 'gm'), '');
