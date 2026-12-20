@@ -73,6 +73,11 @@ const COST_CURVE: Readonly<Record<string, number>> = { none: 0.05, minimal: 0.06
 /** Top-level scores of models that only their maker has tested, marked down. */
 const MAKER_ONLY: Readonly<Record<string, number>> = { 'swe-2-1': 45 };
 
+/** Provider API aliases mapped to their canonical benchmark scoreKey. */
+const SCORE_ALIASES: Readonly<Record<string, string>> = {
+  'deepseek-flash': 'deepseek-v4-1-flash-1214',
+};
+
 /** One name per model whatever a provider calls it:
  *  "kilo/anthropic/claude-opus-5.5:free" and "claude-opus-5-5[1m]" are the same. */
 export function scoreKey(id: string): string {
@@ -93,7 +98,9 @@ const older = (a: number[], b: number[]): boolean => {
 /** The rows of a model, or of the newest OLDER version of it: a brand-new
  *  version starts where the last one stood until someone has tested it. */
 function rowsFor(key: string, file: ModelScoresFile): { rows: Record<string, ScoreRow>; from: 'itself' | 'relative' } | undefined {
-  for (const k of [key, key.replace(/-1-0$/, '')]) {
+  const candidates = [key, key.replace(/-1-0$/, '')];
+  if (SCORE_ALIASES[key]) candidates.push(SCORE_ALIASES[key]);
+  for (const k of candidates) {
     const rows = file.models[k];
     if (rows && Object.values(rows).some((r) => r.tests !== undefined || r.users !== undefined)) return { rows, from: 'itself' };
   }

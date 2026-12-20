@@ -10,8 +10,9 @@ import { join } from 'node:path';
 import {
   handleStep, handleUtterance, handOver, news, receive, giveBack, soFar, parsePlan, parseThought, sortQuestions, cleanApps, cleanMission, aboutPaying, hideSecrets, madeUp, misheard, spelled, takeSecrets, ungreeted,
   LIVE_ENGAGED_MS, LIVE_MISSION_TURNS, LIVE_PIN_QUIET, LIVE_QUIET, LIVE_SECRET_MS, LIVE_LOOK_ANYWAY, LIVE_TRAIL_MOST, LIVE_WAITS_LONG, TALK_STABLE, remembered, type LiveAnswers, type LiveDeps, type LiveMission, type LiveOutcome, type LivePending, type LiveReply,
-  mediaMove, spokenApp,
+  mediaMove, spokenApp, spokenNames, masterEvent, screenNames, relativeVolume,
 } from '../live-mode.js';
+import { parseDecision, type MasterDecision } from '../live-master.js';
 import { brainNotes, defaultLiveDeps, devinAnswered, groqAnswered, groqReady, handleVoiceLiveRoute, holdRestart, LIVE_UNHEARD_BYTES, nameGroups, withNames } from '../live-mode-route.js';
 import { WarmModel } from '../live-warm.js';
 
@@ -1671,6 +1672,18 @@ describe('live voice control: the route', () => {
     assert.equal((await post('noise', { session: fresh(), seconds: 5 }, deps, 'member')).status, 403);
   });
 
+  it('keeps the sound of every piece it hears, and a failing keep never stops live mode', async () => {
+    const w = world();
+    const heard: Buffer[] = [];
+    const wav = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(100)]);
+    const deps = { ...w.deps, keepHeard: (_session: string, sound: Buffer) => { heard.push(sound); } };
+    assert.equal((await post('utterance', { session: fresh(), audio: wav.toString('base64'), apps: APPS }, deps)).status, 200);
+    await post('utterance', { session: fresh(), text: 'go back', apps: APPS }, deps);
+    assert.deepEqual(heard, [wav], 'only pieces that came as sound');
+    const broken = { ...w.deps, keepHeard: () => { throw new Error('disk full'); } };
+    assert.equal((await post('utterance', { session: fresh(), audio: wav.toString('base64'), apps: APPS }, broken)).status, 200);
+  });
+
   it('takes full access and a page that asks for a PIN from the app, and gives the PIN back to it', async () => {
     const { deps } = world();
     const pin = async (more: Record<string, unknown>) => {
@@ -1733,6 +1746,14 @@ describe('live voice control: the route', () => {
 describe('live voice control: the abilities and checks of 19 Dec 2026 evening', () => {
   it('reads a move of what plays, or of the sound, by code', () => {
     assert.deepEqual(mediaMove('go to 1:30'), { seek: { to: 90_000 } });
+    // 20 Dec 2026: a change from where the sound is now, and a count of notches over "a bit".
+    assert.deepEqual(mediaMove("Even quieter. Bring it to about half of what it's currently at."), { volume: { times: 0.5, by: -2 } });
+    assert.deepEqual(mediaMove('Get the volume down a bit more two three notches more'), { volume: { by: -3 } });
+    assert.deepEqual(mediaMove('volume to half'), { volume: { to: 0.5 } });
+    assert.ok(Math.abs((relativeVolume('make the sound a third lower') ?? NaN) - 2 / 3) < 1e-12);
+    assert.equal(relativeVolume('double the volume'), 2);
+    assert.equal(relativeVolume('volume to half'), undefined);
+    assert.deepEqual(screenNames('X', 'Text "Paul Graham" Button "Follow" Text "Y Combinator"').slice(0, 3), ['X', 'Paul Graham', 'Follow']);
     assert.deepEqual(mediaMove('skip 30 seconds'), { seek: { by: 30_000 } });
     assert.deepEqual(mediaMove('go back 10 seconds'), { seek: { by: -10_000 } });
     assert.deepEqual(mediaMove('take it to the middle'), { seek: { share: 0.5 } });
@@ -1804,5 +1825,140 @@ describe('live voice control: the abilities and checks of 19 Dec 2026 evening', 
     assert.match(w.thought[0].turn, /About Uber: Cancel sits/);
     assert.doesNotMatch(w.thought[0].turn, /Google Pay: Refuses/);
     assert.doesNotMatch(TALK_STABLE, /Uber|Google Pay|Keep/);
+  });
+});
+
+
+describe('live voice control: the session master (19 Dec 2026)', () => {
+  const boss = (made: Partial<MasterDecision> | null) => {
+    const told: string[] = [];
+    const events: string[] = [];
+    const master = {
+      tell: (_s: string, line: string) => { told.push(line); },
+      decide: async (_s: string, event: string) => { events.push(event); return made && { do: 'plan' as const, text: '', brief: '', then: [], why: '', by: 'master', ms: 1, ...made }; },
+    };
+    return { told, events, master };
+  };
+  const busy = { busy: true, doing: 'Open Hotstar and play the live match', frontApp: 'JioHotstar' };
+
+  it('decides talk over a running job: noted, next, left alone, stopped or answered', async () => {
+    const cases: Array<[Partial<MasterDecision>, string, string]> = [
+      [{ do: 'note' }, 'adjust', 'Noted: “the English one”'], [{ do: 'next' }, 'next', 'Next: “the English one”'], [{ do: 'ignore' }, 'ignore', ''],
+      [{ do: 'stop' }, 'stop_job', 'Stopped'], [{ do: 'answer', text: 'It is the second half.' }, 'busy', 'It is the second half.'],
+    ];
+    for (const [made, route, show] of cases) {
+      const w = world({ answers: who('adjust', 0.5, meant(0.5)), thoughts: act({ steps: ['Tap X'] }) });
+      const b = boss(made);
+      const r = await handleUtterance(said('the English one', busy), { ...w.deps, master: b.master });
+      assert.deepEqual([r.route, r.show], [route, show], made.do);
+      assert.equal(w.thought.length, 0, 'no planner for ' + made.do);
+      assert.match(b.events[0], /a job runs: .Open Hotstar/);
+    }
+  });
+
+  it('drops the running job when the master says instead, and the planner gets its brief', async () => {
+    const w = world({ answers: who('adjust', 0.5, meant(0.6)), thoughts: act({ app: 'WhatsApp', steps: ['Open the chat'] }) });
+    const b = boss({ do: 'instead', brief: 'Close JioHotstar, then open Gmail.' });
+    const r = await handleUtterance(said('close this and move to Gmail', busy), { ...w.deps, master: b.master });
+    assert.equal(r.route, 'job', 'the phone takes over from the running job');
+    assert.match(w.thought[0].turn, /From earlier in this session: Close JioHotstar, then open Gmail\./);
+  });
+
+  it('never wakes the master for plain room talk; it rides along with the next event', async () => {
+    const w = world({ answers: who('ignore', 0.95, meant(0.05)) });
+    const b = boss({ do: 'plan' });
+    const r = await handleUtterance(said('what time is dinner', busy), { ...w.deps, master: b.master });
+    assert.equal(r.route, 'ignore');
+    assert.equal(b.events.length, 0);
+    assert.deepEqual(b.told, ['Overheard: "what time is dinner"']);
+  });
+
+  it('reads a borderline piece with the session instead of dropping it', async () => {
+    const take = async (made: Partial<MasterDecision>) => {
+      const w = world({ answers: who('ignore', 0.6, meant(0.2)), thoughts: act({ app: 'WhatsApp', steps: ['Add the line'] }) });
+      const b = boss(made);
+      const r = await handleUtterance(said('some small line, one line'), { ...w.deps, master: b.master });
+      return { r, w, b };
+    };
+    const kept = await take({ do: 'plan', brief: 'Add one short line to the Keep note they asked for just before.' });
+    assert.equal(kept.r.route, 'job');
+    assert.match(kept.w.thought[0].turn, /Keep note they asked for/);
+    const left = await take({ do: 'ignore' });
+    assert.deepEqual([left.r.route, left.w.thought.length], ['ignore', 0]);
+    const asks = await take({ do: 'ask', text: 'Did you mean me: add a line?' });
+    assert.deepEqual([asks.r.route, asks.r.show, asks.r.question], ['done', 'Did you mean me: add a line?', true]);
+  });
+
+  it('keeps what was said in the same breath and does it once the first is done', async () => {
+    const w = world({ answers: who('planner', 0.9), thoughts: [act({ app: 'WhatsApp', steps: ['Close it'], finished: true }), act({ app: 'WhatsApp', steps: ['Open Gmail'] })] });
+    const b = boss({ do: 'plan', then: ['move to Gmail'] });
+    const session = fresh();
+    const deps = { ...w.deps, master: b.master };
+    await handleUtterance(said('close this and move to Gmail', { session }), deps);
+    const r = await handleStep(ended({ session, job: { ...NO_JOB, goal: 'close this', steps: [] } }), deps);
+    assert.equal(r.route, 'job');
+    assert.match(r.show, /Next: /);
+    assert.match(w.thought[1].turn, /move to Gmail/);
+    assert.ok(b.told.some((line) => /^Job .close this. ended: done/.test(line)), 'the master hears how the job ended');
+  });
+
+  it('drops a saved next request the master calls done, and new work replaces it (19 Dec 2026, a second song played)', async () => {
+    const decisions: Array<Partial<MasterDecision>> = [{ do: 'plan', then: ['play a song they like'] }, { do: 'ignore', why: 'already done with Chopin' }];
+    const events: string[] = [];
+    const master = { tell: () => {}, decide: async (_s: string, event: string) => { events.push(event); return { do: 'plan' as const, text: '', brief: '', then: [], why: '', by: 'master', ms: 1, ...decisions.shift() }; } };
+    const w = world({ answers: who('planner', 0.9), thoughts: [act({ app: 'YT Music', steps: ['Go home'], finished: true }), act({ app: 'YT Music', steps: ['Tap Come On Eileen'] })] });
+    const session = fresh();
+    const deps = { ...w.deps, master };
+    await handleUtterance(said('minimize it and play me a song', { session }), deps);
+    const r = await handleStep(ended({ session, job: { ...NO_JOB, goal: 'minimize it', steps: [] } }), deps);
+    assert.equal(r.route, 'done', 'the saved request the master dropped is not done');
+    assert.doesNotMatch(r.show, /Next: /);
+    assert.match(events[1], /^Your saved next request comes up/);
+
+    const w2 = world({ answers: who('planner', 0.9), thoughts: [act({ app: 'YT Music', steps: ['Go home'], finished: true }), act({ app: 'YT Music', steps: ['Open History'], finished: true }), act({ app: 'YT Music', steps: ['Tap X'] })] });
+    const plans: Array<Partial<MasterDecision>> = [{ do: 'plan', then: ['play a song they like'] }, { do: 'plan', brief: 'Pick a song from their history and play it.' }];
+    const m2 = { tell: () => {}, decide: async () => ({ do: 'plan' as const, text: '', brief: '', then: [], why: '', by: 'master', ms: 1, ...plans.shift() }) };
+    const s2 = fresh();
+    const d2 = { ...w2.deps, master: m2 };
+    await handleUtterance(said('minimize it and play me a song', { session: s2 }), d2);
+    await handleUtterance(said('no, look into my history and pick one', { session: s2 }), d2);
+    const r2 = await handleStep(ended({ session: s2, job: { ...NO_JOB, goal: 'pick from history', steps: [] } }), d2);
+    assert.doesNotMatch(r2.show, /Next: /, 'the newer request replaced the saved one');
+  });
+
+  it('never joins a new piece to one that was already answered', async () => {
+    const w = world({ answers: (p) => (p === 'live-sort' ? who('question', 0.9) : null), thoughts: say("It's Toccata and Fugue by Bach.") });
+    const session = fresh();
+    const first = await handleUtterance(said("What's the song?", { session, seq: 1, since: 1 }), w.deps);
+    assert.equal(first.route, 'done');
+    const w2 = { ...w.deps, ask: async () => who('jev', 0.9) };
+    const next = await handleUtterance(said('Pause the song.', { session, seq: 2, since: 1 }), w2);
+    assert.equal(next.heard, 'Pause the song.');
+  });
+
+  it('opens the app whose longer name was said, also by the words of its package', () => {
+    const apps = [{ label: 'YouTube', package: 'com.google.android.youtube' }, { label: 'YT Music', package: 'com.google.android.apps.youtube.music' }, { label: 'JioHotstar', package: 'in.startv.hotstar' }];
+    assert.equal(spokenApp('Open YouTube Music', apps, apps[0])?.label, 'YT Music');
+    assert.equal(spokenApp('Open YouTube', apps, apps[0])?.label, 'YouTube');
+    assert.equal(spokenApp('open hotstar', apps, undefined)?.label, 'JioHotstar');
+    assert.deepEqual(spokenNames(apps[1]), ['yt music', 'youtube music']);
+  });
+
+  it('takes only a well-formed decision from the master', () => {
+    assert.equal(parseDecision('{"do": "jump"}'), null);
+    assert.equal(parseDecision('{"do": "answer"}'), null, 'an answer needs words');
+    assert.deepEqual(parseDecision('ok {"do": "next", "then": ["a", 3, ""]}'), { do: 'next', text: '', brief: '', then: ['a'], why: '' });
+    assert.equal(parseDecision('{"do": "stop", "why": " said to the phone mid-job "}')?.why, 'said to the phone mid-job', 'it keeps its reason');
+    assert.match(masterEvent({ busy: false, frontApp: '', media: true }, 'hi', '', 'ignore', 0.2), /State: nothing runs; app in front: unknown; the phone plays sound.*meant for the phone 20%/);
+  });
+});
+
+describe('live voice control: a page that already shows what was asked', () => {
+  it('stops looking after two looks once the check is sure it is done', async () => {
+    const w = world({ thoughts: '{"wait":true}', answers: (p) => (p === 'live-met' ? { met: { type: 'noul', noul: 0.9 } } : null) });
+    let mission: LiveMission | undefined = { goal: 'play the live match on JioHotstar', turns: 1, trail: ['opened JioHotstar, then Tap LIVE'] };
+    let last: LiveReply | undefined;
+    for (let i = 0; i < 6 && mission; i++) { last = await handleStep(ended({ status: 'opened', screen: 'Match player 1:02', mission, frontApp: 'JioHotstar' }), w.deps); mission = last.mission ?? undefined; }
+    assert.deepEqual([last?.route, last?.show, w.thought.length], ['done', 'Done: play the live match on JioHotstar', 3]);
   });
 });

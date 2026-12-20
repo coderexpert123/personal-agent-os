@@ -724,6 +724,7 @@ public class LiveModeService extends Service {
 
   private void listen() {
     AudioRecord mic = null;
+    LiveNoise noise = new LiveNoise(SystemClock.elapsedRealtime());
     try {
       mic = LiveMic.open();
       mic.startRecording();
@@ -733,6 +734,7 @@ public class LiveModeService extends Service {
       String player = "";
       while (on) {
         short[] frame = LiveMic.frame(mic);
+        noise.frame(frame, vad.room());
         Map<String, Object> due = turn.due(hearing, SystemClock.elapsedRealtime());
         if (due != null) heard(due);
         // One command mostly follows another, so the sound stays low for a moment after the last word.
@@ -759,9 +761,14 @@ public class LiveModeService extends Service {
             if (!media && !asking && wants.isEmpty()) show("\u2026");
             heardAs = "call level=" + Math.round(vad.spoken()) + " room=" + Math.round(vad.room());
             hear(LiveVad.wav(piece), null, media, player, look, false);
+            noise.piece(SystemClock.elapsedRealtime());
           }
           loudAgainAt = SystemClock.elapsedRealtime() + HUSHED_MS;
           hearing = false;
+        }
+        // Outside, his voice did not stand out from the road and nothing was sent at all (19 Dec 2026): closer is what helps.
+        if (!working && !asking && wants.isEmpty() && noise.hint(vad.room(), vad.speaking(), SystemClock.elapsedRealtime())) {
+          show(getString(R.string.live_mode_loud));
         }
       }
     } catch (RuntimeException e) {
@@ -770,6 +777,20 @@ public class LiveModeService extends Service {
     } finally {
       if (mic != null) mic.release();
       loudAgain();
+      tellNoise(noise);
+    }
+  }
+
+  /** After the session, on the listening thread: how loud it was, and its last 30 s of sound when it heard nothing. */
+  private void tellNoise(LiveNoise noise) {
+    Map<String, Object> body = noise.report();
+    short[] sound = noise.unheard();
+    if (sound != null) body.put("audio", Base64.encodeToString(LiveVad.wav(sound), Base64.NO_WRAP));
+    body.put("session", session);
+    try {
+      client.postJson("api/v1/voice-live/noise", MiniJson.write(body), 20_000);
+    } catch (Exception e) {
+      Log.w(TAG, "live mode noise: " + e.getClass().getSimpleName() + " " + e.getMessage());
     }
   }
 
@@ -881,7 +902,7 @@ public class LiveModeService extends Service {
           if ("volume".equals(key)) {
             Object mute = it == null ? null : it.get("mute");
             LiveMedia.volume(LiveModeService.this, num(it, "to", -1), (int) num(it, "by", 0),
-                Boolean.TRUE.equals(mute) ? 1 : Boolean.FALSE.equals(mute) ? 0 : -1);
+                Boolean.TRUE.equals(mute) ? 1 : Boolean.FALSE.equals(mute) ? 0 : -1, num(it, "times", -1));
             show(LiveText.text(reply, "show"));
             return;
           }
@@ -922,6 +943,8 @@ public class LiveModeService extends Service {
       final boolean agreed) {
     final String mic = wav == null ? "" : heardAs;
     final int[] piece = turn.heard(SystemClock.elapsedRealtime());
+    // Words over a running job hold its next move until they are judged: a correction must land before it presses again.
+    if (working && wav != null) PhoneJobRunner.holdFor(JUDGE_HOLD_MS);
     waiting.incrementAndGet();
     try {
       send.execute(new Runnable() {
@@ -979,6 +1002,9 @@ public class LiveModeService extends Service {
     }
   }
 
+  /** At most this long a running job waits for words said over it to be judged. */
+  private static final long JUDGE_HOLD_MS = 9_000;
+
   private static final String LOST = "Could not reach your assistant's computer. Say it again in a moment.";
 
   /** A model is at work on this piece: its answer is fetched beside the next pieces, which go out meanwhile. */
@@ -1014,6 +1040,7 @@ public class LiveModeService extends Service {
   private void settle(int piece, Map<String, Object> reply, String failed) {
     Map<String, Object> answer = reply;
     if (answer == null) {
+      PhoneJobRunner.release();
       answer = new LinkedHashMap<String, Object>();
       answer.put("route", "failed");
       answer.put("show", failed);
@@ -1108,6 +1135,8 @@ public class LiveModeService extends Service {
   private void heard(Map<String, Object> reply) {
     keep(reply);
     String route = LiveText.text(reply, "route");
+    // Not a change to the running job: it goes on. A correction or a stop ends it from runJob instead.
+    if (!"adjust".equals(route) && !"stop_job".equals(route) && !"cancelled".equals(route)) PhoneJobRunner.release();
     if (Boolean.TRUE.equals(reply.get("back"))) takeFromOther();
     if (asksToWait() && !"ignore".equals(route)) answered();
     if ("ignore".equals(route)) {
@@ -1597,6 +1626,8 @@ public class LiveModeService extends Service {
     told.put("full", fullAccess(this));
     told.put("steps", LiveText.onScreen(LiveText.list(job, "steps"), perX, perY));
     String coded = Base64.encodeToString(MiniJson.write(told).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+    // A new job carries what was said already; nothing it holds back is left for it.
+    PhoneJobRunner.release();
     String started = PhoneJobRunner.start(this, mySid, coded, finger);
     // The job a "stop" just ended needs a moment to notice.
     for (int i = 0; i < 20 && "busy".equals(started) && !over(mine); i++) {

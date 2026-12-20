@@ -673,6 +673,11 @@ final class PhoneSteps {
       return touch(null, x, y);
     }
 
+    /** A finger held down at a spot until the app's menu comes up, as for a message to react to. */
+    default String hold(int x, int y) throws Stopped, Unable {
+      throw new Unable("only a real finger can press and hold there");
+    }
+
     /** A finger put down at the first spot and moved slowly to the second, as for the bar of a video. */
     default String slide(int x1, int y1, int x2, int y2, boolean quick) throws Stopped, Unable {
       throw new Unable("only a real finger can drag there");
@@ -729,6 +734,10 @@ final class PhoneSteps {
       Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
   /** "Drag 60,1200 to 700,1200: the bar of the video", in the same pixels. */
   static final Pattern DRAG = Pattern.compile("^\\s*drag\\s+(?:from\\s+)?\\(?(\\d{1,5})\\s*,\\s*(\\d{1,5})\\)?\\s+to\\s+\\(?(\\d{1,5})\\s*,\\s*(\\d{1,5})\\)?\\s*:?\\s*(.*)$",
+      Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+  /** "Touch and hold 70,725: the message Wow": held by its place, for what the text of the screen does not list (a WhatsApp
+   * message to react to was asked for three times and never held, 19 Dec 2026). */
+  static final Pattern HOLD = Pattern.compile("^\\s*(?:touch\\s+and\\s+hold|press\\s+and\\s+hold|long[- ]?press|hold)\\s+(?:at\\s+)?\\(?(\\d{1,5})\\s*,\\s*(\\d{1,5})\\)?\\s*:?\\s*(.*)$",
       Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
   /** Said to live mode for over a minute before it went (operator, 18 Dec 2026: "Close the YouTube video, please. It's distracting"). */
   static final Pattern FLOATING = Pattern.compile("^\\s*(?:close|dismiss|remove)\\s+(?:the|that|this)\\s+(?:(?:small|mini|little)\\s+floating|small|mini|little|floating)\\s+(?:[\\w.]+\\s+){0,2}?(?:video|window|player|bubble|widget)\\b.*$",
@@ -894,8 +903,11 @@ final class PhoneSteps {
         Matcher place = PLACE.matcher(step);
         boolean back = BACK.matcher(step).find();
         Matcher drag = DRAG.matcher(step);
+        Matcher held = HOLD.matcher(step);
+        boolean holds = held.matches();
+        if (holds) place = held;
         boolean slides = drag.matches(), floats = FLOATING.matcher(step).matches();
-        if ((place.matches() || back || slides || floats) && phone.guided()) {
+        if ((holds || place.matches() || back || slides || floats) && phone.guided()) {
           if (screen != null && phone.stopsAtPin() && LivePin.on(readScreen(screen), phone.app()) != null) {
             return back("handed_back", LivePin.WHY, "step", step);
           }
@@ -903,7 +915,8 @@ final class PhoneSteps {
           String what = spot ? place.group(3).trim() : slides ? drag.group(5).trim() : "";
           int x = spot ? Integer.parseInt(place.group(1)) : 0, y = spot ? Integer.parseInt(place.group(2)) : 0;
           // "Slide to pay" is a slider too.
-          if (FINAL.matcher(what).find() && (slides || !HARMLESS.matcher(what).find())) {
+          // A hold only opens a menu: what is in it is a press of its own.
+          if (!holds && FINAL.matcher(what).find() && (slides || !HARMLESS.matcher(what).find())) {
             Screen seen = screen == null ? new Screen() : readScreen(screen);
             Map<String, Object> one = new LinkedHashMap<String, Object>();
             one.put("irreversible", questionsFor(seen.items, asNotes, hider, "").get("irreversible"));
@@ -921,15 +934,15 @@ final class PhoneSteps {
             if (commits >= OPENS_BAR) return back("needs_you", "this press may be final; press it yourself only if the yes covers it",
                 "step", step, "button", what, "x", x, "y", y);
           }
-          String made = back ? "back" : floats ? "close the floating video" : slides ? "drag" : "tap";
-          did.add(spot ? "touch " + what : slides ? "drag " + what : made);
+          String made = back ? "back" : floats ? "close the floating video" : slides ? "drag" : holds ? "press and hold" : "tap";
+          did.add(spot ? (holds ? "hold " : "touch ") + what : slides ? "drag " + what : made);
           String was = textOf(screen);
           String next = number < steps.size() ? steps.get(number) : "";
           boolean quick = (spot || slides) && (PLACE.matcher(next).matches() || DRAG.matcher(next).matches());
           try {
             screen = back ? phone.act("back", null, null) : floats ? phone.closeFloating()
                 : slides ? phone.slide(Integer.parseInt(drag.group(1)), Integer.parseInt(drag.group(2)),
-                    Integer.parseInt(drag.group(3)), Integer.parseInt(drag.group(4)), quick) : phone.touch(x, y, quick);
+                    Integer.parseInt(drag.group(3)), Integer.parseInt(drag.group(4)), quick) : holds ? phone.hold(x, y) : phone.touch(x, y, quick);
             // A place in a picture often changes only the picture, and the bar of a video is gone again after 3 s.
             if (!quick && !floats) screen = reacted(phone, was, screen, back ? 2 : 1);
           } catch (Unable e) {

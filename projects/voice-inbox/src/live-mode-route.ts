@@ -25,6 +25,7 @@ import { execFile } from 'node:child_process';
 import { paHome } from './config.js';
 import { PhoneFinger, type Finger, type FingerLine } from './live-finger.js';
 import { WarmModel, type WarmCommand } from './live-warm.js';
+import { LiveMaster, MASTER_STABLE } from './live-master.js';
 import { resolvePythonCommand } from './python-command.js';
 import type Database from 'better-sqlite3';
 import type { ApiRequest, ApiResponse } from './routes.js';
@@ -44,6 +45,11 @@ const SESSION = /^[a-z0-9-]{6,40}$/;
  */
 export const LIVE_UNHEARD_BYTES = 30 * 16_000 * 2 + 44;
 const LIVE_UNHEARD_KEEP = 20;
+/**
+ * Every piece live mode hears is kept for this many days in <voice-inbox>/live-mode/heard/<day>, so demo videos carry
+ * the operator's own live voice word for word (operator, 20 Dec 2026: the re-read lines missed the nuances of the live talk).
+ */
+const LIVE_HEARD_DAYS = 3;
 const CONVERSATION = /^[\w-]{4,64}$/;
 /**
  * Deepgram hears live mode first: Groq's free speech allows 100 clips a day, shared
@@ -182,6 +188,7 @@ export async function handleVoiceLiveRoute(
   }
   deps.inUse?.(full);
   if (rest[1] === 'ready') {
+    deps.master?.start?.(body.session);
     const [, last] = await Promise.all([deps.ready?.(full).catch(() => undefined), news(body.session, deps, true)]);
     // left: the assistant still has something, so the app asks for news.
     return { status: 200, body: { ok: true, left: last.left } };
@@ -225,6 +232,7 @@ export async function handleVoiceLiveRoute(
       if (body.audio.length > LIVE_MAX_AUDIO_BYTES * 4 / 3 + 8) return err(413, 'audio too large');
       audio = Buffer.from(body.audio, 'base64');
       if (audio.length < 44) return err(400, 'bad audio');
+      try { deps.keepHeard?.(body.session, audio); } catch { /* a full disk never stops live mode */ }
     }
     const text = typeof body.text === 'string' ? body.text : undefined;
     if (audio === undefined && (text === undefined || text.trim() === '')) return err(400, 'nothing heard');
@@ -649,27 +657,58 @@ export function holdRestart(marker: string, now = Date.now()): void {
 }
 
 /**
- * A Claude model with nothing but TALK_STABLE to go by, fed one message at a time (glance-writer.ts has the fence: no
- * tools, no settings, no session kept). It is the one the operator wants where judgment is needed, Opus, at low effort.
+ * A model with nothing but TALK_STABLE to go by, fed one message at a time (glance-writer.ts has the fence: no
+ * tools, no settings, no session kept). Since 20 Dec 2026 it is DeepSeek V4.1 Flash on DeepSeek API credits, at its
+ * lowest thinking level, wherever a DeepSeek key is found (operator: "the pictures one, 4.1 Flash", "the lowest best
+ * thinking level"). On 27 moments from his own sessions low had 22 right in a median 1.8 s, high 23 in 2.4 s with a
+ * quarter more words written. Without a key it is the Claude model below, Opus, at low effort.
  * On 26 moments from his own sessions, each asked twice (18 Dec 2026), Opus had 50 right in a median 1.9 s, Sonnet 50
  * in 2.3 s and Haiku 47 in 3.7 s, since Haiku thinks three times as long first; told not to think it had 15 of 26.
  */
 async function warmCommand(): Promise<WarmCommand | undefined> {
+  return claudeCommand(TALK_STABLE, 'live-mode.md');
+}
+
+/** The same model, started with other rules: the master's (live-master.ts). */
+export async function masterCommand(): Promise<(WarmCommand & { name: string }) | undefined> {
+  const how = await claudeCommand(MASTER_STABLE, 'live-master.md');
+  return how && { ...how, name: warmName };
+}
+
+async function claudeCommand(stable: string, file: string): Promise<WarmCommand | undefined> {
   const [quick, writer, judge, profiles, models] = await Promise.all([
     loadQuickAsk(), import('../../../pa/dist/src/lib/model-router/glance-writer.js'), import('../../../pa/dist/src/lib/typesafe-judge-eval.js'), import('../../../pa/dist/src/lib/profiles.js'),
     import('../../../pa/dist/src/lib/model-router/model-resolution.js'),
   ]);
+  const deepseek = deepseekKey();
+  warmKind = liveKind();
   // With the switch on, API credits are used even while the Claude plan is switched off (19 Dec 2026: plan out till 22 Dec).
-  warmCredit = existsSync(apiCreditSwitch());
-  const credit = warmCredit ? apiCreditCommand() : undefined;
+  const credit = !deepseek && warmKind === 'credit' ? apiCreditCommand() : undefined;
   const choice = await quick?.resolveCheapestToolLessModel(new Set(['claude']));
+  if (deepseek) {
+    // The plain claude program, pointed at DeepSeek's Anthropic-style address: its sign-in must not go along.
+    const command = choice?.command ?? 'claude';
+    if (/\.(cmd|bat)$/i.test(command)) return undefined;
+    warmName = DEEPSEEK_NAME;
+    const cwd = join(paHome(), 'quick-ask');
+    mkdirSync(cwd, { recursive: true });
+    const rules = join(cwd, file);
+    writeFileSync(rules, writer.neutraliseMentions(stable), { mode: 0o600 });
+    const fence = writer.glanceWriterArgs(DEEPSEEK_MODEL).filter((arg: string, i: number, all: string[]) => arg !== '--output-format' && all[i - 1] !== '--output-format');
+    const env: NodeJS.ProcessEnv = { ...writer.glanceWriterEnv(process.env), ANTHROPIC_BASE_URL: DEEPSEEK_URL, ANTHROPIC_AUTH_TOKEN: deepseek };
+    for (const key of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX']) delete env[key];
+    return {
+      command, cwd, env,
+      args: [...fence, '--system-prompt-file', rules, '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
+    };
+  }
   if (credit === undefined && (choice === undefined || /\.(cmd|bat)$/i.test(choice.command))) return undefined;
   const model = models.resolveHopModel('claude', { tier: 'standard', score: 3 }, models.loadModelResolutionDeps()).model ?? choice?.model ?? 'opus';
   warmName = credit ? model + ' on API credits' : model;
   const cwd = join(paHome(), 'quick-ask');
   mkdirSync(cwd, { recursive: true });
-  const rules = join(cwd, 'live-mode.md');
-  writeFileSync(rules, writer.neutraliseMentions(TALK_STABLE), { mode: 0o600 });
+  const rules = join(cwd, file);
+  writeFileSync(rules, writer.neutraliseMentions(stable), { mode: 0o600 });
   const fence = writer.glanceWriterArgs(model).filter((arg: string, i: number, all: string[]) => arg !== '--output-format' && all[i - 1] !== '--output-format');
   return {
     command: credit ?? choice!.command, cwd, env: { ...judge.labelerEnv(profiles.resolveProfileCliEnvSync()), ...writer.glanceWriterEnv(process.env) },
@@ -677,8 +716,23 @@ async function warmCommand(): Promise<WarmCommand | undefined> {
   };
 }
 let warmName = 'claude';
-/** Which kind the ready ones were started as; a flip of the switch replaces them. */
-let warmCredit: boolean | undefined;
+/** Which kind the ready ones were started as; a flip of the switch, or a DeepSeek key found or gone, replaces them. */
+let warmKind: string | undefined;
+
+const DEEPSEEK_MODEL = 'deepseek-flash';
+const DEEPSEEK_NAME = 'DeepSeek V4.1 Flash on API credits';
+const DEEPSEEK_URL = 'https://api.deepseek.com/anthropic';
+/** The DeepSeek key: DEEPSEEK_API_KEY, else the line DEEPSEEK_API_KEY=... in ~/.config/deepseek/env (where the team pipeline keeps it on both computers). */
+export function deepseekKey(env: NodeJS.ProcessEnv = process.env, home = homedir()): string | undefined {
+  const fromEnv = env.DEEPSEEK_API_KEY?.trim();
+  if (fromEnv) return fromEnv;
+  try {
+    return /^DEEPSEEK_API_KEY=(.+)$/m.exec(readFileSync(join(home, '.config', 'deepseek', 'env'), 'utf8'))?.[1].trim() || undefined;
+  } catch { return undefined; }
+}
+function liveKind(): string {
+  return deepseekKey() ? 'deepseek' : existsSync(apiCreditSwitch()) ? 'credit' : 'plan';
+}
 
 /**
  * Claude on API credits (the aclaude command) thinks for live mode only while this file exists (operator, 19 Dec 2026:
@@ -694,6 +748,7 @@ export function apiCreditCommand(): string | undefined {
   return places.map((at) => join(at, 'aclaude')).find((at) => at !== 'aclaude' && existsSync(at));
 }
 const warmModel = new WarmModel(warmCommand);
+let liveMaster: LiveMaster | undefined;
 
 /** A shell on the phone, as phone_control.py finds it (its port changes); undefined where no phone is set up or it does not answer. */
 async function fingerLine(): Promise<FingerLine | undefined> {
@@ -739,8 +794,8 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       if (!clean) return null;
       // What is on the screen leaves the computer only with keys and passwords blanked, as quick-ask does it.
       const turn = clean(parts.turn);
-      // The API-credit switch was flipped: the ones started ahead are of the other kind.
-      if (warm === warmModel && warmCredit !== undefined && warmCredit !== existsSync(apiCreditSwitch())) warmModel.end();
+      // The API-credit switch was flipped, or a DeepSeek key came or went: the ones started ahead are of the other kind.
+      if (warm === warmModel && warmKind !== undefined && warmKind !== liveKind()) warmModel.end();
       // The claude CLI reads "@name" in a prompt as a file to attach, so it gets "(at)" and gives it back.
       const made = await warm.ask(turn.replace(/@/g, '(at)'), THINK_BUDGET_MS.warm, parts.picture, parts.onText && ((text) => parts.onText!(text.replace(/\(at\)/g, '@')))).catch(() => null);
       log({ kind: 'model', by: warmName, ms: made?.ms, out: made?.out, picture: parts.picture ? true : undefined, ok: made !== null });
@@ -780,6 +835,8 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       } catch { return null; }
     },
     ...assistant,
+    // The session's master, with the same model as the planner. Not in tests, which bring their own model.
+    ...(warm === warmModel ? { master: (liveMaster ??= new LiveMaster(masterCommand, log)) } : {}),
     names: () => {
       try {
         return readFileSync(join(dir, '..', '..', 'data', 'name_corpus.extra.txt'), 'utf8').split('\n').map((line) => line.trim()).filter((line) => line !== '' && !line.startsWith('#'));
@@ -808,8 +865,18 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       for (const old of all.slice(0, Math.max(0, all.length - LIVE_UNHEARD_KEEP))) rmSync(join(at, old), { force: true });
       return name;
     },
+    keepHeard: (session, wav) => {
+      const root = join(dir, 'heard');
+      const stamp = new Date().toISOString();
+      const day = join(root, stamp.slice(0, 10));
+      mkdirSync(day, { recursive: true });
+      writeFileSync(join(day, stamp.replace(/[:.]/g, '-') + '-' + session + '.wav'), wav);
+      const oldest = new Date(Date.now() - LIVE_HEARD_DAYS * 86_400_000).toISOString().slice(0, 10);
+      for (const old of readdirSync(root)) if (/^\d{4}-\d{2}-\d{2}$/.test(old) && old < oldest) rmSync(join(root, old), { recursive: true, force: true });
+    },
     wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     log,
     now: Date.now,
+    pause: (ms: number) => new Promise<void>((done) => setTimeout(done, ms)),
   };
 }

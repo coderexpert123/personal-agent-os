@@ -62,6 +62,7 @@ $sources = @(
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\PhonePorts.java'),
   # 2026-12-18: live voice control - cutting speech, the words on the screen and how long they stay
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveVad.java'),
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveNoise.java'),
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveTurn.java'),
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveWords.java'),
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveText.java'),

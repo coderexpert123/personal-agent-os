@@ -56,6 +56,7 @@
   <string name="live_mode_busy">Your assistant is using the phone right now. Try again when it is done.</string>
   <string name="live_mode_failed">Live mode could not start. Open the Voice Inbox app once and try again.</string>
   <string name="live_mode_no_mic">The microphone stopped, so live mode is off</string>
+  <string name="live_mode_loud">It\u2019s loud here. Hold the phone closer when you speak.</string>
   <string name="live_mode_locked">Unlock the phone first</string>
   <string name="live_mode_need_service">Live mode needs the Voice Inbox accessibility service switched on</string>
 </resources>

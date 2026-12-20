@@ -57,6 +57,7 @@ const GPT_EFFORTS: Readonly<Record<string, string>> = {
 };
 
 export const SHIPPED_MODEL_GUIDES: Readonly<Record<string, ModelGuide>> = {
+  /** Original SHIPPED_MODEL_GUIDES entries follow... */
   'claude-haiku-5-5': {
     price: 0.5,
     reviews: 'Liked for high-volume small jobs and as a helper for simple lookups. Behind Sonnet on every published test. Few independent user reviews yet.',
@@ -168,6 +169,25 @@ export const SHIPPED_MODEL_GUIDES: Readonly<Record<string, ModelGuide>> = {
       high: 'More thinking: tasks that need planning or wide reading of a project.',
       xhigh: 'Much more thinking: hard, long tasks.',
       max: 'Most thinking: only the hardest tasks.',
+    },
+  },
+  'deepseek-flash': {
+    price: 1.2,
+    about: 'DeepSeek V4.1 Flash on DeepSeek API credits (text + image, 1M context, peak $0.30 in / $1.20 out per 1M, half off-peak), with live phone control and tool-use smoke test success.',
+    reviews: 'Live phone control and tool-use smoke test success.',
+    efforts: {
+      low: 'Quick, clear work: a short answer, a lookup, a small edit.',
+      high: 'Hard work: difficult debugging, careful review, planning with many parts.',
+      max: 'Rare: the hardest problems, where time does not matter.',
+    },
+  },
+  'deepseek-v4-pro': {
+    price: 3.96,
+    about: 'DeepSeek V4 Pro on DeepSeek API credits (text only, no image input).',
+    reviews: 'No independent reviews wired yet.',
+    efforts: {
+      high: 'Hard work: difficult debugging, careful review, planning with many parts.',
+      max: 'Rare: the hardest problems, where time does not matter.',
     },
   },
 };

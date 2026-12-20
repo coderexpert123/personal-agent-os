@@ -168,10 +168,16 @@ const CLAUDE_EXCLUDE = ['bonsai-2-27b'];
  * dynamically from their own source file; the class machinery stays for any
  * future dated lineup that has no probe/cache/settings source.
  */
-const STATIC_CATALOGS: Record<string, { live: string[]; source: string; default?: string; aliases?: string[] }> = {};
+const STATIC_CATALOGS: Record<string, { live: string[]; source: string; default?: string; aliases?: string[] }> = {
+  deepseek: {
+    live: ['deepseek-flash', 'deepseek-v4-pro'],
+    default: 'deepseek-flash',
+    source: 'DeepSeek Anthropic-compatible API https://api.deepseek.com/anthropic (verified 2026-12-20)',
+  },
+};
 
 /** Workers whose lineup is read from a live list command (probe class). */
-export const PROBED_CLIS: Record<string, { args: string[]; timeoutMs?: number; parse?: ('lines' | 'codex' | 'devin' | 'agy' | 'kilo-verbose') }> = {
+export const PROBED_CLIS: Record<string, { args: string[]; timeoutMs?: number; parse?: ('lines' | 'codex' | 'devin' | 'agy' | 'grok' | 'kilo-verbose') }> = {
   opencode: { args: ['models'], parse: 'lines' }, // one id per line, `provider/model@variant`
   // 2026-11-28: --verbose adds one JSON metadata/price block per Kilo-gateway
   // model; parseKiloVerbose falls back to the plain `lines` result when a CLI
@@ -183,6 +189,7 @@ export const PROBED_CLIS: Record<string, { args: string[]; timeoutMs?: number; p
   // ignores the flag falls back to the text parser via parseProbeStdout.
   devin: { args: ['models', 'list', '--format', 'json'], timeoutMs: 90_000, parse: 'devin' },
   agy: { args: ['models'], timeoutMs: 90_000, parse: 'agy' }, // '<id>\t<label>' per line after a 'Fetching available models...' banner (verified 2026-11-08)
+  grok: { args: ['models'], timeoutMs: 30_000, parse: 'grok' }, // 'Available models:' section with '  * <id> (default)' (verified 2026-12-20)
 };
 
 /**
@@ -343,7 +350,7 @@ function parseLines(stdout: string): string[] {
     .filter((line) => line.length > 0);
 }
 
-export function parseProbeStdout(stdout: string, parse?: 'lines' | 'codex' | 'devin' | 'agy' | 'kilo-verbose'): { live: string[]; aliases: string[]; details: Record<string, ProbeDetail>; aliasTargets?: Record<string, string[]> } {
+export function parseProbeStdout(stdout: string, parse?: 'lines' | 'codex' | 'devin' | 'agy' | 'grok' | 'kilo-verbose'): { live: string[]; aliases: string[]; details: Record<string, ProbeDetail>; aliasTargets?: Record<string, string[]>; default?: string } {
   switch (parse) {
     case 'kilo-verbose': {
       const kiloResult = parseKiloVerbose(stdout);
@@ -367,6 +374,15 @@ export function parseProbeStdout(stdout: string, parse?: 'lines' | 'codex' | 'de
     case 'agy': {
       const agyResult = parseAgyModels(stdout);
       return { live: agyResult.live, aliases: [], details: agyResult.details };
+    }
+    case 'grok': {
+      const grokResult = parseGrokModels(stdout);
+      return {
+        live: grokResult.live,
+        aliases: [],
+        details: grokResult.details,
+        ...(grokResult.default !== undefined ? { default: grokResult.default } : {}),
+      };
     }
     default: {
       // Suffix rule (kilo/opencode): `-free` / `:free` ids are free, every other id paid.
@@ -1515,6 +1531,45 @@ export function parseAgyModels(stdout: string): { live: string[]; details: Recor
   return { live, details };
 }
 
+/** Parse Grok Build `models` output: optional `Default model: <id>` and `Available models:` lines like `  * grok-4.7 (default)`. */
+export function parseGrokModels(stdout: string): { live: string[]; details: Record<string, ProbeDetail>; default?: string } {
+  const live: string[] = [];
+  const details: Record<string, ProbeDetail> = {};
+  const seen = new Set<string>();
+  let defaultModel: string | undefined;
+  let inList = false;
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const defaultMatch = /^Default model:\s*(\S+)$/i.exec(trimmed);
+    if (defaultMatch) {
+      defaultModel = defaultMatch[1];
+      continue;
+    }
+    if (/^Available models:$/i.test(trimmed)) {
+      inList = true;
+      continue;
+    }
+    if (!inList) continue;
+    const itemMatch = /^(?:\*\s*)?(\S+)(?:\s+\(([^)]*)\))?$/.exec(trimmed);
+    if (!itemMatch) continue;
+    const id = itemMatch[1];
+    const note = itemMatch[2];
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    live.push(id);
+    details[id] = {};
+    if (note && /\bdefault\b/i.test(note) && defaultModel === undefined) {
+      defaultModel = id;
+    }
+  }
+  return {
+    live,
+    details,
+    ...(defaultModel !== undefined && live.includes(defaultModel) ? { default: defaultModel } : {}),
+  };
+}
+
 /** Build the catalog file only (no skipped detail). */
 export async function buildModelCatalog(opts: BuildCatalogOptions = {}): Promise<ModelCatalogFile> {
   return (await buildModelCatalogDetailed(opts)).file;
@@ -1619,6 +1674,7 @@ async function resolveEntry(
         probed: true,
         aliases: parsed.aliases,
         details: parsed.details,
+        ...(parsed.default !== undefined ? { default: parsed.default } : {}),
         ...(parsed.aliasTargets !== undefined ? { aliasTargets: parsed.aliasTargets } : {}),
       };
       if (entry.name === 'codex') {

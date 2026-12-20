@@ -33,6 +33,15 @@ A routing row is healed only when exactly one level-matched next-generation cand
 - **Kilo publishes costs via `kilo models --verbose`** (per-model JSON: cost input/output,
   cache read/write, context/output limits, capabilities; models.dev-backed). Opencode's CLI
   publishes a bare model list only.
+- **Grok Build (`grok 1.0.116`, added 2026-12-20)**: emits Claude-compatible `stream-json`
+  (`system/init` with `session_id`, `assistant`, `result` with `is_error`/`result`);
+  `state_dir: ~/.grok/sessions`, `state_pattern: '*.jsonl'`. `grok models` prints
+  `Default model: <id>` + `Available models:\n  * <id> (default)` (parsed by `parseGrokModels`
+  in `PROBED_CLIS.grok`, `cli-model-catalog.ts`). `grok-4.7` exposes `--effort` with
+  `low|medium|high|xhigh` (no `max`; mapped in `DEFAULT_EFFORT_PROJECTION.grok`). **Gap:**
+  `grok usage` fails headlessly (*"can't show your plan's usage here yet. Run /usage inside
+  grok instead"*), so there is no `quota-state/grok.json` source yet. `grok` also reads
+  `~/.claude/settings.json` and logs harmless warnings for Windows `PowerShell(...)` deny rules.
 - **The candidate pool is bench-aware (devin quota scope corrected 2026-12-08)**: `resolveHopModel`
   R1 drops candidates whose CLI carries an ACTIVE rate-limit bench (whole pool → the R2
   ineligible return), whose own `modelTag(cli, id)` is benched, or — for devin's shared

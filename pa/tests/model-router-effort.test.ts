@@ -88,5 +88,7 @@ describe('model-router effort projection', () => {
     assert.equal(DEFAULT_EFFORT_PROJECTION.agy.tunable, 'model-suffix');
     assert.ok(DEFAULT_EFFORT_PROJECTION.agy.map);
     assert.ok(DEFAULT_EFFORT_PROJECTION.devin.map);
+    assert.equal(DEFAULT_EFFORT_PROJECTION.grok.tunable, 'effort');
+    assert.deepEqual(DEFAULT_EFFORT_PROJECTION.grok.map, { 1: 'low', 2: 'low', 3: 'medium', 4: 'high', 5: 'xhigh' });
   });
 });

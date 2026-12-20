@@ -35,15 +35,71 @@ final class LiveText {
   static String step(List<String> steps, int done) {
     if (steps.size() < 2) return "";
     String step = steps.get(Math.min(done, steps.size() - 1));
-    return clip(step.replaceAll("\\s*\\[e\\d+\\]", "").replaceFirst("(?i)^(touch|drag) \\(?\\d+\\s*,\\s*\\d+\\)?(?: to \\(?\\d+\\s*,\\s*\\d+\\)?)?:?", "$1"), LINE);
+    return clip(narrate(step.replaceAll("\\s*\\[e\\d+\\]", "").replaceFirst("(?i)^(touch|drag|hold) \\(?\\d+\\s*,\\s*\\d+\\)?(?: to \\(?\\d+\\s*,\\s*\\d+\\)?)?:?", "$1")), LINE);
+  }
+
+  /** Words before the action that say nothing about it ("Then tap", "First, open"). */
+  private static final java.util.regex.Pattern LEAD = java.util.regex.Pattern.compile("(?i)^(?:(?:then|now|next|first|finally|please|and)\\b[,:]?\\s+)+");
+  /** The action word, with "long" or "double" before it ("Long press"). */
+  private static final java.util.regex.Pattern ACTION = java.util.regex.Pattern.compile("^(?:((?i:long|double))[\\s-]+)?([A-Za-z]+)(?=$|[\\s:,])");
+  /** Two-syllable words said with the weight at the end double their last letter too. */
+  private static final java.util.Set<String> DOUBLES = new java.util.HashSet<String>(java.util.Arrays.asList(
+      "submit", "begin", "admit", "permit", "omit", "unpin", "refer", "prefer", "upload", "unzip"));
+
+  /**
+   * A step as something being done, not an order: "Tap the button History" is shown as
+   * "Tapping the button History". Jev still gets the order; only the screen narrates
+   * (operator, 20 Dec 2026: "narrate it to the user"). A step that does not start with an action word is left as it is.
+   */
+  static String narrate(String step) {
+    String s = step == null ? "" : step.trim();
+    String rest = LEAD.matcher(s).replaceFirst("");
+    java.util.regex.Matcher m = ACTION.matcher(rest);
+    if (!m.find()) return s;
+    String verb = m.group(2), low = verb.toLowerCase(java.util.Locale.ROOT);
+    if (!looksLikeAction(low)) return s;
+    String ing = ing(low);
+    String head = m.group(1) == null ? ing : m.group(1).toLowerCase(java.util.Locale.ROOT) + "-" + ing;
+    head = Character.toUpperCase(head.charAt(0)) + head.substring(1);
+    // A second action in the same step ("... and clear it", "..., then press Go") is narrated too.
+    java.util.regex.Matcher more = THEN.matcher(rest.substring(m.end()));
+    StringBuffer tail = new StringBuffer();
+    while (more.find()) more.appendReplacement(tail, java.util.regex.Matcher.quoteReplacement(more.group(1) + ing(more.group(2).toLowerCase(java.util.Locale.ROOT))));
+    more.appendTail(tail);
+    return head + tail;
+  }
+
+  /** "and" or "then" before a common action word, inside a step. */
+  private static final java.util.regex.Pattern THEN = java.util.regex.Pattern.compile(
+      "((?:,\\s*|\\s)(?:and then|then|and)\\s+)(tap|touch|type|press|clear|scroll|swipe|drag|open|close|select|choose|enter|wait|go|pick|paste|copy|send|search|play|pause|hold)\\b");
+
+  /** Words a step may start with that are not things done; anything else at the start is read as the action. */
+  private static final java.util.Set<String> NOT_ACTIONS = new java.util.HashSet<String>(java.util.Arrays.asList(
+      "the", "a", "an", "this", "that", "it", "if", "when", "while", "jev", "step", "volume", "yes", "no", "yeah", "okay", "ok",
+      "what", "where", "which", "who", "why", "how", "is", "are", "was", "there", "here", "already", "done", "nothing", "i", "you", "we"));
+
+  private static boolean looksLikeAction(String low) {
+    return low.length() > 1 && !NOT_ACTIONS.contains(low) && !low.endsWith("ing") && !low.endsWith("ed") && !low.endsWith("ly");
+  }
+
+  /** The -ing form of an English action word. */
+  static String ing(String low) {
+    if (low.equals("be")) return "being";
+    if (low.endsWith("ie")) return low.substring(0, low.length() - 2) + "ying";
+    if (low.endsWith("e") && !low.endsWith("ee") && !low.endsWith("ye") && !low.endsWith("oe") && low.length() > 2) return low.substring(0, low.length() - 1) + "ing";
+    if (DOUBLES.contains(low)) return low + low.charAt(low.length() - 1) + "ing";
+    // One short vowel between consonants at the end of a one-beat word: tap, drag, stop, set.
+    if (low.matches("[^aeiou]*[aeiou][^aeiouwxy]") && low.replaceAll("[^aeiouy]+", " ").trim().split(" ").length == 1) return low + low.charAt(low.length() - 1) + "ing";
+    return low + "ing";
   }
 
   /** The steps with each place the model gave in its picture's pixels turned into one on the screen. */
   static List<String> onScreen(List<String> steps, float perX, float perY) {
     List<String> out = new ArrayList<String>();
     for (String step : steps) {
-      java.util.regex.Matcher place = PhoneSteps.PLACE.matcher(step), drag = PhoneSteps.DRAG.matcher(step);
-      out.add(place.matches() ? "Touch " + spot(place, 1, perX, perY) + ": " + place.group(3).trim()
+      java.util.regex.Matcher place = PhoneSteps.PLACE.matcher(step), drag = PhoneSteps.DRAG.matcher(step), held = PhoneSteps.HOLD.matcher(step);
+      out.add(held.matches() ? "Hold " + spot(held, 1, perX, perY) + ": " + held.group(3).trim()
+          : place.matches() ? "Touch " + spot(place, 1, perX, perY) + ": " + place.group(3).trim()
           : drag.matches() ? "Drag " + spot(drag, 1, perX, perY) + " to " + spot(drag, 3, perX, perY) + ": " + drag.group(5).trim() : step);
     }
     return out;

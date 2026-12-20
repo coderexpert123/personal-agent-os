@@ -76,6 +76,17 @@ final class PhoneJobRunner {
   private static final String KEY_ALIAS = "pa-jev-key";
 
   private static final Object LOCK = new Object();
+
+  /** Until when a running live-mode job waits before its next move, while words said meanwhile are judged. */
+  static volatile long heldUntil = 0;
+
+  static void holdFor(long ms) {
+    heldUntil = SystemClock.elapsedRealtime() + ms;
+  }
+
+  static void release() {
+    heldUntil = 0;
+  }
   private static Job current;
 
   /** How long the computer has to make a finger gesture the job asked for. */
@@ -644,6 +655,12 @@ final class PhoneJobRunner {
     }
 
     private void alive() throws PhoneSteps.Stopped {
+      // New words are being judged: the next move waits for them, so a correction lands before the old line of work
+      // presses again (20 Dec 2026: the old name was typed into X 4 s after "no, not that one").
+      while (SystemClock.elapsedRealtime() < heldUntil) {
+        SystemClock.sleep(50);
+        if (!PhoneControlSession.ACTIVE.equals(PhoneControlReceiver.renewForJob(sid))) break;
+      }
       String status = PhoneControlReceiver.renewForJob(sid);
       if (!PhoneControlSession.ACTIVE.equals(status)) {
         throw new PhoneSteps.Stopped(PhoneControlSession.STOPPED.equals(status)
@@ -721,6 +738,19 @@ final class PhoneJobRunner {
       String after = look();
       if (after != null && after.equals(before)) throw new PhoneSteps.Unable(NO_LINK);
       return after;
+    }
+
+    /** Long enough for a message's menu or reactions to come up. */
+    private static final int HOLD_MS = 800;
+
+    @Override
+    public String hold(int x, int y) throws PhoneSteps.Stopped, PhoneSteps.Unable {
+      alive();
+      String made = byFinger("hold", x, y, x, y, HOLD_MS);
+      Log.i(TAG, "live mode hold at a place: " + made);
+      if (!landed(made)) throw new PhoneSteps.Unable(NO_LINK);
+      SystemClock.sleep(300);
+      return look(TOUCHED_MS);
     }
 
     /** Slow enough for the bar of a video: at 380 ms it jumped half an hour too far, both ways (18 Dec 2026). */

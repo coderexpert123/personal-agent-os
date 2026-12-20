@@ -37,6 +37,8 @@ export const DEFAULT_EFFORT_PROJECTION: Record<string, ModelRouterEffortProjecti
   ),
   agy: { tunable: 'model-suffix', map: { 1: 'low', 2: 'low', 3: 'medium', 4: 'high', 5: 'max' } },
   devin: { tunable: 'model-suffix', map: { 1: 'low', 2: 'low', 3: 'medium', 4: 'high', 5: 'max' } },
+  // grok (2026-12-20): grok-4.7 exposes --effort with low|medium|high|xhigh (models_cache.json).
+  grok: { tunable: 'effort', map: { 1: 'low', 2: 'low', 3: 'medium', 4: 'high', 5: 'xhigh' } },
 };
 
 /** The effort levels a provider's recommended starting point may name. */

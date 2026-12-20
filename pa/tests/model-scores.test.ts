@@ -55,6 +55,14 @@ describe('modelScore', () => {
     assert.ok(at(4) < 50 && at(30) < at(4) && at(30) >= 38);
     assert.equal(at(30, 1), 50);
   });
+  it('modelScore("deepseek-flash", "high", book) resolves via deepseek-v4-1-flash-1214 when that benchmark row exists', () => {
+    const b = book({ 'deepseek-v4-1-flash-1214': { high: { tests: 50, users: 60 } } });
+    const result = modelScore('deepseek-flash', 'high', b);
+    assert.ok(result !== undefined);
+    assert.equal(result!.basis, 'tests+users');
+    assert.equal(result!.tests, 50);
+    assert.equal(result!.users, 60);
+  });
 });
 
 describe('the nightly files', () => {

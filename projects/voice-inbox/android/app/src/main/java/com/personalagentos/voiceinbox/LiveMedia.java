@@ -69,12 +69,23 @@ public class LiveMedia extends NotificationListenerService {
     return "done";
   }
 
-  /** to: 0..1 of the loudest, or -1. by: steps up (minus is down). mute: 1 mutes, 0 unmutes, -1 neither. */
-  static void volume(Context context, double to, int by, int mute) {
+  /**
+   * to: 0..1 of the loudest, or -1. by: steps up (minus is down). mute: 1 mutes, 0 unmutes, -1 neither. times: a factor
+   * of the level now ("half of what it is"), or -1; it moves at least one step that way.
+   */
+  static void volume(Context context, double to, int by, int mute, double times) {
     AudioManager audio = context.getSystemService(AudioManager.class);
     int stream = AudioManager.STREAM_MUSIC;
     if (mute >= 0) {
       audio.adjustStreamVolume(stream, mute == 1 ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI);
+      return;
+    }
+    if (times >= 0) {
+      int max = audio.getStreamMaxVolume(stream), now = audio.getStreamVolume(stream);
+      int target = (int) Math.round(now * times);
+      if (target == now && times != 1) target = now + (times < 1 ? -1 : 1);
+      audio.setStreamVolume(stream, Math.max(0, Math.min(max, target)), AudioManager.FLAG_SHOW_UI);
+      Log.i(TAG, "volume from " + now + " times " + times + " to " + target + " of " + max);
       return;
     }
     if (to >= 0) {

@@ -169,6 +169,11 @@ public final class PhoneStepsTest {
     }
 
     @Override
+    public String hold(int x, int y) throws PhoneSteps.Unable {
+      return touch(new PhoneSteps.Item(), "hold " + x + "," + y);
+    }
+
+    @Override
     public String slide(int x1, int y1, int x2, int y2, boolean quick) throws PhoneSteps.Unable {
       if (quick) quicks++;
       return touch(new PhoneSteps.Item(), x1 + "," + y1 + ">" + x2 + "," + y2);
@@ -281,6 +286,13 @@ public final class PhoneStepsTest {
     out = run(p, new Plan(), "Touch 540,400: the middle of the video", "Drag 60,600 to 700,600: the bar of the video", "Touch 540,400: the middle of the video");
     check("the bar of a video is dragged, right after the touch that shows it", "done".equals(out.get("status"))
         && p.touches.equals(Arrays.asList("540,400", "60,600>700,600", "540,400")) && p.quicks == 2);
+    // A WhatsApp message to react to is not in the screen's text: it is held by its place (19 Dec 2026, asked three times).
+    for (String said : Arrays.asList("Long press 70,725: the message Wow", "Touch and hold 70,725: the message Wow", "Press and hold (70, 725): the message Wow", "Hold 70,725: the message Send")) {
+      p = new Guided(tiles, null);
+      out = run(p, new Plan().add("irreversible", 0.9), said);
+      check("held by its place, never asked as a final press: " + said, "done".equals(out.get("status")) && p.touches.equals(Arrays.asList("hold 70,725")));
+    }
+    check("a plain touch is no hold", !PhoneSteps.HOLD.matcher("Touch 70,725: the message").matches() && !PhoneSteps.HOLD.matcher("Long press the message Wow").matches());
     p = new Guided(tiles, null);
     out = run(p, new Plan().add("irreversible", 0.9), "Drag 60,600 to 700,600: the slider Slide to pay 500");
     check("slide to pay is not made without a yes", "needs_you".equals(out.get("status")) && p.touches.isEmpty() && out.get("x") == null);

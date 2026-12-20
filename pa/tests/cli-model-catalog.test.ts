@@ -1680,6 +1680,27 @@ describe('live probes', () => {
     assert.deepEqual(ws2.live, ['good-id'], 'whitespace-containing id is dropped, tab-separated good id kept');
   });
 
+  it('parseGrokModels: extracts live ids and default model, skips login banner', async () => {
+    const mod = await loadCatalogMod();
+    assert.deepEqual(mod.PROBED_CLIS.grok.args, ['models']);
+    assert.equal(mod.PROBED_CLIS.grok.parse, 'grok');
+    const grokOutput = [
+      'You are logged in with grok.com.',
+      '',
+      'Default model: grok-4.7',
+      '',
+      'Available models:',
+      '  * grok-4.7 (default)',
+      '  * grok-4.6',
+    ].join('\r\n');
+    const out = mod.parseGrokModels(grokOutput);
+    assert.deepEqual(out.live, ['grok-4.7', 'grok-4.6']);
+    assert.equal(out.default, 'grok-4.7');
+    const viaRouter = mod.parseProbeStdout(grokOutput, 'grok');
+    assert.deepEqual(viaRouter.live, ['grok-4.7', 'grok-4.6']);
+    assert.equal(viaRouter.default, 'grok-4.7');
+  });
+
   it('keep-last-good: agy probe failed, previous catalog entry preserved', async () => {
     const mod = await loadCatalogMod();
     await createTempConfig(home, [worker('agy', ['gemini-3.8-flash-high'])]);

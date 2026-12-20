@@ -22,6 +22,7 @@ public final class LiveModeTest {
 
   public static void main(String[] args) throws Exception {
     speech();
+    loudPlaces();
     turns();
     words();
     comingAndGoing();
@@ -103,6 +104,58 @@ public final class LiveModeTest {
         LiveVad.MOST_FRAMES * LiveVad.FRAME * 2 + 44 < 1_500_000);
   }
 
+  /** A low hum (a road, an engine) at about this level, its wave going on from frame to frame. */
+  private static short[] hum(double level, int at) {
+    short[] f = new short[LiveVad.FRAME];
+    for (int i = 0; i < f.length; i++) f[i] = (short) (Math.sqrt(2) * level * Math.sin(2 * Math.PI * 60 * (at * LiveVad.FRAME + i) / LiveVad.RATE));
+    return f;
+  }
+
+  private static void loudPlaces() {
+    Random random = new Random(11);
+    LiveVad road = new LiveVad();
+    for (int i = 0; i < 300; i++) road.feed(hum(1500, i));
+    check("a road's rumble is not taken for the room's level", road.room() < 200 && !road.speaking());
+    short[] said = null;
+    for (int i = 0; i < 60; i++) {
+      short[] voice = frame(random, 1500), rumble = hum(1500, 300 + i);
+      for (int k = 0; k < voice.length; k++) voice[k] = (short) Math.max(-32000, Math.min(32000, voice[k] + rumble[k]));
+      road.feed(voice);
+    }
+    check("so a voice over it is heard", road.speaking());
+    for (int i = 0; i < LiveVad.PAUSE_FRAMES + 5 && said == null; i++) said = road.feed(hum(1500, 360 + i));
+    check("and goes out with the rumble in it, as it came", said != null && LiveVad.level(Arrays.copyOfRange(said, 0, LiveVad.FRAME)) > 1000);
+
+    long now = 1_000;
+    LiveNoise loud = new LiveNoise(now);
+    for (int i = 0; i < 50 * 40; i++) loud.frame(frame(random, 10), 650);
+    check("a loud place is told to hold the phone closer once nothing was heard for a while",
+        !loud.hint(650, false, now + LiveNoise.HINT_MS - 1) && !loud.hint(650, true, now + LiveNoise.HINT_MS)
+        && loud.hint(650, false, now + LiveNoise.HINT_MS) && !loud.hint(650, false, now + 60_000));
+    Map<String, Object> said40 = loud.report();
+    check("the computer is told how long and how loud", said40.get("seconds").equals(40) && said40.get("pieces").equals(0)
+        && said40.get("room").equals(650) && said40.get("loud_seconds").equals(40) && Boolean.TRUE.equals(said40.get("hinted")));
+    short[] last = loud.unheard();
+    check("a session that heard nothing sends its last 30 s", last != null && last.length == LiveNoise.KEEP
+        && LiveVad.wav(last).length <= 30 * 16_000 * 2 + 44);
+    LiveNoise order = new LiveNoise(now);
+    for (int i = 0; i < 50 * 31; i++) {
+      short[] f = new short[LiveVad.FRAME];
+      Arrays.fill(f, (short) (i / 50));
+      order.frame(f, 50);
+    }
+    short[] kept = order.unheard();
+    check("oldest first, the newest at the end", kept != null && kept[0] == 1 && kept[kept.length - 1] == 30);
+    LiveNoise quiet = new LiveNoise(now);
+    for (int i = 0; i < 50 * 20; i++) quiet.frame(frame(random, 10), 60);
+    check("a quiet room gets no such hint", !quiet.hint(60, false, now + 60_000));
+    quiet.piece(now + 5_000);
+    check("a session that heard something keeps its sound to itself", quiet.unheard() == null && quiet.report().get("pieces").equals(1));
+    LiveNoise flick = new LiveNoise(now);
+    for (int i = 0; i < 50 * 3; i++) flick.frame(frame(random, 10), 60);
+    check("nor does one switched off at once", flick.unheard() == null);
+  }
+
   private static Map<String, Object> answer(String route, int quiet) {
     Map<String, Object> a = new LinkedHashMap<String, Object>();
     a.put("route", route);
@@ -139,8 +192,25 @@ public final class LiveModeTest {
   private static void words() {
     List<String> steps = Arrays.asList("Open search", "Tap the group [e6] \"Priya\"");
     check("each step of a longer job is named as it comes, without the item's number",
-        LiveText.step(steps, 0).equals("Open search") && LiveText.step(steps, 1).equals("Tap the group \"Priya\"")
-        && LiveText.step(steps, 2).equals("Tap the group \"Priya\""));
+        LiveText.step(steps, 0).equals("Opening search") && LiveText.step(steps, 1).equals("Tapping the group \"Priya\"")
+        && LiveText.step(steps, 2).equals("Tapping the group \"Priya\""));
+    // Operator, 20 Dec 2026: what Jev is told is shown as narration, never as an order.
+    String[][] said = {
+        {"Tap the button History at the top right", "Tapping the button History at the top right"},
+        {"Type the destination into the search box", "Typing the destination into the search box"},
+        {"Scroll down to the list", "Scrolling down to the list"}, {"Press Enter", "Pressing Enter"},
+        {"Wait for the page to load", "Waiting for the page to load"}, {"Long press the message", "Long-pressing the message"},
+        {"Go back", "Going back"}, {"Close the pop-up", "Closing the pop-up"}, {"Swipe up on JioHotstar", "Swiping up on JioHotstar"},
+        {"Set the time", "Setting the time"}, {"Submit the form", "Submitting the form"}, {"Open Gmail", "Opening Gmail"},
+        {"Then select the first one", "Selecting the first one"}, {"Copy the link", "Copying the link"}, {"Turn on Wi-Fi", "Turning on Wi-Fi"},
+        {"Look for Krystian Zimerman", "Looking for Krystian Zimerman"}, {"Use the search", "Using the search"}, {"See all", "Seeing all"},
+        {"The search box: type Goa", "The search box: type Goa"}, {"Searching for Goa", "Searching for Goa"},
+        {"Tap the address bar and clear it", "Tapping the address bar and clearing it"},
+        {"Type the search in the address bar, then press Go", "Typing the search in the address bar, then pressing Go"},
+        {"Tap \"Gmail and Drive\" in the list", "Tapping \"Gmail and Drive\" in the list"}};
+    boolean all = true;
+    for (String[] one : said) if (!LiveText.narrate(one[0]).equals(one[1])) { all = false; System.out.println("narrate: " + one[0] + " -> " + LiveText.narrate(one[0])); }
+    check("each step is narrated as it is done, not given as an order", all);
     check("a single step is what the thinking already says", LiveText.step(Arrays.asList("scroll down"), 0).isEmpty()
         && LiveText.step(Collections.<String>emptyList(), 0).isEmpty());
     check("what was heard is quoted back", LiveText.heard(" open   maps ").equals("\u201copen maps\u201d")
@@ -308,6 +378,10 @@ public final class LiveModeTest {
         && service.contains("seen.hidden = \"private\""));
     check("an app is searched only where it lets others in", service.contains("if (!a.exported || a.permission != null"));
     check("no sound is written to disk or the log", !service.contains("FileOutputStream"));
+    check("every frame is counted, and a session tells the computer how loud it was once the microphone is let go",
+        service.indexOf("noise.frame(frame, vad.room());") > service.indexOf("short[] frame = LiveMic.frame(mic);")
+        && service.indexOf("tellNoise(noise);") > service.indexOf("if (mic != null) mic.release();")
+        && service.contains("post" + "Json(\"api/v1/voice-live/noise\""));
     String runner = read(pkg.resolve("PhoneJobRunner.java"));
     check("full access is off until it is switched on", service.contains(".getBoolean(FULL_ACCESS, false)")
         && occurrences(service, "boolean full = fullAccess(this);") == 3);
@@ -331,10 +405,12 @@ public final class LiveModeTest {
   private static void places() {
     List<String> steps = LiveText.onScreen(Arrays.asList("Touch 180,420: the account Work", "Type the name"), 3f, 3.05f);
     check("a place in the picture becomes one on the screen", steps.equals(Arrays.asList("Touch 540,1281: the account Work", "Type the name")));
-    check("a step is shown without its numbers", LiveText.step(steps, 0).equals("Touch the account Work"));
+    check("a step is shown without its numbers", LiveText.step(steps, 0).equals("Touching the account Work"));
     steps = LiveText.onScreen(Arrays.asList("Drag 20,200 to 300,200: the bar of the video", "x"), 3f, 3.05f);
     check("both ends of a drag are places too", steps.get(0).equals("Drag 60,610 to 900,610: the bar of the video")
-        && LiveText.step(steps, 0).equals("Drag the bar of the video"));
+        && LiveText.step(steps, 0).equals("Dragging the bar of the video"));
+    steps = LiveText.onScreen(Arrays.asList("Long press 20,200: the message Wow", "Tap the thumbs-up"), 3f, 3.05f);
+    check("a hold is a place too, and reads as one", steps.get(0).equals("Hold 60,610: the message Wow") && LiveText.step(steps, 0).equals("Holding the message Wow"));
     String was = "in.org.npci.upiapp\nPay 500\nTo Asha\nBank account\n10:41";
     check("a clock that moved leaves it the same page", LiveText.samePage(was, was.replace("10:41", "10:42")));
     check("another app or another page is not", !LiveText.samePage(was, was.replace("in.org.npci.upiapp", "com.whatsapp"))

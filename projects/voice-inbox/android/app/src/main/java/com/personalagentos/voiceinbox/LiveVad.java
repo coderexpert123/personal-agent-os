@@ -26,6 +26,17 @@ final class LiveVad {
   static final int START_WINDOW = 6;
   static final double LEAST_LEVEL = 220;
   static final double ABOVE_ROOM = 3.0;
+  /**
+   * Only the sound above this counts: road, engine and crowd rumble sit below it, the voice mostly above. Tried on recorded
+   * streets, a square, a station, a bus, a cafeteria, a restaurant and a meeting room, with his own voice notes and other voices
+   * mixed in at the levels his phone reports (19 Dec 2026): with the place a quarter as loud as his voice the whole request was
+   * heard 83% of the time instead of 81%, at 40% as loud 61% instead of 54%, and 93% instead of 54% where nothing had taken the
+   * rumble out first. Quiet rooms stayed at 99 to 100%. A lower bar in loud places was tried too and dropped: it helped a little
+   * at a quarter and lost a fifth of what was said where the place was as loud as him, as the crowd itself started pieces.
+   */
+  static final double CUT_HZ = 300;
+  private static final double[] CUT = cut(CUT_HZ);
+  private double x1, x2, y1, y2;
 
   private final short[][] before = new short[BEFORE_FRAMES][];
   private int beforeAt = 0;
@@ -40,6 +51,26 @@ final class LiveVad {
   private static final int LOW_FRAMES = 50;
   private double low = Double.MAX_VALUE;
   private int lowOver = 0;
+
+  /** A second-order high-pass (b0, b1, b2, a1, a2, divided by a0). */
+  private static double[] cut(double hz) {
+    double w = 2 * Math.PI * hz / RATE, cos = Math.cos(w), alpha = Math.sin(w) / (2 * Math.sqrt(0.5)), a0 = 1 + alpha;
+    return new double[]{(1 + cos) / 2 / a0, -(1 + cos) / a0, (1 + cos) / 2 / a0, -2 * cos / a0, (1 - alpha) / a0};
+  }
+
+  /** The frame's level above CUT_HZ: what is compared with the room. The sound itself goes out as it came. */
+  private double voiced(short[] frame) {
+    double sum = 0;
+    for (short s : frame) {
+      double y = CUT[0] * s + CUT[1] * x1 + CUT[2] * x2 - CUT[3] * y1 - CUT[4] * y2;
+      x2 = x1;
+      x1 = s;
+      y2 = y1;
+      y1 = y;
+      sum += y * y;
+    }
+    return Math.sqrt(sum / Math.max(1, frame.length));
+  }
 
   static double level(short[] frame) {
     double sum = 0;
@@ -63,7 +94,7 @@ final class LiveVad {
 
   /** One frame of sound; the finished piece when a pause (or the length limit) ended it, else null. */
   short[] feed(short[] frame) {
-    double level = level(frame);
+    double level = voiced(frame);
     boolean over = level > Math.max(LEAST_LEVEL, room * ABOVE_ROOM);
     if (piece == null) {
       before[beforeAt] = frame;
