@@ -243,14 +243,14 @@ function uniqueSibling(dir: string, suffix: string): string {
  * relied on — an empty dir at the final path routes through holder inspection
  * (the grace rules), never through this rename.
  */
-async function tryStageClaim(dir: string, writer: string, heartbeat: boolean): Promise<boolean> {
+async function tryStageClaim(dir: string, writer: string, heartbeat: boolean, holderPid: number = process.pid): Promise<boolean> {
   const staging = uniqueSibling(dir, 'staging');
   try {
     await deps.mkdirExclusive(staging);
     // Inside the staging dir atomicity is irrelevant — a kill here discards a
     // private orphan dir the reapers collect; the ts.tmp dance is only load-
     // bearing for a LIVE dir's heartbeat writes.
-    await deps.writeFile(join(staging, 'pid'), String(process.pid));
+    await deps.writeFile(join(staging, 'pid'), String(holderPid));
     await deps.writeFile(join(staging, 'ts'), String(Math.floor(deps.clock() / 1000)));
     await deps.writeFile(join(staging, 'writer'), writer);
     await deps.rename(staging, dir);
@@ -323,11 +323,15 @@ export async function claimCliScopeSlot(
 
 export async function claimModelSlot(
   tag: string,
-  opts?: { writer?: string; waitMs?: number; nowMs?: number; home?: string; heartbeat?: boolean }
+  opts?: { writer?: string; waitMs?: number; nowMs?: number; home?: string; heartbeat?: boolean; holderPid?: number }
 ): Promise<ModelSlotClaim | null> {
   if (isKillSwitch()) return { tag, dir: '' };
   const state = await readState(opts?.home);
   const cap = effectiveCap(state, tag);
+  // holderPid (2026-12-22): a one-shot caller (`pa model-cap --take`) exits at
+  // once, so its own pid reads dead and the next claimant reaps the slot; it
+  // names the process that really holds the slot instead.
+  const holder = opts?.holderPid ?? process.pid;
   const waitMs = opts?.waitMs ?? getWaitMs();
   const startMs = deps.clock();
   const deadline = startMs + waitMs;
@@ -344,7 +348,7 @@ export async function claimModelSlot(
         // claim (WP2e); a dir observable at the final path always carries a
         // complete pid, so the mid-creation window below cannot arise for a
         // same-binary claimant.
-        if (await tryStageClaim(dir, writer, opts?.heartbeat === true)) return { tag, dir };
+        if (await tryStageClaim(dir, writer, opts?.heartbeat === true, holder)) return { tag, dir };
         continue; // lost the rename race — the winner's claim is there now
       }
       // Slot dir exists. Holder state decides (D1 rule, 2026-12-07) — a dir
@@ -382,7 +386,7 @@ export async function claimModelSlot(
         } catch {
           continue;
         }
-        if (await tryStageClaim(dir, writer, opts?.heartbeat === true)) return { tag, dir };
+        if (await tryStageClaim(dir, writer, opts?.heartbeat === true, holder)) return { tag, dir };
         continue;
       } else {
         let deadHolder: boolean;
@@ -409,7 +413,7 @@ export async function claimModelSlot(
         // (closes the two-reapers residual the rename-then-rm idiom left).
         const verdict = await moveVerifyReap(dir);
         if (verdict !== 'reaped') continue; // lost/lost-restore/restored* — all mean stand down, held or orphaned
-        if (await tryStageClaim(dir, writer, opts?.heartbeat === true)) return { tag, dir };
+        if (await tryStageClaim(dir, writer, opts?.heartbeat === true, holder)) return { tag, dir };
         continue;
       }
     }
@@ -422,11 +426,11 @@ export async function claimModelSlot(
  *  relocated our claim and a successor re-took the path, an unconditional rm
  *  would destroy the SUCCESSOR's live claim (double-booking) — rm only when
  *  the dir still names us. A missing pid (dir gone) rm's harmlessly. */
-async function releaseVerified(claim: ModelSlotClaim): Promise<void> {
+async function releaseVerified(claim: ModelSlotClaim, holderPid: number = process.pid): Promise<void> {
   stopSlotHeartbeat(claim.dir);
   try {
     const pid = await readSlotHolderPid(claim.dir);
-    if (pid !== null && pid !== process.pid) return;
+    if (pid !== null && pid !== holderPid) return;
     await deps.rm(claim.dir);
   } catch { }
 }
@@ -437,9 +441,9 @@ export function releaseModelSlot(claim: ModelSlotClaim): void {
 }
 
 /** Awaited release: resolves once the slot dir is removed (best-effort, never throws). */
-export async function releaseModelSlotAsync(claim: ModelSlotClaim): Promise<void> {
+export async function releaseModelSlotAsync(claim: ModelSlotClaim, opts?: { holderPid?: number }): Promise<void> {
   if (isKillSwitch() || !claim.dir) return;
-  await releaseVerified(claim);
+  await releaseVerified(claim, opts?.holderPid ?? process.pid);
 }
 
 /** The claim path's exact last-touch read, shared with reapStaleModelSlots so

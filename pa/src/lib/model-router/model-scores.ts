@@ -50,10 +50,13 @@ export interface OwnResultsFile {
 }
 export interface ScoreBook { scores: ModelScoresFile | null; own: OwnResultsFile | null }
 
-/** The lowest score each difficulty (1-5) accepts. 45 is where this person's own
- *  corrections drop (30% below it, 13% above, 1,275 judged answers to 17 Dec
- *  2026); the others are spaced around it. */
-export const DIFFICULTY_BAR = [18, 25, 45, 50, 57] as const;
+/** The lowest score each difficulty (1-5) accepts. Ordinary and hard work take
+ *  35 and 40 since 2026-12-21 (operator, vi-dc5c69da67b2): the old 45 was where
+ *  this person's corrections dropped in 1,275 judged answers to 17 Dec 2026,
+ *  but from then to 21 Dec a hard answer scoring 35 to 45 was corrected 5.6% of
+ *  the time and one above 45 13.7%, and the mark sat above what most models
+ *  score at any level, so nothing reached it. The other three are unchanged. */
+export const DIFFICULTY_BAR = [18, 25, 35, 40, 57] as const;
 
 export const MODEL_SCORE_LEVELS: readonly string[] = EFFORT_RANK;
 

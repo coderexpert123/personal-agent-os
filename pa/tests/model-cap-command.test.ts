@@ -3,11 +3,12 @@ import './test-env-guard.js';
 
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runModelCapCommand, _setDepsForModelCapTest, _resetModelCapForTest } from '../src/commands/model-cap.js';
-import { readModelConcurrency, effectiveCap, claimModelSlot, releaseModelSlot, setOperatorCap, noteModelRateLimit, noteModelRunSuccess, modelTag, modelFromArgs, _setDepsForTest, _resetForTest } from '../src/lib/model-concurrency.js';
+import { readModelConcurrency, effectiveCap, claimModelSlot, releaseModelSlot, releaseModelSlotAsync, setOperatorCap, noteModelRateLimit, noteModelRunSuccess, modelTag, modelFromArgs, _setDepsForTest, _resetForTest } from '../src/lib/model-concurrency.js';
 
 const ORIGINAL_ENV = { ...process.env };
 
@@ -212,6 +213,39 @@ describe('model-cap --take / --release', () => {
       await runModelCapCommand(['--release', 'rel-test.1'], deps);
       assert.equal(getExit(), 0);
     } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  // 2026-12-22: a one-shot --take stamped its own pid, which is dead the moment
+  // the command exits, so the next claimant reaped the "held" slot at once.
+  it('--holder-pid stamps the caller as holder: held while it lives, released by it, reaped once it dies', async () => {
+    const home = makeTempHome();
+    process.env.PA_MODEL_CAP_WAIT_MS = '150';
+    const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+    const { deps, getExit, getPrinted } = captureExitPrint({}, home);
+    (deps as any).releaseSlot = (claim: any, opts?: any) => releaseModelSlotAsync(claim, opts);
+    try {
+      const hp = String(holder.pid);
+      await runModelCapCommand(['--set', 'holder-cmd', '1'], deps);
+      await runModelCapCommand(['--take', 'holder-cmd', '--holder-pid', hp], deps);
+      assert.equal(getExit(), 0);
+      const dir = getPrinted()[getPrinted().length - 1];
+      assert.equal(readFileSync(join(dir, 'pid'), 'utf8').trim(), hp);
+      await runModelCapCommand(['--take', 'holder-cmd'], deps);
+      assert.equal(getExit(), 1, 'a live named holder keeps the slot');
+      await runModelCapCommand(['--release', dir], deps);
+      assert.ok(existsSync(dir), 'a release that does not name the holder leaves the slot');
+      await runModelCapCommand(['--release', dir, '--holder-pid', hp], deps);
+      assert.ok(!existsSync(dir), 'the named holder releases it');
+      await runModelCapCommand(['--take', 'holder-cmd', '--holder-pid', hp], deps);
+      assert.equal(getExit(), 0);
+      holder.kill('SIGKILL');
+      await new Promise((r) => holder.once('exit', r));
+      await runModelCapCommand(['--take', 'holder-cmd'], deps);
+      assert.equal(getExit(), 0, 'a dead holder is reaped');
+    } finally {
+      holder.kill('SIGKILL');
       rmSync(home, { recursive: true, force: true });
     }
   });

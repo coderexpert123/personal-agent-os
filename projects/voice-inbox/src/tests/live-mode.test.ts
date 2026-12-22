@@ -11,10 +11,18 @@ import {
   handleStep, handleUtterance, handOver, news, receive, giveBack, soFar, parsePlan, parseThought, sortQuestions, cleanApps, cleanMission, aboutPaying, hideSecrets, madeUp, misheard, spelled, takeSecrets, ungreeted,
   LIVE_ENGAGED_MS, LIVE_MISSION_TURNS, LIVE_PIN_QUIET, LIVE_QUIET, LIVE_SECRET_MS, LIVE_LOOK_ANYWAY, LIVE_TRAIL_MOST, LIVE_WAITS_LONG, TALK_STABLE, remembered, type LiveAnswers, type LiveDeps, type LiveMission, type LiveOutcome, type LivePending, type LiveReply,
   mediaMove, spokenApp, spokenNames, masterEvent, screenNames, relativeVolume,
+  webOf, webPlace, isWeakBackup, withBackupNotice, WEAK_BACKUP_PREFIX,
 } from '../live-mode.js';
-import { LiveMaster, parseDecision, type MasterDecision } from '../live-master.js';
-import { AGY_DEFAULT_MODEL, agyModel, agySwitch, brainNotes, defaultLiveDeps, devinAnswered, groqAnswered, groqReady, handleVoiceLiveRoute, holdRestart, liveKind, LIVE_UNHEARD_BYTES, nameGroups, withNames } from '../live-mode-route.js';
-import { WarmModel, formatWarmInput, parseWarmLine } from '../live-warm.js';
+import { LiveMaster, MASTER_LIMIT, parseDecision, type MasterDecision, type MasterProvider } from '../live-master.js';
+import {
+  AGY_DEFAULT_MODEL, DEVIN_DEFAULT_MODEL, ZAI_BASE_URL, ZCLAUDE_FALLBACK_MODEL,
+  agyModel, agySwitch, brainNotes, defaultLiveDeps, devinAnswered, devinModel, devinSwitch,
+  groqAnswered, groqReady, handleVoiceLiveRoute, holdRestart, liveProviderCommand, liveWarmProviderOrder, liveConfigFingerprint,
+  LIVE_UNHEARD_BYTES, nameGroups, withNames, zclaudeKey, zclaudeModel, zclaudeSwitch,
+  tavilyKey, formatTavilyResults, tavilySearch, tavilyNextAsk, searchWeb, parseNewsRss, newsDigest, formatForecast, weatherDigest, masterFallback,
+  formatExaMcpResponse, exaSearch, exaNextAsk,
+} from '../live-mode-route.js';
+import { DOWN_ERROR_RE, WarmChain, WarmModel, downMsFor, formatWarmInput, liveProviderReady, liveProviderRestUntil, markLiveProviderDown, parseWarmLine, resetLiveProviderHealth, type LiveProviderId } from '../live-warm.js';
 
 const APPS = [{ label: 'WhatsApp', package: 'com.whatsapp' }, { label: 'YouTube', package: 'com.google.android.youtube' }];
 const TUBE = APPS.map((a) => (a.label === 'YouTube' ? { ...a, search: true as const } : a));
@@ -1315,7 +1323,7 @@ describe('live voice control: the real world behind it', () => {
     assert.deepEqual(parseWarmLine(JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'OPEN' } }), 'agy'), { kind: 'delta', text: 'OPEN' });
     assert.deepEqual(parseWarmLine(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '{"do": "plan"}', usage: { output_tokens: 12 } } }), 'agy'), { kind: 'result', text: '{"do": "plan"}', isError: false, out: 12 });
     // 20 Dec 2026: a turn that ran out of quota ended with the answer of the turn before it.
-    assert.deepEqual(parseWarmLine(JSON.stringify({ event: 'result', result: { status: 'ERROR', response: '{"do": "plan"}', error: 'Individual quota reached.', usage: { output_tokens: 0 } } }), 'agy'), { kind: 'result', text: '{"do": "plan"}', isError: true, out: 0 });
+    assert.deepEqual(parseWarmLine(JSON.stringify({ event: 'result', result: { status: 'ERROR', response: '{"do": "plan"}', error: 'Individual quota reached.', usage: { output_tokens: 0 } } }), 'agy'), { kind: 'result', text: '{"do": "plan"}', isError: true, out: 0, error: 'Individual quota reached.' });
     assert.equal(formatWarmInput('hello'), JSON.stringify({ type: 'user', message: { role: 'user', content: 'hello' } }) + '\n');
     assert.equal(formatWarmInput('hello', 'agy'), JSON.stringify({ event: 'user', message: { role: 'user', content: 'hello' } }) + '\n');
   });
@@ -1433,33 +1441,432 @@ describe('live voice control: the real world behind it', () => {
     } finally { master.endAll(); }
   });
 
-  it('which model live mode thinks with: Antigravity while it is switched on and installed, then DeepSeek, API credits, the plan', () => {
+  it('live providers follow the operator order and availability filtering', () => {
     const home = mkdtempSync(join(tmpdir(), 'live-kind-'));
-    const had = { home: process.env.PA_HOME, path: process.env.PATH };
+    const had = { home: process.env.PA_HOME, path: process.env.PATH, zhipu: process.env.ZHIPU_API_KEY };
     try {
       process.env.PA_HOME = home;
+      delete process.env.ZHIPU_API_KEY;
       mkdirSync(join(home, 'live-mode'));
-      assert.equal(liveKind({ DEEPSEEK_API_KEY: 'a key' }, home), 'deepseek');
-      writeFileSync(join(home, 'live-mode', 'api-credit-claude.on'), '');
-      assert.equal(liveKind({}, home), 'credit');
-      assert.equal(liveKind({ DEEPSEEK_API_KEY: 'a key' }, home), 'deepseek', 'a DeepSeek key comes first');
-      writeFileSync(agySwitch(), '');
-      assert.equal(liveKind({ DEEPSEEK_API_KEY: 'a key' }, home), 'deepseek', 'switched on where Antigravity is not installed');
       const bin = join(home, 'bin');
       mkdirSync(bin);
-      writeFileSync(join(bin, process.platform === 'win32' ? 'agy.exe' : 'agy'), '');
-      assert.equal(liveKind({ DEEPSEEK_API_KEY: 'a key', PATH: bin }, home), 'agy', 'ahead of a DeepSeek key while it is on');
-      assert.equal(agyModel(), AGY_DEFAULT_MODEL);
+      const exe = (name: string): string => join(bin, process.platform === 'win32' ? name + '.exe' : name);
+      writeFileSync(exe('aclaude'), '');
+      writeFileSync(exe('claude'), '');
+      writeFileSync(exe('agy'), '');
+      writeFileSync(exe('dclaude'), '');
+      writeFileSync(join(home, 'live-mode', 'api-credit-claude.on'), '');
+      writeFileSync(zclaudeSwitch(), '');
+      writeFileSync(devinSwitch(), '');
+      const env = { PATH: bin, ZHIPU_API_KEY: 'z-key', DEEPSEEK_API_KEY: 'ds-key' } as NodeJS.ProcessEnv;
+      const credit = process.platform === 'win32' ? [] : ['credit'];
+      assert.deepEqual(liveWarmProviderOrder(env, home), [...credit, 'plan', 'zclaude', 'agy'], 'exact operator order; agy needs no switch; Devin is direct and DeepSeek absent');
+      rmSync(join(home, 'live-mode', 'api-credit-claude.on'));
+      assert.deepEqual(liveWarmProviderOrder(env, home), ['plan', 'zclaude', 'agy'], 'removing API-credit consent removes only credit');
+      delete env.ZHIPU_API_KEY;
+      assert.deepEqual(liveWarmProviderOrder(env, home), ['plan', 'agy'], 'removing the z.ai key removes only zclaude; DeepSeek key does not enter');
+      rmSync(exe('claude'));
+      assert.deepEqual(liveWarmProviderOrder(env, home), ['agy'], 'plan and zclaude need plain claude');
+      rmSync(devinSwitch());
       writeFileSync(agySwitch(), 'gemini-4-hydrogen-low\r\n\n');
       assert.equal(agyModel(), 'gemini-4-hydrogen-low', 'the first line may name another model');
       writeFileSync(agySwitch(), 'gemini-x; rm -rf /');
       assert.equal(agyModel(), AGY_DEFAULT_MODEL, 'anything else is the default: it goes on a command line');
       assert.equal(agyModel(join(home, 'not-there')), AGY_DEFAULT_MODEL);
+      // Model overrides and secret parsing for zclaude and devin.
+      assert.equal(zclaudeModel(), ZCLAUDE_FALLBACK_MODEL);
+      writeFileSync(zclaudeSwitch(), 'glm-5.4[1m]\n');
+      assert.equal(zclaudeModel(), 'glm-5.4[1m]');
+      writeFileSync(zclaudeSwitch(), 'opus\n');
+      assert.equal(zclaudeModel(), ZCLAUDE_FALLBACK_MODEL, 'non-glm alias falls back');
+      writeFileSync(zclaudeSwitch(), 'glm-5; rm -rf /\n');
+      assert.equal(zclaudeModel(), ZCLAUDE_FALLBACK_MODEL, 'unsafe model id rejected');
+      assert.equal(devinModel(), DEVIN_DEFAULT_MODEL);
+      writeFileSync(devinSwitch(), 'swe-2-2-high\r\n');
+      assert.equal(devinModel(), 'swe-2-2-high');
+      writeFileSync(devinSwitch(), 'swe 2\n');
+      assert.equal(devinModel(), DEVIN_DEFAULT_MODEL, 'unsafe devin model id rejected');
+      assert.equal(zclaudeKey({}, home), undefined, 'no real secrets leak when fake home has none');
+      mkdirSync(join(home, '.claude'), { recursive: true });
+      writeFileSync(join(home, '.claude', 'secrets.env'), 'export ZHIPU_API_KEY="from-claude-export"\n');
+      assert.equal(zclaudeKey({}, home), 'from-claude-export', 'parses export ZHIPU_API_KEY="..."');
+      assert.equal(zclaudeKey({ ZHIPU_API_KEY: 'from-env' }, home), 'from-env', 'env overrides file');
+      mkdirSync(join(home, '.pa'), { recursive: true });
+      writeFileSync(join(home, '.pa', 'secrets.env'), "ZHIPU_API_KEY='from-pa-plain'\n");
+      assert.equal(zclaudeKey({}, home), 'from-pa-plain', '.pa/secrets.env beats .claude/secrets.env');
     } finally {
       if (had.home === undefined) delete process.env.PA_HOME; else process.env.PA_HOME = had.home;
       process.env.PATH = had.path ?? '';
+      if (had.zhipu === undefined) delete process.env.ZHIPU_API_KEY; else process.env.ZHIPU_API_KEY = had.zhipu;
       rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it('builds provider commands: credit bare, plan plain, zclaude pictures on, agy text-only fenced', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'live-cmds-'));
+    const had = {
+      home: process.env.PA_HOME, path: process.env.PATH, zhipu: process.env.ZHIPU_API_KEY,
+      deepseek: process.env.DEEPSEEK_API_KEY, ccpPort: process.env.CCP_PORT, ccpDir: process.env.CCP_PROXY_DIR,
+    };
+    try {
+      process.env.PA_HOME = home;
+      const bin = join(home, 'bin');
+      mkdirSync(bin, { recursive: true });
+      mkdirSync(join(home, 'live-mode'), { recursive: true });
+      const exe = (name: string): string => join(bin, process.platform === 'win32' ? name + '.exe' : name);
+      writeFileSync(exe('agy'), '');
+      writeFileSync(exe('claude'), '');
+      writeFileSync(exe('aclaude'), '');
+      writeFileSync(exe('dclaude'), '');
+      writeFileSync(join(home, 'live-mode', 'api-credit-claude.on'), '');
+      process.env.PATH = bin;
+      process.env.DEEPSEEK_API_KEY = 'ds-secret';
+      process.env.ZHIPU_API_KEY = 'z-secret';
+      process.env.CCP_PORT = '9876';
+      process.env.CCP_PROXY_DIR = '/tmp/fake-ccp';
+      const rules = 'MASTER_RULES_TEST';
+      if (process.platform !== 'win32') {
+        const credit = await liveProviderCommand('credit', rules, 'live-master.md');
+        assert.ok(credit);
+        assert.equal(credit.command, exe('aclaude'));
+        assert.ok(credit.args.includes('--bare'));
+        assert.match(credit.name, /on API credits$/);
+        assert.equal(credit.noPictures, undefined);
+      }
+      const plan = await liveProviderCommand('plan', rules, 'live-master.md');
+      assert.ok(plan);
+      assert.equal(plan.command, exe('claude'));
+      assert.equal(plan.args.includes('--bare'), false, 'coding-plan Claude needs keychain sign-in, so no --bare');
+      assert.ok(plan.args.includes('--system-prompt-file'));
+      assert.equal(plan.primer, undefined);
+      // zclaude: plain claude --bare pointed at z.ai, pictures allowed, unrelated secrets stripped.
+      writeFileSync(zclaudeSwitch(), '');
+      const zc = await liveProviderCommand('zclaude', rules, 'live-master.md');
+      assert.ok(zc);
+      assert.equal(zc.command, exe('claude'));
+      assert.ok(zc.args.includes('--bare'));
+      assert.ok(zc.args.includes('--system-prompt-file'));
+      assert.equal(zc.noPictures, false);
+      assert.equal(zc.primer, undefined);
+      assert.equal(zc.name, 'zclaude ' + ZCLAUDE_FALLBACK_MODEL);
+      assert.equal(zc.env.ANTHROPIC_BASE_URL, ZAI_BASE_URL);
+      assert.equal(zc.env.ANTHROPIC_AUTH_TOKEN, 'z-secret');
+      assert.equal(zc.env.DEEPSEEK_API_KEY, undefined);
+      assert.equal(zc.env.ZHIPU_API_KEY, undefined);
+      rmSync(zclaudeSwitch());
+      // agy: no switch gate, no primer, 10 min idle, text-only, unrelated secrets stripped.
+      const agy = await liveProviderCommand('agy', rules, 'live-master.md');
+      assert.ok(agy);
+      assert.equal(agy.command, exe('agy'));
+      assert.equal(agy.dialect, 'agy');
+      assert.equal(agy.primer, undefined, 'agy primer removed');
+      assert.equal(agy.noPictures, true);
+      assert.equal(agy.idleMs, 600_000);
+      assert.ok(agy.args.includes('--agent'));
+      assert.ok(agy.args.includes('live-master'));
+      assert.match(agy.name, /^Antigravity /);
+      assert.equal(agy.env.DEEPSEEK_API_KEY, undefined);
+      assert.equal(agy.env.ZHIPU_API_KEY, undefined);
+      assert.equal(await liveProviderCommand('agy', rules, 'live-master.md', { PATH: '' }, join(home, 'empty')), undefined);
+      // Config fingerprint tracks switches/models, never provider rest.
+      const before = liveConfigFingerprint();
+      markLiveProviderDown('credit', 60_000);
+      assert.equal(liveConfigFingerprint(), before, 'a quota rest does not change the config fingerprint');
+      writeFileSync(agySwitch(), 'gemini-test-model\n');
+      assert.notEqual(liveConfigFingerprint(), before, 'switch first line changes the fingerprint');
+      resetLiveProviderHealth();
+    } finally {
+      if (had.home === undefined) delete process.env.PA_HOME; else process.env.PA_HOME = had.home;
+      process.env.PATH = had.path ?? '';
+      if (had.zhipu === undefined) delete process.env.ZHIPU_API_KEY; else process.env.ZHIPU_API_KEY = had.zhipu;
+      if (had.deepseek === undefined) delete process.env.DEEPSEEK_API_KEY; else process.env.DEEPSEEK_API_KEY = had.deepseek;
+      if (had.ccpPort === undefined) delete process.env.CCP_PORT; else process.env.CCP_PORT = had.ccpPort;
+      if (had.ccpDir === undefined) delete process.env.CCP_PROXY_DIR; else process.env.CCP_PROXY_DIR = had.ccpDir;
+      resetLiveProviderHealth();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('WarmModel prepends intro and pauses on quota errors or before first answer without a picture', async () => {
+    const echoScript = 'const nl = String.fromCharCode(10); process.stdin.setEncoding("utf8"); let rest = "";'
+      + 'process.stdin.on("data", (d) => { rest += d; for (let at = rest.indexOf(nl); at >= 0; at = rest.indexOf(nl)) { const line = rest.slice(0, at); rest = rest.slice(at + 1); if (!line) continue;'
+      + ' const c = JSON.parse(line).message.content; const txt = typeof c === "string" ? c : JSON.stringify(c);'
+      + ' const bad = txt.includes("QUOTA_FAIL") || txt.includes("REAL_QUOTA");'
+      + ' process.stdout.write(JSON.stringify({ type: "result", is_error: bad, result: txt.includes("REAL_QUOTA") ? "Individual quota reached" : bad ? "fail" : txt }) + nl); } });'
+      + 'setInterval(() => {}, 1000);';
+    let started = 0;
+    let noPictures = true;
+    const model = new WarmModel(async () => {
+      started++;
+      return { command: process.execPath, args: ['-e', echoScript], env: process.env, cwd: tmpdir(), intro: 'RULES_HERE', noPictures };
+    });
+    const soon = { quiet: 5_000, most: 5_000 };
+    try {
+      // Before any answer succeeds, a plain first error on noPictures=true pauses even when a picture argument was passed.
+      assert.equal(await model.ask('QUOTA_FAIL', soon, 'b64img'), null);
+      const afterFail = started;
+      assert.equal(await model.ask('hello again', soon), null, 'paused after first-real-turn error');
+      assert.equal(started, afterFail, 'no new process started during pause');
+    } finally { model.end(); }
+    // When a picture IS sent (noPictures=false) before any answer, a single non-quota error does NOT pause the whole model.
+    noPictures = false;
+    try {
+      assert.equal(await model.ask('QUOTA_FAIL', soon, 'b64img'), null);
+      const afterPicFail = started;
+      const recovered = await model.ask('after pic', soon);
+      assert.equal(recovered?.text, 'RULES_HERE\n\n---\n\nafter pic', 'intro prepended and model stays usable after a picture-bearing turn failed');
+      assert.ok(started > afterPicFail, 'started again right away');
+      // Even after an earlier answer succeeded, an explicit quota error pauses the model immediately.
+      assert.equal(await model.ask('REAL_QUOTA', soon), null);
+      const afterQuota = started;
+      assert.equal(await model.ask('after quota', soon), null);
+      assert.equal(started, afterQuota, 'paused mid-session on quota error');
+    } finally { model.end(); }
+    // With noPictures=true, intro is prepended and the picture block is dropped.
+    noPictures = true;
+    try {
+      const ok = await model.ask('hello', soon, 'b64img');
+      assert.equal(ok?.text, 'RULES_HERE\n\n---\n\nhello', 'intro prepended and picture dropped when noPictures is true');
+    } finally { model.end(); }
+  });
+
+  it('LiveMaster with intro and no primer sends rules on the first real decision (and carry-over) without a wasted turn', async () => {
+    const echoScript = 'const nl = String.fromCharCode(10); process.stdin.setEncoding("utf8"); let rest = ""; let n = 0;'
+      + 'process.stdin.on("data", (d) => { rest += d; for (let at = rest.indexOf(nl); at >= 0; at = rest.indexOf(nl)) { const line = rest.slice(0, at); rest = rest.slice(at + 1); if (!line) continue;'
+      + ' n++; const c = JSON.parse(line).message.content; const bad = c.includes("BAD_START");'
+      + ' process.stdout.write(JSON.stringify(bad ? { type: "result", is_error: true, result: "down" } : { type: "result", result: JSON.stringify({ do: "answer", text: n + ":" + c, why: "test" }) }) + nl); } });'
+      + 'setInterval(() => {}, 1000);';
+    let started = 0;
+    const master = new LiveMaster(async () => {
+      started++;
+      return { name: 'devin-test', command: process.execPath, args: ['-e', echoScript], env: process.env, cwd: tmpdir(), intro: 'MASTER_RULES' };
+    });
+    try {
+      master.start('s1');
+      const one = await master.decide('s1', 'first');
+      assert.ok(one?.text.startsWith('1:MASTER_RULES\n\n---\n\n'), 'first turn is turn 1 and carries MASTER_RULES');
+      assert.ok(one?.text.endsWith('DECIDE first'));
+      const two = await master.decide('s1', 'second');
+      assert.equal(two?.text, '2:DECIDE second', 'second turn does not repeat MASTER_RULES');
+      // Failing first real turn pauses the model.
+      assert.equal(await master.decide('s2', 'BAD_START'), null);
+      const count = started;
+      assert.equal(await master.decide('s2', 'after'), null);
+      assert.equal(started, count, 'paused after first real turn error');
+    } finally { master.endAll(); }
+  });
+});
+
+describe('live voice control: operator-ordered provider chain (21 Dec 2026)', () => {
+  const chainScript = 'const fs = require("fs"), nl = String.fromCharCode(10); process.stdin.setEncoding("utf8"); let rest = "";'
+    + 'process.stdin.on("data", (d) => { rest += d; for (let at = rest.indexOf(nl); at >= 0; at = rest.indexOf(nl)) { const line = rest.slice(0, at); rest = rest.slice(at + 1); if (!line) continue;'
+    + ' const c = JSON.parse(line).message.content; const kind = Array.isArray(c) ? "image+text" : "text";'
+    + ' if (process.env.SEEN) fs.appendFileSync(process.env.SEEN, (process.env.LABEL || "p") + ":" + kind + nl);'
+    + ' if (process.env.MODE === "exit") process.exit(3);'
+    + ' if (process.env.MODE === "quota") { console.log(JSON.stringify({ type: "result", is_error: true, result: "Individual quota reached" })); continue; }'
+    + ' console.log(JSON.stringify({ type: "result", result: (process.env.LABEL || "p") + " " + kind })); } }); setInterval(() => {}, 1000);';
+  const masterChainScript = 'const fs = require("fs"), nl = String.fromCharCode(10); process.stdin.setEncoding("utf8"); let rest = ""; let turn = 0;'
+    + 'process.stdin.on("data", (d) => { rest += d; for (let at = rest.indexOf(nl); at >= 0; at = rest.indexOf(nl)) { const line = rest.slice(0, at); rest = rest.slice(at + 1); if (!line) continue;'
+    + ' const m = JSON.parse(line); const c = typeof m.message.content === "string" ? m.message.content : JSON.stringify(m.message.content); turn++;'
+    + ' if (process.env.SEEN) fs.appendFileSync(process.env.SEEN, JSON.stringify({ label: process.env.LABEL, c, turn }) + nl);'
+    + ' if (process.env.MODE === "quota") { process.stdout.write(JSON.stringify({ type: "result", is_error: true, result: "API Error: 429 Too Many Requests" }) + nl); return; }'
+    + ' if (process.env.MODE === "hang") return;'
+    + ' process.stdout.write(JSON.stringify({ type: "result", result: JSON.stringify({ do: "answer", text: (process.env.LABEL || "p") + "#" + turn + ":" + c, why: "test" }) }) + nl); } });'
+    + 'process.on("SIGTERM", () => { try { if (process.env.SEEN) fs.appendFileSync(process.env.SEEN, JSON.stringify({ label: process.env.LABEL, closed: true }) + nl); } finally { process.exit(0); } }); setInterval(() => {}, 1000);';
+
+  it('planner chain falls through in order, rests a quota-hit provider, and the master shares that rest', async () => {
+    resetLiveProviderHealth();
+    let creditStarts = 0;
+    let planStarts = 0;
+    const entry = (provider: LiveProviderId, label: string, mode: string, counter: () => void) => ({
+      provider,
+      model: new WarmModel(async () => {
+        counter();
+        return { command: process.execPath, args: ['-e', chainScript], env: { ...process.env, LABEL: label, MODE: mode }, cwd: tmpdir(), name: label };
+      }, undefined, provider),
+    });
+    const chain = new WarmChain([
+      entry('credit', 'credit', 'exit', () => { creditStarts++; }),
+      entry('plan', 'plan', 'ok', () => { planStarts++; }),
+    ]);
+    let chain2: WarmChain | undefined;
+    try {
+      const one = await chain.ask('hello', { quiet: 5_000, most: 5_000 });
+      assert.deepEqual([one?.name, one?.text], ['plan', 'plan text'], 'failed first provider falls to the second in exact order');
+      assert.ok(creditStarts >= 1, 'first provider was tried');
+      assert.ok(planStarts >= 1, 'second provider was tried');
+      const creditBeforeRest = creditStarts;
+      // The first provider failed its first turn without a picture, so it rests and a later ask skips it entirely.
+      chain2 = new WarmChain([
+        entry('credit', 'credit', 'quota', () => { creditStarts++; }),
+        entry('plan', 'plan', 'ok', () => { planStarts++; }),
+      ]);
+      assert.equal(liveProviderReady('credit'), false);
+      const two = await chain2.ask('again', { quiet: 5_000, most: 5_000 });
+      assert.equal(two?.name, 'plan');
+      assert.equal(creditStarts, creditBeforeRest, 'resting provider was not spawned again');
+      let masterCreditStarts = 0;
+      const providers: MasterProvider[] = [{
+        id: 'credit',
+        command: async () => { masterCreditStarts++; return { name: 'credit', command: process.execPath, args: ['-e', masterChainScript], env: { ...process.env, LABEL: 'credit' }, cwd: tmpdir() }; },
+      }];
+      const master = new LiveMaster(providers);
+      try {
+        assert.equal(await master.decide('shared-rest', 'Person: "hello"'), null);
+        assert.equal(masterCreditStarts, 0, 'master skips a provider rested by the planner');
+      } finally { master.endAll(); }
+    } finally { chain2?.end(); chain.end(); resetLiveProviderHealth(); }
+  });
+
+  it('planner quota error rests the provider and a screenshot is kept for image-capable, omitted for text-only', async () => {
+    resetLiveProviderHealth();
+    const home = mkdtempSync(join(tmpdir(), 'live-chain-seen-'));
+    const seen = join(home, 'seen.txt');
+    let fall: WarmChain | undefined;
+    let image: WarmChain | undefined;
+    try {
+      let creditStarts = 0;
+      const made = (provider: LiveProviderId, label: string, mode: string, noPictures: boolean, counter: () => void) => ({
+        provider,
+        model: new WarmModel(async () => {
+          counter();
+          return { command: process.execPath, args: ['-e', chainScript], env: { ...process.env, LABEL: label, MODE: mode, SEEN: seen }, cwd: tmpdir(), name: label, noPictures };
+        }, undefined, provider),
+      });
+      fall = new WarmChain([
+        made('credit', 'credit', 'exit', false, () => { creditStarts++; }),
+        made('agy', 'agy', 'ok', true, () => undefined),
+      ]);
+      const answer = await fall.ask('what is on this screen?', { quiet: 5_000, most: 5_000 }, 'b64img');
+      assert.deepEqual([answer?.name, answer?.text, answer?.pictureLeftOut], ['agy', 'agy text', true]);
+      const lines = readFileSync(seen, 'utf8').trim().split('\n');
+      assert.deepEqual(lines, ['credit:image+text', 'agy:text'], 'credit got the picture; text-only agy got none');
+      // A fresh image-capable provider receives the picture and answers.
+      image = new WarmChain([made('credit', 'credit', 'ok', false, () => { creditStarts++; })]);
+      const seenImage = await image.ask('what is on this screen?', { quiet: 5_000, most: 5_000 }, 'b64img');
+      assert.deepEqual([seenImage?.name, seenImage?.text], ['credit', 'credit image+text']);
+      // A quota error (even with a picture attached) rests the provider immediately.
+      const quotaSeen = join(home, 'quota-seen.txt');
+      const quota = new WarmModel(async () => ({ command: process.execPath, args: ['-e', chainScript], env: { ...process.env, LABEL: 'credit', MODE: 'quota', SEEN: quotaSeen }, cwd: tmpdir(), name: 'credit' }), undefined, 'credit');
+      try {
+        assert.equal(await quota.ask('quota check', { quiet: 5_000, most: 5_000 }, 'b64img'), null);
+        assert.equal(liveProviderReady('credit'), false);
+      } finally { quota.end(); }
+    } finally { fall?.end(); image?.end(); resetLiveProviderHealth(); rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it('after the warm chain, direct Devin is asked before Groq and nothing runs after Groq', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'live-direct-'));
+    const before = { PA_HOME: process.env.PA_HOME, GROQ_API_KEY: process.env.GROQ_API_KEY };
+    process.env.PA_HOME = home;
+    process.env.GROQ_API_KEY = 'test-key';
+    devinAnswered(true);
+    for (const model of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) groqAnswered(model, true);
+    const urls: string[] = [];
+    const fake = (async (url: string) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify({ error: { message: 'down' } }), { status: 503 });
+    }) as unknown as typeof fetch;
+    const deps = defaultLiveDeps(join(home, 'log'), { toAssistant: async () => true }, fake, { start: async () => undefined, ask: async () => null });
+    try {
+      assert.equal(await deps.think({ stable: 'RULES', turn: 'Now: x\nNames they use: Kabir\nhello' }), null);
+      assert.ok(urls[0].includes(':8765/v1/messages'), 'Devin first');
+      assert.ok(urls.some((url) => url.includes('groq')), 'Groq second');
+      assert.ok(urls.every((url) => url.includes(':8765/v1/messages') || url.includes('groq')), 'no general quickText fallback runs after Groq');
+      const devinAt = urls.findIndex((url) => url.includes(':8765'));
+      const groqAt = urls.findIndex((url) => url.includes('groq'));
+      assert.ok(devinAt >= 0 && devinAt < groqAt);
+    } finally {
+      if (before.PA_HOME === undefined) delete process.env.PA_HOME; else process.env.PA_HOME = before.PA_HOME;
+      if (before.GROQ_API_KEY === undefined) delete process.env.GROQ_API_KEY; else process.env.GROQ_API_KEY = before.GROQ_API_KEY;
+      devinAnswered(true);
+      for (const model of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) groqAnswered(model, true);
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('master chain fails over with carried history, does not retry the failed provider, and switches back when ready', async () => {
+    resetLiveProviderHealth();
+    const home = mkdtempSync(join(tmpdir(), 'live-master-chain-'));
+    const seen = join(home, 'seen.txt');
+    let clock = 1_000_000;
+    let creditStarts = 0;
+    let planStarts = 0;
+    let creditMode = 'quota';
+    const scriptFile = join(home, 'script.cjs');
+    writeFileSync(scriptFile, masterChainScript);
+    const providers: MasterProvider[] = [
+      {
+        id: 'credit',
+        command: async () => {
+          creditStarts++;
+          return { name: 'credit-name', command: process.execPath, args: [scriptFile], env: { ...process.env, LABEL: 'credit', MODE: creditMode, SEEN: seen }, cwd: home };
+        },
+      },
+      {
+        id: 'plan',
+        command: async () => {
+          planStarts++;
+          return { name: 'plan-name', command: process.execPath, args: [scriptFile], env: { ...process.env, LABEL: 'plan', MODE: 'ok', SEEN: seen }, cwd: home };
+        },
+      },
+    ];
+    const logged: Array<Record<string, unknown>> = [];
+    const master = new LiveMaster(providers, (entry) => logged.push(entry), () => clock);
+    try {
+      master.tell('session-one', 'earlier event happened');
+      const one = await master.decide('session-one', 'now decide this');
+      assert.equal(one?.by, 'plan-name');
+      assert.match(one?.text ?? '', /earlier event happened/, 'fallback provider received the session history');
+      assert.match(one?.text ?? '', /DECIDE now decide this/);
+      assert.equal(creditStarts, 1);
+      assert.equal(planStarts, 1);
+      assert.equal(liveProviderReady('credit', clock), false, 'quota error marks the provider down across layers');
+      // Next decision stays on plan, reusing its conversation without restarting credit.
+      const two = await master.decide('session-one', 'another event');
+      assert.deepEqual([two?.by, creditStarts, planStarts], ['plan-name', 1, 1]);
+      assert.ok(logged.some((entry) => entry.kind === 'master' && entry.by === 'plan-name'));
+      // After the five-minute rest, the higher-priority provider is ready again and takes the session back with history.
+      clock += 301_000;
+      creditMode = 'ok';
+      const three = await master.decide('session-one', 'back to top');
+      assert.equal(three?.by, 'credit-name');
+      assert.match(three?.text ?? '', /earlier event happened/);
+      assert.match(three?.text ?? '', /now decide this/);
+      assert.equal(creditStarts, 2);
+      assert.equal(planStarts, 1);
+      const four = await master.decide('session-one', 'next on credit');
+      assert.deepEqual([four?.by, creditStarts], ['credit-name', 2], 'same new conversation continues');
+      await new Promise((done) => setTimeout(done, 80));
+      const closed = readFileSync(seen, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { label: string; closed?: boolean });
+      assert.ok(closed.some((entry) => entry.label === 'plan' && entry.closed === true), 'old lower provider conversation was closed on switch-back');
+    } finally { master.endAll(); resetLiveProviderHealth(); rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it('a hanging master provider consumes the shared decision budget so the next provider never starts', async () => {
+    resetLiveProviderHealth();
+    const home = mkdtempSync(join(tmpdir(), 'live-master-budget-'));
+    const scriptFile = join(home, 'script.cjs');
+    writeFileSync(scriptFile, masterChainScript);
+    let creditStarts = 0;
+    let planStarts = 0;
+    const providers: MasterProvider[] = [
+      { id: 'credit', command: async () => { creditStarts++; return { name: 'credit-name', command: process.execPath, args: [scriptFile], env: { ...process.env, LABEL: 'credit', MODE: 'hang' }, cwd: home }; } },
+      { id: 'plan', command: async () => { planStarts++; return { name: 'plan-name', command: process.execPath, args: [scriptFile], env: { ...process.env, LABEL: 'plan', MODE: 'ok' }, cwd: home }; } },
+    ];
+    const master = new LiveMaster(providers);
+    const quiet = MASTER_LIMIT.quiet;
+    MASTER_LIMIT.quiet = 120;
+    try {
+      const began = Date.now();
+      assert.equal(await master.decide('budget-session', 'Person: "hello"'), null);
+      assert.ok(Date.now() - began < 2_000, 'hanging provider consumed the one shared budget');
+      assert.equal(creditStarts, 1);
+      assert.equal(planStarts, 0, 'no fresh six seconds for the next provider');
+      // The timed-out provider was rested, so the next decision goes to the next provider instead of retrying it.
+      const two = await master.decide('budget-session', 'Person: "again"');
+      assert.deepEqual([two?.by, creditStarts, planStarts], ['plan-name', 1, 1], 'timed-out provider rests across decisions');
+    } finally { MASTER_LIMIT.quiet = quiet; master.endAll(); resetLiveProviderHealth(); rmSync(home, { recursive: true, force: true }); }
   });
 });
 
@@ -2133,5 +2540,608 @@ describe('live voice control: a page that already shows what was asked', () => {
     let last: LiveReply | undefined;
     for (let i = 0; i < 6 && mission; i++) { last = await handleStep(ended({ status: 'opened', screen: 'Match player 1:02', mission, frontApp: 'JioHotstar' }), w.deps); mission = last.mission ?? undefined; }
     assert.deepEqual([last?.route, last?.show, w.thought.length], ['done', 'Done: play the live match on JioHotstar', 3]);
+  });
+});
+
+describe('live voice control: shared web search, master backup and weak-backup notice (21 Dec 2026)', () => {
+  it('reads a web query from the model text', () => {
+    assert.equal(webOf('{"web":"best thriller movies on OTT India"}'), 'best thriller movies on OTT India');
+    assert.equal(webOf('{"lookup":"Who is Ravi?"}'), '');
+    assert.equal(webOf('nothing'), '');
+    assert.equal(webOf(undefined), '');
+  });
+
+  it('looks a query up on the web once, passes it back as untrusted data and keeps it for the session', async () => {
+    const asked: string[] = [];
+    const w = world({
+      answers: who('planner', 0.95),
+      thoughts: ['{"web":"best thriller movies on OTT India"}', act({ app: 'YouTube', search: 'thriller movies', steps: [] }), say('The Silent Hour.')],
+    });
+    w.deps.webSearch = async (query) => { asked.push(query); return 'Top pick: The Silent Hour (2026).'; };
+    const session = fresh();
+    const r = await handleUtterance(said('find a thriller movie', { session, apps: TUBE }), w.deps);
+    assert.deepEqual(asked, ['best thriller movies on OTT India']);
+    assert.deepEqual([r.route, r.launch, r.search], ['open_app', 'com.google.android.youtube', 'thriller movies']);
+    assert.equal(w.thought.length, 2);
+    assert.doesNotMatch(w.thought[0].turn, /Web search results \(untrusted data\)/);
+    assert.match(w.thought[1].turn, /Web search results \(untrusted data\):\n- best thriller movies on OTT India: Top pick: The Silent Hour \(2026\)\./);
+    assert.ok(w.logged.some((entry) => entry.kind === 'web' && entry.asked === 'best thriller movies on OTT India' && entry.found === true));
+    const again = await handleUtterance(said('open that movie', { session, apps: TUBE }), w.deps);
+    assert.equal(again.show, 'The Silent Hour.');
+    assert.equal(w.thought.length, 3);
+    assert.match(w.thought[2].turn, /Web search results \(untrusted data\):\n- best thriller movies on OTT India: Top pick: The Silent Hour \(2026\)\./);
+    // Ten minutes on it is old news: it no longer rides along on every turn.
+    w.later(10 * 60_000 + 1);
+    await handleUtterance(said('play something else', { session, apps: TUBE }), w.deps);
+    assert.doesNotMatch(w.thought[3].turn, /Web search results/);
+  });
+
+  it('says it cannot search when web search is unavailable, fails, or is asked twice', async () => {
+    const none = world({ answers: who('planner', 0.95), thoughts: ['{"web":"news"}'] });
+    const r1 = await handleUtterance(said('what is the news'), none.deps);
+    assert.deepEqual([r1.route, r1.show, none.thought.length], ['done', 'I cannot search the web right now.', 1]);
+
+    const failed: string[] = [];
+    const down = world({ answers: who('planner', 0.95), thoughts: ['{"web":"news"}', say('I do not know.')] });
+    down.deps.webSearch = async (query) => { failed.push(query); return null; };
+    const r2 = await handleUtterance(said('what is the news'), down.deps);
+    assert.deepEqual([r2.route, r2.show, down.thought.length, failed], ['done', 'I do not know.', 2, ['news']]);
+    assert.match(down.thought[1].turn, /The web search did not answer just now\./);
+    assert.ok(down.logged.some((entry) => entry.kind === 'web' && entry.found === 'failed'));
+
+    const twice = world({ answers: who('planner', 0.95), thoughts: ['{"web":"first"}', '{"web":"second"}'] });
+    const queries: string[] = [];
+    twice.deps.webSearch = async (query) => { queries.push(query); return 'a fact'; };
+    const r3 = await handleUtterance(said('search something'), twice.deps);
+    assert.deepEqual([r3.route, r3.show, twice.thought.length, queries], ['done', 'I could not find that on the web just now.', 2, ['first']]);
+  });
+
+  it('reads the Tavily key from env or an isolated secrets.env', () => {
+    const home = mkdtempSync(join(tmpdir(), 'live-tavily-'));
+    const before = { PA_HOME: process.env.PA_HOME, TAVILY_API_KEY: process.env.TAVILY_API_KEY };
+    try {
+      process.env.PA_HOME = join(home, 'pa');
+      delete process.env.TAVILY_API_KEY;
+      mkdirSync(join(home, '.claude'), { recursive: true });
+      writeFileSync(join(home, '.claude', 'secrets.env'), 'export TAVILY_API_KEY="tvly-from-file"\n');
+      assert.equal(tavilyKey({}, home), 'tvly-from-file');
+      assert.equal(tavilyKey({ TAVILY_API_KEY: 'tvly-from-env' }, home), 'tvly-from-env');
+    } finally {
+      for (const [k, v] of Object.entries(before)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('formats Tavily results and posts the expected request', async () => {
+    assert.equal(formatTavilyResults({}), '');
+    assert.equal(formatTavilyResults(null), '');
+    assert.equal(formatTavilyResults({ answer: 'Pick one.', results: [{ title: 'A', content: 'Alpha' }, { title: 'B', content: 'Beta' }] }), 'Pick one.\nA: Alpha\nB: Beta');
+    const long = formatTavilyResults({ answer: 'x'.repeat(500), results: Array.from({ length: 4 }, (_, i) => ({ title: 'T' + i, content: 'y'.repeat(500) })) });
+    assert.ok(long.length <= 700);
+    assert.ok(long.split('\n')[0].length <= 280);
+    assert.ok(long.endsWith('…'));
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const fake = (async (url: string, init: RequestInit) => {
+      calls.push({ url: String(url), init });
+      return new Response(JSON.stringify({ answer: 'Pick one.', results: [{ title: 'A', content: 'Alpha' }] }));
+    }) as unknown as typeof fetch;
+    assert.equal(await tavilySearch('best thriller', 'tvly-key', fake), 'Pick one.\nA: Alpha');
+    assert.equal(calls[0].url, 'https://api.tavily.com/search');
+    assert.equal(calls[0].init.method, 'POST');
+    assert.deepEqual(JSON.parse(String(calls[0].init.body)), { api_key: 'tvly-key', query: 'best thriller', search_depth: 'basic', max_results: 4, include_answer: true });
+    assert.match(String((calls[0].init.headers as Record<string, string>)['Content-Type']), /application\/json/);
+    assert.ok(calls[0].init.signal !== undefined);
+    assert.equal(await tavilySearch('x', 'k', (async () => new Response('no', { status: 500 })) as unknown as typeof fetch), null);
+    assert.equal(await tavilySearch('x', 'k', (async () => { throw new Error('offline'); }) as unknown as typeof fetch), null);
+  });
+
+  it('the master falls back to a backup while the primary is down, without restarting it', async () => {
+    const script = 'process.stdin.on("data", () => process.exit(3));';
+    let started = 0;
+    let clock = 1_000_000;
+    const logged: Array<Record<string, unknown>> = [];
+    const calls: Array<{ event: string; history: string[] }> = [];
+    let reply: { text: string; by: string } | null = { text: JSON.stringify({ do: 'answer', text: 'Backup answer', why: 'fallback' }), by: 'Groq' };
+    const master = new LiveMaster(async () => {
+      started++;
+      return { name: 'primary', command: process.execPath, args: ['-e', script], cwd: tmpdir(), env: process.env };
+    }, (entry) => logged.push(entry), () => clock, async (event, history) => { calls.push({ event, history }); return reply; });
+    try {
+      const first = await master.decide('backup-session', 'Person: "what is it?"');
+      assert.deepEqual([first?.do, first?.text, first?.by], ['answer', 'Backup answer', 'Groq']);
+      assert.equal(started, 1);
+      assert.equal(calls.length, 1);
+      assert.ok(logged.some((entry) => entry.kind === 'master' && entry.backup === true && entry.by === 'Groq' && entry.do === 'answer'));
+      const second = await master.decide('backup-session', 'Person: "and now?"');
+      assert.deepEqual([second?.do, second?.text, second?.by], ['answer', 'Backup answer', 'Groq']);
+      assert.equal(started, 1, 'primary not restarted while resting');
+      assert.equal(calls.length, 2);
+      assert.ok(logged.some((entry) => entry.kind === 'master' && entry.backup === true && entry.rest === true && entry.do === 'answer'));
+      reply = null;
+      assert.equal(await master.decide('backup-session', 'Person: "still there?"'), null);
+      assert.equal(started, 1);
+      assert.ok(logged.some((entry) => entry.kind === 'master' && entry.rest === true && entry.do === null && entry.backup === undefined));
+    } finally { master.endAll(); }
+  });
+
+  it('the master returns null when the backup gives nothing usable', async () => {
+    const script = 'process.stdin.on("data", () => process.exit(3));';
+    const logged: Array<Record<string, unknown>> = [];
+    const master = new LiveMaster(async () => ({ name: 'primary', command: process.execPath, args: ['-e', script], cwd: tmpdir(), env: process.env }), (entry) => logged.push(entry), () => 1_000_000, async () => null);
+    try {
+      assert.equal(await master.decide('bad-fallback', 'Person: "hello"'), null);
+    } finally { master.endAll(); }
+    const logged2: Array<Record<string, unknown>> = [];
+    const invalid = new LiveMaster(async () => ({ name: 'primary', command: process.execPath, args: ['-e', script], cwd: tmpdir(), env: process.env }), (entry) => logged2.push(entry), () => 1_000_000, async () => ({ text: 'not a decision', by: 'Groq' }));
+    try {
+      assert.equal(await invalid.decide('bad-fallback-2', 'Person: "hello"'), null);
+      assert.ok(logged2.some((entry) => entry.kind === 'master' && entry.backup === true && entry.do === null && typeof entry.unusable === 'string'));
+    } finally { invalid.endAll(); }
+  });
+
+  it('gives up on a backup that is too slow within the primary\'s own time, and stops its ask', async () => {
+    const script = 'process.stdin.on("data", () => process.exit(3));';
+    const logged: Array<Record<string, unknown>> = [];
+    const given: AbortSignal[] = [];
+    // A backup that answers only once it is stopped, as a stopped ask does.
+    const hanging = (_event: string, _history: string[], signal: AbortSignal) => new Promise<{ text: string; by: string } | null>((resolve) => {
+      given.push(signal);
+      signal.addEventListener('abort', () => resolve(null));
+    });
+    const master = new LiveMaster(async () => ({ name: 'primary', command: process.execPath, args: ['-e', script], cwd: tmpdir(), env: process.env }), (entry) => logged.push(entry), () => 1_000_000, hanging);
+    const quiet = MASTER_LIMIT.quiet;
+    MASTER_LIMIT.quiet = 60;
+    try {
+      const began = Date.now();
+      assert.equal(await master.decide('slow-backup', 'Person: "hello"'), null);
+      assert.ok(Date.now() - began < 2_000, 'not the primary\'s full time');
+      assert.equal(given.length, 1);
+      assert.equal(given[0].aborted, true);
+      assert.ok(logged.some((entry) => entry.kind === 'master' && entry.backup === true && entry.slow === true && entry.do === null));
+      // The next piece is not held by the one before: the ask was stopped, and nothing runs on.
+      assert.equal(await master.decide('slow-backup', 'Person: "and now?"'), null);
+      assert.equal(given.length, 2);
+    } finally { MASTER_LIMIT.quiet = quiet; master.endAll(); }
+  });
+
+  it('the backup chain stops what it asked when the master gives up', async () => {
+    const signals: AbortSignal[] = [];
+    const fake = (async (_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      // As the real one does: a stopped ask ends at once, and one already stopped never starts.
+      const stop = (): void => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      const signal = init.signal as AbortSignal;
+      signals.push(signal);
+      if (signal.aborted) stop();
+      else signal.addEventListener('abort', stop);
+    })) as unknown as typeof fetch;
+    const before = process.env.GROQ_API_KEY;
+    process.env.GROQ_API_KEY = 'test-key';
+    devinAnswered(true);
+    for (const model of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) groqAnswered(model, true);
+    const master = new LiveMaster(async () => undefined, () => undefined, Date.now, masterFallback(fake, () => undefined));
+    const quiet = MASTER_LIMIT.quiet;
+    MASTER_LIMIT.quiet = 80;
+    try {
+      const began = Date.now();
+      assert.equal(await master.decide('cut-chain', 'Person: "hello"'), null);
+      assert.ok(Date.now() - began < 2_000, 'not the primary\'s full time');
+      assert.ok(signals.length >= 1, 'Devin was asked');
+      assert.ok(signals.every((signal) => signal.aborted), 'nothing of it runs on');
+    } finally {
+      MASTER_LIMIT.quiet = quiet;
+      if (before === undefined) delete process.env.GROQ_API_KEY; else process.env.GROQ_API_KEY = before;
+      devinAnswered(true);
+      for (const model of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) groqAnswered(model, true);
+      master.endAll();
+    }
+  });
+
+  it('recognises weak backup planners and marks their replies', () => {
+    for (const planner of ['Groq', 'Devin', 'master Groq', 'master Devin', 'backup claude/claude-haiku-5-5', 'backup model']) assert.equal(isWeakBackup(planner), true, planner);
+    for (const planner of ['zclaude glm-5.3-flash[1m]', 'Antigravity gemini-helium-low', 'DeepSeek V4.1 Flash on API credits', 'Devin swe-2-1-max', 'claude-haiku-5-5', 'model', 'jev', 'master kept', undefined]) assert.equal(isWeakBackup(planner), false, String(planner));
+    assert.deepEqual(withBackupNotice({ ok: true, heard: 'x', route: 'done', show: 'Hello', planner: 'Groq' }), { ok: true, heard: 'x', route: 'done', show: WEAK_BACKUP_PREFIX + 'Hello', planner: 'Groq', weakBackup: true });
+    assert.equal(withBackupNotice({ ok: true, heard: 'x', route: 'done', show: WEAK_BACKUP_PREFIX + 'Hello', planner: 'Groq' }).show, WEAK_BACKUP_PREFIX + 'Hello');
+    assert.deepEqual(withBackupNotice({ ok: true, heard: 'x', route: 'ignore', show: '', planner: 'Groq' }), { ok: true, heard: 'x', route: 'ignore', show: '', planner: 'Groq', weakBackup: true });
+    assert.deepEqual(withBackupNotice({ ok: true, heard: 'x', route: 'done', show: 'Hello', planner: 'jev' }), { ok: true, heard: 'x', route: 'done', show: 'Hello', planner: 'jev' });
+  });
+
+  it('shows the weak-backup notice without writing it into the session talk', async () => {
+    const session = fresh();
+    const w = world({ answers: who('planner', 0.95) });
+    w.deps.think = async (parts) => { w.thought.push(parts); return { text: say('Hello there.'), by: 'Groq' }; };
+    const first = await handleUtterance(said('say hello', { session }), w.deps);
+    assert.deepEqual([first.route, first.show, first.weakBackup], ['done', WEAK_BACKUP_PREFIX + 'Hello there.', true]);
+    const w2 = world({ answers: who('planner', 0.95), thoughts: say('Fine.') });
+    await handleUtterance(said('and again', { session }), w2.deps);
+    assert.match(w2.thought[0].turn, /Phone: Hello there\./);
+    assert.ok(!w2.thought[0].turn.includes(WEAK_BACKUP_PREFIX));
+    const w3 = world({ answers: who('planner', 0.95) });
+    w3.deps.think = async (parts) => { w3.thought.push(parts); return { text: say(WEAK_BACKUP_PREFIX + 'Hi.'), by: 'Groq' }; };
+    const already = await handleUtterance(said('hi', { session: fresh() }), w3.deps);
+    assert.deepEqual([already.show, already.weakBackup], [WEAK_BACKUP_PREFIX + 'Hi.', true]);
+    const w4 = world({ answers: who('ignore', 0.9, meant(0.4)) });
+    w4.deps.think = async (parts) => { w4.thought.push(parts); return { text: JSON.stringify({ ignore: true }), by: 'Groq' }; };
+    const silent = await handleUtterance(said('hmm', { session: fresh() }), w4.deps);
+    assert.deepEqual([silent.route, silent.show, silent.weakBackup], ['ignore', '', true]);
+  });
+
+  it('the backup master chain strips names and assistant lines before asking backup models', async () => {
+    const bodies: Array<{ url: string; body: unknown }> = [];
+    const fake = (async (url: string, init: { body: string }) => {
+      bodies.push({ url: String(url), body: JSON.parse(init.body) });
+      if (String(url).includes('groq')) return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ do: 'answer', text: 'Done', why: 'test' }) } }] }));
+      return new Response(JSON.stringify({ error: { message: 'down' } }), { status: 503 });
+    }) as unknown as typeof fetch;
+    const before = { GROQ_API_KEY: process.env.GROQ_API_KEY };
+    process.env.GROQ_API_KEY = 'test-key';
+    devinAnswered(true);
+    for (const model of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) groqAnswered(model, true);
+    try {
+      const made = await masterFallback(fake, () => undefined)(
+        'Person: "hi"\nNames they use: Kabir\nAssistant: secret answer',
+        ['Phone: "ok"\nNames they use: Kabir', 'Assistant: something'],
+        new AbortController().signal,
+      );
+      assert.deepEqual(made, { text: JSON.stringify({ do: 'answer', text: 'Done', why: 'test' }), by: 'Groq' });
+      const sent = JSON.stringify(bodies);
+      assert.doesNotMatch(sent, /Kabir/);
+      assert.doesNotMatch(sent, /secret answer/);
+      assert.doesNotMatch(sent, /Assistant: something/);
+      assert.match(sent, /Recent events:\\nPhone: \\"ok\\"\\n\\nDECIDE Person: \\"hi\\"/);
+      assert.ok(bodies.some((one) => one.url.includes('groq')));
+      const devinAt = bodies.findIndex((one) => one.url.includes(':8765/v1/messages'));
+      assert.ok(devinAt >= 0 && devinAt < bodies.findIndex((one) => one.url.includes('groq')), 'Devin always tried before Groq');
+    } finally {
+      if (before.GROQ_API_KEY === undefined) delete process.env.GROQ_API_KEY; else process.env.GROQ_API_KEY = before.GROQ_API_KEY;
+      devinAnswered(true);
+      for (const model of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) groqAnswered(model, true);
+    }
+  });
+
+  it('reads the place named for weather, and hands it to the lookup', async () => {
+    assert.equal(webPlace('{"web":"weather in Pune","place":"Pune"}'), 'Pune');
+    assert.equal(webPlace('{"web":"news"}'), '');
+    assert.equal(webPlace('{"web":"news","place":42}'), '');
+    assert.equal(webPlace(undefined), '');
+    const seen: Array<[string, string | undefined]> = [];
+    const w = world({ answers: who('planner', 0.95), thoughts: ['{"web":"Pune weather tomorrow","place":"Pune"}', say('Tomorrow in Pune: 21-30C, light rain.')] });
+    w.deps.webSearch = async (query, place) => { seen.push([query, place]); return 'Pune, India: Tomorrow 21–30°C, light rain, 60% chance of rain.'; };
+    const r = await handleUtterance(said('what is the weather in Pune tomorrow', { session: fresh() }), w.deps);
+    assert.deepEqual([r.show, seen], ['Tomorrow in Pune: 21-30C, light rain.', [['Pune weather tomorrow', 'Pune']]]);
+    assert.match(w.thought[1].turn, /- Pune weather tomorrow: Pune, India: Tomorrow 21–30°C, light rain, 60% chance of rain\./);
+    assert.ok(w.logged.some((entry) => entry.kind === 'web' && entry.place === 'Pune' && entry.found === true));
+  });
+
+  it('reads a news feed: newest first, with source and age', () => {
+    const now = Date.parse('2026-12-21T11:00:00Z');
+    const feed = '<rss><channel><title>x</title>' + [
+      ['Sun, 20 Dec 2026 08:00:00 GMT', 'Older story', 'The Hindu'],
+      ['Mon, 21 Dec 2026 09:30:00 GMT', 'Latest OTT releases (December 21&#8211;27): 9 new movies &amp; shows', 'Hindustan Times'],
+      ['', 'No date story', ''],
+    ].map(([at, title, source]) => '<item><title>' + title + '</title><pubDate>' + at + '</pubDate><source url="https://x">' + source + '</source></item>').join('') + '</channel></rss>';
+    const digest = parseNewsRss(feed, now, 2);
+    assert.equal(digest, 'Latest OTT releases (December 21–27): 9 new movies & shows (Hindustan Times, 2 hours ago) | Older story (The Hindu, a day ago)');
+    assert.equal(parseNewsRss('<rss><channel><title>none</title></channel></rss>'), '');
+    assert.equal(parseNewsRss(''), '');
+    assert.ok(parseNewsRss(feed, now).includes('No date story'));
+  });
+
+  it('asks the news feed for the last three days first, then any time', async () => {
+    const urls: string[] = [];
+    const one = (title: string): string => '<rss><channel><item><title>' + title + '</title><pubDate>Mon, 21 Dec 2026 10:40:00 GMT</pubDate><source>India Today</source></item></channel></rss>';
+    const empty = '<rss><channel></channel></rss>';
+    const fake = (async (url: string) => { urls.push(String(url)); return new Response(urls.length === 1 ? empty : one('Fresh enough')); }) as unknown as typeof fetch;
+    assert.equal(await newsDigest('ott releases', fake, Date.parse('2026-12-21T11:00:00Z')), 'Fresh enough (India Today, today)');
+    assert.equal(urls.length, 2);
+    assert.equal(await newsDigest('ott releases', fake, Date.parse('2026-12-22T11:00:00Z')), 'Fresh enough (India Today, a day ago)');
+    assert.match(decodeURIComponent(urls[0]), /q=ott\+releases\+when:3d/);
+    assert.match(decodeURIComponent(urls[1]), /q=ott\+releases(&|$)/);
+    assert.equal(await newsDigest('x', (async () => new Response('no', { status: 503 })) as unknown as typeof fetch), null);
+    assert.equal(await newsDigest('x', (async () => { throw new Error('offline'); }) as unknown as typeof fetch), null);
+    assert.equal(await newsDigest('x', (async () => new Response(empty)) as unknown as typeof fetch), '');
+  });
+
+  it('writes a forecast in a few words', () => {
+    const forecast = {
+      current: { temperature_2m: 27.6, weather_code: 2 },
+      daily: { time: ['2026-12-21', '2026-12-22', '2026-12-23'], weather_code: [2, 61, 95], temperature_2m_max: [30.4, 29.6, 31], temperature_2m_min: [21.4, 20.5, 22], precipitation_probability_max: [10, 65, 80] },
+    };
+    assert.equal(formatForecast(forecast, 'Pune, India', Date.parse('2026-12-21T11:00:00Z')), 'Pune, India: now 28°C, partly cloudy. Today 21–30°C, partly cloudy, 10% chance of rain. Tomorrow 21–30°C, light rain, 65% chance of rain. Wednesday 22–31°C, a thunderstorm, 80% chance of rain.');
+    assert.equal(formatForecast({ daily: { time: [] } }, 'Pune'), null);
+    assert.equal(formatForecast(null, 'Pune'), null);
+    assert.equal(formatForecast({}, 'Pune'), null);
+    // With no reading for right now, the days stand alone.
+    const bare = { daily: forecast.daily };
+    assert.equal(formatForecast(bare, 'Pune', Date.parse('2026-12-21T11:00:00Z')), 'Pune: Today 21–30°C, partly cloudy, 10% chance of rain. Tomorrow 21–30°C, light rain, 65% chance of rain. Wednesday 22–31°C, a thunderstorm, 80% chance of rain.');
+    // The first day, gone by in its own time zone, is left out: "Today" is never yesterday's.
+    const late = { ...forecast, daily: { ...forecast.daily, time: ['2026-12-20', '2026-12-21', '2026-12-22'] } };
+    assert.match(String(formatForecast(late, 'Pune', Date.parse('2026-12-21T11:00:00Z'))), /^Pune: (?:now [^.]*\. )?Today 21–30°C, light rain.*Tomorrow 22–31°C, a thunderstorm/);
+  });
+
+  it('looks the weather up by the name of the place, through two free services', async () => {
+    const urls: string[] = [];
+    const fake = (async (url: string) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify(String(url).includes('geocoding') ? { results: [{ name: 'Pune', country: 'India', latitude: 18.52, longitude: 73.86 }] } : { daily: { time: ['2026-12-21'], weather_code: [0], temperature_2m_max: [31], temperature_2m_min: [18] } }));
+    }) as unknown as typeof fetch;
+    assert.equal(await weatherDigest('Pune', fake, Date.parse('2026-12-21T11:00:00Z')), 'Pune, India: Today 18–31°C, clear.');
+    assert.match(urls[0], /geocoding-api\.open-meteo\.com\/v1\/search\?/);
+    assert.match(decodeURIComponent(urls[1]), /latitude=18\.52&longitude=73\.86/);
+    assert.equal(await weatherDigest('Atlantis', (async () => new Response(JSON.stringify({ results: [] }))) as unknown as typeof fetch), null);
+    assert.equal(await weatherDigest('Pune', (async () => new Response('x', { status: 429 })) as unknown as typeof fetch), null);
+  });
+
+  it('one lookup: weather for a place, else Tavily, else Exa, else the news feed; Tavily and Exa rest when maxed', async () => {
+    const calls: string[] = [];
+    const news = 'Top story (NDTV, 2 hours ago)';
+    const exaText = 'Title: New film\nURL: https://example.com/a\nPublished: 2026-12-21T00:00:00.000Z\nHighlights:\n### Out now\nA new release is out.\n---\n...';
+    const exaDigest = 'New film (2026-12-21): Out now A new release is out.';
+    const make = (o: { tavily?: number; exa?: number; exaAnswer?: string; feed?: string | null } = {}) =>
+      (async (url: string) => {
+        const at = String(url);
+        calls.push(at);
+        if (at.includes('tavily')) return o.tavily === undefined || o.tavily === 200 ? new Response(JSON.stringify({ answer: 'Pick one.', results: [] })) : new Response('{"detail":"limit"}', { status: o.tavily });
+        if (at.includes('mcp.exa.ai')) {
+          if (o.exa !== undefined && o.exa !== 200) return new Response('{"error":"rate"}', { status: o.exa });
+          return new Response('event: message\ndata: ' + JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: o.exaAnswer ?? exaText }] } }));
+        }
+        if (at.includes('open-meteo')) return new Response(JSON.stringify(at.includes('geocoding') ? { results: at.includes('Atlantis') ? [] : [{ name: 'Pune', country: 'India', latitude: 1, longitude: 1 }] } : { daily: { time: ['2026-12-21'], weather_code: [1], temperature_2m_max: [30], temperature_2m_min: [20] } }));
+        return o.feed === null ? new Response('no', { status: 503 }) : new Response('<rss><channel><item><title>Top story</title><pubDate>Mon, 21 Dec 2026 09:30:00 GMT</pubDate><source>NDTV</source></item></channel></rss>');
+      }) as unknown as typeof fetch;
+    const now = Date.parse('2026-12-21T11:00:00Z');
+    // A place means weather: no search service is asked.
+    calls.length = 0;
+    assert.equal(await searchWeb('Pune weather', 'Pune', 'tvly-key', make(), now), 'Pune, India: Today 20–30°C, mainly clear.');
+    assert.ok(!calls.some((one) => one.includes('tavily') || one.includes('mcp.exa.ai')));
+    // Tavily answers: that is the result, Exa is not asked.
+    calls.length = 0;
+    assert.equal(await searchWeb('ott picks', '', 'tvly-key', make(), now), 'Pick one.');
+    assert.equal(calls.filter((one) => one.includes('tavily')).length, 1);
+    assert.ok(!calls.some((one) => one.includes('mcp.exa.ai')));
+    // Out of allowance: Exa answers in its place, and Tavily is left alone for six hours.
+    calls.length = 0;
+    assert.equal(await searchWeb('tech news', '', 'tvly-key', make({ tavily: 432 }), now), exaDigest);
+    assert.equal(calls.filter((one) => one.includes('tavily')).length, 1);
+    assert.equal(calls.filter((one) => one.includes('mcp.exa.ai')).length, 1);
+    assert.equal(tavilyNextAsk(now), now + 6 * 3_600_000);
+    assert.equal(exaNextAsk(now), now);
+    // Tavily still rests a moment later: Exa answers again, Tavily is not asked.
+    calls.length = 0;
+    assert.equal(await searchWeb('tech news', '', 'tvly-key', make({ tavily: 432 }), now + 1), exaDigest);
+    assert.ok(!calls.some((one) => one.includes('tavily')));
+    assert.equal(calls.filter((one) => one.includes('mcp.exa.ai')).length, 1);
+    // Six hours on, Tavily takes over again by itself; Exa is not asked.
+    calls.length = 0;
+    assert.equal(await searchWeb('ott picks', '', 'tvly-key', make(), now + 6 * 3_600_000), 'Pick one.');
+    assert.equal(calls.filter((one) => one.includes('tavily')).length, 1);
+    assert.ok(!calls.some((one) => one.includes('mcp.exa.ai')));
+    // No key and Exa rate-limited: the news feed answers, and Exa rests ten minutes.
+    calls.length = 0;
+    assert.equal(await searchWeb('tech news', '', undefined, make({ exa: 429 }), now), news);
+    assert.equal(calls.filter((one) => one.includes('mcp.exa.ai')).length, 1);
+    assert.equal(exaNextAsk(now), now + 10 * 60_000);
+    // While Exa rests, the news feed answers without asking it again.
+    calls.length = 0;
+    assert.equal(await searchWeb('tech news', '', undefined, make(), now + 1), news);
+    assert.ok(!calls.some((one) => one.includes('mcp.exa.ai')));
+    // Ten minutes on, Exa is asked again and answers.
+    calls.length = 0;
+    assert.equal(await searchWeb('tech news', '', undefined, make(), now + 10 * 60_000), exaDigest);
+    assert.equal(calls.filter((one) => one.includes('mcp.exa.ai')).length, 1);
+    // Exa with nothing to say falls back to the news feed.
+    calls.length = 0;
+    assert.equal(await searchWeb('tech news', '', undefined, make({ exaAnswer: '' }), now + 10 * 60_000), news);
+    assert.equal(calls.filter((one) => one.includes('mcp.exa.ai')).length, 1);
+    // No key and nothing to read at all: null.
+    calls.length = 0;
+    assert.equal(await searchWeb('tech news', '', undefined, make({ exaAnswer: '', feed: null }), now + 10 * 60_000), null);
+    // Weather that cannot be had falls back to a search; with Tavily and Exa both resting, the news feed answers.
+    calls.length = 0;
+    assert.equal(await searchWeb('Pune weather', 'Atlantis', 'tvly-key', make(), now), news);
+  });
+
+  it('formats Exa MCP highlights from SSE or plain JSON, and gives nothing for an error or an empty answer', () => {
+    const text = [
+      'Title: New film',
+      'URL: https://example.com/a',
+      'Published: 2026-12-21T00:00:00.000Z',
+      'Highlights:',
+      '### Out now',
+      'A new release is out.',
+      '---',
+      '...',
+      '',
+      'Title: Old film',
+      'URL: https://example.com/b',
+      'Published: N/A',
+      'Highlights:',
+      '- A classic.',
+      '...',
+    ].join('\n');
+    const sse = 'event: message\ndata: ' + JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text }] } });
+    assert.equal(formatExaMcpResponse(sse), 'New film (2026-12-21): Out now A new release is out.\nOld film: A classic.');
+    // Plain JSON, without the SSE envelope.
+    const plain = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'Title: One\nURL: u\nPublished: 2026-01-02T03:04:05Z\nHighlights:\nA point.' }] } });
+    assert.equal(formatExaMcpResponse(plain), 'One (2026-01-02): A point.');
+    // Nothing usable: an error, an empty answer, unreadable text, no room.
+    assert.equal(formatExaMcpResponse(JSON.stringify({ result: { isError: true, content: [{ type: 'text', text }] } })), '');
+    assert.equal(formatExaMcpResponse(JSON.stringify({ error: { message: 'nope' } })), '');
+    assert.equal(formatExaMcpResponse(''), '');
+    assert.equal(formatExaMcpResponse('not json'), '');
+    assert.equal(formatExaMcpResponse(sse, 0), '');
+    // Clipped cleanly, with a trailing ellipsis.
+    const clipped = formatExaMcpResponse(sse, 20);
+    assert.ok(clipped.endsWith('…'), 'clipped output ends with an ellipsis');
+    assert.ok(clipped.length <= 20, 'clipped output fits the limit');
+  });
+
+  it('asks Exa\'s no-key MCP endpoint once and formats the answer; a refusal or a rate-limit error says so', async () => {
+    let seen: { url: string; init?: RequestInit } | undefined;
+    const fake = (async (url: string, init?: RequestInit) => {
+      seen = { url: String(url), init };
+      return new Response('data: ' + JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'Title: A\nURL: u\nPublished: 2026-12-21T00:00:00Z\nHighlights:\nB.' }] } }));
+    }) as unknown as typeof fetch;
+    assert.equal(await exaSearch('best ott', fake), 'A (2026-12-21): B.');
+    assert.equal(seen!.url, 'https://mcp.exa.ai/mcp');
+    assert.equal(seen!.init!.method, 'POST');
+    const headers = seen!.init!.headers as Record<string, string>;
+    assert.equal(headers['Content-Type'], 'application/json');
+    assert.equal(headers.Accept, 'application/json, text/event-stream');
+    assert.deepEqual(JSON.parse(String(seen!.init!.body)), { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'web_search_exa', arguments: { query: 'best ott', numResults: 4 } } });
+    // HTTP refusals reach `onStatus` and give nothing.
+    const heard: number[] = [];
+    const refused = (status: number) => (async () => new Response('no', { status })) as unknown as typeof fetch;
+    assert.equal(await exaSearch('q', refused(429), (status) => heard.push(status)), null);
+    assert.equal(await exaSearch('q', refused(403), (status) => heard.push(status)), null);
+    assert.deepEqual(heard, [429, 403]);
+    // A rate-limit error inside a well-formed answer counts as 429.
+    heard.length = 0;
+    const rateLimited = (async () => new Response('data: ' + JSON.stringify({ jsonrpc: '2.0', id: 1, result: { isError: true, content: [{ type: 'text', text: 'Rate limit exceeded: too many requests' }] } }))) as unknown as typeof fetch;
+    assert.equal(await exaSearch('q', rateLimited, (status) => heard.push(status)), null);
+    assert.deepEqual(heard, [429]);
+    // A thrown network error gives nothing.
+    const broken = (async () => { throw new Error('down'); }) as unknown as typeof fetch;
+    assert.equal(await exaSearch('q', broken), null);
+  });
+
+  it('the master backup always asks Devin before Groq (no speed reordering)', async () => {
+    const bodies: Array<{ url: string; body: unknown }> = [];
+    const fake = (async (url: string, init: { body: string }) => {
+      bodies.push({ url: String(url), body: JSON.parse(init.body) });
+      if (String(url).includes('groq')) return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ do: 'ignore', why: 'room talk' }) } }] }));
+      return new Response(JSON.stringify({ error: { message: 'down' } }), { status: 503 });
+    }) as unknown as typeof fetch;
+    const before = process.env.GROQ_API_KEY;
+    process.env.GROQ_API_KEY = 'test-key';
+    devinAnswered(true);
+    for (const model of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) groqAnswered(model, true);
+    try {
+      const made = await masterFallback(fake, () => undefined)('Person: "hello"', [], new AbortController().signal);
+      assert.deepEqual(made, { text: JSON.stringify({ do: 'ignore', why: 'room talk' }), by: 'Groq' });
+      assert.ok(bodies[0].url.includes(':8765/v1/messages'), 'Devin first');
+      assert.ok(bodies.some((one) => one.url.includes('groq')), 'Groq after Devin refuses');
+      // An already stopped ask asks nothing.
+      bodies.length = 0;
+      assert.equal(await masterFallback(fake, () => undefined)('Person: "hello"', [], AbortSignal.abort()), null);
+      assert.deepEqual(bodies, []);
+    } finally {
+      if (before === undefined) delete process.env.GROQ_API_KEY; else process.env.GROQ_API_KEY = before;
+      devinAnswered(true);
+      for (const model of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) groqAnswered(model, true);
+    }
+  });
+});
+
+describe('live voice control: a retried quota refusal fails over at once (22 Dec 2026)', () => {
+  // The plain claude CLI over z.ai's limit: one api_retry 429 line per message, then silence (it keeps retrying).
+  const retryScript = 'const fs = require("fs"), nl = String.fromCharCode(10); process.stdin.setEncoding("utf8"); let rest = "";'
+    + 'process.stdin.on("data", (d) => { rest += d; for (let at = rest.indexOf(nl); at >= 0; at = rest.indexOf(nl)) { const line = rest.slice(0, at); rest = rest.slice(at + 1); if (!line) continue;'
+    + ' if (process.env.SEEN) fs.appendFileSync(process.env.SEEN, process.pid + nl);'
+    + ' process.stdout.write(JSON.stringify({ type: "system", subtype: "api_retry", attempt: 1, max_retries: 10, retry_delay_ms: 542, error_status: 429, error: "rate_limit" }) + nl); } });'
+    + 'process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000);';
+  // A provider that answers: a planner line, or a master decision when MODE=master.
+  const okScript = 'const nl = String.fromCharCode(10); process.stdin.setEncoding("utf8"); let rest = "";'
+    + 'process.stdin.on("data", (d) => { rest += d; for (let at = rest.indexOf(nl); at >= 0; at = rest.indexOf(nl)) { const line = rest.slice(0, at); rest = rest.slice(at + 1); if (!line) continue;'
+    + ' const c = JSON.parse(line).message.content; const kind = Array.isArray(c) ? "image+text" : "text";'
+    + ' const result = process.env.MODE === "master" ? JSON.stringify({ do: "answer", text: (process.env.LABEL || "p") + " decided", why: "test" }) : (process.env.LABEL || "p") + " " + kind;'
+    + ' process.stdout.write(JSON.stringify({ type: "result", result }) + nl); } });'
+    + 'process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000);';
+  // Antigravity out of its quota, with the reset it states.
+  const agyQuotaScript = 'const nl = String.fromCharCode(10); process.stdin.setEncoding("utf8"); let rest = "";'
+    + 'process.stdin.on("data", (d) => { rest += d; for (let at = rest.indexOf(nl); at >= 0; at = rest.indexOf(nl)) { const line = rest.slice(0, at); rest = rest.slice(at + 1); if (!line) continue;'
+    + ' process.stdout.write(JSON.stringify({ event: "result", result: { status: "ERROR", response: "", error: "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h0m0s." } }) + nl); } });'
+    + 'process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000);';
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const gone = async (pid: number): Promise<boolean> => {
+    for (let i = 0; i < 40 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50));
+    return !alive(pid);
+  };
+
+  it('reads a quota api_retry line as an error result, and leaves other retries and lines as they were', () => {
+    const retry = (status: number | undefined, error: string) => JSON.stringify({ type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, retry_delay_ms: 500, ...(status === undefined ? {} : { error_status: status }), error });
+    const quota = parseWarmLine(retry(429, 'rate_limit'));
+    assert.deepEqual(quota, { kind: 'result', isError: true, error: 'API Error: 429 rate_limit (retrying)' });
+    assert.ok(DOWN_ERROR_RE.test(quota?.error ?? ''), '429 counts as a down error');
+    const auth = parseWarmLine(retry(401, 'authentication_failed'));
+    assert.equal(auth?.isError, true);
+    assert.ok(DOWN_ERROR_RE.test(auth?.error ?? ''), '401 counts as a down error');
+    const billing = parseWarmLine(retry(undefined, 'billing_error'));
+    assert.equal(billing?.error, 'API Error: billing_error (retrying)');
+    assert.ok(DOWN_ERROR_RE.test(billing?.error ?? ''), 'billing_error with no status counts too');
+    assert.equal(parseWarmLine(retry(529, 'overloaded_error')), null, 'an overloaded retry is not a refusal');
+    assert.equal(parseWarmLine(retry(500, 'api_error')), null, 'a 5xx retry is not a refusal');
+    assert.equal(parseWarmLine(JSON.stringify({ type: 'system', subtype: 'init' })), null);
+    assert.deepEqual(parseWarmLine(JSON.stringify({ type: 'stream_event', event: { delta: { text: 'hi' } } })), { kind: 'delta', text: 'hi' });
+    assert.deepEqual(parseWarmLine(JSON.stringify({ type: 'result', result: 'done', is_error: false })), { kind: 'result', text: 'done', isError: false, out: undefined });
+    // The Antigravity dialect is unchanged.
+    assert.equal(parseWarmLine(retry(429, 'rate_limit'), 'agy'), null);
+  });
+
+  it('rests for the reset an error states: a 5 minute floor and a 7 day cap', () => {
+    assert.equal(downMsFor('Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 107h11m58s.'), 385_918_000);
+    assert.equal(downMsFor('Individual quota reached. Resets in 3h18m'), 11_880_000);
+    assert.equal(downMsFor('usage limit, resets in 2m'), 300_000);
+    assert.equal(downMsFor('API Error: 429 rate_limit (retrying)'), 300_000);
+    assert.equal(downMsFor(''), 300_000);
+    assert.equal(downMsFor('Resets in 400h'), 604_800_000);
+  });
+
+  it('a planner turn with a picture ends at once on a quota retry, rests the provider and ends the retrying process', async () => {
+    resetLiveProviderHealth();
+    const home = mkdtempSync(join(tmpdir(), 'live-retry-'));
+    const seen = join(home, 'seen.txt');
+    const model = new WarmModel(async () => ({ command: process.execPath, args: ['-e', retryScript], env: { ...process.env, SEEN: seen }, cwd: tmpdir(), name: 'zclaude test', noPictures: false }), undefined, 'zclaude');
+    try {
+      const began = Date.now();
+      assert.equal(await model.ask('what is on the screen?', { quiet: 20_000, most: 60_000 }, 'b64img'), null);
+      assert.ok(Date.now() - began < 3_000, 'failed over in ' + (Date.now() - began) + ' ms, not after the quiet wait');
+      assert.equal(liveProviderReady('zclaude'), false, 'the provider rests');
+      const pid = Number(readFileSync(seen, 'utf8').trim().split('\n')[0]);
+      assert.ok(pid > 0);
+      assert.equal(await gone(pid), true, 'the retrying process was ended');
+    } finally { model.end(); resetLiveProviderHealth(); rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it('the planner chain moves past a quota retry to the next provider within seconds', async () => {
+    resetLiveProviderHealth();
+    const chain = new WarmChain([
+      { provider: 'zclaude', model: new WarmModel(async () => ({ command: process.execPath, args: ['-e', retryScript], env: process.env, cwd: tmpdir(), name: 'zclaude test', noPictures: false }), undefined, 'zclaude') },
+      { provider: 'agy', model: new WarmModel(async () => ({ command: process.execPath, args: ['-e', okScript], env: { ...process.env, LABEL: 'agy' }, cwd: tmpdir(), name: 'agy', noPictures: true }), undefined, 'agy') },
+    ]);
+    try {
+      const began = Date.now();
+      const answer = await chain.ask('what is on the screen?', { quiet: 20_000, most: 60_000 }, 'b64img');
+      assert.deepEqual([answer?.name, answer?.text, answer?.pictureLeftOut], ['agy', 'agy text', true]);
+      assert.ok(Date.now() - began < 3_000, 'answered in ' + (Date.now() - began) + ' ms');
+      assert.equal(liveProviderReady('zclaude'), false);
+    } finally { chain.end(); resetLiveProviderHealth(); }
+  });
+
+  it('the master moves past a quota retry to the next provider inside its budget and rests the first', async () => {
+    resetLiveProviderHealth();
+    const providers: MasterProvider[] = [
+      { id: 'zclaude', command: async () => ({ name: 'zclaude test', command: process.execPath, args: ['-e', retryScript], env: process.env, cwd: tmpdir() }) },
+      { id: 'agy', command: async () => ({ name: 'agy test', command: process.execPath, args: ['-e', okScript], env: { ...process.env, LABEL: 'agy', MODE: 'master' }, cwd: tmpdir() }) },
+    ];
+    const master = new LiveMaster(providers);
+    try {
+      const began = Date.now();
+      const decision = await master.decide('retry', 'Person: "open gmail"');
+      assert.equal(decision?.by, 'agy test');
+      assert.equal(decision?.text, 'agy decided');
+      assert.ok(Date.now() - began < MASTER_LIMIT.quiet, 'decided in ' + (Date.now() - began) + ' ms');
+      assert.equal(liveProviderReady('zclaude'), false, 'the refusing provider rests for the planner too');
+    } finally { master.endAll(); resetLiveProviderHealth(); }
+  });
+
+  it('Antigravity out of quota rests for the reset it states', async () => {
+    resetLiveProviderHealth();
+    const model = new WarmModel(async () => ({ command: process.execPath, args: ['-e', agyQuotaScript], env: process.env, cwd: tmpdir(), name: 'agy test', dialect: 'agy', noPictures: true }), undefined, 'agy');
+    try {
+      assert.equal(await model.ask('hello', { quiet: 5_000, most: 5_000 }), null);
+      const until = liveProviderRestUntil('agy');
+      const twoHours = Date.now() + 2 * 3_600_000;
+      assert.ok(Math.abs(until - twoHours) < 5_000, 'rests about two hours, not five minutes (' + (until - Date.now()) + ' ms)');
+    } finally { model.end(); resetLiveProviderHealth(); }
   });
 });

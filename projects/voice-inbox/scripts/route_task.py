@@ -572,9 +572,15 @@ for _stream in (sys.stdout, sys.stderr):
 # only its newest turn dispatchable). Chain linkage at the route-stage join
 # = a PRIOR task with the same normalized request_text inside the window
 # (verbatim re-sends, the incident's shape). The window is
-# PA_ROUTE_SUPERSEDE_UNIFY_WINDOW_S seconds.
+# PA_ROUTE_SUPERSEDE_UNIFY_WINDOW_S seconds. (2026-12-21 incident: a one-word
+# "Continue" typed in two different threads within minutes was hijacked into
+# the first thread, because the match is verbatim-only.) Texts shorter than
+# PA_ROUTE_SUPERSEDE_UNIFY_MIN_CHARS (default 24) never unify because a short
+# generic message carries its meaning from the thread it was typed in, not
+# from its words.
 # ---------------------------------------------------------------------------
 SUPERSEDE_UNIFY_WINDOW_S = 600
+SUPERSEDE_UNIFY_MIN_CHARS = 24
 
 
 def supersede_unify_window_s() -> int:
@@ -583,6 +589,14 @@ def supersede_unify_window_s() -> int:
         return int(raw) if raw else SUPERSEDE_UNIFY_WINDOW_S
     except ValueError:
         return SUPERSEDE_UNIFY_WINDOW_S
+
+
+def supersede_unify_min_chars() -> int:
+    raw = os.environ.get("PA_ROUTE_SUPERSEDE_UNIFY_MIN_CHARS", "").strip()
+    try:
+        return int(raw) if raw else SUPERSEDE_UNIFY_MIN_CHARS
+    except ValueError:
+        return SUPERSEDE_UNIFY_MIN_CHARS
 
 
 def _normalize_supersede_text(text: object) -> str:
@@ -604,7 +618,7 @@ def find_supersede_unify_sibling(conn: sqlite3.Connection, tenant_id: str,
     None. Scans newest-first and stops at the window edge; the newest
     same-text sibling defines the chain, older matches are never consulted."""
     mine = _normalize_supersede_text(request_text)
-    if not mine:
+    if not mine or len(mine) < supersede_unify_min_chars():
         return None
     created = _parse_iso_stamp(created_at)
     if created is None:

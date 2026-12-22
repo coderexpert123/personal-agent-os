@@ -13,8 +13,9 @@
  * Operator only, below the session gate. The answer tells the app what to do next.
  *
  * defaultLiveDeps wires the real world: Deepgram for the words (Groq behind it), quick-ask's ladder
- * for the one sorting ask (Jev first), a Claude model started ahead that decides everything else
- * (live-warm.ts, Groq behind it), and a log line per call in <voice-inbox>/live-mode/log.jsonl.
+ * for the one sorting ask (Jev first), the ordered live model chain that decides everything else
+ * (live-warm.ts: API-credit Claude, coding-plan Claude, zclaude, Antigravity, then direct Devin
+ * and Groq), and a log line per call in <voice-inbox>/live-mode/log.jsonl.
  */
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { Agent, request } from 'node:https';
@@ -24,8 +25,8 @@ import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { paHome } from './config.js';
 import { PhoneFinger, type Finger, type FingerLine } from './live-finger.js';
-import { WarmModel, type WarmCommand } from './live-warm.js';
-import { LiveMaster, MASTER_STABLE } from './live-master.js';
+import { WarmChain, WarmModel, type LiveProviderId, type WarmCommand } from './live-warm.js';
+import { LiveMaster, MASTER_STABLE, type MasterFallback, type MasterProvider } from './live-master.js';
 import { resolvePythonCommand } from './python-command.js';
 import type Database from 'better-sqlite3';
 import type { ApiRequest, ApiResponse } from './routes.js';
@@ -319,7 +320,7 @@ let redact: Promise<((text: string) => string) | undefined> | undefined;
 const loadRedact = (): Promise<((text: string) => string) | undefined> =>
   (redact ??= import('../../../pa/dist/src/lib/redact.js').then((m) => (text: string) => String(m.redactSecrets(text))).catch(() => undefined));
 
-async function secret(name: 'GROQ_API_KEY' | 'DEEPGRAM_API_KEY'): Promise<string | undefined> {
+async function secret(name: 'GROQ_API_KEY' | 'DEEPGRAM_API_KEY' | 'TAVILY_API_KEY'): Promise<string | undefined> {
   const fromEnv = process.env[name]?.trim();
   if (fromEnv) return fromEnv;
   try {
@@ -590,7 +591,6 @@ async function groqPlan(
  * refuses after a handful of asks a minute; it gets no names, as Groq does. The proxy drops a system prompt (asked for
  * JSON only, it chatted), so the rules go at the top of the message.
  */
-const DEVIN_PLANNER = 'swe-2-1-max';
 /** No quick cut-off (operator, 19 Dec 2026: "if it answers slowly, that's fine"); Groq only when Devin refuses or is down. Two minutes only guards a hung proxy. */
 const DEVIN_TURN_MS = 120_000;
 const DEVIN_MAX_TOKENS = 1_500;
@@ -602,6 +602,7 @@ export function devinAnswered(ok: boolean, now = Date.now(), askedMs = 0): numbe
 }
 async function devinPlan(parts: { stable: string; turn: string; stale?: () => boolean }, fetchFn: typeof fetch, log: (entry: Record<string, unknown>) => void): Promise<string | null> {
   if (Date.now() < devinRestUntil) return null;
+  const model = devinModel();
   const began = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DEVIN_TURN_MS);
@@ -613,7 +614,7 @@ async function devinPlan(parts: { stable: string; turn: string; stale?: () => bo
     const res = await fetchFn('http://localhost:' + (process.env.CCP_PORT ?? '8765') + '/v1/messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-api-key': 'local', 'anthropic-version': '2023-06-01' },
-      body: JSON.stringify({ model: DEVIN_PLANNER, max_tokens: DEVIN_MAX_TOKENS, messages: [{ role: 'user', content: parts.stable + '\n\n---\n\n' + parts.turn }] }),
+      body: JSON.stringify({ model, max_tokens: DEVIN_MAX_TOKENS, messages: [{ role: 'user', content: parts.stable + '\n\n---\n\n' + parts.turn }] }),
       signal: controller.signal,
     });
     const data = await res.json().catch(() => null) as { content?: Array<{ type?: string; text?: unknown }>; error?: { message?: string } } | null;
@@ -621,7 +622,7 @@ async function devinPlan(parts: { stable: string; turn: string; stale?: () => bo
       const text = (data?.content ?? []).filter((c) => c.type === 'text' && typeof c.text === 'string').map((c) => c.text as string).join('').trim();
       if (text !== '') {
         devinAnswered(true);
-        log({ kind: 'planner', model: DEVIN_PLANNER, ms: Date.now() - began });
+        log({ kind: 'planner', model, ms: Date.now() - began });
         return text;
       }
       why = 'empty';
@@ -638,7 +639,7 @@ async function devinPlan(parts: { stable: string; turn: string; stale?: () => bo
     clearTimeout(timer);
     if (watch) clearInterval(watch);
   }
-  log({ kind: 'planner', model: DEVIN_PLANNER, ms: Date.now() - began, why });
+  log({ kind: 'planner', model, ms: Date.now() - began, why });
   return null;
 }
 
@@ -657,89 +658,118 @@ export function holdRestart(marker: string, now = Date.now()): void {
 }
 
 /**
- * A model with nothing but TALK_STABLE to go by, fed one message at a time (glance-writer.ts has the fence: no
- * tools, no settings, no session kept). Since 20 Dec 2026 it is DeepSeek V4.1 Flash on DeepSeek API credits, at its
- * lowest thinking level, wherever a DeepSeek key is found (operator: "the pictures one, 4.1 Flash", "the lowest best
- * thinking level"). On 27 moments from his own sessions low had 22 right in a median 1.8 s, high 23 in 2.4 s with a
- * quarter more words written. Without a key it is the Claude model below, Opus, at low effort.
- * On 26 moments from his own sessions, each asked twice (18 Dec 2026), Opus had 50 right in a median 1.9 s, Sonnet 50
- * in 2.3 s and Haiku 47 in 3.7 s, since Haiku thinks three times as long first; told not to think it had 15 of 26.
- * Light at every level (operator, 20 Dec 2026: "I hope all the harnesses are super super light for live mode ... at all
- * levels, global, repository, all those things"): nothing of the person's own setup goes along. Claude Code runs with
- * its customizations off (safe mode, restricted, no settings, no session kept) and, on DeepSeek and API credits where a
- * key is all it needs, in bare mode too, which leaves out the description of this computer (1,015 of the 1,151
- * characters that were left around the rules). The Claude plan needs its sign-in from the keychain, which bare mode never
- * reads, so it keeps that one block. Antigravity runs as an agent made of the rules alone (agyCommand).
+ * The live model chain, in the operator's exact order (21 Dec 2026): API-credit Claude, coding-plan Claude, zclaude,
+ * then Antigravity; direct Devin and Groq sit behind the warm chain. A provider is a candidate only when its switch
+ * (where consent is needed), executable and key are present.
  */
-async function warmCommand(): Promise<WarmCommand | undefined> {
-  return claudeCommand(TALK_STABLE, 'live-mode.md');
+export const LIVE_WARM_ORDER: readonly LiveProviderId[] = ['credit', 'plan', 'zclaude', 'agy'];
+
+/** The warm CLI providers available right now, in operator order. */
+export function liveWarmProviderOrder(env: NodeJS.ProcessEnv = process.env, home = homedir()): LiveProviderId[] {
+  const path = env.PATH ?? '';
+  const plan = plainClaudePath(path, home) !== undefined;
+  const order: LiveProviderId[] = [];
+  if (existsSync(apiCreditSwitch()) && apiCreditCommand(path, home) !== undefined) order.push('credit');
+  if (plan) order.push('plan');
+  if (existsSync(zclaudeSwitch()) && plan && zclaudeKey(env, home) !== undefined) order.push('zclaude');
+  if (agyCommandPath(path, home) !== undefined) order.push('agy');
+  return order;
 }
 
-/** The same model, started with other rules: the master's (live-master.ts). */
-export async function masterCommand(): Promise<(WarmCommand & { name: string }) | undefined> {
-  const how = await claudeCommand(MASTER_STABLE, 'live-master.md');
-  return how && { ...how, name: warmName };
-}
-
-async function claudeCommand(stable: string, file: string): Promise<WarmCommand | undefined> {
-  const [quick, writer, judge, profiles, models, secrets] = await Promise.all([
-    loadQuickAsk(), import('../../../pa/dist/src/lib/model-router/glance-writer.js'), import('../../../pa/dist/src/lib/typesafe-judge-eval.js'), import('../../../pa/dist/src/lib/profiles.js'),
-    import('../../../pa/dist/src/lib/model-router/model-resolution.js'),
-    // Secrets a wrapper may read at launch (glanceWriterEnv adds them all); a missing list strips nothing.
+/** One provider's warm command, or undefined when it is not available right now. */
+export async function liveProviderCommand(
+  provider: LiveProviderId, stable: string, file: string, env: NodeJS.ProcessEnv = process.env, home = homedir(),
+): Promise<(WarmCommand & { name: string }) | undefined> {
+  const path = env.PATH ?? '';
+  if (provider === 'credit') {
+    if (!existsSync(apiCreditSwitch()) || apiCreditCommand(path, home) === undefined) return undefined;
+    return claudePlanCommand(stable, file, 'credit', path, home);
+  }
+  if (provider === 'plan') {
+    if (plainClaudePath(path, home) === undefined) return undefined;
+    return claudePlanCommand(stable, file, 'plan', path, home);
+  }
+  if (provider === 'zclaude') {
+    if (!existsSync(zclaudeSwitch())) return undefined;
+    const [writer, secrets] = await Promise.all([
+      import('../../../pa/dist/src/lib/model-router/glance-writer.js'),
+      import('../../../pa/dist/src/lib/member-env.js').then((m) => [...m.MEMBER_SECRET_ALLOWLIST]).catch((): string[] => []),
+    ]);
+    return zclaudeLiveCommand(stable, file, writer, secrets, env, home);
+  }
+  if (!agyCommandPath(path, home)) return undefined;
+  const [writer, secrets] = await Promise.all([
+    import('../../../pa/dist/src/lib/model-router/glance-writer.js'),
     import('../../../pa/dist/src/lib/member-env.js').then((m) => [...m.MEMBER_SECRET_ALLOWLIST]).catch((): string[] => []),
   ]);
-  const agy = liveKind() === 'agy' ? agyCommand(stable, file, writer, secrets) : undefined;
-  if (agy) return agy;
-  const deepseek = deepseekKey();
-  warmKind = liveKind();
-  // With the switch on, API credits are used even while the Claude plan is switched off (19 Dec 2026: plan out till 22 Dec).
-  const credit = !deepseek && warmKind === 'credit' ? apiCreditCommand() : undefined;
-  const choice = await quick?.resolveCheapestToolLessModel(new Set(['claude']));
-  if (deepseek) {
-    // The plain claude program, pointed at DeepSeek's Anthropic-style address: its sign-in must not go along.
-    const command = choice?.command ?? 'claude';
-    if (/\.(cmd|bat)$/i.test(command)) return undefined;
-    warmName = DEEPSEEK_NAME;
-    const cwd = join(paHome(), 'quick-ask');
-    mkdirSync(cwd, { recursive: true });
-    const rules = join(cwd, file);
-    writeFileSync(rules, writer.neutraliseMentions(stable), { mode: 0o600 });
-    const fence = writer.glanceWriterArgs(DEEPSEEK_MODEL).filter((arg: string, i: number, all: string[]) => arg !== '--output-format' && all[i - 1] !== '--output-format');
-    const env: NodeJS.ProcessEnv = { ...writer.glanceWriterEnv(process.env), ANTHROPIC_BASE_URL: DEEPSEEK_URL, ANTHROPIC_AUTH_TOKEN: deepseek };
-    for (const key of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX']) delete env[key];
-    return {
-      command, cwd, env,
-      args: ['--bare', ...fence, '--system-prompt-file', rules, '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
-    };
-  }
-  if (credit === undefined && (choice === undefined || /\.(cmd|bat)$/i.test(choice.command))) return undefined;
-  const model = models.resolveHopModel('claude', { tier: 'standard', score: 3 }, models.loadModelResolutionDeps()).model ?? choice?.model ?? 'opus';
-  warmName = credit ? model + ' on API credits' : model;
+  return agyCommand(stable, file, writer, secrets, path, home);
+}
+
+/**
+ * Claude on the coding plan (plain claude, which reads the keychain sign-in and therefore cannot use --bare) or on API
+ * credits (aclaude, --bare). Both run tool-less with the rules alone; the plan keeps the computer-description block.
+ */
+async function claudePlanCommand(
+  stable: string, file: string, kind: 'credit' | 'plan', path: string, home: string,
+): Promise<(WarmCommand & { name: string }) | undefined> {
+  const [writer, judge, profiles, models] = await Promise.all([
+    import('../../../pa/dist/src/lib/model-router/glance-writer.js'), import('../../../pa/dist/src/lib/typesafe-judge-eval.js'), import('../../../pa/dist/src/lib/profiles.js'),
+    import('../../../pa/dist/src/lib/model-router/model-resolution.js'),
+  ]);
+  const command = kind === 'credit' ? apiCreditCommand(path, home) : plainClaudePath(path, home);
+  if (command === undefined || /\.(cmd|bat)$/i.test(command)) return undefined;
+  const model = models.resolveHopModel('claude', { tier: 'standard', score: 3 }, models.loadModelResolutionDeps()).model ?? 'opus';
   const cwd = join(paHome(), 'quick-ask');
   mkdirSync(cwd, { recursive: true });
   const rules = join(cwd, file);
   writeFileSync(rules, writer.neutraliseMentions(stable), { mode: 0o600 });
   const fence = writer.glanceWriterArgs(model).filter((arg: string, i: number, all: string[]) => arg !== '--output-format' && all[i - 1] !== '--output-format');
   return {
-    command: credit ?? choice!.command, cwd, env: { ...judge.labelerEnv(profiles.resolveProfileCliEnvSync()), ...writer.glanceWriterEnv(process.env) },
-    args: [...(credit !== undefined ? ['--bare'] : []), ...fence, '--system-prompt-file', rules, '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
+    command, cwd, name: kind === 'credit' ? model + ' on API credits' : model,
+    env: { ...judge.labelerEnv(profiles.resolveProfileCliEnvSync()), ...writer.glanceWriterEnv(process.env) },
+    args: [...(kind === 'credit' ? ['--bare'] : []), ...fence, '--system-prompt-file', rules, '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
+  };
+}
+
+function zclaudeLiveCommand(stable: string, file: string, writer: { neutraliseMentions: (text: string) => string; glanceWriterEnv: (base: NodeJS.ProcessEnv) => NodeJS.ProcessEnv; glanceWriterArgs: (model: string) => string[] }, secrets: string[], env: NodeJS.ProcessEnv = process.env, home = homedir()): (WarmCommand & { name: string }) | undefined {
+  const claudePath = plainClaudePath(env.PATH ?? '', home);
+  const key = zclaudeKey(env, home);
+  if (claudePath === undefined || key === undefined || /\.(cmd|bat)$/i.test(claudePath)) return undefined;
+  const model = zclaudeModel();
+  const cwd = join(paHome(), 'quick-ask');
+  mkdirSync(cwd, { recursive: true });
+  const rulesPath = join(cwd, file);
+  writeFileSync(rulesPath, writer.neutraliseMentions(stable), { mode: 0o600 });
+  const fence = writer.glanceWriterArgs(model).filter((arg: string, i: number, all: string[]) => arg !== '--output-format' && all[i - 1] !== '--output-format');
+  const childEnv: NodeJS.ProcessEnv = writer.glanceWriterEnv(process.env);
+  // Plain claude speaks straight to z.ai: no other service's key belongs in its environment.
+  for (const secret of secrets) delete childEnv[secret];
+  if (process.env.TMPDIR !== undefined) childEnv.TMPDIR = process.env.TMPDIR;
+  childEnv.ANTHROPIC_BASE_URL = ZAI_BASE_URL;
+  childEnv.ANTHROPIC_AUTH_TOKEN = key;
+  childEnv.API_TIMEOUT_MS = '3000000';
+  for (const k of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX']) delete childEnv[k];
+  return {
+    command: claudePath, cwd, name: 'zclaude ' + model, env: childEnv,
+    args: ['--bare', ...fence, '--system-prompt-file', rulesPath, '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
+    noPictures: false,
   };
 }
 
 /**
- * Antigravity (agy) with nothing of its own (operator, 20 Dec 2026: "add agy as option for live mode"). It stands in for
- * the Claude model above while `agy.on` exists. An agent made of the rules alone is written into a folder of its own:
- * with `excludeDefaultComponents` Antigravity leaves out its default prompt, its tools, and the global rules, skills,
- * plugins and hooks (15,193 tokens a turn as started from a terminal; about 700 this way, 20 Dec 2026). Strict settings
- * go on top: nothing outside that folder, and a question before any tool, which nobody is there to answer. It takes text
- * only, so the screen's picture is left out, and slash commands are off, so nothing that is said can be one.
+ * Antigravity (agy) follows zclaude in the automatic live chain, with nothing of its own. An agent made of the rules
+ * alone is written into a folder of its own: with `excludeDefaultComponents` Antigravity leaves out its default
+ * prompt, its tools, and the global rules, skills, plugins and hooks (15,193 tokens a turn as started from a
+ * terminal; about 700 this way, 20 Dec 2026). Strict settings go on top: nothing outside that folder, and a question
+ * before any tool, which nobody is there to answer. It takes text only, so the screen's picture is left out, and slash
+ * commands are off, so nothing that is said can be one. `agy.on` is never an enablement gate: only an optional model
+ * override, as with the other switch files.
  */
-function agyCommand(stable: string, file: string, writer: { neutraliseMentions: (text: string) => string; glanceWriterEnv: (base: NodeJS.ProcessEnv) => NodeJS.ProcessEnv }, secrets: string[]): WarmCommand | undefined {
-  const command = agyCommandPath();
+function agyCommand(stable: string, file: string, writer: { neutraliseMentions: (text: string) => string; glanceWriterEnv: (base: NodeJS.ProcessEnv) => NodeJS.ProcessEnv }, secrets: string[], path: string = process.env.PATH ?? '', home = homedir()): (WarmCommand & { name: string }) | undefined {
+  const command = agyCommandPath(path, home);
   if (command === undefined) return undefined;
   const model = agyModel();
-  const master = file === 'live-master.md';
-  const agent = master ? 'live-master' : 'live-planner';
+  const agent = file === 'live-master.md' ? 'live-master' : 'live-planner';
   const cwd = join(paHome(), 'quick-ask', 'live-agy');
   const folder = join(cwd, '.agents', 'agents');
   mkdirSync(folder, { recursive: true });
@@ -757,19 +787,16 @@ function agyCommand(stable: string, file: string, writer: { neutraliseMentions: 
     writer.neutraliseMentions(stable),
     '',
   ].join('\n'), { mode: 0o600 });
-  const env = writer.glanceWriterEnv(process.env);
+  const childEnv = writer.glanceWriterEnv(process.env);
   // It is signed in on its own: no key of another service belongs in its environment.
-  for (const key of secrets) delete env[key];
-  if (process.env.TMPDIR !== undefined) env.TMPDIR = process.env.TMPDIR;
-  warmKind = 'agy';
-  warmName = 'Antigravity ' + model;
+  for (const key of secrets) delete childEnv[key];
+  if (process.env.TMPDIR !== undefined) childEnv.TMPDIR = process.env.TMPDIR;
   return {
-    command, cwd, env,
+    command, cwd, env: childEnv, name: 'Antigravity ' + model,
     args: ['--agent', agent, '--model', model, '--disable-slash-commands', '--settings', AGY_FENCE_SETTINGS, '--input-format', 'stream-json', '--output-format', 'stream-json'],
     dialect: 'agy',
-    primer: master ? 'Nothing to decide yet: reply {"do": "ignore"}.' : 'Nothing to decide yet. Reply READY.',
     noPictures: true,
-    // Six seconds of its own before the first answer (signing in again, opening the conversation), so the next session should find them waiting.
+    // Cold init takes ~4.3–5.5 s and settling ~8 s clears the 1.2–1.3 s tail, so keep idle processes for 10 min without a primer turn (20 Dec 2026: unprimed matched primed at 2.8–3.1× fewer tokens).
     idleMs: 600_000,
   };
 }
@@ -780,31 +807,11 @@ const AGY_FENCE_SETTINGS = JSON.stringify({
 /** Antigravity's model for live mode; the first line of `agy.on` may name another Gemini model. */
 export const AGY_DEFAULT_MODEL = 'gemini-helium-low';
 const AGY_MODEL_RE = /^gemini-[a-z0-9.-]+$/;
-let warmName = 'claude';
-/** Which kind the ready ones were started as; a flip of the switch, or a DeepSeek key found or gone, replaces them. */
-let warmKind: string | undefined;
-
-const DEEPSEEK_MODEL = 'deepseek-flash';
-const DEEPSEEK_NAME = 'DeepSeek V4.1 Flash on API credits';
-const DEEPSEEK_URL = 'https://api.deepseek.com/anthropic';
-/** The DeepSeek key: DEEPSEEK_API_KEY, else the line DEEPSEEK_API_KEY=... in ~/.config/deepseek/env (where the team pipeline keeps it on both computers). */
-export function deepseekKey(env: NodeJS.ProcessEnv = process.env, home = homedir()): string | undefined {
-  const fromEnv = env.DEEPSEEK_API_KEY?.trim();
-  if (fromEnv) return fromEnv;
-  try {
-    return /^DEEPSEEK_API_KEY=(.+)$/m.exec(readFileSync(join(home, '.config', 'deepseek', 'env'), 'utf8'))?.[1].trim() || undefined;
-  } catch { return undefined; }
-}
-/** Which model live mode thinks with (agyCommand, then claudeCommand): Antigravity while its switch is on and it is installed, DeepSeek where a key is, Claude on API credits while that switch is on, else the Claude plan. */
-export function liveKind(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
-  if (existsSync(agySwitch()) && agyCommandPath(env.PATH ?? '', home) !== undefined) return 'agy';
-  return deepseekKey(env, home) ? 'deepseek' : existsSync(apiCreditSwitch()) ? 'credit' : 'plan';
-}
 
 /**
- * Antigravity (agy) thinks for live mode only while this file exists (operator, 20 Dec 2026: "add agy as option for live
- * mode"), as with Claude on API credits below: he says when to switch it on or off. Its first line may name another
- * Gemini model (what `agy models` lists); anything else, or nothing, means AGY_DEFAULT_MODEL.
+ * Antigravity (agy) is in the automatic live chain whenever its executable exists; this file is only the optional
+ * model override, never an enablement gate. Its first line may name another Gemini model (what `agy models` lists);
+ * anything else, or nothing, means AGY_DEFAULT_MODEL.
  */
 export function agySwitch(): string {
   return join(paHome(), 'live-mode', 'agy.on');
@@ -832,12 +839,361 @@ export function apiCreditSwitch(): string {
   return join(paHome(), 'live-mode', 'api-credit-claude.on');
 }
 /** The aclaude command where it can be started from here; undefined otherwise (Windows has only a shell script). */
-export function apiCreditCommand(): string | undefined {
+export function apiCreditCommand(path: string = process.env.PATH ?? '', home = homedir()): string | undefined {
   if (process.platform === 'win32') return undefined;
-  const places = [...(process.env.PATH ?? '').split(delimiter), join(homedir(), '.local', 'bin')];
+  const places = [...path.split(delimiter).filter((at) => at !== ''), join(home, '.local', 'bin')];
   return places.map((at) => join(at, 'aclaude')).find((at) => at !== 'aclaude' && existsSync(at));
 }
-const warmModel = new WarmModel(warmCommand);
+export const DEVIN_DEFAULT_MODEL = 'swe-2-1-max';
+export const ZCLAUDE_FALLBACK_MODEL = 'glm-5.3-flash[1m]';
+export const ZAI_BASE_URL = 'https://api.z.ai/api/anthropic';
+/** A model id safe for a command line: alphanumerics, dot, plus and hyphen, with [1m] allowed only attached, never spaced. */
+export const MODEL_ID_RE = /^[a-z0-9.+-]+(?:\[1m\])?$/i;
+export function zclaudeModel(switchFile: string = zclaudeSwitch(), fallback: string = ZCLAUDE_FALLBACK_MODEL): string {
+  try {
+    const first = readFileSync(switchFile, 'utf8').split(/\r?\n/, 1)[0]?.trim() ?? '';
+    if (!first) return fallback;
+    // zclaude override must start with glm- because the direct z.ai endpoint does not understand the wrapper's Claude-tier aliases
+    if (!first.startsWith('glm-')) return fallback;
+    // Validate the model id format
+    if (MODEL_ID_RE.test(first)) return first;
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+export function devinModel(switchFile: string = devinSwitch()): string {
+  try {
+    const first = readFileSync(switchFile, 'utf8').split(/\r?\n/, 1)[0]?.trim() ?? '';
+    if (!first) return DEVIN_DEFAULT_MODEL;
+    // Validate the model id format
+    if (MODEL_ID_RE.test(first)) return first;
+    return DEVIN_DEFAULT_MODEL;
+  } catch {
+    return DEVIN_DEFAULT_MODEL;
+  }
+}
+/** Switch file for zclaude: checks for `zclaude.on` under PA_HOME/live-mode/. */
+export function zclaudeSwitch(): string {
+  return join(paHome(), 'live-mode', 'zclaude.on');
+}
+/** Switch file for devin: checks for `devin.on` under PA_HOME/live-mode/. */
+export function devinSwitch(): string {
+  return join(paHome(), 'live-mode', 'devin.on');
+}
+/** zclaude key: first env.ZHIPU_API_KEY, then ZHIPU_API_KEY=... (with optional `export `) in secrets.env. */
+export function zclaudeKey(env: NodeJS.ProcessEnv = process.env, home = homedir()): string | undefined {
+  const fromEnv = env.ZHIPU_API_KEY?.trim();
+  if (fromEnv) return fromEnv;
+  const secretPaths = [
+    join(paHome(), 'secrets.env'),
+    join(home, '.pa', 'secrets.env'),
+    join(home, '.claude', 'secrets.env'),
+  ];
+  for (const p of secretPaths) {
+    try {
+      const content = readFileSync(p, 'utf8');
+      const match = content.match(/^(?:export\s+)?ZHIPU_API_KEY=(.+)$/m);
+      if (match) {
+        const val = match[1].trim();
+        const unquoted = val.length >= 2 && ((val[0] === '"' && val[val.length - 1] === '"') || (val[0] === "'" && val[val.length - 1] === "'"))
+          ? val.slice(1, -1).trim()
+          : val;
+        if (unquoted) return unquoted;
+      }
+    } catch { /* not every machine has every secrets.env */ }
+  }
+  return undefined;
+}
+/** Tavily key: first env.TAVILY_API_KEY, then TAVILY_API_KEY=... (with optional `export `) in secrets.env. */
+export function tavilyKey(env: NodeJS.ProcessEnv = process.env, home = homedir()): string | undefined {
+  const fromEnv = env.TAVILY_API_KEY?.trim();
+  if (fromEnv) return fromEnv;
+  const secretPaths = [
+    join(paHome(), 'secrets.env'),
+    join(home, '.pa', 'secrets.env'),
+    join(home, '.claude', 'secrets.env'),
+  ];
+  for (const p of secretPaths) {
+    try {
+      const content = readFileSync(p, 'utf8');
+      const match = content.match(/^(?:export\s+)?TAVILY_API_KEY=(.+)$/m);
+      if (match) {
+        const val = match[1].trim();
+        const unquoted = val.length >= 2 && ((val[0] === '"' && val[val.length - 1] === '"') || (val[0] === "'" && val[val.length - 1] === "'"))
+          ? val.slice(1, -1).trim()
+          : val;
+        if (unquoted) return unquoted;
+      }
+    } catch { /* not every machine has every secrets.env */ }
+  }
+  return undefined;
+}
+
+/** Short digest of Tavily's answer and top results, clipped so it fits the planner's context. */
+export function formatTavilyResults(data: unknown, maxChars = 700): string {
+  if (maxChars <= 0 || data === null || typeof data !== 'object') return '';
+  const raw = data as { answer?: unknown; results?: unknown };
+  const lines: string[] = [];
+  if (typeof raw.answer === 'string' && raw.answer.trim() !== '') lines.push(raw.answer.trim().slice(0, 280));
+  const results = Array.isArray(raw.results) ? raw.results : [];
+  for (const one of results.slice(0, 4)) {
+    if (one === null || typeof one !== 'object') continue;
+    const { title, content } = one as { title?: unknown; content?: unknown };
+    const name = typeof title === 'string' ? title.trim() : '';
+    const snippet = typeof content === 'string' ? content.trim().replace(/\s+/g, ' ').slice(0, 140) : '';
+    if (name === '' && snippet === '') continue;
+    lines.push(snippet === '' ? name : name === '' ? snippet : name + ': ' + snippet);
+  }
+  const text = lines.join('\n');
+  return text.length > maxChars ? text.slice(0, maxChars - 1).trimEnd() + '…' : text;
+}
+
+/** One short web search through Tavily; null on any failure, timeout or empty digest. `onStatus` hears a refusal's HTTP status. */
+export async function tavilySearch(query: string, key: string, fetchFn: typeof fetch = fetch, onStatus?: (status: number) => void): Promise<string | null> {
+  try {
+    const res = await fetchFn('https://api.tavily.com/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ api_key: key, query, search_depth: 'basic', max_results: 4, include_answer: true }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) {
+      onStatus?.(res.status);
+      return null;
+    }
+    return formatTavilyResults(await res.json());
+  } catch { return null; }
+}
+
+/** When its monthly allowance is used up (HTTP 432, 21 Dec 2026: 1,000 of 1,000) Tavily is not asked again for this long. */
+const TAVILY_REST_MS = 6 * 60 * 60_000;
+let tavilyDownUntil = 0;
+/** Says when Tavily is next asked; for tests. */
+export function tavilyNextAsk(now = Date.now()): number {
+  return Math.max(tavilyDownUntil, now);
+}
+
+type McpItem = { type?: unknown; text?: unknown };
+type McpPayload = { error?: unknown; result?: { isError?: unknown; content?: unknown } };
+
+/** The JSON-RPC payload of an MCP answer: the last SSE `data:` line when there is one, else the plain body; null when unreadable. */
+function parseMcpPayload(body: string): McpPayload | null {
+  const data = body.split(/\r?\n/).filter((line) => line.trimStart().startsWith('data:')).pop();
+  const text = data === undefined ? body.trim() : data.trimStart().slice('data:'.length);
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return parsed !== null && typeof parsed === 'object' ? parsed as McpPayload : null;
+  } catch { return null; }
+}
+
+/** Short digest of Exa's search highlights, clipped so it fits the planner's context. */
+export function formatExaMcpResponse(body: string, maxChars = 700): string {
+  if (maxChars <= 0) return '';
+  const payload = parseMcpPayload(body);
+  if (payload === null || payload.error !== undefined || payload.result?.isError === true) return '';
+  const content = Array.isArray(payload.result?.content) ? payload.result.content : [];
+  const text = content
+    .filter((item): item is { type: 'text'; text: string } => item !== null && typeof item === 'object' && (item as McpItem).type === 'text' && typeof (item as McpItem).text === 'string')
+    .map((item) => item.text)
+    .join('\n')
+    .trim();
+  if (text === '') return '';
+  const lines: string[] = [];
+  for (const block of text.split(/\n(?=Title:\s)/)) {
+    if (lines.length >= 4) break;
+    const title = (/^Title:\s*(.+)$/m.exec(block)?.[1] ?? '').trim();
+    const date = /^Published:\s*(\d{4}-\d{2}-\d{2})/m.exec(block)?.[1] ?? '';
+    const after = /\nHighlights:\s*\n/.exec(block);
+    const snippet = (after === null ? '' : block.slice(after.index + after[0].length))
+      .split(/\r?\n/)
+      .filter((line) => !/^\s*---\s*$/.test(line))
+      .map((line) => line.replace(/^#+\s*/, '').replace(/^-\s+/, '').replace(/\.\.\./g, ''))
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const clipped = snippet.length > 160 ? snippet.slice(0, 160).trimEnd() + '…' : snippet;
+    if (title === '' && clipped === '') continue;
+    lines.push(title === '' ? clipped : title + (date === '' ? '' : ' (' + date + ')') + (clipped === '' ? '' : ': ' + clipped));
+  }
+  const joined = lines.join('\n');
+  return joined.length > maxChars ? joined.slice(0, maxChars - 1).trimEnd() + '…' : joined;
+}
+
+/** One short web search through Exa's free no-key MCP endpoint; null on any failure, timeout or empty digest. `onStatus` hears a refusal's HTTP status (429 also for a rate-limit error). */
+export async function exaSearch(query: string, fetchFn: typeof fetch = fetch, onStatus?: (status: number) => void): Promise<string | null> {
+  try {
+    const res = await fetchFn('https://mcp.exa.ai/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'web_search_exa', arguments: { query, numResults: 4 } } }),
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!res.ok) {
+      onStatus?.(res.status);
+      return null;
+    }
+    const body = await res.text();
+    const payload = parseMcpPayload(body);
+    if (payload && (payload.error || payload.result?.isError === true)) {
+      const errText = payload.error
+        ? JSON.stringify(payload.error)
+        : (Array.isArray(payload.result?.content) ? payload.result.content : [])
+            .map((item) => item !== null && typeof item === 'object' && typeof (item as McpItem).text === 'string' ? (item as McpItem).text as string : '')
+            .join(' ');
+      if (/429|rate.?limit|too many requests|quota/i.test(errText)) onStatus?.(429);
+      return null;
+    }
+    return formatExaMcpResponse(body);
+  } catch { return null; }
+}
+
+/** Exa's no-key endpoint is left alone for this long after a rate-limit refusal (HTTP 429/403 or a rate-limit error). */
+const EXA_REST_MS = 10 * 60_000;
+let exaDownUntil = 0;
+/** Says when Exa is next asked; for tests. */
+export function exaNextAsk(now = Date.now()): number {
+  return Math.max(exaDownUntil, now);
+}
+
+const WEB_UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36';
+
+/** "Title (Source, 3 hours ago)" lines from a news feed; '' when it has no items. */
+export function parseNewsRss(xml: string, now = Date.now(), most = 5): string {
+  if (/<item[>\s]/.test(xml) === false) return '';
+  const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, 12);
+  const lines: string[] = [];
+  const clean = (text: string | undefined): string => (text ?? '').replace(/<!\[CDATA\[|\]\]>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#(\d+);/g, (_, code: string) => String.fromCodePoint(Number(code))).replace(/&#x([0-9a-f]+);/gi, (_, code: string) => String.fromCodePoint(parseInt(code, 16))).replace(/\s+/g, ' ').trim();
+  const aged = items.map((item) => {
+    const at = Date.parse(clean(/<pubDate>([\s\S]*?)<\/pubDate>/.exec(item[1])?.[1]));
+    return { title: clean(/<title>([\s\S]*?)<\/title>/.exec(item[1])?.[1]).slice(0, 140), source: clean(/<source[^>]*>([\s\S]*?)<\/source>/.exec(item[1])?.[1]).slice(0, 40), at: Number.isNaN(at) ? 0 : at };
+  }).filter((one) => one.title !== '').sort((a, b) => b.at - a.at);
+  for (const one of aged.slice(0, most)) {
+    const hours = one.at > 0 ? Math.max(0, Math.round((now - one.at) / 3_600_000)) : 0;
+    const ago = one.at <= 0 ? '' : hours < 1 ? 'today' : hours === 1 ? 'an hour ago' : hours < 24 ? hours + ' hours ago' : Math.round(hours / 24) === 1 ? 'a day ago' : Math.round(hours / 24) + ' days ago';
+    lines.push(one.title + (one.source || ago ? ' (' + one.source + (one.source && ago ? ', ' : '') + ago + ')' : ''));
+  }
+  return lines.join(' | ').slice(0, 900);
+}
+
+/**
+ * What is new, without a key: Google News' feed for the query, first the last three days, then any time. Its items are
+ * titles with their source and age, newest first. '' when nothing is found, null when the feed could not be read.
+ */
+export async function newsDigest(query: string, fetchFn: typeof fetch = fetch, now = Date.now()): Promise<string | null> {
+  for (const span of [' when:3d', '']) {
+    try {
+      const res = await fetchFn('https://news.google.com/rss/search?' + new URLSearchParams({ q: query + span, hl: 'en-IN', gl: 'IN', ceid: 'IN:en' }), { headers: { 'User-Agent': WEB_UA }, signal: AbortSignal.timeout(6_000) });
+      if (!res.ok) return null;
+      const digest = parseNewsRss(await res.text(), now);
+      if (digest !== '') return digest;
+    } catch { return null; }
+  }
+  return '';
+}
+
+const SKY: Record<number, string> = { 0: 'clear', 1: 'mainly clear', 2: 'partly cloudy', 3: 'overcast', 45: 'fog', 48: 'fog', 51: 'light drizzle', 53: 'drizzle', 55: 'drizzle', 61: 'light rain', 63: 'rain', 65: 'heavy rain', 66: 'freezing rain', 67: 'freezing rain', 71: 'light snow', 73: 'snow', 75: 'heavy snow', 77: 'snow grains', 80: 'light showers', 81: 'showers', 82: 'heavy showers', 85: 'snow showers', 86: 'snow showers', 95: 'a thunderstorm', 96: 'a thunderstorm with hail', 99: 'a thunderstorm with hail' };
+/** "Bengaluru, India: now 28°C, partly cloudy. Today 22–31°C, 10% rain. Tomorrow 21–30°C, light rain, 60% rain." from the forecast; null when unreadable. */
+export function formatForecast(data: unknown, place: string, now = Date.now()): string | null {
+  type Day = { date: unknown; code: unknown; low: unknown; high: unknown; rain: unknown };
+  const row = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+  if (data === null || typeof data !== 'object') return null;
+  const d = data as { current?: { temperature_2m?: unknown; weather_code?: unknown }; daily?: Record<string, unknown> };
+  const daily = d.daily ?? {};
+  const days: Day[] = row(daily.time).map((date, i): Day => ({ date, code: row(daily.weather_code)[i], low: row(daily.temperature_2m_min)[i], high: row(daily.temperature_2m_max)[i], rain: row(daily.precipitation_probability_max)[i] }));
+  const celsius = (value: unknown): string | null => (typeof value === 'number' && Number.isFinite(value) ? String(Math.round(value)) : null);
+  const sky = (code: unknown): string => SKY[Number(code)] ?? 'variable';
+  const name = (date: string, i: number): string => i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : new Date(date + 'T12:00:00Z').toLocaleDateString('en-GB', { weekday: 'long', timeZone: 'UTC' });
+  // The first day, gone by in its own time zone, is left out: "Today" is never yesterday's.
+  const today = new Date(now).toISOString().slice(0, 10);
+  const parts: string[] = [];
+  for (const day of days.slice(0, 3)) {
+    const low = celsius(day.low);
+    const high = celsius(day.high);
+    if (typeof day.date !== 'string' || day.date < today || low === null || high === null) continue;
+    const rain = typeof day.rain === 'number' && Number.isFinite(day.rain) ? ', ' + Math.round(day.rain) + '% chance of rain' : '';
+    parts.push(name(day.date, parts.length) + ' ' + low + '–' + high + '°C, ' + sky(day.code) + rain);
+  }
+  if (parts.length === 0) return null;
+  const nowText = typeof d.current?.temperature_2m === 'number' ? 'now ' + Math.round(d.current.temperature_2m) + '°C, ' + sky(d.current.weather_code) + '. ' : '';
+  return place + ': ' + nowText + parts.join('. ') + '.';
+}
+
+/** Tomorrow's sky for a town or city through Open-Meteo, which needs no key; null when it cannot be had. */
+export async function weatherDigest(place: string, fetchFn: typeof fetch = fetch, now = Date.now()): Promise<string | null> {
+  const ask = async (url: string): Promise<unknown> => {
+    const res = await fetchFn(url, { signal: AbortSignal.timeout(6_000) });
+    if (!res.ok) throw new Error(String(res.status));
+    return res.json();
+  };
+  try {
+    const found = await ask('https://geocoding-api.open-meteo.com/v1/search?' + new URLSearchParams({ name: place, count: '1', language: 'en', format: 'json' })) as { results?: Array<{ name?: unknown; country?: unknown; latitude?: unknown; longitude?: unknown }> };
+    const first = found?.results?.[0];
+    if (!first || typeof first.latitude !== 'number' || typeof first.longitude !== 'number') return null;
+    const forecast = await ask('https://api.open-meteo.com/v1/forecast?' + new URLSearchParams({ latitude: String(first.latitude), longitude: String(first.longitude), current: 'temperature_2m,weather_code', daily: 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max', timezone: 'auto', forecast_days: '3' }));
+    return formatForecast(forecast, [first.name, first.country].filter((part) => typeof part === 'string').join(', '), now);
+  } catch { return null; }
+}
+
+/**
+ * The one web lookup of live voice (operator, 21 Dec 2026: "at least web search ... it can do if required"). Weather for a named
+ * place comes from a free forecast service. The rest goes to Tavily while its allowance lasts, then to Exa's free no-key
+ * endpoint, and otherwise to a news feed that needs no key. '' when nothing was found, null when the web could not be read at all.
+ */
+export async function searchWeb(query: string, place: string, key: string | undefined, fetchFn: typeof fetch = fetch, now = Date.now()): Promise<string | null> {
+  if (place.trim() !== '') {
+    const sky = await weatherDigest(place.trim(), fetchFn, now);
+    if (sky !== null) return sky;
+  }
+  if (key && now >= tavilyDownUntil) {
+    const found = await tavilySearch(query, key, fetchFn, (status) => { if (status === 432) tavilyDownUntil = now + TAVILY_REST_MS; });
+    if (found) return found;
+  }
+  if (now >= exaDownUntil) {
+    const found = await exaSearch(query, fetchFn, (status) => { if (status === 429 || status === 403) exaDownUntil = now + EXA_REST_MS; });
+    if (found) return found;
+  }
+  return newsDigest(query, fetchFn, now);
+}
+
+/** Plain `claude` executable path: search PATH then `~/.local/bin`. */
+export function plainClaudePath(path: string = process.env.PATH ?? '', home = homedir()): string | undefined {
+  const bin = process.platform === 'win32' ? 'claude.exe' : 'claude';
+  const places = [...path.split(delimiter).filter((at) => at !== ''), join(home, '.local', 'bin')];
+  return places.map((at) => join(at, bin)).find((at) => existsSync(at));
+}
+/** dclaude executable path: search PATH then `~/.local/bin`; .cmd/.bat unsupported. */
+export function devinCommandPath(path: string = process.env.PATH ?? '', home = homedir()): string | undefined {
+  const bin = process.platform === 'win32' ? 'dclaude.exe' : 'dclaude';
+  const places = [...path.split(delimiter).filter((at) => at !== ''), join(home, '.local', 'bin')];
+  return places.map((at) => join(at, bin)).find((at) => existsSync(at));
+}
+/** A chain entry's first line: presence and content both matter to which provider and model is picked. */
+function switchFingerprint(file: string): string {
+  try { return '1:' + (readFileSync(file, 'utf8').split(/\r?\n/, 1)[0] ?? '').trim(); } catch { return '0'; }
+}
+/** What the warm chain and master were built from. A change here ends them; a provider rest does not. */
+export function liveConfigFingerprint(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
+  return [
+    switchFingerprint(apiCreditSwitch()), switchFingerprint(zclaudeSwitch()), switchFingerprint(agySwitch()), switchFingerprint(devinSwitch()),
+    liveWarmProviderOrder(env, home).join(','), apiCreditCommand(env.PATH ?? '', home) ?? '', plainClaudePath(env.PATH ?? '', home) ?? '',
+    agyCommandPath(env.PATH ?? '', home) ?? '', agyModel(), zclaudeModel(), devinModel(),
+  ].join('|');
+}
+function plannerChain(): WarmChain {
+  return new WarmChain(LIVE_WARM_ORDER.map((provider) => ({
+    provider,
+    model: new WarmModel(() => liveProviderCommand(provider, TALK_STABLE, 'live-mode.md'), undefined, provider),
+  })));
+}
+function masterProviders(): MasterProvider[] {
+  return LIVE_WARM_ORDER.map((provider) => ({
+    id: provider,
+    command: () => liveProviderCommand(provider, MASTER_STABLE, 'live-master.md'),
+  }));
+}
+let warmChain = plannerChain();
+let warmFingerprint = liveConfigFingerprint();
 let liveMaster: LiveMaster | undefined;
 
 /** A shell on the phone, as phone_control.py finds it (its port changes); undefined where no phone is set up or it does not answer. */
@@ -852,12 +1208,54 @@ async function fingerLine(): Promise<FingerLine | undefined> {
 }
 const phoneFinger = new PhoneFinger(fingerLine);
 
-export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssistant' | 'cancel' | 'outcome'>, fetchFn: typeof fetch = fetch, warm: Pick<WarmModel, 'ask' | 'start'> = warmModel): LiveDeps {
+/**
+ * Backup master chain with names and assistant lines stripped, for when the warm master chain is unavailable. Direct
+ * Devin goes before Groq now (operator's order, 21 Dec 2026), regardless of how quick either was before. Each ask is
+ * stopped when the master gives up on it, so a slow backup does not run on into the next decision.
+ */
+export function masterFallback(fetchFn: typeof fetch, log: (entry: Record<string, unknown>) => void): MasterFallback {
+  return async (event, history, signal) => {
+    const strip = (text: string): string => text.replace(new RegExp('^(?:' + NAMES_LINE + '|' + ASSISTANT_LINE + ').*(?:\\n|$)', 'gm'), '').trim();
+    const cleanEvent = strip(event);
+    const cleanHistory = history.map(strip).filter((line) => line !== '');
+    const turn = (cleanHistory.length ? 'Recent events:\n' + cleanHistory.join('\n') + '\n\n' : '') + 'DECIDE ' + cleanEvent;
+    const fenced = (async (url: string | URL | Request, init?: RequestInit) =>
+      fetchFn(url, { ...init, signal: init?.signal && signal ? AbortSignal.any([init.signal, signal]) : signal ?? init?.signal })) as typeof fetch;
+    if (signal.aborted) return null;
+    const devin = await devinPlan({ stable: MASTER_STABLE, turn }, fenced, log);
+    if (devin) return { text: devin, by: 'Devin' };
+    if (signal.aborted) return null;
+    const key = await secret('GROQ_API_KEY');
+    if (!key) return null;
+    const groq = await groqPlan({ stable: MASTER_STABLE, turn }, key, fenced, log);
+    return groq ? { text: groq, by: 'Groq' } : null;
+  };
+}
+
+/** What defaultLiveDeps needs from the planner chain; tests pass a fake. */
+export interface WarmRunner {
+  ask: WarmChain['ask'];
+  start: () => Promise<void>;
+  end?: () => void;
+}
+
+export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssistant' | 'cancel' | 'outcome'>, fetchFn: typeof fetch = fetch, warm?: WarmRunner): LiveDeps {
   const log = (entry: Record<string, unknown>): void => {
     try {
       mkdirSync(dir, { recursive: true });
       appendFileSync(join(dir, 'log.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n');
     } catch { /* a log line is never worth a failed answer */ }
+  };
+  const runner = (): WarmRunner => {
+    if (warm) return warm;
+    const now = liveConfigFingerprint();
+    if (now !== warmFingerprint) {
+      warmFingerprint = now;
+      warmChain.end();
+      warmChain = plannerChain();
+      liveMaster?.endAll();
+    }
+    return warmChain;
   };
   return {
     transcribe: async (wav, asWords = false, names = []) => {
@@ -884,23 +1282,21 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       if (!clean) return null;
       // What is on the screen leaves the computer only with keys and passwords blanked, as quick-ask does it.
       const turn = clean(parts.turn);
-      // A switch was flipped, or a DeepSeek key came or went: the ones started ahead are of the other kind.
-      if (warm === warmModel && warmKind !== undefined && warmKind !== liveKind()) { warmModel.end(); liveMaster?.endAll(); }
+      const chain = runner();
       // The claude CLI reads "@name" in a prompt as a file to attach, so it gets "(at)" and gives it back.
-      const made = await warm.ask(turn.replace(/@/g, '(at)'), THINK_BUDGET_MS.warm, parts.picture, parts.onText && ((text) => parts.onText!(text.replace(/\(at\)/g, '@')))).catch(() => null);
-      log({ kind: 'model', by: warmName, ms: made?.ms, out: made?.out, picture: parts.picture ? true : undefined, ...(parts.picture && warmKind === 'agy' ? { pictureLeftOut: true } : {}), ok: made !== null });
-      if (made) return { text: made.text.replace(/\(at\)/g, '@'), by: warmName };
-      const key = await secret('GROQ_API_KEY');
+      const made = await chain.ask(turn.replace(/@/g, '(at)'), THINK_BUDGET_MS.warm, parts.picture, parts.onText && ((text) => parts.onText!(text.replace(/\(at\)/g, '@'))), parts.stale).catch(() => null);
+      const by = made?.name ?? 'model';
+      log({ kind: 'model', by, ms: made?.ms, out: made?.out, picture: parts.picture ? true : undefined, ...(made?.pictureLeftOut ? { pictureLeftOut: true } : {}), ok: made !== null });
+      if (made) return { text: made.text.replace(/\(at\)/g, '@'), by };
+      if (parts.stale?.()) return null;
       const unnamed = turn.replace(new RegExp('^(?:' + NAMES_LINE + '|' + ASSISTANT_LINE + ').*\n', 'gm'), '');
-      // Devin first, then Groq (operator, 19 Dec 2026).
+      // Final automatic backups: direct Devin, then Groq. Nothing runs after Groq.
       const devin = await devinPlan({ stable: parts.stable, turn: unnamed, stale: parts.stale }, fetchFn, log);
       if (devin) return { text: devin, by: 'Devin' };
       if (parts.stale?.()) return null;
+      const key = await secret('GROQ_API_KEY');
       const fast = key ? await groqPlan({ stable: parts.stable, turn: unnamed }, key, fetchFn, log) : null;
-      if (fast) return { text: fast, by: 'Groq' };
-      const mod = fetchFn === fetch ? await loadQuickAsk() : undefined;
-      const slow = await mod?.quickText({ stable: parts.stable, turn }, { purpose: 'live-think', budgetMs: THINK_BUDGET_MS.cold, steps: ['model'] });
-      return slow?.ok ? { text: slow.text, by: slow.model ?? 'model' } : null;
+      return fast ? { text: fast, by: 'Groq' } : null;
     },
     notes: () => {
       try { return existsSync(join(dir, 'notes.md')) ? readFileSync(join(dir, 'notes.md'), 'utf8').slice(0, 2000) : ''; } catch { return ''; }
@@ -924,9 +1320,14 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
         return typeof known === 'string' ? known : null;
       } catch { return null; }
     },
+    webSearch: async (query, place = '') => {
+      const clean = await loadRedact();
+      const safe = (text: string): string => (clean ? clean(text) : text);
+      return searchWeb(safe(query), safe(place), tavilyKey() ?? await secret('TAVILY_API_KEY'), fetchFn);
+    },
     ...assistant,
-    // The session's master, with the same model as the planner. Not in tests, which bring their own model.
-    ...(warm === warmModel ? { master: (liveMaster ??= new LiveMaster(masterCommand, log)) } : {}),
+    // The session's master: the same ordered provider chain as the planner's warm models. Not in tests, which bring their own model.
+    ...(warm === undefined ? { master: (liveMaster ??= new LiveMaster(masterProviders(), log, Date.now, masterFallback(fetchFn, log))) } : {}),
     names: () => {
       try {
         return readFileSync(join(dir, '..', '..', 'data', 'name_corpus.extra.txt'), 'utf8').split('\n').map((line) => line.trim()).filter((line) => line !== '' && !line.startsWith('#'));
@@ -937,12 +1338,12 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       if (full) void phoneFinger.start();
       const key = await secret('DEEPGRAM_API_KEY');
       if (key) keepEarsOpen(key);
-      await Promise.all([key ? nudgeEars(key) : undefined, loadQuickAsk(), loadRedact(), warm.start().catch(() => undefined)]);
+      await Promise.all([key ? nudgeEars(key) : undefined, loadQuickAsk(), loadRedact(), runner().start().catch(() => undefined)]);
     },
     finger: (finger) => phoneFinger.make(finger),
     inUse: (full) => {
       if (full) void phoneFinger.start();
-      void warm.start().catch(() => undefined);
+      void runner().start().catch(() => undefined);
       if (earsNudge) earsUsedAt = Date.now(); // a long job keeps the line open too
       holdRestart(join(dir, '..', 'watchdog-pause'));
     },

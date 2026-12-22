@@ -9,23 +9,49 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 
 export type WarmDialect = 'claude' | 'agy';
+export type LiveProviderId = 'credit' | 'plan' | 'zclaude' | 'agy';
+/** Shared rest across the planner and the master, so a quota hit in one stops the other asking too. */
+const providerDown = new Map<LiveProviderId, number>();
+const PROVIDER_DOWN_MS = 300_000;
+export function markLiveProviderDown(provider: LiveProviderId, ms = PROVIDER_DOWN_MS, now = Date.now()): number {
+  const until = now + ms;
+  providerDown.set(provider, Math.max(providerDown.get(provider) ?? 0, until));
+  return until;
+}
+export function liveProviderRestUntil(provider: LiveProviderId): number {
+  return providerDown.get(provider) ?? 0;
+}
+export function liveProviderReady(provider: LiveProviderId, now = Date.now()): boolean {
+  const until = providerDown.get(provider) ?? 0;
+  if (until !== 0 && now >= until) providerDown.delete(provider);
+  return now >= until;
+}
+/** Test helper: forget every provider rest. */
+export function resetLiveProviderHealth(): void {
+  providerDown.clear();
+}
 export interface WarmCommand {
   command: string; args: string[]; env: NodeJS.ProcessEnv; cwd: string;
+  /** The provider/model name reported for this command's answers. */
+  name?: string;
   /** Which program's stream-json it speaks; 'claude' when left out. */
   dialect?: WarmDialect;
   /**
-   * A throwaway first turn that a process started ahead answers before it is used. Antigravity's first answer in a
-   * process is its slowest (7.9 s against 1.9 to 2.2 s for the next, 20 Dec 2026); Claude Code needs none.
+   * A throwaway first turn that a process started ahead answers before it is used. Optional for models whose first
+   * answer is much slower than later ones; Antigravity no longer sets it after 20 Dec 2026 showed unprimed turns left
+   * idle ~8 s after init match primed speed at 2.8–3.1× fewer input tokens.
    */
   primer?: string;
+  /** Rules prepended to the first user message sent to a process (for a proxy that replaces system prompts, e.g. Devin). */
+  intro?: string;
   /** It takes text only, so the screen's picture is left out. */
   noPictures?: boolean;
   /** How long its processes are kept once live mode is quiet; KEEP_MS when left out. For one that takes seconds to start. */
   idleMs?: number;
 }
-export interface WarmAnswer { text: string; ms: number; out?: number }
+export interface WarmAnswer { text: string; ms: number; out?: number; name?: string; pictureLeftOut?: boolean }
 /** What one line of the model's output says: a whole answer, or a piece of one being written ('' when it only shows it is alive). */
-export interface WarmStreamEvent { kind: 'result' | 'delta'; text?: string; isError?: boolean; out?: number }
+export interface WarmStreamEvent { kind: 'result' | 'delta'; text?: string; isError?: boolean; out?: number; error?: string }
 
 const READY = 2;
 const KEEP_MS = 180_000;
@@ -41,6 +67,24 @@ const PRIME_MS = 30_000;
  * what was said, and such a state lasts minutes at the least (Antigravity, 20 Dec 2026: "Individual quota reached. Resets in 3h18m").
  */
 const DOWN_MS = 300_000;
+export const DOWN_ERROR_RE = /quota|usage limit|rate[_ ]?limit|billing_error|authentication_failed|too many requests|\[1308\]|request rejected \(429\)|credit balance|insufficient balance|api error:[^\n]*\b(?:401|402|429)\b|invalid api key|not (?:logged|signed) in|unauthorized|sign in/i;
+
+/** The longest rest a stated reset may set; a restart forgets every rest anyway. */
+const DOWN_MOST_MS = 7 * 24 * 3_600_000;
+/**
+ * How long a provider rests after this error: the reset the error states ("Resets in 107h11m58s", Antigravity on
+ * 22 Dec 2026), never under DOWN_MS and never over a week; DOWN_MS when it states none.
+ */
+export function downMsFor(errText = ''): number {
+  const stated = /resets?\s+in\s+((?:\d+\s*[dhms]\s*)+)/i.exec(errText);
+  if (!stated) return DOWN_MS;
+  let ms = 0;
+  for (const part of stated[1].matchAll(/(\d+)\s*([dhms])/gi)) {
+    const unit = (part[2] ?? 's').toLowerCase();
+    ms += Number(part[1]) * (unit === 'd' ? 86_400_000 : unit === 'h' ? 3_600_000 : unit === 'm' ? 60_000 : 1_000);
+  }
+  return Math.min(Math.max(ms, DOWN_MS), DOWN_MOST_MS);
+}
 
 /** One line of the model's output; null when it says nothing for us. */
 export function parseWarmLine(line: string, dialect: WarmDialect = 'claude'): WarmStreamEvent | null {
@@ -56,11 +100,23 @@ export function parseWarmLine(line: string, dialect: WarmDialect = 'claude'): Wa
       return {
         kind: 'result', text: typeof r?.response === 'string' ? r.response : undefined, isError: r?.status !== 'SUCCESS',
         out: typeof usage?.output_tokens === 'number' ? usage.output_tokens : undefined,
+        ...(typeof r?.error === 'string' && r.error !== '' ? { error: r.error } : {}),
       };
     }
     // Every step of a turn shows it is alive; only a reply in progress brings words.
     const step = m.step_update as { text_delta?: unknown } | undefined;
     return m.event === 'step_update' ? { kind: 'delta', text: typeof step?.text_delta === 'string' ? step.text_delta : '' } : null;
+  }
+  // A refusal the CLI retries quietly for minutes (z.ai over its limit, 22 Dec 2026: ten api_retry 429 lines and no
+  // result for over 40 s): the first one ends the turn as an error, so the provider rests at once and the next answers.
+  // Other retries (overloaded, 5xx, network) say nothing for us, as before.
+  if (m.type === 'system' && m.subtype === 'api_retry') {
+    const status = typeof m.error_status === 'number' ? m.error_status : undefined;
+    const kind = typeof m.error === 'string' ? m.error : '';
+    if ((status !== undefined && [401, 402, 429].includes(status)) || /^(?:rate_limit|billing_error|authentication_failed)$/.test(kind)) {
+      return { kind: 'result', isError: true, error: ['API Error:', status === undefined ? '' : String(status), kind, '(retrying)'].filter((part) => part !== '').join(' ') };
+    }
+    return null;
   }
   if (m.type === 'result') {
     const usage = m.usage as { output_tokens?: unknown } | undefined;
@@ -79,7 +135,9 @@ export function formatWarmInput(content: unknown, dialect: WarmDialect = 'claude
 }
 
 interface Waiting {
-  child: ChildProcess; at: number; over: boolean; dialect: WarmDialect; noPictures: boolean;
+  child: ChildProcess; at: number; over: boolean; answered: boolean; dialect: WarmDialect; noPictures: boolean;
+  name?: string;
+  intro?: string;
   answer?: (line: WarmStreamEvent | null) => void; writes?: (more: string) => void;
 }
 
@@ -89,20 +147,33 @@ export class WarmModel {
   private idle: NodeJS.Timeout | undefined;
   private downUntil = 0;
   private idleMs = KEEP_MS;
+  private hasAnswered = false;
+  private generation = 0;
   /** Asks waiting for an answer; they get none at once when the model turns out to be down. */
   private readonly waiting = new Set<() => void>();
 
-  /** command: how to start it; undefined when it cannot be started ahead here. */
-  constructor(private readonly command: () => Promise<WarmCommand | undefined>) {}
+  /** command: how to start it; undefined when it cannot be started ahead here. onDown: told when a quota/credit/auth error pauses it. provider: shared health key. */
+  constructor(
+    private readonly command: () => Promise<WarmCommand | undefined>,
+    private readonly onDown?: () => void,
+    readonly provider?: LiveProviderId,
+  ) {}
+
+  private isDown(now = Date.now()): boolean {
+    return this.provider ? !liveProviderReady(this.provider, now) : now < this.downUntil;
+  }
 
   /** prime: whether a process started ahead answers its first turn first (never one started for a message waiting now). */
-  private async begin(prime: boolean): Promise<Waiting | undefined> {
-    if (prime && Date.now() < this.downUntil) return undefined;
+  private async begin(prime: boolean, generation?: number): Promise<Waiting | undefined> {
+    if (prime && this.isDown()) return undefined;
+    if (this.provider && !liveProviderReady(this.provider)) return undefined;
     const how = await this.command().catch(() => undefined);
     if (how === undefined) return undefined;
+    if (generation !== undefined && generation !== this.generation) return undefined;
+    if (this.provider && !liveProviderReady(this.provider)) return undefined;
     this.idleMs = how.idleMs ?? KEEP_MS;
     const child = spawn(how.command, how.args, { cwd: how.cwd, env: how.env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
-    const one: Waiting = { child, at: Date.now(), over: false, dialect: how.dialect ?? 'claude', noPictures: how.noPictures === true };
+    const one: Waiting = { child, at: Date.now(), over: false, answered: false, dialect: how.dialect ?? 'claude', noPictures: how.noPictures === true, name: how.name, intro: how.intro };
     const end = (): void => { one.over = true; one.answer?.(null); };
     let rest = '';
     child.stdout?.on('data', (part: Buffer) => {
@@ -127,9 +198,15 @@ export class WarmModel {
     return undefined;
   }
 
-  private down(): void {
-    this.downUntil = Date.now() + DOWN_MS;
+  /** errText: the error that caused it, when one did; a reset it states sets how long (downMsFor). */
+  private down(errText = ''): void {
+    const ms = downMsFor(errText);
+    if (this.provider) markLiveProviderDown(this.provider, ms);
+    else this.downUntil = Date.now() + ms;
+    for (const one of this.ready) one.child.kill();
+    this.ready = [];
     for (const stop of [...this.waiting]) stop();
+    try { this.onDown?.(); } catch { /* a listener is never worth a failed answer */ }
   }
 
   /** The first turn of a process started ahead; what it writes is never shown. */
@@ -151,11 +228,12 @@ export class WarmModel {
 
   /** Has them waiting, for as long as live mode is used. */
   start(): Promise<void> {
+    const generation = this.generation;
     this.arm();
-    return (this.starting ??= this.fill().finally(() => {
+    return (this.starting ??= this.fill(generation).finally(() => {
       this.starting = undefined;
       // The ones just started may have said how long they are kept.
-      this.arm();
+      if (generation === this.generation) this.arm();
     }));
   }
 
@@ -165,18 +243,24 @@ export class WarmModel {
     this.idle.unref();
   }
 
-  private async fill(): Promise<void> {
+  private async fill(generation: number): Promise<void> {
     const usable = (one: Waiting): boolean => !one.over && Date.now() - one.at < OLDEST_MS;
     for (const one of this.ready) if (!usable(one)) one.child.kill();
     this.ready = this.ready.filter(usable);
     // Both at once: one that answers a first turn first takes seconds to be ready.
-    const ones = await Promise.all(Array.from({ length: READY - this.ready.length }, () => this.begin(true)));
-    for (const one of ones) if (one !== undefined && !one.over) this.ready.push(one);
+    const ones = await Promise.all(Array.from({ length: READY - this.ready.length }, () => this.begin(true, generation)));
+    for (const one of ones) {
+      if (one === undefined || one.over) continue;
+      if (generation !== this.generation || this.isDown()) one.child.kill();
+      else this.ready.push(one);
+    }
   }
 
   end(): void {
+    this.generation++;
     clearTimeout(this.idle);
-    this.downUntil = 0;
+    if (!this.provider) this.downUntil = 0;
+    this.hasAnswered = false;
     for (const one of this.ready) one.child.kill();
     this.ready = [];
   }
@@ -189,7 +273,7 @@ export class WarmModel {
    */
   ask(turn: string, limit: { quiet: number; most: number }, picture?: string, onText?: (text: string) => void): Promise<WarmAnswer | null> {
     // One that did not answer its first turn is out of quota or signed out: starting it would only cost the wait.
-    if (Date.now() < this.downUntil) return Promise.resolve(null);
+    if (this.isDown()) return Promise.resolve(null);
     const began = Date.now();
     return new Promise((resolve) => {
       const going = new Map<Waiting, NodeJS.Timeout>();
@@ -247,16 +331,61 @@ export class WarmModel {
           text += more;
           onText?.(text);
         };
+        const sentPicture = !mine.noPictures && picture !== undefined;
         mine.answer = (line) => {
           if (line !== null && line.kind === 'result' && line.isError !== true && typeof line.text === 'string' && line.text.trim() !== '') {
-            done({ text: line.text.trim(), ms: Date.now() - began, ...(typeof line.out === 'number' ? { out: line.out } : {}) });
-          } else fails(mine);
+            mine.answered = true;
+            this.hasAnswered = true;
+            done({ text: line.text.trim(), ms: Date.now() - began, ...(typeof line.out === 'number' ? { out: line.out } : {}), ...(mine.name !== undefined ? { name: mine.name } : {}), ...(picture !== undefined && mine.noPictures ? { pictureLeftOut: true } : {}) });
+          } else {
+            const errText = line !== null && line.isError === true ? (line.error ?? line.text ?? '') : '';
+            // Pause on quota/credit/auth errors at any time, or on any first error/exit before the model has answered once (with no picture sent).
+            if ((errText !== '' && DOWN_ERROR_RE.test(errText)) || (!this.hasAnswered && !sentPicture && (line === null || line.isError === true))) this.down(errText);
+            fails(mine);
+          }
         };
-        const content = mine.noPictures || picture === undefined ? turn
-          : [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: picture } }, { type: 'text', text: turn }];
+        const introText = mine.intro ? mine.intro + '\n\n---\n\n' : '';
+        const content = mine.noPictures || picture === undefined
+          ? `${introText}${turn}`
+          : [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: picture } }, { type: 'text', text: `${introText}${turn}` }];
         mine.child.stdin?.write(formatWarmInput(content, mine.dialect));
       };
       void begin();
     });
+  }
+}
+
+/** The planner's ordered providers, each tried in turn. Stale speech stops the walk before another provider is asked. */
+export interface WarmChainEntry {
+  provider: LiveProviderId;
+  model: Pick<WarmModel, 'ask' | 'start' | 'end'>;
+}
+export class WarmChain {
+  constructor(private readonly entries: WarmChainEntry[]) {}
+
+  start(): Promise<void> {
+    return Promise.all(this.entries.map(({ provider, model }) => (liveProviderReady(provider) ? model.start().catch(() => undefined) : undefined)))
+      .then(() => undefined);
+  }
+
+  end(): void {
+    for (const { model } of this.entries) model.end();
+  }
+
+  async ask(
+    turn: string,
+    limit: { quiet: number; most: number },
+    picture?: string,
+    onText?: (text: string) => void,
+    stale?: () => boolean,
+  ): Promise<WarmAnswer | null> {
+    for (const { provider, model } of this.entries) {
+      if (stale?.()) return null;
+      if (!liveProviderReady(provider)) continue;
+      const made = await model.ask(turn, limit, picture, onText).catch(() => null);
+      if (made !== null) return made;
+      if (stale?.()) return null;
+    }
+    return null;
   }
 }

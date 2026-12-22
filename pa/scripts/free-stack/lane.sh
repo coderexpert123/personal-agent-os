@@ -23,17 +23,37 @@ npm_cli_path() { # $1 = cli; PATH first, then the npm global prefix (extensionle
   if [ -e "$pre/$1" ]; then printf '%s' "$pre/$1"; else printf '%s' "$pre/$1.cmd"; fi
 }
 lane_timeout() { # $1 = seconds, rest = command; exit 124 on timeout (GNU timeout semantics)
-  if command -v timeout >/dev/null 2>&1; then timeout "$@" <&0 & wait $!; return $?; fi
-  if command -v gtimeout >/dev/null 2>&1; then gtimeout "$@" <&0 & wait $!; return $?; fi
+  # LANE_STOP_LOG + LANE_STOP_RE, when the caller sets both for one call, also end the command
+  # as soon as its log matches (lane_stop_watch); left unset, nothing changes.
+  local tp rc
+  if command -v timeout >/dev/null 2>&1; then timeout "$@" <&0 & tp=$!; lane_stop_watch "$tp"; wait "$tp"; rc=$?; lane_stop_reap; return $rc; fi
+  if command -v gtimeout >/dev/null 2>&1; then gtimeout "$@" <&0 & tp=$!; lane_stop_watch "$tp"; wait "$tp"; rc=$?; lane_stop_reap; return $rc; fi
   local secs="$1"; shift
   "$@" &
-  local cpid=$! flag="${TMPDIR:-/tmp}/lane-timeout.$$.$RANDOM" wpid rc
+  local cpid=$! flag="${TMPDIR:-/tmp}/lane-timeout.$$.$RANDOM" wpid
+  lane_stop_watch "$cpid"
   ( sleep "$secs"; : > "$flag"; kill -TERM "$cpid" 2>/dev/null; sleep 5; kill -KILL "$cpid" 2>/dev/null ) >/dev/null 2>&1 &
   wpid=$!
   wait "$cpid"; rc=$?
   kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
+  lane_stop_reap
   if [ -f "$flag" ]; then rm -f "$flag"; return 124; fi
   return $rc
+}
+lane_stop_watch() { # $1 = pid; TERM (then KILL) it once $LANE_STOP_LOG matches $LANE_STOP_RE
+  LANE_STOP_WPID=""
+  [ -n "${LANE_STOP_LOG:-}" ] && [ -n "${LANE_STOP_RE:-}" ] || return 0
+  ( while kill -0 "$1" 2>/dev/null; do
+      if grep -aqE "$LANE_STOP_RE" "$LANE_STOP_LOG" 2>/dev/null; then
+        kill -TERM "$1" 2>/dev/null; sleep 5; kill -KILL "$1" 2>/dev/null; exit 0
+      fi
+      sleep 2
+    done ) >/dev/null 2>&1 &
+  LANE_STOP_WPID=$!
+}
+lane_stop_reap() { # ends the watcher lane_stop_watch started, if any
+  [ -n "${LANE_STOP_WPID:-}" ] && { kill "$LANE_STOP_WPID" 2>/dev/null; wait "$LANE_STOP_WPID" 2>/dev/null; }
+  LANE_STOP_WPID=""; return 0
 }
 pid_alive() { # $1 = pid; /proc where it exists (Git Bash MSYS pids), else kill -0
   [ -n "${1:-}" ] || return 1
@@ -336,6 +356,19 @@ oc_standalone() { # $1 = opencode cli; prints --standalone when `run --help` adv
   [ "$OC_STANDALONE" = 1 ] && printf '%s' '--standalone'
   return 0
 }
+# OpenCode's free-allowance refusal (2026-12-22): `opencode run` retries "Free usage limit reached"
+# out of sight and never exits, so a spent free model looked like a silent hang: the probe waited
+# its full 420 s and benched the model 30 min, not the quota class's 4 h. `--print-logs --log-level
+# ERROR` puts the refusal in the run log within seconds; invoke hands lane_timeout that log and
+# OC_QUOTA_RE, which end the run there. Probed ONCE per run, like --standalone.
+OC_PRINTLOGS=""; OC_QUOTA_RE='[Ff]ree usage limit reached|FreeUsageLimitError'
+oc_logflags() { # $1 = opencode cli; prints the error-log flags when `run --help` advertises --print-logs
+  if [ -z "$OC_PRINTLOGS" ]; then
+    if "$1" run --help 2>&1 | grep -q -- '--print-logs'; then OC_PRINTLOGS=1; else OC_PRINTLOGS=0; fi
+  fi
+  [ "$OC_PRINTLOGS" = 1 ] && printf '%s' '--print-logs --log-level ERROR'
+  return 0
+}
 invoke() { # cli model msg log timeout
   # `dclaude:swe2` means the FREE pick (`dclaude --swe2`) — a bare `swe2` word
   # after dclaude starts the PAID default model (pastwork15d ran the weekly
@@ -352,9 +385,11 @@ invoke() { # cli model msg log timeout
   if [ "$LANE_OS" = windows ]; then oc="$(npm_cli_path opencode)"; kc="$(npm_cli_path kilo)"; else oc="$(command -v opencode 2>/dev/null || echo opencode)"; kc="$(command -v kilo 2>/dev/null || echo kilo)"; fi
   # --standalone is decided ONCE, here in the shell: a value set inside $( ) is lost, so
   # the calls below would otherwise probe `run --help` again on every single run.
-  local ocdb="" ocdb_prev="" ocdb_had=0
+  local ocdb="" ocdb_prev="" ocdb_had=0 LANE_STOP_LOG="" LANE_STOP_RE=""
   if [ "$1" = opencode ]; then
     oc_standalone "$oc" >/dev/null
+    oc_logflags "$oc" >/dev/null
+    if [ "$OC_PRINTLOGS" = 1 ]; then LANE_STOP_LOG="$4"; LANE_STOP_RE="$OC_QUOTA_RE"; fi
     if [ "$OC_STANDALONE" = 1 ]; then
       # One private opencode store per run (2026-12-16): the shared store resumes every
       # unfinished session when its background server starts, so each run gets its own.
@@ -370,7 +405,7 @@ invoke() { # cli model msg log timeout
     case "$1" in
       # `bash` prefix: the npm-global {opencode,kilo} shims are extensionless sh shims, which pa hop's Node spawn
       # cannot exec directly on Windows (ENOENT, found by test-model-verdicts E2E); argv after the shim is unchanged.
-      opencode) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- bash "$oc" run $(oc_standalone "$oc") --auto -m "$2" "$3" > "$4" 2>&1;;
+      opencode) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- bash "$oc" run $(oc_standalone "$oc") --auto $(oc_logflags "$oc") -m "$2" "$3" > "$4" 2>&1;;
       kilo)     lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- bash "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
       dclaude)  lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- cmd //c dclaude -p "$3" --dangerously-skip-permissions "$2" > "$4" 2>&1;;
       kgzclaude|kgqclaude) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
@@ -380,7 +415,7 @@ invoke() { # cli model msg log timeout
     esac
     else
     case "$1" in
-      opencode) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- "$oc" run $(oc_standalone "$oc") --auto -m "$2" "$3" > "$4" 2>&1;;
+      opencode) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- "$oc" run $(oc_standalone "$oc") --auto $(oc_logflags "$oc") -m "$2" "$3" > "$4" 2>&1;;
       kilo)     lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
       dclaude)  lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- dclaude -p "$3" --dangerously-skip-permissions "$2" > "$4" 2>&1;;
       kgzclaude|kgqclaude) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
@@ -391,7 +426,7 @@ invoke() { # cli model msg log timeout
     if [ "${hopnote_logged:-0}" = 0 ]; then echo "$(date +%H:%M:%S) NOTE pa not on PATH — stash guard + dispatch window inactive for this run" >> "$STATUS"; hopnote_logged=1; fi
     if [ "$LANE_OS" = windows ]; then
     case "$1" in
-      opencode) lane_timeout "$5" "$oc" run $(oc_standalone "$oc") --auto -m "$2" "$3" > "$4" 2>&1;;
+      opencode) lane_timeout "$5" "$oc" run $(oc_standalone "$oc") --auto $(oc_logflags "$oc") -m "$2" "$3" > "$4" 2>&1;;
       kilo)     lane_timeout "$5" "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
       dclaude)  lane_timeout "$5" cmd //c dclaude -p "$3" --dangerously-skip-permissions "$2" > "$4" 2>&1;;
       kgzclaude|kgqclaude) lane_timeout "$5" cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
@@ -399,7 +434,7 @@ invoke() { # cli model msg log timeout
     esac
     else
     case "$1" in
-      opencode) lane_timeout "$5" "$oc" run $(oc_standalone "$oc") --auto -m "$2" "$3" > "$4" 2>&1;;
+      opencode) lane_timeout "$5" "$oc" run $(oc_standalone "$oc") --auto $(oc_logflags "$oc") -m "$2" "$3" > "$4" 2>&1;;
       kilo)     lane_timeout "$5" "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
       dclaude)  lane_timeout "$5" dclaude -p "$3" --dangerously-skip-permissions "$2" > "$4" 2>&1;;
       kgzclaude|kgqclaude) lane_timeout "$5" "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;

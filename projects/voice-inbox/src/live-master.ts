@@ -7,10 +7,19 @@
  * at a quiet moment, with the older events shortened and the newest kept word for word.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { formatWarmInput, parseWarmLine, type WarmCommand, type WarmDialect, type WarmStreamEvent } from './live-warm.js';
+import {
+  DOWN_ERROR_RE, downMsFor, formatWarmInput, liveProviderReady, markLiveProviderDown, parseWarmLine,
+  type LiveProviderId, type WarmCommand, type WarmDialect, type WarmStreamEvent,
+} from './live-warm.js';
 
 export type MasterDo = 'ignore' | 'note' | 'next' | 'instead' | 'stop' | 'answer' | 'plan' | 'ask';
 export interface MasterDecision { do: MasterDo; text: string; brief: string; then: string[]; why: string; by: string; ms: number }
+
+/**
+ * A weaker backup model that decides when the primary master is unavailable; null when it cannot. It has until `signal` is
+ * aborted: the primary's own time at most, because every word after this one waits on the decision.
+ */
+export type MasterFallback = (event: string, history: string[], signal: AbortSignal) => Promise<{ text: string; by: string } | null>;
 
 /** What live mode needs of it: tell rides along, decide asks. Both never throw. */
 export interface LiveMasterDeps {
@@ -84,6 +93,13 @@ const FIRST_LIMIT = { quiet: 30_000, most: 60_000 };
  */
 const DOWN_MS = 300_000;
 
+/** One model in the master's chain: its command when it can run right now, and its shared health key when it has one. */
+export interface MasterProvider {
+  id?: LiveProviderId;
+  command: () => Promise<(WarmCommand & { name?: string }) | undefined>;
+}
+export type MasterCommand = () => Promise<(WarmCommand & { name?: string }) | undefined>;
+
 /** One conversation: a model's process that takes message after message. */
 class Conversation {
   readonly at = Date.now();
@@ -93,9 +109,21 @@ class Conversation {
   answered = false;
   /** Its last message ended in an error or a dead process, as against no answer in time. */
   failed = false;
+  /** The words of its last error, when it ended in one: a quota or 429 hit is told apart from a bad image. */
+  lastError?: string;
+  readonly provider?: MasterProvider;
+  readonly name: string;
   private answer: ((line: WarmStreamEvent | null) => void) | undefined;
   private writes: ((more: string) => void) | undefined;
-  constructor(private readonly child: ChildProcess, private readonly dialect: WarmDialect = 'claude') {
+  constructor(
+    private readonly child: ChildProcess,
+    private readonly dialect: WarmDialect = 'claude',
+    private pendingIntro?: string,
+    provider?: MasterProvider,
+    name = 'claude',
+  ) {
+    this.provider = provider;
+    this.name = name;
     let rest = '';
     child.stdout?.on('data', (part: Buffer) => {
       rest += part.toString('utf8');
@@ -132,21 +160,29 @@ class Conversation {
         else this.answered = true;
         resolve(answer);
       };
-      let quiet = setTimeout(() => finish(null), limit.quiet);
-      const most = setTimeout(() => finish(null), limit.most);
+      let quiet = setTimeout(() => finish(null), Math.max(1, limit.quiet));
+      const most = setTimeout(() => finish(null), Math.max(1, limit.most));
       this.writes = (more) => {
         clearTimeout(quiet);
-        quiet = setTimeout(() => finish(null), limit.quiet);
+        quiet = setTimeout(() => finish(null), Math.max(1, limit.quiet));
         written += more;
         if (more !== '') onText?.(written);
       };
       this.answer = (line) => {
         if (line === null || line.isError === true) this.failed = true;
+        if (line !== null && line.isError === true) this.lastError = line.error ?? line.text ?? '';
         finish(line !== null && line.isError !== true && typeof line.text === 'string' && line.text.trim() !== '' ? line.text.trim() : null);
       };
       this.sent += text.length;
       this.child.stdin?.write(formatWarmInput(text, this.dialect));
     });
+  }
+
+  /** Returns and clears rules that still need to ride on the conversation's first user message. */
+  takeIntro(): string | undefined {
+    const intro = this.pendingIntro;
+    this.pendingIntro = undefined;
+    return intro;
   }
 
   close(): void {
@@ -172,15 +208,61 @@ const stamp = (at: number): string => new Date(at).toLocaleTimeString('en-GB', {
 
 export class LiveMaster implements LiveMasterDeps {
   private readonly sessions = new Map<string, Session>();
+  private readonly providers: MasterProvider[];
   private name = 'claude';
+  /** Rest for a single-provider test harness (or an id-less provider); live providers use the shared registry. */
   private downUntil = 0;
 
-  /** command: how to start the model with MASTER_STABLE as its rules, and its name; undefined where it cannot be started. */
+  /** command(s): one provider factory (tests) or the ordered provider chain (live-mode-route.ts). */
   constructor(
-    private readonly command: () => Promise<(WarmCommand & { name?: string }) | undefined>,
+    source: MasterCommand | MasterProvider[],
     private readonly log: (entry: Record<string, unknown>) => void = () => undefined,
     private readonly now: () => number = Date.now,
-  ) {}
+    private readonly fallback?: MasterFallback,
+  ) {
+    this.providers = Array.isArray(source) ? source : [{ command: source }];
+  }
+
+  private isDown(provider: MasterProvider, now = this.now()): boolean {
+    if (provider.id) return !liveProviderReady(provider.id, now);
+    return now < this.downUntil;
+  }
+
+  /** errText: the error that caused it, when one did; a reset it states sets how long (downMsFor). */
+  private markProviderDown(provider: MasterProvider, errText = ''): void {
+    const ms = errText === '' ? DOWN_MS : downMsFor(errText);
+    if (provider.id) markLiveProviderDown(provider.id, ms, this.now());
+    else this.downUntil = this.now() + ms;
+  }
+
+  /** Asks the weaker backup model when the primary master could not decide; null when it cannot either. */
+  private async tryFallback(session: string, s: Session, event: string, began: number, wasRest: boolean): Promise<MasterDecision | null> {
+    if (!this.fallback) return null;
+    // One shared decision budget: the backup gets whatever quiet time is left, never a fresh six seconds.
+    const left = began + Math.max(MASTER_LIMIT.quiet, 0) - this.now();
+    if (left <= 0) {
+      this.log({ kind: 'master', session, ms: this.now() - began, do: null, backup: true, slow: true, ...(wasRest ? { rest: true } : {}) });
+      return null;
+    }
+    const given = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<null>((resolve) => { timer = setTimeout(() => { given.abort(); resolve(null); }, left); });
+    const fb = await Promise.race([this.fallback(event, s.events.slice(-MASTER_KEEP_WORDS), given.signal).catch(() => null), late]).finally(() => clearTimeout(timer));
+    const ms = this.now() - began;
+    if (fb === null) {
+      if (given.signal.aborted) this.log({ kind: 'master', session, ms, do: null, backup: true, slow: true, ...(wasRest ? { rest: true } : {}) });
+      return null;
+    }
+    const decision = parseDecision(fb.text);
+    if (decision === null) {
+      this.log({ kind: 'master', session, by: fb.by, ms, do: null, backup: true, ...(wasRest ? { rest: true } : {}), unusable: fb.text.slice(0, 300) });
+      return null;
+    }
+    this.tell(session, 'To decide: ' + event.split('\n')[0] + ' -> backup ' + fb.by + ' decided ' + decision.do + (decision.text ? ': ' + decision.text : decision.brief ? ': ' + decision.brief : ''));
+    s.waiting = [];
+    this.log({ kind: 'master', session, by: fb.by, ms, do: decision.do, backup: true, ...(wasRest ? { rest: true } : {}), text: decision.text || undefined, brief: decision.brief || undefined, then: decision.then.length ? decision.then : undefined, why: decision.why || undefined });
+    return { ...decision, by: fb.by, ms };
+  }
 
   private of(session: string): Session {
     let s = this.sessions.get(session);
@@ -195,20 +277,23 @@ export class LiveMaster implements LiveMasterDeps {
     return s;
   }
 
-  private async open(primer?: string): Promise<Conversation | undefined> {
-    const how = await this.command().catch(() => undefined);
+  private async open(provider: MasterProvider, primer?: string): Promise<Conversation | undefined> {
+    const how = await provider.command().catch(() => undefined);
     if (how === undefined) return undefined;
-    if (how.name) this.name = how.name;
+    const name = how.name ?? provider.id ?? 'claude';
+    this.name = name;
     const child = spawn(how.command, how.args, { cwd: how.cwd, env: how.env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
-    const talk = new Conversation(child, how.dialect ?? 'claude');
     // A model that is slowest on its first answer (WarmCommand.primer) has it here, where nobody waits.
     const first = primer ?? how.primer;
+    const intro = how.intro ?? '';
+    const talk = new Conversation(child, how.dialect ?? 'claude', first === undefined ? (intro || undefined) : undefined, provider, name);
     if (first === undefined) return talk;
+    const firstMessage = intro ? intro + '\n\n---\n\n' + first : first;
     // The session so far, read once: from here on only new events are sent.
-    const ok = await talk.say(first, FIRST_LIMIT);
+    const ok = await talk.say(firstMessage, FIRST_LIMIT);
     if (ok === null) {
       talk.close();
-      if (primer === undefined) this.downUntil = this.now() + DOWN_MS;
+      if (primer === undefined || (talk.lastError !== undefined && DOWN_ERROR_RE.test(talk.lastError))) this.markProviderDown(provider, talk.lastError);
       return undefined;
     }
     return talk;
@@ -233,53 +318,101 @@ export class LiveMaster implements LiveMasterDeps {
       + '\n\nNothing to decide yet: reply {"do": "ignore"}.';
   }
 
+  /** The first provider in order that is not resting; undefined when every one is unavailable right now. */
+  private async firstAvailable(): Promise<Conversation | undefined> {
+    for (const provider of this.providers) {
+      if (this.isDown(provider)) continue;
+      const talk = await this.open(provider);
+      if (talk !== undefined) return talk;
+    }
+    return undefined;
+  }
+
   decide(session: string, event: string, onText?: (text: string) => void): Promise<MasterDecision | null> {
     const s = this.of(session);
     const run = async (): Promise<MasterDecision | null> => {
       const began = this.now();
-      // It failed a moment ago: starting it again would only cost the wait.
-      if (began < this.downUntil) {
-        this.log({ kind: 'master', session, by: this.name, ms: 0, do: null, rest: true });
+      const quietDeadline = began + MASTER_LIMIT.quiet;
+      const mostDeadline = began + MASTER_LIMIT.most;
+      const remaining = () => ({ quiet: quietDeadline - this.now(), most: mostDeadline - this.now() });
+      let attempted = false;
+      let skippedRest = false;
+      const readyTalk = s.talk ? await s.talk : undefined;
+
+      for (const provider of this.providers) {
+        const left = remaining();
+        if (left.quiet <= 0 || left.most <= 0) break;
+        if (this.isDown(provider)) { skippedRest = true; continue; }
+        let talk = readyTalk && !readyTalk.over && readyTalk.provider === provider ? readyTalk : undefined;
+        let fresh = false;
+        if (talk === undefined) {
+          talk = await this.open(provider);
+          if (talk === undefined) continue;
+          fresh = true;
+        }
+        attempted = true;
+        this.name = talk.name;
+        // Long enough: a fresh one of this provider takes over, between two decisions, once it has read the session.
+        if (!fresh && (talk.sent > MASTER_CARRY.chars || began - talk.at > MASTER_CARRY.ms) && s.next === undefined) {
+          s.next = this.open(provider, this.carried(s));
+          void s.next.then((next) => {
+            if (next) {
+              s.talk = Promise.resolve(next);
+              s.waiting = [];
+              void s.talk.then((one) => { if (one !== next && one !== talk) one?.close(); });
+              talk?.close();
+              this.log({ kind: 'master_carried', session });
+            }
+            s.next = undefined;
+          });
+        }
+        let first = '';
+        if (fresh) {
+          if (s.events.length > 0) first = this.carried(s).replace(/\n\nNothing to decide yet.*$/, '') + '\n\n';
+          s.waiting = [];
+        }
+        const news = fresh ? '' : s.waiting.length ? 'Since then:\n' + s.waiting.join('\n') + '\n\n' : '';
+        const intro = talk.takeIntro();
+        const text = (intro ? intro + '\n\n---\n\n' : '') + first + news + 'DECIDE ' + event;
+        if (!fresh) s.waiting = [];
+        const answer = await talk.say(text, { quiet: left.quiet, most: left.most }, onText);
+        const ms = this.now() - began;
+        // A conversation that fails or times out on its first turn shows a model that is down, not one slow on this event.
+        // A quota or 429 error rests it at once, even after earlier answered turns (the planner and the master share one account).
+        if (answer === null && ((talk.lastError !== undefined && DOWN_ERROR_RE.test(talk.lastError)) || !talk.answered)) this.markProviderDown(provider, talk.lastError);
+        const decision = answer === null ? null : parseDecision(answer);
+        if (answer === null || decision === null) {
+          talk.close();
+          if (s.talk && !fresh) s.talk = undefined;
+          // unusable output: try the next provider with the remaining budget
+          continue;
+        }
+        // One conversation per session: the new provider stays, the old conversation is let go.
+        if (readyTalk && readyTalk !== talk && !readyTalk.over) readyTalk.close();
+        if (s.next !== undefined) {
+          void s.next.then((next) => { if (next && next !== talk) next.close(); });
+          s.next = undefined;
+        }
+        s.talk = Promise.resolve(talk);
+        this.tell(session, 'To decide: ' + event.split('\n')[0] + ' -> you decided ' + decision.do + (decision.text ? ': ' + decision.text : decision.brief ? ': ' + decision.brief : ''));
+        // Its own answer is in its conversation already.
+        s.waiting = [];
+        this.log({ kind: 'master', session, by: talk.name, ms, do: decision.do, text: decision.text || undefined, brief: decision.brief || undefined, then: decision.then.length ? decision.then : undefined, why: decision.why || undefined });
+        return { ...decision, by: talk.name, ms };
+      }
+
+      // All warm providers were unavailable, resting, failed or unusable: direct Devin then Groq.
+      const rest = !attempted && skippedRest;
+      const backup = await this.tryFallback(session, s, event, began, rest);
+      if (backup !== null) return backup;
+      if (rest) {
+        this.log({ kind: 'master', session, by: this.name, ms: this.now() - began, do: null, rest: true });
         return null;
       }
-      const ready = s.talk ? await s.talk : undefined;
-      // Long enough: a fresh one takes over, between two decisions, once it has read the session.
-      if (ready && !ready.over && (ready.sent > MASTER_CARRY.chars || began - ready.at > MASTER_CARRY.ms) && s.next === undefined) {
-        s.next = this.open(this.carried(s));
-        void s.next.then((fresh) => {
-          if (fresh) {
-            const old = s.talk;
-            s.talk = Promise.resolve(fresh);
-            s.waiting = [];
-            void old?.then((one) => one?.close());
-            this.log({ kind: 'master_carried', session });
-          }
-          s.next = undefined;
-        });
-      }
-      let talk = ready && !ready.over ? ready : undefined;
-      let first = '';
-      if (talk === undefined) {
-        // The first one, or one that broke: it is told the session so far.
-        s.talk = this.open();
-        talk = await s.talk;
-        if (talk === undefined) return null;
-        if (s.events.length > 0) first = this.carried(s).replace(/\n\nNothing to decide yet.*$/, '') + '\n\n';
-        s.waiting = [];
-      }
-      const news = s.waiting.length ? 'Since then:\n' + s.waiting.join('\n') + '\n\n' : '';
-      const text = first + news + 'DECIDE ' + event;
-      const answer = await talk.say(text, MASTER_LIMIT, onText);
-      const ms = this.now() - began;
-      // A conversation that fails its first turn shows a model that is down, not one slow on this event.
-      if (answer === null && !talk.answered && talk.failed) this.downUntil = this.now() + DOWN_MS;
+      this.tell(session, 'To decide: ' + event.split('\n')[0] + ' -> no decision came');
       s.waiting = [];
-      const decision = answer === null ? null : parseDecision(answer);
-      this.tell(session, 'To decide: ' + event.split('\n')[0] + (decision ? ' -> you decided ' + decision.do + (decision.text ? ': ' + decision.text : decision.brief ? ': ' + decision.brief : '') : ' -> no decision came'));
-      // Its own answer is in its conversation already.
-      s.waiting = [];
-      this.log({ kind: 'master', session, by: this.name, ms, do: decision?.do ?? null, text: decision?.text || undefined, brief: decision?.brief || undefined, then: decision?.then.length ? decision.then : undefined, why: decision?.why || undefined, unusable: answer !== null && decision === null ? answer.slice(0, 300) : undefined });
-      return decision === null ? null : { ...decision, by: this.name, ms };
+      this.log({ kind: 'master', session, by: this.name, ms: this.now() - began, do: null });
+      return null;
     };
     const made = s.queue.then(run, run);
     s.queue = made.catch(() => undefined);
@@ -289,7 +422,12 @@ export class LiveMaster implements LiveMasterDeps {
   /** Has the session's conversation started, so the first decision does not wait for it. */
   start(session: string): void {
     const s = this.of(session);
-    s.talk ??= this.open();
+    if (s.talk !== undefined) return;
+    s.talk = (async () => {
+      const talk = await this.firstAvailable();
+      if (talk !== undefined) return talk;
+      return undefined;
+    })();
   }
 
   end(session: string): void {

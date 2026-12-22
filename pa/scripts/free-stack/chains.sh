@@ -13,7 +13,11 @@
 # Ranking: the ranked head is the frozen fail-open floor, hand-ranked from the
 # 2026-09-30 benchmark round and reaffirmed through 2026-10; new candidates
 # belong in gen-chains.mjs's derivation, not here.
-OPENCODE_FREE="opencode:opencode/deepseek-v4.1-flash-free  opencode:opencode/mimo-v2.6-flash-free   opencode:opencode/nemotron-3.5-lightning-free opencode:opencode/nemotron-3.5-super-vl-free opencode:opencode/flint-40b-free"
+# 2026-12-22: re-pruned to the catalogue's live free set again (flint-40b-free retired ->
+# flint-v1.1-free in place; iceman, subq-savant-1.4, hy4-flash and muse-ember-1.1 appended unranked).
+# gen-chains.mjs prints NOTHING while Model Settings switch both opencode and kilo off (its derived
+# chain is empty, so it refuses), and then THIS floor is the lane's live chain — keep it current.
+OPENCODE_FREE="opencode:opencode/deepseek-v4.1-flash-free  opencode:opencode/mimo-v2.6-flash-free   opencode:opencode/nemotron-3.5-lightning-free opencode:opencode/nemotron-3.5-super-vl-free opencode:opencode/flint-v1.1-free opencode:opencode/iceman-free opencode:opencode/subq-savant-1.4-free opencode:opencode/hy4-flash-free opencode:opencode/muse-ember-1.1-free"
 KILO="      kilo:kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free kilo:kilo/nvidia/nemotron-3-ultra-550b-a55b:free kilo:kilo/nvidia/nemotron-3.5-lightning:free kilo:kilo/nvidia/nemotron-3.5-super-vl:free"
 # Pooled discover models last — behavior unproven (2026-10-08):
 KILO_DISCOVER="kilo:kilo/kilo-auto/free kilo:kilo/openrouter/free"
@@ -43,8 +47,8 @@ KILO_DISCOVER="kilo:kilo/kilo-auto/free kilo:kilo/openrouter/free"
 # retired weekly rewrite job — is history.)
 # Dedupe keeping first occurrence: the hand-ranked head wins, the refreshed catalog tail fills in as failover depth.
 _chain_dedupe() { printf '%s\n' "$@" | awk '!seen[$0]++' | tr '\n' ' '; }
-VERIFIERS="$(_chain_dedupe opencode:opencode/deepseek-v4.1-flash-free opencode:opencode/mimo-v2.6-flash-free    kilo:kilo/nvidia/nemotron-3-ultra-550b-a55b:free opencode:opencode/nemotron-3.5-lightning-free kilo:kilo/nvidia/nemotron-3.5-lightning:free   opencode:opencode/nemotron-3.5-super-vl-free kilo:kilo/nvidia/nemotron-3.5-super-vl:free  opencode:opencode/flint-40b-free    kilo:kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free kgzclaude:glm-5.3-flash kgqclaude:qwen3.8-27b $OPENCODE_FREE $KILO $KILO_DISCOVER)"
-BUILDERS="$(_chain_dedupe opencode:opencode/deepseek-v4.1-flash-free opencode:opencode/mimo-v2.6-flash-free    kilo:kilo/nvidia/nemotron-3-ultra-550b-a55b:free opencode:opencode/nemotron-3.5-lightning-free kilo:kilo/nvidia/nemotron-3.5-lightning:free   opencode:opencode/nemotron-3.5-super-vl-free kilo:kilo/nvidia/nemotron-3.5-super-vl:free  opencode:opencode/flint-40b-free    kilo:kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free kgzclaude:glm-5.3-flash kgqclaude:qwen3.8-27b $OPENCODE_FREE $KILO $KILO_DISCOVER)"
+VERIFIERS="$(_chain_dedupe opencode:opencode/deepseek-v4.1-flash-free opencode:opencode/mimo-v2.6-flash-free    kilo:kilo/nvidia/nemotron-3-ultra-550b-a55b:free opencode:opencode/nemotron-3.5-lightning-free kilo:kilo/nvidia/nemotron-3.5-lightning:free   opencode:opencode/nemotron-3.5-super-vl-free kilo:kilo/nvidia/nemotron-3.5-super-vl:free  opencode:opencode/flint-v1.1-free    kilo:kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free kgzclaude:glm-5.3-flash kgqclaude:qwen3.8-27b $OPENCODE_FREE $KILO $KILO_DISCOVER)"
+BUILDERS="$(_chain_dedupe opencode:opencode/deepseek-v4.1-flash-free opencode:opencode/mimo-v2.6-flash-free    kilo:kilo/nvidia/nemotron-3-ultra-550b-a55b:free opencode:opencode/nemotron-3.5-lightning-free kilo:kilo/nvidia/nemotron-3.5-lightning:free   opencode:opencode/nemotron-3.5-super-vl-free kilo:kilo/nvidia/nemotron-3.5-super-vl:free  opencode:opencode/flint-v1.1-free    kilo:kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free kgzclaude:glm-5.3-flash kgqclaude:qwen3.8-27b $OPENCODE_FREE $KILO $KILO_DISCOVER)"
 # MANUAL-ONLY set (operator directive 2026-11-25, see the note above):
 # space-separated cli:model tokens a brief `Runner:` line or the LANE_PICK env may pick
 # but automatic selection NEVER runs. A bare cli name here matches ANY model of that cli.

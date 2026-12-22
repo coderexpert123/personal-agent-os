@@ -12,6 +12,7 @@ import { SHIPPED_MODEL_GUIDES } from '../src/lib/model-router/model-guides.js';
 import { modelGuide } from '../src/lib/model-router/model-resolution.js';
 import type { ModelResolutionDeps } from '../src/lib/model-router/model-resolution.js';
 import { readEffortHistory } from '../src/lib/model-router/effort-ratchet.js';
+import { DIFFICULTY_BAR } from '../src/lib/model-router/model-scores.js';
 import { readResearchedGuides, shippedOnlyProfiles } from '../src/lib/model-router/profiles.js';
 import { emptyProfileStore, guidedLiveModels, ingestResearchOutput } from '../src/lib/model-router/profile-research.js';
 import type { AskOptions, TypeSafeRequest, TypeSafeResult } from '../src/lib/typesafe-client.js';
@@ -126,10 +127,34 @@ describe('decideRunLevels', () => {
       await decideRunLevels({ hops: [hops[0]], deps: withScores(), text: 'x', needs: { ...four, score }, ask: judge({}, seen) });
     }
     assert.ok(offered(seen[0]).includes('claude-haiku-5-5@low'));
-    assert.ok(!offered(seen[1]).some((o) => o.includes('haiku') || o === 'claude-sonnet-5-5@low'));
+    assert.deepEqual(offered(seen[1]).filter((o) => o.includes('haiku')), ['claude-haiku-5-5@max'], 'light work takes 35: a haiku at its best clears it, below that nothing does');
+    assert.ok(!offered(seen[1]).includes('claude-sonnet-5-5@low'));
     assert.ok(offered(seen[1]).includes('claude-opus-5-5@medium') && !offered(seen[1]).some((o) => o.includes('fable')), 'an expensive model is not offered for ordinary work');
     assert.ok(offered(seen[2]).every((o) => o.includes('fable') || o.startsWith('claude-opus-5-5@xhigh') || o.startsWith('claude-opus-5-5@max')));
     for (const r of seen) assert.ok(offered(r).length <= 10);
+  });
+  it('the mark is 18, 25, 35, 40, 57: ordinary and hard work were let down from 45 and 50 (2026-12-21, vi-dc5c69da67b2)', () => {
+    assert.deepEqual(DIFFICULTY_BAR, [18, 25, 35, 40, 57]);
+  });
+  it('a trivial message after hard work gets the mark for trivial work, and a light option is offered', async () => {
+    const seen: TypeSafeRequest[] = [];
+    const r = await decideRunLevels({ hops, deps: withScores(), text: 'Is the job done?', contextDigest: 'earlier hard work', needs: { ...four, score: 1 as EffortScore }, home: 'claude',
+      lastRun: { model: 'claude-opus-5-5', effort: 'xhigh' }, ask: judge({ fine: 1, 'claude-haiku-5-5@low': 1 }, seen) });
+    assert.equal((seen[0].state as { difficulty: number }).difficulty, 1);
+    assert.ok(offered(seen[0]).includes('claude-haiku-5-5@low'));
+    assert.equal(picked(r), 'claude-haiku-5-5 low');
+  });
+  it('when nothing reaches the mark, every level close to the best is offered; without an answer the strongest still runs', async () => {
+    const d = withScores();
+    Object.assign(d.scores!.scores!.models, { 'claude-haiku-5-5': row(0.1, 20, 27, 31, 34, 37) });
+    d.catalog!.workers.claude.live = ['claude-haiku-5-5'];
+    const seen: TypeSafeRequest[] = [];
+    const r = await decideRunLevels({ hops: [hops[0]], deps: d, text: 'prove it', needs: four, ask: judge({ 'claude-haiku-5-5@high': 1 }, seen) });
+    assert.deepEqual(offered(seen[0]), ['claude-haiku-5-5@medium', 'claude-haiku-5-5@high', 'claude-haiku-5-5@xhigh', 'claude-haiku-5-5@max']);
+    assert.equal(picked(r), 'claude-haiku-5-5 high');
+    assert.equal(r.pick?.by, 'brain');
+    const quiet = await decideRunLevels({ hops: [hops[0]], deps: d, text: 'prove it', needs: four, ask: async () => ({ ok: false, error: 'timeout', latencyMs: 1, retries: 0 }) as unknown as TypeSafeResult });
+    assert.equal(picked(quiet), 'claude-haiku-5-5 max');
   });
   it('gives the brain the context and the allowance in one request', async () => {
     const seen: TypeSafeRequest[] = [];
@@ -153,7 +178,9 @@ describe('decideRunLevels', () => {
     assert.deepEqual([free.hops[0].model, free.hops[1].worker], ['claude-opus-5-5-high', 'claude'], 'the same model where the allowance is in better shape; the other assistant is the backup');
     assert.equal((await decideRunLevels({ ...base, home: 'claude' })).hops[0].worker, 'claude');
     const light = await decideRunLevels({ ...base, deps: withScores(), home: 'devin' });
-    assert.equal(light.hops[0].worker, 'claude', 'nothing on devin clears a 4');
+    const hardest = { ...four, score: 5 as EffortScore };
+    assert.equal((await decideRunLevels({ ...base, deps: withScores(), needs: hardest, home: 'devin' })).hops[0].worker, 'claude', 'nothing on devin clears a 5');
+    assert.equal((await decideRunLevels({ ...base, deps: withScores(), home: 'devin' })).hops[0].model, 'swe-2-1-max', 'for hard work its best level reaches 40, so the conversation stays');
     assert.equal((await decideRunLevels({ ...base, deps: withScores(), home: 'devin', homeFixed: true })).hops[0].worker, 'devin', 'unless the operator picked it');
   });
   it('never offers a free marketplace model, a fusion id or a model nobody can place', async () => {
@@ -178,7 +205,7 @@ describe('decideRunLevels', () => {
     ];
     for (const ask of bad) {
       const r = await decideRunLevels({ hops: [hops[0]], deps: withScores(), text: 'x', needs: four, ask });
-      assert.equal(picked(r), 'claude-sonnet-5-5 max');
+      assert.equal(picked(r), 'claude-sonnet-5-5 high', 'the cheapest option that reaches 40');
       assert.equal(r.pick?.by, 'rule');
       assert.equal(picked(await decideRunLevels({ hops: [hops[0]], deps: withScores(), text: 'x', needs: four, home: 'claude', lastRun: { model: 'claude-opus-5-5', effort: 'high' }, ask })), 'claude-opus-5-5 high');
       assert.deepEqual(await decideRunLevels({ hops, deps: deps(), text: 'x', needs, ask }), { hops });
@@ -343,9 +370,9 @@ describe('off an expensive model again (2026-12-17, vi-b1a481c5979f)', () => {
     assert.ok(offered(seen[0]).some((o) => o.includes('fable')));
   });
   it('a simple message inside the hardest work steps down too', async () => {
-    const r = await run({ 'claude-fable-5-2@medium': 1, cheaper: 1 }, { needs: { ...needs, score: 1 as EffortScore }, difficulty: 5 as EffortScore, hold: false });
-    assert.match(picked(r), /^claude-(opus|sonnet)/);
-    assert.ok(r.pick!.score! <= 54, picked(r));
+    const r = await run({ 'claude-fable-5-2@medium': 1, cheaper: 1 }, { needs: { ...needs, score: 1 as EffortScore }, hold: false });
+    assert.doesNotMatch(picked(r), /fable/, 'a trivial message gets the mark for trivial work: the lightest option that clears it is enough');
+    assert.equal(r.pick!.steppedDown, true);
   });
   it('a raise that changed assistant does not jump back: a cheaper model here takes over', async () => {
     const r = await run({ 'claude-fable-5-2@low': 1 }, { hops, recent: [recent[0], at('swe-2-1-medium', '', 5, 'devin')] });

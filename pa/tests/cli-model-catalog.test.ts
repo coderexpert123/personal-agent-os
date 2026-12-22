@@ -3786,3 +3786,199 @@ describe('discrimination: checks that can FAIL (brief 05 test 8)', () => {
     assert.equal(check(real), false, 'FAIL on the real build (field omitted)');
   });
 });
+
+/** Fixture JSON shaped like `~/.grok/models_cache.json` for Grok 4.7. */
+const GROK_MODELS_CACHE_FIXTURE = String.raw`{
+  "models": {
+    "grok-4.7": {
+      "info": {
+        "id": "grok-4.7",
+        "name": "Grok 4.7",
+        "context_window": 256000,
+        "reasoning_effort": "high",
+        "reasoning_efforts": [
+          { "id": "xhigh", "value": "xhigh", "label": "Extra High", "default": false },
+          { "id": "high", "value": "high", "label": "High", "default": true },
+          { "id": "medium", "value": "medium", "label": "Medium", "default": false },
+          { "id": "low", "value": "low", "label": "Low", "default": false }
+        ]
+      }
+    }
+  }
+}`;
+
+/** A fixture with duplicated effort entries (same id+value). */
+const GROK_DUPLICATE_FIXTURE = String.raw`{
+  "models": {
+    "grok-4.7": {
+      "info": {
+        "id": "grok-4.7",
+        "name": "Grok 4.7",
+        "context_window": 256000,
+        "reasoning_effort": "high",
+        "reasoning_efforts": [
+          { "id": "high", "value": "high", "label": "High", "default": true },
+          { "id": "high", "value": "high", "label": "High", "default": true },
+          { "id": "low", "value": "low", "label": "Low", "default": false }
+        ]
+      }
+    }
+  }
+}`;
+
+/** A fixture with effort using `value` instead of `id`. */
+const GROK_VALUE_FALLBACK_FIXTURE = String.raw`{
+  "models": {
+    "grok-4.7": {
+      "info": {
+        "id": "grok-4.7",
+        "name": "Grok 4.7",
+        "context_window": 256000,
+        "reasoning_effort": "high",
+        "reasoning_efforts": [
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "high", "label": "High" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "low", "label": "Low" }
+        ]
+      }
+    }
+  }
+}`;
+
+/** Cache models outside `entry.live` (`other-model` is a SIBLING under `models`) are ignored. */
+const GROK_IGNORE_FIXTURE = String.raw`{
+  "models": {
+    "grok-4.7": {
+      "info": {
+        "id": "grok-4.7",
+        "name": "Grok 4.7",
+        "context_window": 256000,
+        "reasoning_effort": "high",
+        "reasoning_efforts": [
+          { "id": "xhigh", "value": "xhigh", "label": "Extra High" }
+        ]
+      }
+    },
+    "other-model": {
+      "info": {
+        "id": "other-model",
+        "name": "Other Model",
+        "context_window": 128000,
+        "reasoning_effort": "low",
+        "reasoning_efforts": [
+          { "id": "low", "value": "low", "label": "Low" }
+        ]
+      }
+    }
+  }
+}`;
+
+/** A cache whose every value DIFFERS from already-set probe fields — the no-overwrite pin. */
+const GROK_OVERWRITE_FIXTURE = String.raw`{
+  "models": {
+    "grok-4.7": {
+      "info": {
+        "id": "grok-4.7",
+        "name": "Cache Label",
+        "context_window": 256000,
+        "reasoning_effort": "high",
+        "reasoning_efforts": [
+          { "id": "xhigh", "value": "xhigh", "label": "Extra High" },
+          { "id": "high", "value": "high", "label": "High", "default": true }
+        ]
+      }
+    }
+  }
+}`;
+
+/** Minimal `grok models` stdout the injected probe returns for every build below. */
+const GROK_PROBE_STDOUT = 'Default model: grok-4.7\r\nAvailable models:\r\n  * grok-4.7 (default)\r\n  * grok-4.6\r\n';
+
+// No describe-local beforeEach/afterEach: the file-level hooks own `home`
+// (createTempPaHome / cleanup) and tempDir() registers every cache fixture in
+// the same afterEach sweep. Nothing here reads the REAL ~/.grok
+// models_cache.json — every build and direct call injects a temp cachePath.
+
+describe('grok models-cache enrichment', () => {
+  /** grok-only config, mocked probe seam, cache seam injected. */
+  async function buildGrokCatalog(cachePath: string): Promise<any> {
+    const mod = await loadCatalogMod();
+    await createTempConfig(home, [worker('grok', ['grok-4.7'])]);
+    const fixtures = await writeDynamicFixtures(home);
+    return await mod.buildModelCatalog(fixtureOpts(fixtures, {
+      probe: async (cli: string) => (cli === 'grok' ? GROK_PROBE_STDOUT : null),
+      grokModelsCachePath: cachePath,
+    }));
+  }
+
+  /** A models-cache fixture written to a temp dir this test owns (never the real cache). */
+  function writeGrokCache(fixture: string): string {
+    const cachePath = join(tempDir('grok-cache-'), 'models_cache.json');
+    writeFileSync(cachePath, fixture, 'utf8');
+    return cachePath;
+  }
+
+  it('populates effortLevels (no max), defaultEffort, maxContextTokens and label from the cache', async () => {
+    const catalog = await buildGrokCatalog(writeGrokCache(GROK_MODELS_CACHE_FIXTURE));
+    const detail = catalog.workers['grok'].details!['grok-4.7'];
+    assert.deepEqual(detail.effortLevels, ['xhigh', 'high', 'medium', 'low'], 'id order, deduped, no max');
+    assert.equal(detail.defaultEffort, 'high', 'defaultEffort from reasoning_effort');
+    assert.equal(detail.maxContextTokens, 256000, 'maxContextTokens from context_window');
+    assert.equal(detail.label, 'Grok 4.7', 'label from info.name');
+  });
+
+  it('deduplicates repeated effort entries and falls back to value when id is absent', async () => {
+    const dup = await buildGrokCatalog(writeGrokCache(GROK_DUPLICATE_FIXTURE));
+    assert.deepEqual(dup.workers['grok'].details!['grok-4.7'].effortLevels, ['high', 'low'], 'repeated entries collapse to one');
+    const byValue = await buildGrokCatalog(writeGrokCache(GROK_VALUE_FALLBACK_FIXTURE));
+    assert.deepEqual(byValue.workers['grok'].details!['grok-4.7'].effortLevels, ['xhigh', 'high', 'medium', 'low'], 'value read when id is absent');
+  });
+
+  it('never overwrites already-set fields on entry.details', async () => {
+    const mod = await loadCatalogMod();
+    const entry = {
+      live: ['grok-4.7'],
+      source: 'live probe: grok models',
+      probed: true,
+      details: {
+        'grok-4.7': { effortLevels: ['low'], defaultEffort: 'low', maxContextTokens: 1000, label: 'Probe Label' },
+      },
+    };
+    mod.enrichGrokFromModelsCache(entry, writeGrokCache(GROK_OVERWRITE_FIXTURE));
+    const detail = entry.details['grok-4.7'];
+    assert.deepEqual(detail.effortLevels, ['low'], 'probe-set effortLevels win over the cache');
+    assert.equal(detail.defaultEffort, 'low', 'probe-set defaultEffort wins over the cache');
+    assert.equal(detail.maxContextTokens, 1000, 'probe-set maxContextTokens wins over the cache');
+    assert.equal(detail.label, 'Probe Label', 'probe-set label wins over the cache');
+  });
+
+  it('ignores cache models that are not in entry.live', async () => {
+    const catalog = await buildGrokCatalog(writeGrokCache(GROK_IGNORE_FIXTURE));
+    const g = catalog.workers['grok'];
+    assert.deepEqual(g.details!['grok-4.7'].effortLevels, ['xhigh'], 'the live id is enriched from its own info');
+    assert.equal('other-model' in (g.details ?? {}), false, 'a cache model outside entry.live never lands in details');
+  });
+
+  it('fails open: a missing or malformed cache leaves the entry unchanged and never throws', async () => {
+    const missing = await buildGrokCatalog(join(tempDir('grok-cache-'), 'models_cache.json'));
+    const absent = missing.workers['grok'].details!['grok-4.7'];
+    assert.equal(absent.effortLevels, undefined, 'missing cache: effortLevels stays unset');
+    assert.equal(absent.defaultEffort, undefined, 'missing cache: defaultEffort stays unset');
+    assert.equal(absent.maxContextTokens, undefined, 'missing cache: maxContextTokens stays unset');
+    assert.equal(absent.label, undefined, 'missing cache: label stays unset');
+    const malformed = await buildGrokCatalog(writeGrokCache('{ not json'));
+    const broken = malformed.workers['grok'].details!['grok-4.7'];
+    assert.equal(broken.effortLevels, undefined, 'malformed cache: effortLevels stays unset');
+    assert.equal(broken.defaultEffort, undefined, 'malformed cache: defaultEffort stays unset');
+    assert.equal(broken.maxContextTokens, undefined, 'malformed cache: maxContextTokens stays unset');
+    assert.equal(broken.label, undefined, 'malformed cache: label stays unset');
+  });
+
+  it('buildModelCatalog with the grok probe and injected grokModelsCachePath yields the effort ladder without max', async () => {
+    const catalog = await buildGrokCatalog(writeGrokCache(GROK_MODELS_CACHE_FIXTURE));
+    const detail = catalog.workers['grok'].details!['grok-4.7'];
+    assert.deepEqual(detail.effortLevels, ['xhigh', 'high', 'medium', 'low']);
+    assert.equal(detail.effortLevels.includes('max'), false, 'max is never part of the ladder');
+  });
+});

@@ -38,6 +38,9 @@ const BAR_SLACK = 1;
  *  case the difficulty was judged too low. */
 const OFFER = 6;
 const OFFER_STRONGER = 2;
+/** When nothing clears the bar, how far under the best an option may be and
+ *  still be offered (operator, 2026-12-21, vi-dc5c69da67b2). */
+const NEAR_BEST = 10;
 
 /** What re-reading the conversation costs is counted into every option (operator,
  *  2026-12-17, vi-b1a481c5979f): on a long one it outweighs the thinking, and the
@@ -289,8 +292,6 @@ export interface RunLevelInput {
   text: string;
   contextDigest?: string;
   needs: { tier: CapabilityTier; score: EffortScore };
-  /** The difficulty held for this conversation; absent = needs.score. */
-  difficulty?: EffortScore;
   /** The assistant the conversation is on, or the one the operator picked. */
   home?: string;
   /** The operator picked `home`: never leave it. */
@@ -424,15 +425,19 @@ async function decide(input: RunLevelInput, wish: string | undefined, settled: b
   try {
     if (input.text.trim() === '') return unchanged;
     const { deps, home } = input;
-    const held = input.difficulty ?? input.needs.score;
     const scored = deps.scores?.scores != null;
+    // The mark follows what this message itself needs, never the level held
+    // from earlier messages (operator, 2026-12-21, vi-dc5c69da67b2): "is it
+    // done?" after hard work is not hard. A run that was raised is still kept
+    // by the floor below.
+    const difficulty = input.needs.score;
 
     // 1. Everything each assistant can run.
     const byWorker = new Map<string, RunOption[]>();
     for (const hop of input.hops) {
       if (input.skip?.has(hop.worker)) continue;
       const fixed = input.fixedModel?.worker === hop.worker ? input.fixedModel.model : undefined;
-      const all = runOptions(hop.worker, runModels(hop.worker, deps, fixed), { deps, difficulty: held, allowance: input.allowance?.get(hop.worker), recent: input.recent });
+      const all = runOptions(hop.worker, runModels(hop.worker, deps, fixed), { deps, difficulty, allowance: input.allowance?.get(hop.worker), recent: input.recent });
       // With scores installed a model nobody can place is not offered, unless
       // the operator picked it.
       const known = scored && fixed === undefined ? all.filter((o) => o.score) : all;
@@ -459,10 +464,6 @@ async function decide(input: RunLevelInput, wish: string | undefined, settled: b
     const every = [...byWorker.values()].flat();
     const atHome = home !== undefined ? byWorker.get(home) ?? [] : [];
     const last = input.lastRun ? findRun(every, input.lastRun) : undefined;
-    // On an expensive model this message's own difficulty counts, not the one held
-    // from earlier: "post it" after the hardest work is not hard. Never under 3,
-    // since a short message says little; whether the hard part goes on is asked.
-    const difficulty = last && isDear(last) && !named ? Math.min(held, Math.max(input.needs.score, 3)) : held;
     const bar = scored ? DIFFICULTY_BAR[difficulty - 1] : undefined;
     const clears = (o: RunOption): boolean => bar === undefined || o.strength >= bar - BAR_SLACK;
     const rested = every.filter((o) => !input.avoid?.has(o.worker));
@@ -490,8 +491,15 @@ async function decide(input: RunLevelInput, wish: string | undefined, settled: b
         add((o) => clears(o) && o.strength > last.strength && scoreKey(o.key) !== scoreKey(last.key));
         if (pool.includes(last) && (clears(last) || input.hold)) offered.add(last);
       }
-      // Nothing clears the bar: the strongest there is.
-      if (offered.size === 0) for (const o of [...pool].sort(byStrength).slice(-OFFER_STRONGER)) offered.add(o);
+      // Nothing clears the bar: every level close to the best, and the best. Only
+      // the two strongest left the brain no say, and most turns ran at them.
+      // Without an answer the strongest still runs.
+      if (offered.size === 0) {
+        const best = Math.max(...pool.map((o) => o.strength));
+        for (const o of cheap.filter((x) => x.strength >= best - NEAR_BEST - BAR_SLACK && !beaten(x, cheap)).slice(0, OFFER + OFFER_STRONGER)) offered.add(o);
+        const top = [...pool].sort(byStrength).at(-1);
+        if (top) offered.add(top);
+      }
     }
     // An expensive model is for an answer that missed, for the hardest work, or
     // for when nothing else is good enough (operator, 2026-12-17, vi-b1a481c5979f).

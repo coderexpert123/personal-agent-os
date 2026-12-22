@@ -20,9 +20,12 @@ norm() { printf '%s' "$1" | tr 'A-Z\\' 'a-z/' | sed -E 's#^/([a-z])/#\1:/#'; }
 
 # --- case 1: cap 1 => first --take exits 0, second exits 1 ------------------------------------
 pa model-cap --set t1 1 >/dev/null 2>&1 || fail "1: --set t1 1"
-d1=$(pa model-cap --take t1 2>/dev/null); rc=$?; [ $rc -eq 0 ] || fail "1a: first --take rc=$rc"
+# --holder-pid $$ (2026-12-22): a one-shot --take otherwise stamps its own, already-exited pid,
+# and the next claimant rightly reaps that slot as dead (WP2e, 2026-12-07)
+d1=$(pa model-cap --take t1 --holder-pid $$ 2>/dev/null); rc=$?; [ $rc -eq 0 ] || fail "1a: first --take rc=$rc"
 pa model-cap --take t1 >/dev/null 2>&1; rc=$?; [ $rc -eq 1 ] || fail "1b: second --take rc=$rc (want 1)"
-pa model-cap --release "$d1" >/dev/null 2>&1
+pa model-cap --release "$d1" --holder-pid $$ >/dev/null 2>&1
+[ -d "$d1" ] && fail "1b2: --release --holder-pid left the slot dir"
 pa model-cap --take t1 >/dev/null 2>&1 || fail "1c: --take after release should succeed"
 rm -rf "$SLOTS"/t1.* 2>/dev/null
 ok "cap 1: first take 0, second take 1, release frees the slot"
@@ -55,6 +58,17 @@ call git status --short >nul 2>&1
 call git stash list 1>>"%FAKE_STASH_OUT%" 2>&1
 echo VERDICT: PASS
 EOF
+# POSIX twin (2026-12-22): on the Mac `.cmd` fakes are never run, so the lane reached the REAL
+# kgzclaude and case 5a failed; an extensionless script is invisible to Windows `cmd //c`.
+cat > "$SCR/fakebin/kgzclaude" <<'EOF'
+#!/usr/bin/env bash
+echo PROBE_OK
+sleep 6
+git status --short >/dev/null 2>&1
+git stash list >>"$FAKE_STASH_OUT" 2>&1
+echo VERDICT: PASS
+EOF
+chmod +x "$SCR/fakebin/kgzclaude"
 printf 'noop wp-d brief\nFILES: scratch/mc-test-claimed-file.txt\n' > "$SCR/briefs/zz-wpd-noop.md"
 printf 'BUILDERS="kgzclaude:x"\nVERIFIERS="kgzclaude:x"\n' > "$SCR/chains.sh"
 printf 'zz-wpd-noop\n' > "$SCR/queue.txt"
@@ -91,7 +105,12 @@ ok "pa hop --guard git-stash refuses stash, passes git status"
 
 # --- case 3: pa removed from PATH => direct-invoke fallback, default cap, claims fail open ----
 NOPA=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v 'npm-global' | paste -sd: -)
-PATH="$NOPA" command -v pa >/dev/null 2>&1 && fail "3a: could not remove pa from PATH"
+# POSIX (2026-12-22): the Mac's pa sits in ~/.local/bin, not an npm-global dir; drop every PATH
+# entry that still resolves pa until none does.
+for _i in 1 2 3 4 5 6 7 8; do d=$(PATH="$NOPA"; hash -r; command -v pa 2>/dev/null); [ -n "$d" ] || break
+  d=$(dirname "$d"); NOPA=$(printf '%s' "$NOPA" | tr ':' '\n' | grep -vxF "$d" | paste -sd: -)
+done
+( PATH="$NOPA"; hash -r; command -v pa >/dev/null 2>&1 ) && fail "3a: could not remove pa from PATH"
 rm -rf "$SCR/logs3"
 run_lane logs3 "$FAKEBIN:$NOPA"
 st3="$SCR/logs3/lane.status"
@@ -104,7 +123,8 @@ ok "pa absent: direct-invoke fallback, one NOTE, CLAIM fail-open line, lane stil
 # lane.sh claims kgzclaude-default (and lane-v2.sh kgqclaude-default); the drop must land there,
 # never on the per-model verdict key (kgzclaude-x), or the admitted cap never shrinks.
 mkdir -p "$SCR/fakebin6"
-for c in kgzclaude kgqclaude; do printf '@echo off\r\necho PROBE_OK\r\necho Rate limit exceeded\r\n' > "$SCR/fakebin6/$c.cmd"; done
+for c in kgzclaude kgqclaude; do printf '@echo off\r\necho PROBE_OK\r\necho Rate limit exceeded\r\n' > "$SCR/fakebin6/$c.cmd"
+  printf '#!/usr/bin/env bash\necho PROBE_OK\necho Rate limit exceeded\n' > "$SCR/fakebin6/$c"; chmod +x "$SCR/fakebin6/$c"; done
 FAKEBIN6=$(cd "$SCR/fakebin6" && pwd)
 pa model-cap --cap kgzclaude-default 2>/dev/null | grep -qx 3 || fail "6pre: kgzclaude-default should start at the default 3"
 rm -rf "$SCR/logs6"
@@ -113,12 +133,17 @@ rm -rf "$SCR/logs6"
 grep -qaE "probe failed/rate-limited|RATELIMIT zz-wpd-noop" "$SCR/logs6/lane.status" || fail "6a: lane did not see the rate limit (see $SCR/logs6/lane.status)"
 c6=$(pa model-cap --cap kgzclaude-default 2>/dev/null); [ "$c6" = 1 ] || fail "6b: lane.sh claimed pool kgzclaude-default cap '$c6' after a rate limit (want 1)"
 pa model-cap --list 2>/dev/null | grep -q '"kgzclaude-x"' && fail "6c: lane.sh learned into kgzclaude-x, a tag no run claims"
+# lane-v2.sh is Windows-only (it starts kg CLIs through `cmd //c`, launched by dag-driver via WMI),
+# so its half of case 6 runs only there (2026-12-22).
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) LV2_KG=1;; *) LV2_KG=0;; esac
+if [ "$LV2_KG" = 1 ]; then
 printf 'BUILDERS="kgqclaude:x"\nVERIFIERS="kgqclaude:x"\n' > "$SCR/chains6.sh"
 rm -rf "$SCR/logs6b"
 ( export PATH="$FAKEBIN6:$PATH"; BRIEFS_DIR="$SCR/briefs" LANE_LOG_DIR="$SCR/logs6b" LANE_CHAINS="$SCR/chains6.sh" \
   LANE_FILELOCK_DIR="$SCR/filelocks" bash "$REPO/pa/scripts/free-stack/lane-v2.sh" "$SCR/queue.txt" >/dev/null 2>&1 )
 grep -qaE "probe failed/rate-limited|RATELIMIT zz-wpd-noop" "$SCR/logs6b/lane.status" || fail "6d: lane-v2 did not see the rate limit (see $SCR/logs6b/lane.status)"
 c6b=$(pa model-cap --cap kgqclaude-default 2>/dev/null); [ "$c6b" = 1 ] || fail "6e: lane-v2.sh claimed pool kgqclaude-default cap '$c6b' after a rate limit (want 1)"
+fi
 ok "rate-limited kg probe drops the claimed per-CLI pool (lane.sh + lane-v2.sh), never the per-model key"
 
 # --- case 7 (deep-recheck 2026-10-30 pass 2): the ratelimited() regex twins all match the hyphenated
@@ -145,6 +170,7 @@ ok "ratelimited() twins byte-identical across lane.sh/lane-v2.sh/doctor.sh and m
 # subshell so case 6's kgzclaude-default drop cannot mask the assert.
 mkdir -p "$SCR/fakebin8"
 printf '@echo off\r\necho hello, not the probe reply\r\n' > "$SCR/fakebin8/kgzclaude.cmd"
+printf '#!/usr/bin/env bash\necho hello, not the probe reply\n' > "$SCR/fakebin8/kgzclaude"; chmod +x "$SCR/fakebin8/kgzclaude"
 FAKEBIN8=$(cd "$SCR/fakebin8" && pwd)
 rm -rf "$SCR/logs8"
 (
@@ -162,8 +188,9 @@ ok "plain probe failure (no rate-limit evidence) does not drop the claimed pool"
 
 # --- can-fail proof: dclaude-swe2 cap 1, two parallel --take => exactly one succeeds ----------
 pa model-cap --set dclaude-swe2 1 >/dev/null 2>&1
-( pa model-cap --take dclaude-swe2 >"$SCR/p1.out" 2>/dev/null; echo $? > "$SCR/p1.rc" ) &
-( pa model-cap --take dclaude-swe2 >"$SCR/p2.out" 2>/dev/null; echo $? > "$SCR/p2.rc" ) &
+# --holder-pid $$: the test shell holds the slot (a one-shot's own pid dies at exit and is reaped)
+( pa model-cap --take dclaude-swe2 --holder-pid $$ >"$SCR/p1.out" 2>/dev/null; echo $? > "$SCR/p1.rc" ) &
+( pa model-cap --take dclaude-swe2 --holder-pid $$ >"$SCR/p2.out" 2>/dev/null; echo $? > "$SCR/p2.rc" ) &
 wait
 r1=$(cat "$SCR/p1.rc"); r2=$(cat "$SCR/p2.rc")
 wins=0; [ "$r1" = 0 ] && wins=$((wins + 1)); [ "$r2" = 0 ] && wins=$((wins + 1))
@@ -283,6 +310,7 @@ conn.close()
 PY
 mkdir -p "$SCR/fakebin10"
 printf '@echo off\r\necho hello, not the probe reply\r\n' > "$SCR/fakebin10/kgzclaude.cmd"
+printf '#!/usr/bin/env bash\necho hello, not the probe reply\n' > "$SCR/fakebin10/kgzclaude"; chmod +x "$SCR/fakebin10/kgzclaude"
 FAKEBIN10=$(cd "$SCR/fakebin10" && pwd)
 rm -rf "$SCR/logs10"; mkdir -p "$SCR/verdicts10"
 ( export PATH="$FAKEBIN10:$PATH" LANE_TASK_ID="$TID10" PA_MODEL_VERDICT_DIR="$SCR/verdicts10" \

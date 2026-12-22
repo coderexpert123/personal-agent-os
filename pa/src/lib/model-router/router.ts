@@ -620,7 +620,6 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
       text: input.text,
       contextDigest: digest,
       needs,
-      difficulty: effectiveScore,
       ...(sel !== undefined ? { home: sel.cli, homeFixed: true } : sticky && incumbentWorker !== undefined ? { home: incumbentWorker } : {}),
       avoid: demotedAll,
       ...(history[0]?.score !== undefined ? { lastScore: history[0].score } : {}),

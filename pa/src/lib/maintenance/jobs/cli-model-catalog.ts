@@ -113,6 +113,8 @@ export interface BuildCatalogOptions {
   claudeVersionFile?: string;
   /** Override `~/.codex/models_cache.json` (tests inject). */
   codexModelsCachePath?: string;
+  /** Override `~/.grok/models_cache.json` (tests inject). */
+  grokModelsCachePath?: string;
   /** Override the z.ai devpack overview URL (tests inject). */
   zaiDocsUrl?: string;
   /** Bounded-fetch seam for the devpack overview (tests inject; no network). */
@@ -1289,6 +1291,55 @@ export function enrichCodexFromModelsCache(entry: CatalogWorkerEntry, cachePath?
   if (changed) entry.details = details;
 }
 
+/**
+ * Merge Grok's own `models_cache.json` metadata into an already-built grok
+ * entry. Never throws; an unreadable/invalid cache changes nothing. Only
+ * fields still undefined are filled, so probe fields always win.
+ */
+export function enrichGrokFromModelsCache(entry: CatalogWorkerEntry, cachePath?: string): void {
+  const path = cachePath ?? join(homedir(), '.grok', 'models_cache.json');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    return;
+  }
+  if (!isPlainObject(parsed) || !isPlainObject(parsed['models'])) return;
+  const models = parsed['models'] as Record<string, unknown>;
+  const details: NonNullable<CatalogWorkerEntry['details']> = { ...(entry.details ?? {}) };
+  let changed = false;
+  for (const id of entry.live) {
+    const wrapper = models[id];
+    if (!isPlainObject(wrapper) || !isPlainObject(wrapper['info'])) continue;
+    const info = wrapper['info'] as Record<string, unknown>;
+    const detail = { ...(details[id] ?? {}) };
+    if (detail.effortLevels === undefined && Array.isArray(info['reasoning_efforts'])) {
+      const levels: string[] = [];
+      for (const raw of info['reasoning_efforts'] as unknown[]) {
+        if (!isPlainObject(raw)) continue;
+        const v = typeof raw['id'] === 'string' && raw['id'].length > 0
+          ? raw['id']
+          : typeof raw['value'] === 'string' && raw['value'].length > 0
+            ? raw['value']
+            : undefined;
+        if (v !== undefined && !levels.includes(v)) levels.push(v);
+      }
+      if (levels.length > 0) { detail.effortLevels = levels; changed = true; }
+    }
+    if (detail.defaultEffort === undefined && typeof info['reasoning_effort'] === 'string' && info['reasoning_effort'].length > 0) {
+      detail.defaultEffort = info['reasoning_effort']; changed = true;
+    }
+    if (detail.maxContextTokens === undefined && typeof info['context_window'] === 'number' && Number.isFinite(info['context_window']) && info['context_window'] > 0) {
+      detail.maxContextTokens = info['context_window']; changed = true;
+    }
+    if (detail.label === undefined && typeof info['name'] === 'string' && info['name'].length > 0) {
+      detail.label = info['name']; changed = true;
+    }
+    details[id] = detail;
+  }
+  if (changed) entry.details = details;
+}
+
 /** null = file unreadable/unparseable; [] = parseable but no configured keys. */
 function readClaudeSettingsKeys(text: string | null): string[] | null {
   if (text === null) return null;
@@ -1685,6 +1736,9 @@ async function resolveEntry(
         const configured = readCodexConfigModel(opts.codexConfigPath);
         if (configured !== undefined && parsed.live.includes(configured)) result.default = configured;
         enrichCodexFromModelsCache(result, opts.codexModelsCachePath);
+      }
+      if (entry.name === 'grok') {
+        enrichGrokFromModelsCache(result, opts.grokModelsCachePath);
       }
       return { entry: result };
     }

@@ -224,6 +224,8 @@ def test_rapid_resends_across_different_anchors_unify_into_one_conversation(env)
     # The redirect is auditable on the routed event.
     routed_payloads = event_payloads(db, n3, "task.routed")
     assert routed_payloads and routed_payloads[-1].get("supersede_unified_from") == n2
+    # The chain text is above the min-chars floor (it unifies as intended).
+    assert len(CHAIN_TEXT.strip()) >= 24
 
 
 def test_stale_same_text_outside_the_window_does_not_hijack(env):
@@ -422,3 +424,44 @@ def test_redirect_onto_the_skill_home_topic_itself_still_succeeds(env):
                    " WHERE task_id = ?", (fresh,))
     assert (got[0]["state"], got[0]["conversation_id"], got[0]["routed_to"]) == \
         ("routed", skill_root, TOPIC_HOME), got
+
+
+def test_short_generic_text_never_unifies(env):
+    """A short content-free word like "Continue" means what its thread makes it
+    mean: typed in a different thread within minutes it must stay in its own
+    anchor conversation, never be hijacked into the first thread's."""
+    db = env["db"]
+    now = datetime.now(timezone.utc)
+    first, second = "vi-" + "g1" * 6, "vi-" + "g2" * 6
+    seed_task(db, first, "Continue", state="received", conversation_id=ROOT_A,
+              created_at=now.isoformat().replace("+00:00", "Z"))
+    seed_task(db, second, "Continue", state="received", conversation_id=ROOT_B,
+              created_at=(now + timedelta(seconds=60)).isoformat().replace("+00:00", "Z"))
+    assert route(first, ROOT_A, TOPIC_A, env["pa_home"]).returncode == 0
+    r2 = route(second, ROOT_B, TOPIC_B, env["pa_home"])
+    assert r2.returncode == 0, r2.stderr
+    got = {r["task_id"]: (r["state"], r["conversation_id"], r["routed_to"])
+           for r in rows(db, "SELECT task_id, state, conversation_id, routed_to"
+                             " FROM tasks WHERE task_id IN (?,?)", (first, second))}
+    assert got[second] == ("routed", ROOT_B, TOPIC_B), got
+    assert got[first] == ("routed", ROOT_A, TOPIC_A), got
+
+
+def test_min_chars_override_lets_short_text_unify(env):
+    """The floor is live through PA_ROUTE_SUPERSEDE_UNIFY_MIN_CHARS: lowered to
+    5, "Continue" (8 chars) unifies again, proving a floor and not a stoplist."""
+    db = env["db"]
+    now = datetime.now(timezone.utc)
+    first, second = "vi-" + "h1" * 6, "vi-" + "h2" * 6
+    seed_task(db, first, "Continue", state="received", conversation_id=ROOT_A,
+              created_at=now.isoformat().replace("+00:00", "Z"))
+    seed_task(db, second, "Continue", state="received", conversation_id=ROOT_B,
+              created_at=(now + timedelta(seconds=60)).isoformat().replace("+00:00", "Z"))
+    assert route(first, ROOT_A, TOPIC_A, env["pa_home"]).returncode == 0
+    r2 = route(second, ROOT_B, TOPIC_B, env["pa_home"],
+               extra_env={"PA_ROUTE_SUPERSEDE_UNIFY_MIN_CHARS": "5"})
+    assert r2.returncode == 0, r2.stderr
+    got = {r["task_id"]: r["conversation_id"]
+           for r in rows(db, "SELECT task_id, conversation_id FROM tasks"
+                             " WHERE task_id IN (?,?)", (first, second))}
+    assert got == {first: ROOT_A, second: ROOT_A}, got

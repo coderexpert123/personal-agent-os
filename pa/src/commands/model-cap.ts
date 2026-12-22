@@ -5,8 +5,8 @@ interface CliDeps {
   print: (line: string) => void;
   clock: () => number;
   readState: (home?: string) => Promise<ModelConcurrencyState>;
-  claimSlot: (tag: string, opts?: { writer?: string; waitMs?: number; nowMs?: number; home?: string }) => Promise<ModelSlotClaim | null>;
-  releaseSlot: (claim: ModelSlotClaim) => void | Promise<void>;
+  claimSlot: (tag: string, opts?: { writer?: string; waitMs?: number; nowMs?: number; home?: string; holderPid?: number }) => Promise<ModelSlotClaim | null>;
+  releaseSlot: (claim: ModelSlotClaim, opts?: { holderPid?: number }) => void | Promise<void>;
   setOpCap: (tag: string, cap: number, home?: string) => Promise<void>;
   noteRateLimit: (tag: string, resetSecs?: number | null, home?: string) => Promise<void>;
   noteSuccess: (tag: string, home?: string) => Promise<void>;
@@ -46,6 +46,17 @@ function printDefaultCapAndExit(): void {
   const defaultCap = 3;
   deps.print(String(defaultCap));
   deps.exit(0);
+}
+
+/** `--holder-pid <pid>` (2026-12-22): this one-shot command exits at once, so a
+ *  claim stamped with its own pid reads dead and the next claimant reaps it.
+ *  A caller that holds the slot itself (a shell: `--holder-pid $$`) names
+ *  its pid for --take, and the same pid for --release. */
+function holderPidArg(args: string[]): number | undefined {
+  const i = args.indexOf('--holder-pid');
+  if (i === -1 || i + 1 >= args.length) return undefined;
+  const v = parseInt(args[i + 1], 10);
+  return Number.isFinite(v) && v > 0 ? v : undefined;
 }
 
 function parseArgs(argv: string[]): { cmd: string; args: string[] } {
@@ -102,7 +113,8 @@ export async function runModelCapCommand(argv: string[], injected?: Partial<CliD
         const tag = args[0];
         if (!tag) { deps.exit(1); return; }
         try {
-          const claim = await deps.claimSlot(tag, { writer: 'model-cap' });
+          const holderPid = holderPidArg(args);
+          const claim = await deps.claimSlot(tag, holderPid ? { writer: 'model-cap', holderPid } : { writer: 'model-cap' });
           if (claim) {
             deps.print(claim.dir);
             deps.exit(0);
@@ -118,7 +130,8 @@ export async function runModelCapCommand(argv: string[], injected?: Partial<CliD
         const claimDir = args[0];
         if (!claimDir) { deps.exit(0); return; }
         try {
-          await deps.releaseSlot({ tag: '', dir: claimDir });
+          const holderPid = holderPidArg(args);
+          await deps.releaseSlot({ tag: '', dir: claimDir }, holderPid ? { holderPid } : undefined);
         } catch { }
         deps.exit(0);
         return;
