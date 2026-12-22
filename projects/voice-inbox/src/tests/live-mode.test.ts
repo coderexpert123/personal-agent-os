@@ -5,6 +5,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, statSync, utimesSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -1356,7 +1357,7 @@ describe('live voice control: the real world behind it', () => {
         assert.equal(role, 'user');
         assert.equal(kind, 'text', 'the picture was left out');
       }
-    } finally { model.end(); rmSync(home, { recursive: true, force: true }); }
+    } finally { model.end(); await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
   });
 
   it('a model that says how long to keep it is kept that long once live mode is quiet', async () => {
@@ -1840,7 +1841,7 @@ describe('live voice control: operator-ordered provider chain (21 Dec 2026)', ()
       await new Promise((done) => setTimeout(done, 80));
       const closed = readFileSync(seen, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { label: string; closed?: boolean });
       assert.ok(closed.some((entry) => entry.label === 'plan' && entry.closed === true), 'old lower provider conversation was closed on switch-back');
-    } finally { master.endAll(); resetLiveProviderHealth(); rmSync(home, { recursive: true, force: true }); }
+    } finally { master.endAll(); resetLiveProviderHealth(); await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
   });
 
   it('a hanging master provider consumes the shared decision budget so the next provider never starts', async () => {
@@ -1866,7 +1867,7 @@ describe('live voice control: operator-ordered provider chain (21 Dec 2026)', ()
       // The timed-out provider was rested, so the next decision goes to the next provider instead of retrying it.
       const two = await master.decide('budget-session', 'Person: "again"');
       assert.deepEqual([two?.by, creditStarts, planStarts], ['plan-name', 1, 1], 'timed-out provider rests across decisions');
-    } finally { MASTER_LIMIT.quiet = quiet; master.endAll(); resetLiveProviderHealth(); rmSync(home, { recursive: true, force: true }); }
+    } finally { MASTER_LIMIT.quiet = quiet; master.endAll(); resetLiveProviderHealth(); await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
   });
 });
 
