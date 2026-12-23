@@ -1669,11 +1669,11 @@ describe('live voice control: operator-ordered provider chain (21 Dec 2026)', ()
   const masterChainScript = 'const fs = require("fs"), nl = String.fromCharCode(10); process.stdin.setEncoding("utf8"); let rest = ""; let turn = 0;'
     + 'process.stdin.on("data", (d) => { rest += d; for (let at = rest.indexOf(nl); at >= 0; at = rest.indexOf(nl)) { const line = rest.slice(0, at); rest = rest.slice(at + 1); if (!line) continue;'
     + ' const m = JSON.parse(line); const c = typeof m.message.content === "string" ? m.message.content : JSON.stringify(m.message.content); turn++;'
-    + ' if (process.env.SEEN) fs.appendFileSync(process.env.SEEN, JSON.stringify({ label: process.env.LABEL, c, turn }) + nl);'
+    + ' if (process.env.SEEN) fs.appendFileSync(process.env.SEEN, JSON.stringify({ label: process.env.LABEL, c, turn, pid: process.pid }) + nl);'
     + ' if (process.env.MODE === "quota") { process.stdout.write(JSON.stringify({ type: "result", is_error: true, result: "API Error: 429 Too Many Requests" }) + nl); return; }'
     + ' if (process.env.MODE === "hang") return;'
     + ' process.stdout.write(JSON.stringify({ type: "result", result: JSON.stringify({ do: "answer", text: (process.env.LABEL || "p") + "#" + turn + ":" + c, why: "test" }) }) + nl); } });'
-    + 'process.on("SIGTERM", () => { try { if (process.env.SEEN) fs.appendFileSync(process.env.SEEN, JSON.stringify({ label: process.env.LABEL, closed: true }) + nl); } finally { process.exit(0); } }); setInterval(() => {}, 1000);';
+    + 'setInterval(() => {}, 1000);';
 
   it('planner chain falls through in order, rests a quota-hit provider, and the master shares that rest', async () => {
     resetLiveProviderHealth();
@@ -1838,9 +1838,12 @@ describe('live voice control: operator-ordered provider chain (21 Dec 2026)', ()
       assert.equal(planStarts, 1);
       const four = await master.decide('session-one', 'next on credit');
       assert.deepEqual([four?.by, creditStarts], ['credit-name', 2], 'same new conversation continues');
-      await new Promise((done) => setTimeout(done, 80));
-      const closed = readFileSync(seen, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { label: string; closed?: boolean });
-      assert.ok(closed.some((entry) => entry.label === 'plan' && entry.closed === true), 'old lower provider conversation was closed on switch-back');
+      // Watched from outside: on Windows a kill runs no handler in the child, so it cannot report its own close.
+      const turns = readFileSync(seen, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { label: string; pid: number });
+      const planPid = turns.find((entry) => entry.label === 'plan')?.pid ?? 0;
+      const running = (): boolean => { try { process.kill(planPid, 0); return true; } catch { return false; } };
+      for (let waited = 0; waited < 5_000 && running(); waited += 20) await new Promise((done) => setTimeout(done, 20));
+      assert.ok(planPid > 0 && !running(), 'old lower provider conversation was closed on switch-back');
     } finally { master.endAll(); resetLiveProviderHealth(); await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
   });
 
