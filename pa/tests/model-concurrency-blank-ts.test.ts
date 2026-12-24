@@ -227,6 +227,11 @@ describe('blank/missing ts reclaim (WP1)', () => {
       const after = readFileSync(join(claim!.dir, 'ts'), 'utf8').trim();
       assert.ok(/^\d+$/.test(after), `heartbeat left a valid ts, got ${JSON.stringify(after)}`);
       assert.ok(Number(after) >= Number(before), 'the heartbeat never moved ts backwards');
+      // The heartbeat is still live, so a write may be between ts.tmp and its
+      // rename right now: give it a bounded time to land. A real leftover stays.
+      for (let i = 0; i < 100 && slotsTmpFiles(home, 'hb-ts', 1).length > 0; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
       assert.deepEqual(slotsTmpFiles(home, 'hb-ts', 1), [], 'no ts.tmp left behind');
     } finally {
       if (claim) releaseModelSlot(claim);
