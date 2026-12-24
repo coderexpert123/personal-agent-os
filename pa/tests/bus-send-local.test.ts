@@ -49,7 +49,7 @@ function pa(args: string[], extraEnv: Record<string, string> = {}): { status: nu
 }
 
 /** A profile for this install: config.yaml -> data repo -> pa-profile.json. */
-function installProfile(profile: 'work' | 'personal'): void {
+function installProfile(profile: 'work' | 'personal' | 'member'): void {
   const repo = join(aux, 'data-repo');
   mkdirSync(repo, { recursive: true });
   writeFileSync(join(repo, 'pa-profile.json'), JSON.stringify({ profile }), 'utf8');
@@ -173,15 +173,96 @@ describe('pa bus send (local half, P8)', () => {
     const inbox = pa(['bus', 'inbox', addr, '--as', addr]);
     assert.equal(inbox.status, 0, inbox.stderr);
     assert.ok(
-      inbox.stdout.startsWith(`${id}  from=win/claude@x#1  [from machine win, profile personal]  from afar`),
+      inbox.stdout.includes(`--- end of rules. This sender: profile personal on win, verified ---\n${id}  from=win/claude@x#1  [from machine win, profile personal]  from afar`),
       inbox.stdout,
     );
+    // Mail with origin: the owner's rules block is printed first.
+    assert.ok(inbox.stdout.startsWith("--- your owner's rules for messages from other assistants"), inbox.stdout);
     const list = pa(['bus', 'list', addr]);
     assert.ok(list.stdout.includes('from=win/claude@x#1  [from machine win, profile personal]'), list.stdout);
 
     await appendBusMessage({ from: 'plain@r#1', to: 'claude@r#3', body: 'local one' });
     const plain = pa(['bus', 'list', 'claude@r#3']);
     assert.equal(plain.stdout.includes('[from machine'), false, plain.stdout);
+  });
+});
+
+describe('pa bus send --reply-to', () => {
+  /** This install `me` and a member profile peer `friend` at peerHome. */
+  function selfAndMemberPeer(): void {
+    installProfile('work');
+    writeMachines({
+      me: { profile: 'work', self: true },
+      friend: { profile: 'member', transport: 'local', paHome: peerHome },
+    });
+    mkdirSync(join(peerHome, 'bus'), { recursive: true });
+    writeFileSync(join(peerHome, 'bus', 'machines.json'), JSON.stringify({
+      version: 2,
+      machines: {
+        friend: { profile: 'member', self: true },
+        me: { profile: 'work', transport: 'local', paHome: home },
+      },
+    }), 'utf8');
+  }
+  const spooled = (): string[] => {
+    const dir = join(peerHome, 'bus', 'spool', 'me');
+    return existsSync(dir) ? readdirSync(dir) : [];
+  };
+
+  it('a local send stores the null forms as no reply_to and keeps a trimmed bus id', () => {
+    for (const [i, form] of ['none', '', ' NULL '].entries()) {
+      const r = pa(['bus', 'send', 'claude@r#1', '--from', 'me@r#2', '--body', `n${i}`, '--reply-to', form]);
+      assert.equal(r.status, 0, r.stderr);
+    }
+    const id = pa(['bus', 'send', 'claude@r#1', '--from', 'me@r#2', '--body', 'kept', '--reply-to', ' bus-aaaaaaaaaaaa ']);
+    assert.equal(id.status, 0, id.stderr);
+    assert.deepEqual(queued('claude@r#1').map((e) => e.reply_to ?? null), [null, null, null, 'bus-aaaaaaaaaaaa']);
+    const again = pa(['bus', 'send', 'claude@r#1', '--from', 'me@r#2', '--body', 'n0']);
+    assert.match(again.stdout, /\(deduped\)/, 'a null form hashes like no reply_to');
+  });
+
+  it('an invalid reply_to exits 1 with nothing queued, spooled or ledgered', () => {
+    selfAndMemberPeer();
+    for (const to of ['claude@r#1', 'me/claude@r#1', 'friend/claude@r#1']) {
+      const r = pa(['bus', 'send', to, '--from', 'me@r#2', '--body', 'x', '--reply-to', 'the-last-one']);
+      assert.equal(r.status, 1, `${to}: ${r.stdout}`);
+      assert.match(r.stderr, /--reply-to must be a bus id/, r.stderr);
+      assert.equal(r.stdout, '');
+    }
+    assert.deepEqual(queued('claude@r#1'), []);
+    assert.deepEqual(spooled(), []);
+    assert.equal(existsSync(join(home, 'bus', 'ledger.jsonl')), false);
+  });
+
+  it('a reply marked none crosses to a local peer: the real send, then the real ingest', async () => {
+    selfAndMemberPeer();
+    const sent = pa(['bus', 'send', 'friend/claude@r#1', '--from', 'me@r#2', '--body', 'marked none', '--reply-to', 'none']);
+    assert.equal(sent.status, 0, sent.stderr);
+    const [name] = spooled();
+    assert.equal(JSON.parse(readFileSync(join(peerHome, 'bus', 'spool', 'me', name), 'utf8')).reply_to, null);
+    try {
+      process.env.PA_HOME = peerHome;
+      await runBusIngest({ now: Date.now(), everyMs: 30_000 }, {
+        addresseeExistsFn: async () => true,
+        notifyFn: async () => ({ sent: true, suppressed: false }),
+      } as any);
+      const got = await listBusMessages('claude@r#1');
+      assert.equal(got.length, 1);
+      assert.equal(got[0].reply_to ?? null, null);
+    } finally {
+      process.env.PA_HOME = home;
+    }
+  });
+
+  it('MCP bus_send: an invalid reply_to fails the call, none queues with no reply_to', async () => {
+    const { bus_send } = await import('../mcp/tools.js');
+    await assert.rejects(
+      bus_send.handler({ to: 'claude@r#1', from: 'me@r#2', body: 'm', reply_to: 'bus-xyz' }),
+      /--reply-to must be a bus id/,
+    );
+    assert.deepEqual(queued('claude@r#1'), []);
+    await bus_send.handler({ to: 'claude@r#1', from: 'me@r#2', body: 'm', reply_to: 'none' });
+    assert.deepEqual(queued('claude@r#1').map((e) => e.reply_to ?? null), [null]);
   });
 });
 

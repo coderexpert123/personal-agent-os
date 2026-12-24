@@ -32,8 +32,9 @@ describe('MAINTENANCE_JOBS registry', () => {
   // 2026-12-09 (machine exchange): +flow-exchange (machines share framework changes every 15 min) → 71.
   // 2026-12-11 (no scheduled new-skill proposals): -weekly-learn → 70.
   // 2026-12-17 (one score per model and level): +model-scores-refresh → 71.
-  it('registry declares 71 jobs (71 pa + 0 bot) with the expected names', () => {
-    assert.equal(MAINTENANCE_JOBS.length, 71);
+  // 2026-12-22 (claude-cli-refresh brief 01): +claude-cli-refresh (15-minute Claude CLI update + model-list refresh, rebuild only on change) → 72.
+  it('registry declares 72 jobs (72 pa + 0 bot) with the expected names', () => {
+    assert.equal(MAINTENANCE_JOBS.length, 72);
     const names = MAINTENANCE_JOBS.map((j) => j.name).sort();
     assert.deepEqual(names, [
       'alert-census',
@@ -49,6 +50,7 @@ describe('MAINTENANCE_JOBS registry', () => {
       'bus-ingest',
       'bus-prune',
       'c-disk-floor-watchdog',
+      'claude-cli-refresh',
       'cli-model-catalog',
       'clobber-sentinel',
       'condition-resume-watch',
@@ -122,8 +124,25 @@ describe('MAINTENANCE_JOBS registry', () => {
     assert.equal(names.indexOf('bus-ingest'), names.indexOf('bus-prune') + 1, 'registered right after bus-prune');
   });
 
-  it('splits jobs correctly by host (71 pa, 0 bot)', () => {
-    assert.equal(jobsForHost('pa').length, 71);
+  it('claude-cli-refresh is declared for host pa, every 15 minutes, non-destructive, never idle-gated, no targets (2026-12-22)', () => {
+    const job = findJob('claude-cli-refresh');
+    assert.ok(job, 'claude-cli-refresh should exist');
+    assert.equal(job!.host, 'pa');
+    assert.equal(resolveEvery(job!), 900_000);
+    assert.equal(job!.runWhen, undefined, 'never idle-gated');
+    assert.equal(job!.destructive, false);
+    assert.equal(job!.shedWhenDegraded, true);
+    assert.deepEqual(job!.targets, [], 'own-state writes are not retention');
+    const names = MAINTENANCE_JOBS.map((j) => j.name);
+    assert.equal(
+      names.indexOf('claude-cli-refresh'),
+      names.indexOf('cli-model-catalog') + 1,
+      'registered right after cli-model-catalog',
+    );
+  });
+
+  it('splits jobs correctly by host (72 pa, 0 bot)', () => {
+    assert.equal(jobsForHost('pa').length, 72);
     assert.equal(jobsForHost('bot').length, 0);
     assert.deepEqual(jobsForHost('bot').map((j) => j.name), []);
   });

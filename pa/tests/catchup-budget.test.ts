@@ -77,7 +77,12 @@ before(async () => {
     // enabled job lets a test run rewrite the live chain file lane.sh sources
     // (seen 2026-10-23: "chains.sh rewritten" inside this suite). Same knob as
     // catchup-backoff-integration / catchup-idle-integration.
-    maintenance: { 'promo-catalog-refresh': { enabled: false } },
+    maintenance: {
+      'promo-catalog-refresh': { enabled: false },
+      // claude-cli-refresh (2026-12-22): the real maintenance pass runs here
+      // too, and the job's default deps spawn the real `claude` CLI.
+      'claude-cli-refresh': { enabled: false },
+    },
   });
   await mkdir(join(dir, 'markers'), { recursive: true });
 

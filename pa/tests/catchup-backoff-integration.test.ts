@@ -128,6 +128,9 @@ before(async () => {
     maintenance: {
       'clobber-sentinel': { enabled: false },
       'promo-catalog-refresh': { enabled: false },
+      // claude-cli-refresh (2026-12-22): this suite runs the real registry pass,
+      // and the job's default deps spawn the real `claude` CLI. Same disable.
+      'claude-cli-refresh': { enabled: false },
     },
   });
   await mkdir(join(dir, 'markers'), { recursive: true });

@@ -2,6 +2,7 @@
 
 Detail extracted from `docs/pa-workers-and-resources.md` so that file can carry the dispatch-start and admission contract. Read the matching bullet before touching process-tree snapshots, `pa doctor`, the shared PA browser, the auth bench or the worker-fault streak ladder.
 
+- **A failed Windows process query reads every pid as dead (2026-12-23)**: `areProcessesAlive` answers from `getProcessSnapshot()`, which is empty when the query fails. A decision that acts on a death (close, kill, replay) uses `isProcessAlive` (signal 0, `worker-pids.ts`).
 - **WMI snapshot storm, 4th variant (2026-09-12, `aa06f62`)**: `process-tree.ts`'s default `getProcessSnapshot()` path used the untimed plain exec while the 15 s timeout sat only in `execHidden`. The cache-bypass `if (execFn)` fired for every production caller, because `getDescendantPids`/`getCommandLines` default `execFn = execHidden`. With 6+ workers the 30 s heartbeat piled up 67–127 WMI shells living 4 min each.
   - Invariant: default path → `execHidden`; bypass only when `execFn && execFn !== execHidden`. ONE in-flight snapshot promise (`_inFlightSnapshot`, cleared in `finally`) is shared by concurrent callers. `worker-exec.ts`'s heartbeat has a `tickInFlight` guard (info log once after 3 consecutive skips).
   - Tests: `process-tree.test.ts` proves the default path passes timeout/windowsHide via `_setRawExecForTest`; `worker-exec-bg-alert.test.ts` pins the single-query invariant.

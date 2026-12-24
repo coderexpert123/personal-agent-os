@@ -157,6 +157,8 @@ export class WarmModel {
     private readonly command: () => Promise<WarmCommand | undefined>,
     private readonly onDown?: () => void,
     readonly provider?: LiveProviderId,
+    /** Only an error that says quota or sign-in rests it: the drawing shares its providers with the planner. */
+    private readonly restsOnRefusalOnly = false,
   ) {}
 
   private isDown(now = Date.now()): boolean {
@@ -340,7 +342,7 @@ export class WarmModel {
           } else {
             const errText = line !== null && line.isError === true ? (line.error ?? line.text ?? '') : '';
             // Pause on quota/credit/auth errors at any time, or on any first error/exit before the model has answered once (with no picture sent).
-            if ((errText !== '' && DOWN_ERROR_RE.test(errText)) || (!this.hasAnswered && !sentPicture && (line === null || line.isError === true))) this.down(errText);
+            if ((errText !== '' && DOWN_ERROR_RE.test(errText)) || (!this.restsOnRefusalOnly && !this.hasAnswered && !sentPicture && (line === null || line.isError === true))) this.down(errText);
             fails(mine);
           }
         };

@@ -10,6 +10,9 @@
  *   1 bad-shape (not an object; `kind` present and not `message`)
  *   2 bad-origin  3 profile-mismatch  4 missing-tags  5 bad-shape (fields)
  *   6 oversize  7 class-denied  8 unknown-addressee  9 secret-pattern
+ * A string `reply_to` that is neither a bus id nor a null form
+ * (`normaliseReplyTo`) is refused bad-shape after check 9, so a credential there
+ * is still reported as secret-pattern.
  * Check 10, `rate-limited`, is applied by ingest after the fence allows; so are
  * checks 11 and 12, `unpaired` and `reply-mismatch` (the pairing check on
  * conversation mail from one of the operator's own profiles, bus-pairs.ts).
@@ -38,6 +41,19 @@ import { containsCredential } from './redact.js';
 export const BUS_XM_MAX_BODY_CHARS = 8192;
 /** Wire JSON byte cap (the receiver also enforces it on the declared size). */
 export const BUS_XM_MAX_BYTES = 65536;
+
+/**
+ * The one reading of a `reply_to` value: agents write "none" or "" for "no
+ * reply", so those (and undefined, null, "null"; trimmed, any case) are null.
+ * A trimmed bus id is kept; anything else is invalid.
+ */
+export function normaliseReplyTo(value: unknown): { ok: true; value: string | null } | { ok: false } {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false };
+  const text = value.trim();
+  if (['', 'none', 'null'].includes(text.toLowerCase())) return { ok: true, value: null };
+  return BUS_ID_RE.test(text) ? { ok: true, value: text } : { ok: false };
+}
 
 export type BusRefusalCode =
   | 'bad-shape'
@@ -171,6 +187,14 @@ export async function checkBusFence(envelope: unknown, ctx: BusFenceContext): Pr
   }
   if (typeof e.reply_to === 'string' && containsCredential(e.reply_to)) {
     return refuse('secret-pattern', 'fence: reply_to matches a secret pattern');
+  }
+  // A reply names a bus id or nothing: any other text would be printed to the
+  // receiving session outside the body. After the secret scan, so a credential
+  // there is still reported as one. A peer on older code may send a null form,
+  // which ingest stores as null; an id is taken only exactly as written.
+  const replyTo = normaliseReplyTo(e.reply_to);
+  if (!replyTo.ok || (replyTo.value !== null && replyTo.value !== e.reply_to)) {
+    return refuse('bad-shape', 'fence: reply_to is not a bus id');
   }
 
   return { allowed: true, local, kind };

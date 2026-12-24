@@ -4405,6 +4405,28 @@ export function transitionTask(
   return { task: getTask(db, tenantId, taskId) as TaskRow, event: event as LedgerEventRow };
 }
 
+/**
+ * A finished answer restyled from the person's note, or put back
+ * (answer-rewrite.ts, the only caller). `expect` is the text being replaced, so
+ * a row that changed meanwhile is left alone. A null patch only stamps the row,
+ * so open screens reload it.
+ */
+export function replaceAnswerText(
+  db: Database.Database,
+  tenantId: string,
+  taskId: string,
+  patch: { expect: string; summary: string; short: string | null; structured: string | null } | null
+): boolean {
+  if (patch === null) {
+    return db.prepare('UPDATE tasks SET updated_at = ? WHERE task_id = ? AND tenant_id = ?')
+      .run(nowIso(), taskId, tenantId).changes === 1;
+  }
+  return db.prepare(
+    `UPDATE tasks SET result_summary = ?, result_short = ?, result_structured = ?, updated_at = ?
+     WHERE task_id = ? AND tenant_id = ? AND state = 'done' AND result_summary = ?`
+  ).run(patch.summary, patch.short, patch.structured, nowIso(), taskId, tenantId, patch.expect).changes === 1;
+}
+
 // --- Events -------------------------------------------------------------------------
 
 interface AppendEventInput {

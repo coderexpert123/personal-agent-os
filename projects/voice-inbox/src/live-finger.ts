@@ -8,7 +8,8 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 
-export interface Finger { kind: string; x1?: number; y1?: number; x2?: number; y2?: number; ms?: number; text?: string }
+/** points: the way of a 'stroke', which only the server itself fills in. */
+export interface Finger { kind: string; x1?: number; y1?: number; x2?: number; y2?: number; ms?: number; text?: string; points?: Array<[number, number]> }
 /** 'no-link': nothing was sent. 'unsure': it was sent, and no word came back, so it is never sent again. */
 export type FingerMade = 'done' | 'no-link' | 'unsure';
 export interface FingerLine { command: string; args: string[] }
@@ -20,6 +21,8 @@ const OPEN_MS = 12_000;
 /** A press waits this long for a line that is only now being opened. */
 const PATIENCE_MS = 3_000;
 const ANSWER_MS = 4_000;
+/** Added to the wait for each point of a stroke: a move takes about 50 ms on the phone. */
+const POINT_MS = 150;
 
 const isSpot = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 20_000;
 
@@ -30,6 +33,13 @@ export function fingerCommand(f: Finger): string | undefined {
     // "input text" reads %s as a space and takes plain letters only.
     if (typeof f.text !== 'string' || !/^[\x20-\x7e]{1,500}$/.test(f.text) || f.text.includes('%s')) return undefined;
     return "input text '" + f.text.replace(/'/g, "'\\''").replace(/ /g, '%s') + "'";
+  }
+  if (f.kind === 'stroke') {
+    const points = f.points;
+    if (!Array.isArray(points) || points.length < 2 || points.length > 60 || !points.every((p) => Array.isArray(p) && isSpot(p[0]) && isSpot(p[1]))) return undefined;
+    const move = (what: string, [x, y]: [number, number]): string => `input motionevent ${what} ${x} ${y}`;
+    // ";" and never "&&": the finger must come up even when one move failed.
+    return [move('DOWN', points[0]), ...points.slice(1).map((p) => move('MOVE', p)), move('UP', points[points.length - 1])].join('; ');
   }
   if (!isSpot(f.x1) || !isSpot(f.y1)) return undefined;
   if (f.kind === 'tap') return `input tap ${f.x1} ${f.y1}`;
@@ -113,7 +123,8 @@ export class PhoneFinger {
     const open = await Promise.race([this.start(), new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), PATIENCE_MS); })]);
     clearTimeout(timer);
     if (!open || !this.line) return 'no-link';
-    return (await this.run(command, ANSWER_MS + (f.ms ?? 0))) ? 'done' : 'unsure';
+    const most = ANSWER_MS + (f.kind === 'stroke' ? POINT_MS * f.points!.length : f.ms ?? 0);
+    return (await this.run(command, most)) ? 'done' : 'unsure';
   }
 
   end(): void {

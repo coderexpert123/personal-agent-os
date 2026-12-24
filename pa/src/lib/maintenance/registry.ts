@@ -54,6 +54,7 @@ import { modelProfileRecalibrateJob } from './jobs/model-profile-recalibrate.js'
 import { modelProfileResearchJob } from './jobs/model-profile-research.js';
 import { modelArrivalAutopilotJob } from './jobs/model-arrival-autopilot.js';
 import { cliModelCatalogJob } from './jobs/cli-model-catalog.js';
+import { claudeCliRefreshJob } from './jobs/claude-cli-refresh.js';
 import { selfImproverMonthlyDigestJob } from './jobs/self-improver-monthly-digest.js';
 import { laneProgressWatchJob } from './jobs/lane-progress-watch.js';
 import { reminderResumeDrainJob } from './jobs/reminder-resume-drain.js';
@@ -213,6 +214,7 @@ export const MAINTENANCE_JOBS: readonly MaintenanceJob[] = [
   modelProfileResearchJob,
   modelArrivalAutopilotJob,
   cliModelCatalogJob,
+  claudeCliRefreshJob,
   selfImproverMonthlyDigestJob,
    laneProgressWatchJob,
     laneSilenceWatchdogJob,

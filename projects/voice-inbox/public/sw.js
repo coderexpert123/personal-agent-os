@@ -575,7 +575,9 @@
 // v377: messages answered together show one merge note in the progress log instead of one copy for every merged prompt and close receipt (app.js).
 // v378: picture viewer - the percentage bar sits at the bottom again instead of over Share/Save/Close, a tap hides the bars, zoom measures the loaded picture, Back closes the viewer, and a step screenshot opens again after closing (app.js, sw.js, styles.css).
 // v379: Settings, This app: a switch for live mode's full access (payments, bank and password screens, a spoken PIN), shown by Android app 2.1.47 and up; a phone with a newer app than the one on offer is no longer told to download it (app.js, sw.js).
-const SHELL_CACHE = 'voice-inbox-shell-v379';
+// v380: Give feedback on an answer can flag its model and thinking as too heavy, about right or too light, and say how the answer should have been; Save keeps it without starting work (app.js, sw.js, styles.css).
+// v381: a style note left on a finished answer rewrites that same answer, and the first text can be put back (app.js, sw.js, styles.css).
+const SHELL_CACHE = 'voice-inbox-shell-v381';
 
 const SHELL_ASSETS = [
   './',

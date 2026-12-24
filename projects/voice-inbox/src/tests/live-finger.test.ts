@@ -36,6 +36,24 @@ describe('a real finger on the phone', () => {
     for (const one of bad) assert.equal(fingerCommand(one as Parameters<typeof fingerCommand>[0]), undefined, JSON.stringify(one));
   });
 
+  it('makes a whole stroke as one command that always lifts the finger', async () => withPhone('', async (finger, got) => {
+    assert.equal(await finger.make({ kind: 'stroke', points: [[1, 2], [3, 4]] }), 'done');
+    assert.equal(await finger.make({ kind: 'stroke', points: [[1, 2]] }), 'no-link');
+    assert.deepEqual(got(), ['input motionevent DOWN 1 2; input motionevent MOVE 3 4; input motionevent UP 3 4']);
+  }));
+
+  it('waits longer for a long stroke than for a tap', async () => {
+    // Answers a command 4.6 s after it came: later than a plain touch is waited for.
+    const slow = "let rest = ''; process.stdin.on('data', (d) => { rest += d; for (let at = rest.indexOf('\\n'); at >= 0; at = rest.indexOf('\\n')) {"
+      + " const line = rest.slice(0, at); rest = rest.slice(at + 1); const n = /ok-(\\d+)/.exec(line)[1]; setTimeout(() => console.log('ok-' + n), line.startsWith('true') ? 0 : 4600); } });";
+    const finger = new PhoneFinger(async () => ({ command: process.execPath, args: ['-e', slow] }));
+    try {
+      assert.equal(await finger.make({ kind: 'stroke', points: Array.from({ length: 10 }, (_, i): [number, number] => [i, i]) }), 'done');
+    } finally {
+      finger.end();
+    }
+  });
+
   it('opens its line once and makes each touch over it', async () => withPhone('', async (finger, got, finds) => {
     assert.equal(await finger.start(), true);
     assert.deepEqual(await Promise.all([finger.make({ kind: 'tap', x1: 1, y1: 2 }), finger.make({ kind: 'tap', x1: 3, y1: 4 })]), ['done', 'done']);

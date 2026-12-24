@@ -195,8 +195,27 @@ Hold the app's icon and choose **Live mode**, or use the button on the app's not
 - It shows short words at the bottom of the screen, and beeps when it asks you something. It never speaks.
 - Say "stop" to stop what it is doing, and "stop listening" to switch it off. It also switches off after 3 quiet minutes.
 - Before a press that sends, pays, books or deletes, it asks you, and names what and how much.
-- Bank, payment and password apps, and anything you type as a PIN or password, are left to you. **Settings, This app, Live mode: full access** lifts that. Leave it off unless you are sure.
+- Live mode does not read or press inside the apps on [a short built-in list](../projects/voice-inbox/android/app/src/main/java/com/personalagentos/voiceinbox/BubbleDenylist.java). It holds a few Indian bank and payment apps and some password managers. A screen with a password box is left to you too.
+- **Anything else can be read and sent to the AI services, as text or a picture.** That includes every bank or payment app not on that list, bank websites, Google Password Manager, Samsung Pass and a password you have made visible. It also includes notifications showing balances or codes. Switch live mode off before you open any of these.
+- These limits are for live mode only. A job passed to your assistant on the computer can use any app on the phone, once you say yes to it.
+- **Settings, This app, Live mode: full access** removes the limits. Live mode then reads those screens, makes payments, and types the PINs and passwords you say. It stays on until you switch it off, so leave it off unless you are sure.
 - A bigger job, such as research or a document, goes to your assistant on the computer, after it asks you.
+
+## 9. On a Mac
+
+The same live mode works a Mac's apps. It needs only the keys from step 1: no phone, no Tailscale and no phone link. You need macOS 14.2 or later and Apple's command line tools (`xcode-select --install`).
+
+1. On the Mac your assistant runs on, build and install the app:
+
+   ```bash
+   projects/voice-inbox/mac/build.sh
+   ```
+
+   It puts **Live Mode** in the Applications folder of your home folder. If your assistant uses another folder or port, put `PA_HOME=... PORT=...` in front.
+2. Open **Live Mode**. A small wave appears in the menu bar.
+3. Press **Control + Option + L**, or choose **Switch live mode on** in that menu. macOS asks for **Microphone** and **Accessibility** (to read the window and press). **Screen Recording** is optional: with it, live mode also sees pictures, videos and maps.
+
+The same keys switch it off. It also goes off when the Mac locks. It asks before the same presses as on the phone, never types a password, and does not listen while another app is in a call. After you change something in `mac/`, run `build.sh` again; the permissions stay.
 
 ## If something does not work
 

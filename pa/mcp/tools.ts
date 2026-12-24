@@ -16,6 +16,7 @@ import { join } from 'path';
 import { watch } from 'fs';
 import { assertNotMemberRole } from '../src/lib/member-gate.js';
 import { busQueuePath, listBusMessages, readBusCursor, touchBusCursor, type BusEnvelope } from '../src/lib/bus-queue.js';
+import { ownerRulesBlock, shownBody, shownEnvelope } from '../src/lib/bus-owner-rules.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -209,6 +210,17 @@ export const pa_recall = {
   },
 };
 
+/** Mail from another install carries the owner's rules, ahead of its body. */
+function withOwnerRules(env: BusEnvelope): object {
+  const header = shownEnvelope(env);
+  if (!env.origin) return header;
+  const raw = typeof env.body === 'string' ? env.body : JSON.stringify(env.body);
+  const shown = shownBody(env, raw);
+  const rules = ownerRulesBlock(env);
+  // A structured body keeps its shape unless a line of it had to be marked.
+  return Object.assign({ owner_rules: rules }, header, { owner_rules: rules, body: shown === raw ? env.body : shown });
+}
+
 async function waitBusMessage(address: string, timeoutMs: number): Promise<string> {
   const queuePath = busQueuePath(address);
   const cursor = await readBusCursor(address);
@@ -228,7 +240,7 @@ async function waitBusMessage(address: string, timeoutMs: number): Promise<strin
     const check = async () => {
       const messages = await listBusMessages(address);
       const fresh = messages.find((m: BusEnvelope) => m.ts > sinceTs);
-      if (fresh) finish(JSON.stringify(fresh));
+      if (fresh) finish(JSON.stringify(withOwnerRules(fresh)));
     };
     let watcher: import('fs').FSWatcher;
     try {

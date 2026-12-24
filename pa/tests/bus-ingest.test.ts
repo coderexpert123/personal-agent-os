@@ -180,6 +180,24 @@ describe('runBusIngest: the inbound gate', () => {
     });
   }
 
+  it('a null form of reply_to from a peer on older code is accepted and stored as null', async () => {
+    const m = await ingest();
+    const q = await import('../src/lib/bus-queue.js');
+    await writeMachines({ version: 2, machines: { mac: { profile: 'work', self: true }, win: { profile: 'member', route: MACHINES.machines.win.route } } });
+    const forms = ['none', '', ' NULL '];
+    const ids: string[] = [];
+    for (const [i, reply_to] of forms.entries()) {
+      ids.push(await drop(wire({ reply_to, sender_profile: 'member', body: `older ${i}` })));
+    }
+    await m.runBusIngest(CTX(), spy().deps);
+    const queued = await q.listBusMessages('claude@pa-framework#456');
+    assert.deepEqual(queued.map((e) => e.id).sort(), [...ids].sort());
+    for (const e of queued) assert.equal(e.reply_to ?? null, null, JSON.stringify(e));
+    for (const id of ids) {
+      assert.equal((await ledgerLines()).find((l) => l.id === id && l.dir === 'in').state, 'accepted');
+    }
+  });
+
   it('an unparsable spool file is quarantined as bad-shape with a receipt for the file-name id', async () => {
     const m = await ingest();
     await writeMachines();
@@ -872,6 +890,29 @@ describe('sendCrossMachine', () => {
     s.deps.senderProfileFn = () => undefined;
     const r = await m.sendCrossMachine(input(), s.deps);
     assert.equal(r.code, 'missing-profile');
+  });
+
+  it('an invalid reply_to fails before beforeSpool, with no ssh and no ledger write', async () => {
+    await writeMachines();
+    let spooled = 0;
+    const beforeSpool = async () => { spooled++; };
+    for (const replyTo of ['bus-xyz', 'the last one']) {
+      await expectFail({ replyTo, beforeSpool }, 'bad-address');
+    }
+    assert.equal(spooled, 0);
+  });
+
+  it('the null forms of reply_to go on the wire as null', async () => {
+    const m = await ingest();
+    await writeMachines();
+    const s = spy();
+    for (const replyTo of [null, 'none', '', ' Null ']) {
+      const r = await m.sendCrossMachine(input({ replyTo }), s.deps, { wait: false });
+      assert.equal(r.ok, true, JSON.stringify(r));
+    }
+    const wires = s.ssh.map((c) => JSON.parse(c.stdin));
+    assert.deepEqual(wires.map((w) => w.reply_to), [null, null, null, null]);
+    assert.equal(new Set(wires.map((w) => w.hash)).size, 1);
   });
 
   it('no-self and no-route', async () => {

@@ -112,6 +112,29 @@ const four = { tier: 'deep_reasoning' as const, score: 4 as EffortScore };
 const offered = (r: TypeSafeRequest): string[] => Object.keys((r.questions.run as { criteria: Record<string, unknown> }).criteria);
 const picked = (r: { hops: Array<{ model?: string; effort?: string }> }): string => [r.hops[0].model, r.hops[0].effort].filter(Boolean).join(' ');
 
+describe('flags on earlier settings', () => {
+  const base = { hops: [hops[0]], deps: withScores(), text: 'fix it', contextDigest: 'fix it', needs: four, home: 'claude', lastRun: { model: 'claude-opus-5-5', effort: 'high' }, lastScore: 4 as const };
+  it('ride the ask as examples, and only then', async () => {
+    const seen: TypeSafeRequest[] = [];
+    await decideRunLevels({ ...base, ask: judge({}, seen) });
+    await decideRunLevels({ ...base, flags: [{ at: 'x', task: 't', conversation: 'c', asked: 'fix the label', model: 'claude-opus-5-5', effort: 'max', fit: 'heavy' }], ask: judge({}, seen) });
+    assert.equal((seen[0].state as Record<string, unknown>).flagged, undefined);
+    assert.equal((seen[1].state as { flagged: Array<{ ran: string }> }).flagged[0].ran, 'claude-opus-5-5 at max');
+  });
+  it('too light on the last run moves this turn above it, too heavy below it, even while a raise holds', async () => {
+    const all = { 'claude-opus-5-5@high': 1, fine: 1 };
+    const light = await decideRunLevels({ ...base, lastFit: 'light', ask: judge(all) });
+    assert.equal(light.raised, true);
+    assert.notEqual(picked(light), 'claude-opus-5-5 high');
+    const heavy = await decideRunLevels({ ...base, lastFit: 'heavy', hold: true, ask: judge(all) });
+    assert.ok(heavy.pick!.score! < 52, picked(heavy));
+  });
+  it('too heavy does not hold back a harder message', async () => {
+    const r = await decideRunLevels({ ...base, lastScore: 2, lastFit: 'heavy', ask: judge({ 'claude-opus-5-5@high': 1, fine: 1 }) });
+    assert.equal(picked(r), 'claude-opus-5-5 high');
+  });
+});
+
 describe('decideRunLevels', () => {
   it('reaches every level of every model', async () => {
     for (const model of Object.keys(SHIPPED_MODEL_GUIDES).filter((k) => k.startsWith('claude-'))) {

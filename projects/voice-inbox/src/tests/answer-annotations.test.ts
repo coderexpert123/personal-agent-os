@@ -76,7 +76,7 @@ describe('answer annotations: wireAnswerAnnotations guards (WP3)', () => {
   const wire = sliceFn(APP_SRC, 'wireAnswerAnnotations');
 
   it('the exclusion selector covers actions, chips and iframes', () => {
-    assert.ok(wire.includes(`'a, button, .chip, .act-row, .cmp-act, .suggest-chips, .answer-provenance, .answer-routing, iframe'`),
+    assert.ok(wire.includes(`'a, button, .chip, .act-row, .cmp-act, .suggest-chips, .answer-provenance, .answer-routing, .answer-rewrite, iframe'`),
       'the closest() exclusion selector must keep a, button, .chip, .act-row … and iframe outside annotation taps');
   });
 

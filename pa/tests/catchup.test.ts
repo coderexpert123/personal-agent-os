@@ -17,6 +17,10 @@ import { join } from 'path';
 import { createTempPaHome, createTempConfig, createTempSkill, cleanup } from './helpers.js';
 import { flushLog } from '../src/lib/log.js';
 
+/** The topic-less passes below run the WHOLE registry; claude-cli-refresh
+ *  (2026-12-22) spawns the real `claude` CLI, so every config here disables it. */
+const NO_CLAUDE_REFRESH = { 'claude-cli-refresh': { enabled: false } };
+
 describe('catchupCommand: blackboard-based locking', () => {
   let dir: string;
 
@@ -27,7 +31,7 @@ describe('catchupCommand: blackboard-based locking', () => {
     // reaches the blackboard-locking path instead of throwing "Config not found".
     await createTempConfig(dir, [
       { name: 'claude', command: 'node', args: ['-e', '0'], check: 'node -e "0"' },
-    ]);
+    ], { maintenance: NO_CLAUDE_REFRESH });
   });
 
   after(async () => {
@@ -157,7 +161,7 @@ describe('concurrency limit resolution (S2/D9)', () => {
     await createTempConfig(
       climitDir,
       [{ name: 'claude', command: 'node', args: ['-e', '0'], check: 'node -e "0"' }],
-      { concurrency_limit: 7 },
+      { concurrency_limit: 7, maintenance: NO_CLAUDE_REFRESH },
     );
     await seedOneOverdueSkill('verbatim-limit');
 
@@ -173,7 +177,7 @@ describe('concurrency limit resolution (S2/D9)', () => {
     const { workerSlotCount } = await import('../src/worker-exec.js');
     await createTempConfig(climitDir, [
       { name: 'claude', command: 'node', args: ['-e', '0'], check: 'node -e "0"' },
-    ]); // no concurrency_limit key at all
+    ], { maintenance: NO_CLAUDE_REFRESH }); // no concurrency_limit key at all
     await seedOneOverdueSkill('absent-key-live-count');
 
     // Read the live value right before the run so the assertion tracks
@@ -201,7 +205,7 @@ describe('concurrency limit resolution (S2/D9)', () => {
     try {
       await createTempConfig(climitDir, [
         { name: 'claude', command: 'node', args: ['-e', '0'], check: 'node -e "0"' },
-      ]); // no concurrency_limit key: resolveConcurrencyLimit() re-reads workerSlotCount() on every poll
+      ], { maintenance: NO_CLAUDE_REFRESH }); // no concurrency_limit key: resolveConcurrencyLimit() re-reads workerSlotCount() on every poll
       await seedOneOverdueSkill('mid-tick-cap-change');
 
       // Simulate one already-active skill occupying the sole slot (same

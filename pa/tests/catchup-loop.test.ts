@@ -144,7 +144,12 @@ before(async () => {
     // full-history `git log -z HEAD` at the live shared working tree on every
     // run of this file. Disable via the sanctioned config knob (same isolation
     // catchup-idle-integration.test.ts already applies).
-    maintenance: { 'clobber-sentinel': { enabled: false } },
+    maintenance: {
+      'clobber-sentinel': { enabled: false },
+      // claude-cli-refresh (2026-12-22): runMaintenanceTick() drives the real
+      // registry here, and the job's default deps spawn the real `claude` CLI.
+      'claude-cli-refresh': { enabled: false },
+    },
   });
   await mkdir(join(dir, 'markers'), { recursive: true });
   await writeFile(
@@ -754,7 +759,12 @@ describe('pa catchup --loop (2026-09-10 launch-cadence wave)', () => {
         // Keep the AI-422 isolation from the suite's before() across this
         // rewrite: an enabled clobber-sentinel would run detectDrift's
         // full-history git log against the REAL repo root.
-        maintenance: { 'clobber-sentinel': { enabled: false } },
+        maintenance: {
+          'clobber-sentinel': { enabled: false },
+          // claude-cli-refresh (2026-12-22): kept off across this rewrite too,
+          // so no later full pass can spawn the real `claude` CLI.
+          'claude-cli-refresh': { enabled: false },
+        },
       });
     });
 

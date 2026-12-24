@@ -32,7 +32,7 @@ If no tool is available, the task waits or asks you what to do. It is not lost.
 
 You can use any model that the tool itself offers.
 
-- **In the app:** pick a model for a message, or leave it on automatic. The list is filled once a day when [scheduled runs](QUICKSTART.md#9-schedule-recurring-runs) are on. To fill it now, run `pa maintenance run cli-model-catalog`.
+- **In the app:** pick a model for a message, or leave it on automatic. The list is filled once a day when [scheduled runs](QUICKSTART.md#9-schedule-recurring-runs) are on; PA also keeps Claude Code updated, so a new Claude model usually shows up within about an hour and a quarter. To fill it now, run `pa maintenance run cli-model-catalog`. To switch the Claude refresh off, set `maintenance.claude-cli-refresh.enabled: false` in `config.yaml`.
 - **In the settings file:** to always use one model, add the tool's own model option to its `args`. For Claude Code that is `"--model", "sonnet"`.
 
 ## Set limits on what it can do

@@ -25,13 +25,15 @@ import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { paHome } from './config.js';
 import { PhoneFinger, type Finger, type FingerLine } from './live-finger.js';
+import { DRAW_STABLE } from './live-draw.js';
 import { WarmChain, WarmModel, type LiveProviderId, type WarmCommand } from './live-warm.js';
+import { MAC_MASTER_STABLE, MAC_TALK_STABLE, macDeps, macReply } from './live-mac.js';
 import { LiveMaster, MASTER_STABLE, type MasterFallback, type MasterProvider } from './live-master.js';
 import { resolvePythonCommand } from './python-command.js';
 import type Database from 'better-sqlite3';
 import type { ApiRequest, ApiResponse } from './routes.js';
 import {
-  handleStep, handleUtterance, handOver, inTalk, news, receive, giveBack, cleanApps, ASSISTANT_LINE, cleanMission, LIVE_HEARD_CHARS, LIVE_MAX_STEPS, LIVE_SCREEN_CHARS, LIVE_WANTED, NAMES_LINE, TALK_STABLE,
+  handleStep, handleUtterance, handOver, inTalk, news, receive, giveBack, cleanApps, ASSISTANT_LINE, cleanMission, LIVE_HEARD_CHARS, LIVE_MAX_STEPS, LIVE_SCREEN_CHARS, LIVE_WANTED, NAMES_LINE, TALK_STABLE, penLine, penMade, penUnfinished,
   type LiveAnswers, type LiveAssistants, type LiveDeps, type LiveHidden, type LiveJob, type LivePending, type LivePinKind, type LiveReply,
 } from './live-mode.js';
 
@@ -82,6 +84,8 @@ const GROQ_TURN_MS = 6_000;
 const GROQ_MAX_TOKENS = 1_000;
 const GROQ_REST_MS = 60_000;
 const GROQ_REST_MOST_MS = 3_600_000;
+/** A drawing takes about half a minute to write. */
+const DRAW_LIMIT = { quiet: 25_000, most: 180_000 };
 
 export function liveDir(db: Database.Database): string {
   return join(dirname(db.name.replace(/\\/g, '/')), 'live-mode');
@@ -155,8 +159,26 @@ function assistantsOf(raw: unknown): { assistants?: LiveAssistants } {
   return ok(two?.open) && ok(two.other) && two.open !== two.other ? { assistants: { open: two.open, other: two.other } } : {};
 }
 
+/**
+ * macs: the same for live mode on a Mac (live-mac.ts), whose app says so with `device: "mac"`; the phone's are used without it.
+ */
 export async function handleVoiceLiveRoute(
-  req: ApiRequest, method: string, rest: string[], role: string | null | undefined, deps: LiveDeps,
+  req: ApiRequest, method: string, rest: string[], role: string | null | undefined, deps: LiveDeps, macs?: () => LiveDeps,
+): Promise<ApiResponse> {
+  if (role === 'operator' && method === 'POST') {
+    let mac = false;
+    try { mac = (JSON.parse(req.body.toString('utf8')) as { device?: unknown } | null)?.device === 'mac'; } catch { /* refused below */ }
+    if (mac) {
+      const made = await voiceLive(req, method, rest, role, macDeps(macs?.() ?? deps), true);
+      const body = made.body as LiveReply | undefined;
+      return typeof body?.show === 'string' ? { ...made, body: macReply(body) } : made;
+    }
+  }
+  return voiceLive(req, method, rest, role, deps, false);
+}
+
+async function voiceLive(
+  req: ApiRequest, method: string, rest: string[], role: string | null | undefined, deps: LiveDeps, mac: boolean,
 ): Promise<ApiResponse> {
   const err = (status: number, error: string): ApiResponse => ({ status, body: { ok: false, error } });
   if (role !== 'operator') return err(403, 'forbidden');
@@ -199,8 +221,21 @@ export async function handleVoiceLiveRoute(
     if (!full || !inTalk(body.session, deps.now())) return err(403, 'live mode with full access only');
     const { kind, x1, y1, x2, y2, ms, text } = body as unknown as Finger;
     const began = deps.now();
+    // A stroke's points are the server's own and never come from the body.
+    if (kind === 'stroke') return { status: 200, body: { ok: true, made: 'no-link' } };
+    // The straight swipe of the next pen line: the whole curve is made in its place.
+    const pen = kind === 'swipe' ? penLine(body.session, { x1: x1!, y1: y1!, x2: x2!, y2: y2! }, began) : undefined;
+    if (pen) {
+      const made = await deps.finger?.({ kind: 'stroke', points: pen.points }) ?? 'no-link';
+      penMade(body.session, made, pen.line);
+      // Never the points: they are somebody's face.
+      deps.log({ kind: 'finger', session: body.session, did: 'stroke', points: pen.points.length, made, ms: deps.now() - began });
+      return { status: 200, body: { ok: true, made } };
+    }
     const made = await deps.finger?.({ kind, x1, y1, x2, y2, ms, text }) ?? 'no-link';
-    deps.log({ kind: 'finger', session: body.session, did: kind, x: x1, y: y1, made, ms: deps.now() - began });
+    // A swipe beside an unfinished drawing may be one of its lines: its place is left out.
+    const unplaced = kind === 'swipe' && penUnfinished(body.session, began);
+    deps.log({ kind: 'finger', session: body.session, did: kind, ...(unplaced ? {} : { x: x1, y: y1 }), made, ms: deps.now() - began });
     return { status: 200, body: { ok: true, made } };
   }
   const number = (value: unknown): number | undefined => (typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined);
@@ -219,7 +254,8 @@ export async function handleVoiceLiveRoute(
   const frontApp = typeof body.front_app === 'string' ? body.front_app.slice(0, 120) : '';
   const screen = typeof body.screen === 'string' ? body.screen.slice(0, LIVE_SCREEN_CHARS) : '';
   const apps = cleanApps(body.apps);
-  const seen = full && typeof body.picture === 'string' && body.picture.length <= LIVE_MAX_PICTURE && /^[A-Za-z0-9+/]+=*$/.test(body.picture);
+  // A Mac window's text leaves more out than a phone's, and its app sends no picture of a page with a password box.
+  const seen = (full || mac) && typeof body.picture === 'string' && body.picture.length <= LIVE_MAX_PICTURE && /^[A-Za-z0-9+/]+=*$/.test(body.picture);
   const access = {
     ...(body.hidden === 'password' || body.hidden === 'private' ? { hidden: body.hidden as LiveHidden } : {}), ...(full ? { full } : {}),
     ...(seen ? { picture: body.picture as string, ...(/^\d{2,4}x\d{2,4}$/.test(String(body.picture_size)) ? { pictureSize: String(body.picture_size) } : {}) } : {}),
@@ -769,7 +805,7 @@ function agyCommand(stable: string, file: string, writer: { neutraliseMentions: 
   const command = agyCommandPath(path, home);
   if (command === undefined) return undefined;
   const model = agyModel();
-  const agent = file === 'live-master.md' ? 'live-master' : 'live-planner';
+  const agent = file === 'live-master.md' ? 'live-master' : file === 'live-draw.md' ? 'live-draw' : 'live-planner';
   const cwd = join(paHome(), 'quick-ask', 'live-agy');
   const folder = join(cwd, '.agents', 'agents');
   mkdirSync(folder, { recursive: true });
@@ -1180,21 +1216,24 @@ export function liveConfigFingerprint(env: NodeJS.ProcessEnv = process.env, home
     agyCommandPath(env.PATH ?? '', home) ?? '', agyModel(), zclaudeModel(), devinModel(),
   ].join('|');
 }
-function plannerChain(): WarmChain {
+function plannerChain(stable = TALK_STABLE, file = 'live-mode.md'): WarmChain {
   return new WarmChain(LIVE_WARM_ORDER.map((provider) => ({
     provider,
-    model: new WarmModel(() => liveProviderCommand(provider, TALK_STABLE, 'live-mode.md'), undefined, provider),
+    model: new WarmModel(() => liveProviderCommand(provider, stable, file), undefined, provider),
   })));
 }
-function masterProviders(): MasterProvider[] {
+function masterProviders(stable = MASTER_STABLE, file = 'live-master.md'): MasterProvider[] {
   return LIVE_WARM_ORDER.map((provider) => ({
     id: provider,
-    command: () => liveProviderCommand(provider, MASTER_STABLE, 'live-master.md'),
+    command: () => liveProviderCommand(provider, stable, file),
   }));
 }
 let warmChain = plannerChain();
 let warmFingerprint = liveConfigFingerprint();
 let liveMaster: LiveMaster | undefined;
+/** The Mac's own (live-mac.ts): a process has its rules fixed at the start. Made when a Mac first asks. */
+let macChain: WarmChain | undefined;
+let macMaster: LiveMaster | undefined;
 
 /** A shell on the phone, as phone_control.py finds it (its port changes); undefined where no phone is set up or it does not answer. */
 async function fingerLine(): Promise<FingerLine | undefined> {
@@ -1213,7 +1252,7 @@ const phoneFinger = new PhoneFinger(fingerLine);
  * Devin goes before Groq now (operator's order, 21 Dec 2026), regardless of how quick either was before. Each ask is
  * stopped when the master gives up on it, so a slow backup does not run on into the next decision.
  */
-export function masterFallback(fetchFn: typeof fetch, log: (entry: Record<string, unknown>) => void): MasterFallback {
+export function masterFallback(fetchFn: typeof fetch, log: (entry: Record<string, unknown>) => void, stable = MASTER_STABLE): MasterFallback {
   return async (event, history, signal) => {
     const strip = (text: string): string => text.replace(new RegExp('^(?:' + NAMES_LINE + '|' + ASSISTANT_LINE + ').*(?:\\n|$)', 'gm'), '').trim();
     const cleanEvent = strip(event);
@@ -1222,12 +1261,12 @@ export function masterFallback(fetchFn: typeof fetch, log: (entry: Record<string
     const fenced = (async (url: string | URL | Request, init?: RequestInit) =>
       fetchFn(url, { ...init, signal: init?.signal && signal ? AbortSignal.any([init.signal, signal]) : signal ?? init?.signal })) as typeof fetch;
     if (signal.aborted) return null;
-    const devin = await devinPlan({ stable: MASTER_STABLE, turn }, fenced, log);
+    const devin = await devinPlan({ stable, turn }, fenced, log);
     if (devin) return { text: devin, by: 'Devin' };
     if (signal.aborted) return null;
     const key = await secret('GROQ_API_KEY');
     if (!key) return null;
-    const groq = await groqPlan({ stable: MASTER_STABLE, turn }, key, fenced, log);
+    const groq = await groqPlan({ stable, turn }, key, fenced, log);
     return groq ? { text: groq, by: 'Groq' } : null;
   };
 }
@@ -1239,7 +1278,7 @@ export interface WarmRunner {
   end?: () => void;
 }
 
-export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssistant' | 'cancel' | 'outcome'>, fetchFn: typeof fetch = fetch, warm?: WarmRunner): LiveDeps {
+export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssistant' | 'cancel' | 'outcome'>, fetchFn: typeof fetch = fetch, warm?: WarmRunner, device: 'phone' | 'mac' = 'phone'): LiveDeps {
   const log = (entry: Record<string, unknown>): void => {
     try {
       mkdirSync(dir, { recursive: true });
@@ -1254,8 +1293,11 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       warmChain.end();
       warmChain = plannerChain();
       liveMaster?.endAll();
+      macChain?.end();
+      macChain = undefined;
+      macMaster?.endAll();
     }
-    return warmChain;
+    return device === 'mac' ? (macChain ??= plannerChain(MAC_TALK_STABLE, 'live-mode-mac.md')) : warmChain;
   };
   return {
     transcribe: async (wav, asWords = false, names = []) => {
@@ -1327,7 +1369,9 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
     },
     ...assistant,
     // The session's master: the same ordered provider chain as the planner's warm models. Not in tests, which bring their own model.
-    ...(warm === undefined ? { master: (liveMaster ??= new LiveMaster(masterProviders(), log, Date.now, masterFallback(fetchFn, log))) } : {}),
+    ...(warm === undefined ? { master: device === 'mac'
+      ? (macMaster ??= new LiveMaster(masterProviders(MAC_MASTER_STABLE, 'live-master-mac.md'), log, Date.now, masterFallback(fetchFn, log, MAC_MASTER_STABLE)))
+      : (liveMaster ??= new LiveMaster(masterProviders(), log, Date.now, masterFallback(fetchFn, log))) } : {}),
     names: () => {
       try {
         return readFileSync(join(dir, '..', '..', 'data', 'name_corpus.extra.txt'), 'utf8').split('\n').map((line) => line.trim()).filter((line) => line !== '' && !line.startsWith('#'));
@@ -1335,14 +1379,33 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
     },
     // The first sentence of a session took 2.5 s to hear (18 Dec 2026): the line opened only with it.
     ready: async (full) => {
-      if (full) void phoneFinger.start();
+      if (full && device === 'phone') void phoneFinger.start();
       const key = await secret('DEEPGRAM_API_KEY');
       if (key) keepEarsOpen(key);
       await Promise.all([key ? nudgeEars(key) : undefined, loadQuickAsk(), loadRedact(), runner().start().catch(() => undefined)]);
     },
+    // Its own chain: a warm process has its rules fixed at the start. A model that takes no pictures never answers
+    // for a drawing with a picture: it would make up a face. No Devin and no Groq.
+    draw: async ({ what, picture, onText }) => {
+      const clean = await loadRedact();
+      if (!clean) return null;
+      const chain = new WarmChain(LIVE_WARM_ORDER.filter((provider) => picture === undefined || provider !== 'agy').map((provider) => ({
+        provider,
+        model: new WarmModel(() => liveProviderCommand(provider, DRAW_STABLE, 'live-draw.md'), undefined, provider, true),
+      })));
+      const began = Date.now();
+      try {
+        const made = await chain.ask(clean(what).replace(/@/g, '(at)'), DRAW_LIMIT, picture, onText && ((text) => onText(text.replace(/\(at\)/g, '@')))).catch(() => null);
+        const text = made && !made.pictureLeftOut ? made.text.replace(/\(at\)/g, '@') : null;
+        log({ kind: 'draw', by: made?.name ?? 'model', ms: Date.now() - began, picture: picture !== undefined, ok: text !== null });
+        return text;
+      } finally {
+        chain.end();
+      }
+    },
     finger: (finger) => phoneFinger.make(finger),
     inUse: (full) => {
-      if (full) void phoneFinger.start();
+      if (full && device === 'phone') void phoneFinger.start();
       void runner().start().catch(() => undefined);
       if (earsNudge) earsUsedAt = Date.now(); // a long job keeps the line open too
       holdRestart(join(dir, '..', 'watchdog-pause'));

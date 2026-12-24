@@ -861,7 +861,8 @@ describe('bus-deliver', () => {
     assert.ok(content.includes('A'.repeat(2000)), 'the head survives');
     assert.equal(content.includes('B'), false, 'the tail must not reach the pipe');
     assert.ok(
-      content.endsWith(`\n… [TRUNCATED — pa bus inbox ${CLAUDE_ADDR} prints the full body]`),
+      /\n… \[TRUNCATED — pa bus inbox \S+ --id bus-[0-9a-f]+ prints the full body\]$/.test(content)
+        && content.includes(`pa bus inbox ${CLAUDE_ADDR} --id `),
       'the exact drain marker closes the truncated text',
     );
   });

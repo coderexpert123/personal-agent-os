@@ -3407,6 +3407,81 @@ describe('claude CLI model catalog class (brief 04)', () => {
   });
 });
 
+describe('claude installed-version gate: file + versions directory (2026-12-22)', () => {
+  /** A -cc.json with two models: one needs 2.1.340, one needs 2.1.350. */
+  function gateDoc(): B04Doc {
+    return {
+      version: 2,
+      fetchedAt: NOW,
+      staleAt: NOW + B04_DAY_MS,
+      catalog: {
+        surface: 'cc',
+        config: {
+          id: 'cc',
+          models: [
+            { id: 'claude-old-340', min_claude_code_version: '2.1.340' },
+            { id: 'claude-new-350', min_claude_code_version: '2.1.350' },
+          ],
+          provider_alias_targets: {},
+        },
+        state: {},
+      },
+    };
+  }
+
+  function writeGateSetup(version = '2.1.347'): { dir: string; versionFile: string; versionsDir: string } {
+    const dir = tempDir('gate-claude-');
+    writeFileSync(join(dir, 'abc-cc.json'), JSON.stringify(gateDoc()), 'utf8');
+    const versionFile = join(dir, 'last-update-result.json');
+    writeFileSync(versionFile, JSON.stringify({ version_to: version }), 'utf8');
+    const versionsDir = join(dir, 'versions');
+    mkdirSync(versionsDir, { recursive: true });
+    return { dir, versionFile, versionsDir };
+  }
+
+  it('takes the higher of the version file and the versions directory', async () => {
+    const mod = await loadCatalogMod();
+    const s = writeGateSetup('2.1.347');
+    mkdirSync(join(s.versionsDir, '2.1.355'));
+    const kept = mod.readClaudeModelCatalog(s.dir, s.versionFile, s.versionsDir);
+    assert.deepEqual(kept.models.map((m: { id: string }) => m.id), ['claude-old-340', 'claude-new-350'],
+      'the directory version (2.1.355) wins over the stale file (2.1.347)');
+
+    rmSync(join(s.versionsDir, '2.1.355'), { recursive: true, force: true });
+    mkdirSync(join(s.versionsDir, '2.1.330'));
+    const gated = mod.readClaudeModelCatalog(s.dir, s.versionFile, s.versionsDir);
+    assert.deepEqual(gated.models.map((m: { id: string }) => m.id), ['claude-old-340'],
+      'the file version (2.1.347) wins over the older directory (2.1.330)');
+  });
+
+  it('an injected versionFile alone never reads the default versions directory', async () => {
+    const mod = await loadCatalogMod();
+    const fakeHome = tempDir('gate-home-');
+    mkdirSync(join(fakeHome, '.local', 'share', 'claude', 'versions', '9.9.9'), { recursive: true });
+    // A stale default version FILE too, so the positive control can only pass
+    // by reading the default versions DIRECTORY (9.9.9 > 2.1.347).
+    mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(join(fakeHome, '.claude', '.last-update-result.json'), JSON.stringify({ version_to: '2.1.347' }), 'utf8');
+    const savedHome = process.env.HOME;
+    const savedProfile = process.env.USERPROFILE;
+    process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
+    try {
+      const s = writeGateSetup('2.1.347');
+      const read = mod.readClaudeModelCatalog(s.dir, s.versionFile);
+      assert.deepEqual(read.models.map((m: { id: string }) => m.id), ['claude-old-340'],
+        "with versionFile injected the gate is 2.1.347, not the default directory's 9.9.9");
+      // Positive control: with neither injected, the DEFAULT versions dir IS read.
+      const viaDefault = mod.readClaudeModelCatalog(s.dir);
+      assert.deepEqual(viaDefault.models.map((m: { id: string }) => m.id), ['claude-old-340', 'claude-new-350'],
+        'no versionFile: the default versions directory supplies 9.9.9');
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
+    }
+  });
+});
+
 describe('codex configured default + models-cache (brief 04)', () => {
   const CODEX_PROBE_JSON = JSON.stringify({
     models: [{ slug: 'gpt-5.6-terra', display_name: 'Probe Label', visibility: 'list', priority: 2 }],

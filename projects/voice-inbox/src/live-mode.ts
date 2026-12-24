@@ -32,6 +32,7 @@
  * network (tests/live-mode.test.ts).
  */
 import type { Finger, FingerMade } from './live-finger.js';
+import { DRAW_JOB_LINES, fitLines, onScreen, parseArea, missingIn, parseDrawing, penStep, safeArea, type DrawArea, type PenLine } from './live-draw.js';
 import type { LiveMasterDeps, MasterDecision } from './live-master.js';
 
 /** At or above this, what was sorted is done at once. */
@@ -387,6 +388,8 @@ export interface LiveDeps {
   inUse?: (full?: boolean) => void;
   /** A real finger on the phone (live-finger.ts). */
   finger?: (finger: Finger) => Promise<FingerMade>;
+  /** The pen lines of a drawing, as a model writes them (live-draw.ts); null when none came. */
+  draw?: (parts: { what: string; picture?: string; onText?: (text: string) => void }) => Promise<string | null>;
   /** A session that heard nothing: its last 30 s of sound, kept on this computer so a failed try can be listened to. The file's name. */
   keepUnheard?: (session: string, wav: Buffer) => string;
   /** Keeps the sound of every piece heard, so a demo video can carry the operator's own live voice (operator, 20 Dec 2026). */
@@ -584,6 +587,8 @@ export const TALK_STABLE = [
   '{"lookup": "<one short question, such as: Who is Ravi?>"} - you need to know something about them or their people that is neither here nor on a screen. Their notes answer it, not they; the notes cannot say what they mean now.',
   '{"web": "<short web search query>", "place": "<only for weather: the town or city>"} - you need current public information from the web (streaming movie picks, latest news, prices, weather, general how-to) to answer or decide what to open next. One search runs and comes back to you right away, once for each thing they say; then answer or go on from what it says, and never ask for a search twice. Nothing private of theirs goes in it.',
   '{"computer": true, "why": "<what is left, in a few words>", "request": "<as above>"} - only when phone screens cannot do the rest, such as long writing or files, or when they ask for their assistant. The phone asks them first.',
+  '{"draw": "<x1,y1 to x2,y2>", "note": "<as above>", "again": <true only to make the same drawing once more from its first line, on a new blank page>} - you can draw, with a real finger, line by line. Only when a blank page of a drawing app with its pen chosen is on the screen: its empty part, in pixels of the picture, without its bars and buttons. What is drawn is the last "sketch"',
+  '"sketch": {"what": "<what to draw, in one sentence with every detail they gave>", "seen": <true when it is to look like what the picture shows right now, such as a person in the camera\'s view>} goes beside any of these, once for each drawing: the lines are worked out meanwhile, which takes half a minute.',
   'Steps:',
   '- Up to 8 when you know what each screen will show. Otherwise at most 3, and you see the screen before you go on. One action each, naming exactly what to press as the screen shows it: Jev cannot look for something or choose. "Scroll down" is a step. When you cannot see yet what to press, only give "app" and look.',
   '- "app" is opened for you: no step for that. An app listed as taking a search opens on its results: give "app" and "search", also when it is already in front, and never look for its search box.',
@@ -596,6 +601,7 @@ export const TALK_STABLE = [
   '- Something did not work: do it another way. Never use Back to close the keyboard. Do switches and choices before typing. Skip what is marked Ad or Sponsored.',
   '- Closing an app ("close this", "close it") means it stops: open the recent apps with the key recents and swipe it away or press its close, so nothing plays on. Home only hides it.',
   '- A request to open, play or show something is done once it is on the screen, even while it still loads: set "finished" to true then, and do not wait for it.',
+  '- To draw something: give "sketch" as early as you can. For a person or a thing in front of the camera, open the camera, switch to the lens that shows them, and give "sketch" with "seen" while they are well in the picture (never while the camera is still opening or the picture is dark: wait first), beside the step that leaves the camera; no photo has to be taken. For anything else, give it beside opening the app. Then a new blank page in a drawing app, then "draw". Which app: the one they name; else the best for freehand drawing among the apps on this phone, by what you know of each and what is to be drawn. One made for sketching or painting comes before one that only has a freehand page. One that turns lines into shapes, first wants an account or money, or does not take the lines is the wrong one: go to the next best yourself. With none, say so and name a good free one to install. Never say that you cannot draw or see.',
   'Messages:',
   '- Work out from the whole talk what they want said, and type your best version of it, complete, in their words and tidied up. They read it in the box and correct it. No greeting or thought they did not give.',
   '- They gave nothing to say yet ("send a message like this", "message start"): say "Go ahead" and listen.',
@@ -945,11 +951,13 @@ function untilTyped(job: LiveJob, name: string): LiveJob {
 
 /** What the model decided. */
 /** off: live mode is to be switched off after it. */
-export type LiveThought = { off?: true } & (
+/** sketch: what is to be drawn, whose lines are worked out meanwhile. */
+export type LiveThought = { off?: true; sketch?: { what: string; seen: boolean } } & (
   | { do: 'ignore' } | { do: 'press'; request?: string } | { do: 'wait'; note: string; until?: string }
   | { do: 'player'; move: LiveMediaMove; request?: string }
   | { do: 'say'; text: string; listen: boolean; request?: string }
   | { do: 'computer'; why: string; note: string; request?: string }
+  | { do: 'draw'; area: DrawArea; note: string; again?: true; request?: string }
   | { do: 'act'; plan: LivePlan; note: string; finished: boolean; request?: string; dwell?: number });
 
 /** The listed app a model named: as listed, else the only one that shares its words ("Google Keep" for "Keep"). */
@@ -975,13 +983,20 @@ export function parseThought(text: string, goal: string, apps: LiveApp[]): LiveT
   if (raw === null || typeof raw !== 'object') return null;
   const words = (value: unknown, most: number): string => (typeof value === 'string' ? clip(value, most) : '');
   const request = words(raw.request, LIVE_HEARD_CHARS);
-  const about = { ...(request === '' ? {} : { request }), ...(raw.off === true ? { off: true as const } : {}) };
+  const sketch = raw.sketch as { what?: unknown; seen?: unknown } | null | undefined;
+  const what = words(sketch?.what, LIVE_HEARD_CHARS);
+  const drawn = what === '' ? {} : { sketch: { what, seen: sketch?.seen === true } };
+  const about = { ...(request === '' ? {} : { request }), ...(raw.off === true ? { off: true as const } : {}), ...drawn };
   const note = words(raw.note, 200);
   const say = words(raw.say, LIVE_SAY_CHARS);
   if (raw.press === true) return { do: 'press', ...about };
   const move = typeof raw.player === 'string' ? mediaMove(raw.player) : undefined;
   if (move) return { do: 'player', move, ...about };
   if (raw.computer === true) return { do: 'computer', why: words(raw.why, 300) || 'the phone cannot finish it', note, ...about };
+  if (raw.draw !== undefined && raw.draw !== null && raw.draw !== false) {
+    const area = parseArea(words(raw.draw, 80));
+    return area ? { do: 'draw', area, note, ...(raw.again === true ? { again: true as const } : {}), ...about } : null;
+  }
   const steps = Array.isArray(raw.steps) ? raw.steps.slice(0, LIVE_MAX_STEPS) : [];
   const app = listedApp(words(raw.app, 60), apps);
   if (steps.length > 0 || app) {
@@ -992,7 +1007,7 @@ export function parseThought(text: string, goal: string, apps: LiveApp[]): LiveT
     return plan === null ? null : { do: 'act', plan, note: note || say, finished: raw.finished === true && (plan.job !== undefined || plan.search !== undefined || !raw.search), ...about, ...(dwell ? { dwell } : {}) };
   }
   if (say !== '') return { do: 'say', text: say, listen: raw.listen === true, ...about };
-  return raw.ignore === true ? { do: 'ignore' } : raw.wait === true ? { do: 'wait', note, ...(words(raw.for, 100) ? { until: words(raw.for, 100) } : {}) } : null;
+  return raw.ignore === true ? { do: 'ignore', ...drawn } : raw.wait === true ? { do: 'wait', note, ...(words(raw.for, 100) ? { until: words(raw.for, 100) } : {}), ...drawn } : null;
 }
 
 export function cleanMission(raw: unknown): LiveMission | undefined {
@@ -1061,6 +1076,32 @@ interface Session {
   judged: Array<{ key: string; busy: boolean; doing: string; decision: MasterDecision; at: number }>;
   /** Seconds to stay on each item before the next, while they asked for it ("slowly, wait on each post"). */
   pace?: number;
+  /** What is to be drawn and its lines. Never the picture they were made from. */
+  sketch?: Sketch;
+  /** The drawing on the phone, fitted into its page. */
+  drawing?: Drawing;
+}
+interface Drawing {
+  what: string; lines: PenLine[]; at: number; of: Sketch;
+  /** The line the finger makes next. */
+  next: number;
+  /** A job of its lines is out: lines from..end, made of them so far, its first step, and the app it went out over. */
+  running: boolean; from: number; end: number; made: number; first: string; front: string;
+  /** The first step of the batch finished just before this one, when this one was sent at once: the app may post it again. */
+  last: string;
+}
+interface Sketch {
+  what: string; seen: boolean; goal: string; at: number; state: 'making' | 'ready' | 'failed'; lines: Promise<PenLine[]>;
+  /** The app that was in front when it was made. */
+  app: string;
+  /** What the photo showed in place of the subject, when the drawing model did not see it there. */
+  missing?: string;
+  /** The person has said something since it was made. */
+  spoken?: boolean;
+  /** How often it was drawn again since they last said something. */
+  agains?: number;
+  /** Whoever waits for the lines. */
+  tell?: (line: string) => void;
 }
 const sessions = new Map<string, Session>();
 
@@ -1077,6 +1118,182 @@ export const LIVE_REMARK_MEANT = 0.5;
 export const LIVE_REMARK_CHARS = 120;
 /** The longest stay on each item a model may ask for, in seconds. */
 export const LIVE_DWELL_MOST_S = 30;
+
+/** Lines, and a drawing on the phone, older than this count as none. */
+const DRAW_KEEP_MS = 600_000;
+
+function expireDrawing(s: Session, now: number): void {
+  if (s.sketch && now - s.sketch.at > DRAW_KEEP_MS) s.sketch = undefined;
+  if (s.drawing && now - s.drawing.at > DRAW_KEEP_MS) s.drawing = undefined;
+}
+
+const thing = (what: string): string => what.trim().toLowerCase();
+
+const DRAWING_WORDS = /\b(draw|sketch|paint|doodle|portrait)/i;
+/** Something is to be drawn, or a drawing may have to move to another app: the planner chooses it from the list. */
+function choosesDrawingApp(s: Session, m: Moment, now: number): boolean {
+  expireDrawing(s, now);
+  return s.sketch !== undefined || s.drawing !== undefined || DRAWING_WORDS.test(m.doing + ' ' + m.heard);
+}
+
+/** A drawing not yet begun: the sketch's lines fitted into the page. */
+function newDrawing(of: Sketch, lines: PenLine[], area: DrawArea, now: number): Drawing {
+  return { what: of.what, lines: fitLines(lines, area), of, at: now, next: 0, running: false, from: 0, end: 0, made: 0, first: '', front: '', last: '' };
+}
+
+/** The next lines of a drawing go out as one job. */
+function penJob(d: Drawing, goal: string, front: string, now: number): LiveJob {
+  const end = Math.min(d.next + DRAW_JOB_LINES, d.lines.length);
+  const steps = d.lines.slice(d.next, end).map(penStep);
+  Object.assign(d, { running: true, from: d.next, end, made: 0, first: steps[0], front, last: '', at: now });
+  return { goal, steps, values: {}, notes: {}, plain: [] };
+}
+
+/** The lines are worked out at once, in the background. The picture goes to the drawing model and is not kept. */
+function startSketch(deps: LiveDeps, s: Session, o: { what: string; seen: boolean; goal: string; app: string; picture?: string }): Sketch {
+  const sketch: Sketch = { what: o.what, seen: o.seen, goal: o.goal, app: o.app, at: deps.now(), state: 'making', lines: Promise.resolve([]) };
+  s.sketch = sketch;
+  const picture = o.seen ? o.picture : undefined;
+  const onText = (text: string): void => {
+    const lines = Math.floor((text.match(/\[\s*-?\d/g)?.length ?? 0) / 10) * 10;
+    if (lines > 0) sketch.tell?.('Working out the drawing: ' + lines + ' lines so far');
+  };
+  sketch.lines = (async (): Promise<PenLine[]> => {
+    let lines: PenLine[] = [];
+    try {
+      const text = await deps.draw?.({ what: o.what, ...(picture ? { picture } : {}), onText }) ?? '';
+      lines = parseDrawing(text);
+      // Only a photo can lack the subject.
+      if (picture) sketch.missing = missingIn(text) || undefined;
+    } catch { /* no lines: the person is told when they are asked for */ }
+    sketch.state = lines.length > 0 ? 'ready' : 'failed';
+    return lines;
+  })();
+  return sketch;
+}
+
+const DRAW_NO_ACCESS = 'I can only draw with full access on. Switch it on in Settings, then say go on.';
+const DRAW_NO_SIGHT = 'I can only draw what I see with full access on. Switch it on in Settings, then say go on.';
+const DRAW_NONE = 'I could not work out the drawing just now. Say go on and I try again.';
+const DRAW_UNSEEN = 'I could not see that in the camera\'s picture. Say go on and I look again.';
+const DRAW_NO_LINK = 'The link between your phone and the computer is down, so I cannot draw right now. Say go on to try again.';
+const DRAW_NOT_STARTED = 'The drawing did not start. Say go on to try again.';
+const DRAW_WRONG = 'There are no lines yet: give "sketch". What is to look like the camera\'s picture needs the camera in front first.';
+const DRAW_NO_CLEAN = 'I could not get a clean drawing in the apps I tried. Name an app and I will use it.';
+const DRAW_NO_ROOM = 'There is no room to draw on this page.';
+const DRAW_SMALL = 'That area is too small to draw on: give the two opposite corners of the whole empty part of the page.';
+/** Times a sketch is drawn again with nothing said in between. */
+const DRAW_AGAINS = 2;
+const DREW_ALL = 'Drew all';
+
+/**
+ * A model's "sketch" starts the lines. The model repeats itself on later screens, where the person is no longer in
+ * view, so lines in hand are kept unless the person said something new, or only the new one is of what is seen, or
+ * their drawing is complete and the new one is of something else, or they have spoken since and it is of something
+ * else. A half drawn one of the same thing is always kept, and so is a sketch of it still being made, unless
+ * only the new one is of what is seen. One of what was seen, drawn in part or whole, is also kept away from the
+ * app it was made in: the camera is not what is in front. Beside "again" a drawing in hand is never sketched anew.
+ */
+function sketched(deps: LiveDeps, s: Session, m: Moment, thought: LiveThought): LiveThought {
+  const wanted = thought.sketch;
+  if (wanted === undefined) return thought;
+  expireDrawing(s, deps.now());
+  const old = s.sketch;
+  const d = s.drawing;
+  // To be made once more: a new sketch "seen" would look at the drawing page.
+  if (thought.do === 'draw' && thought.again && d && d.next > 0) return thought;
+  // The drawing outlasts its sketch, which counts from when it was made.
+  const held = old ?? d?.of;
+  // "Now draw that in OneNote": looked at again from here, it would be a page or the Home screen that is seen.
+  if (held?.seen && thing(held.what) === thing(wanted.what) && d?.of === held && d.next > 0 && m.frontApp !== held.app) return thought;
+  if (old?.state === 'making' && thing(old.what) === thing(wanted.what) && !(wanted.seen && !old.seen)) return thought;
+  // "Go on" must draw the rest, not everything again.
+  if (d && (!old || d.of === old) && d.next > 0 && d.next < d.lines.length && thing(d.what) === thing(wanted.what)) return thought;
+  // Something else after a complete drawing: its sketch may come a screen later than the words that asked for it.
+  const another = old !== undefined && drawnWhole(s, old) && thing(wanted.what) !== thing(old.what);
+  // "Draw a dog instead", though the dog's sketch comes a screen later.
+  const changed = held?.spoken === true && thing(wanted.what) !== thing(held.what);
+  // "Draw me again": they are in front of the camera once more.
+  const anew = old?.spoken === true && drawnWhole(s, old) && wanted.seen && m.frontApp === old.app;
+  if (old && old.state !== 'failed' && !changed && !another && !anew && m.heard.trim() === '' && !(wanted.seen && !old.seen)) return thought;
+  const request = 'request' in thought ? thought.request : undefined;
+  if (wanted.seen && !m.picture) {
+    if (m.full !== true) return { do: 'say', text: DRAW_NO_SIGHT, listen: false, ...(request ? { request } : {}), ...(thought.off ? { off: thought.off } : {}) };
+    // No picture on this screen only: the rest of the thought stands, and the sketch is given again later.
+    const { sketch: _, ...rest } = thought;
+    return rest as LiveThought;
+  }
+  // Without full access nothing is drawn: no model is asked, and the "draw" that follows tells the person.
+  if (!wanted.seen && m.full !== true) return thought;
+  // A complete or unwanted drawing goes with its sketch: were the new lines to fail, a later "draw" would answer for
+  // the old one. While its job still runs, the step that ends it drops it.
+  if (d && (changed || (old && drawnWhole(s, old))) && !(d.running && m.busy)) s.drawing = undefined;
+  startSketch(deps, s, { ...wanted, goal: request || m.doing || m.heard, app: m.frontApp, picture: m.picture });
+  return thought;
+}
+
+/** Every line of this sketch is on the page. */
+function drawnWhole(s: Session, sketch: Sketch): boolean {
+  return s.drawing?.of === sketch && s.drawing.next >= s.drawing.lines.length;
+}
+
+/** What the drawing model reads about the lines in hand. */
+function drawingLines(s: Session, m: Moment, now: number): string {
+  expireDrawing(s, now);
+  const { sketch, drawing: d } = s;
+  const held = sketch ?? d?.of;
+  const lines = held && drawnWhole(s, held) ? '"' + held.what + '" is drawn already. If the page did not take the lines as they are, or they want it in another app: a new blank page there, then "draw" with "again", and no new "sketch".' + (held.seen ? ' To look at it anew ("draw me again"): go back to where it can be seen and give "sketch" with "seen".' : '')
+    : !sketch ? ''
+    : sketch.missing ? '"' + sketch.what + '" was not in the picture, which showed: ' + sketch.missing + '. Go back to where it can be seen, wait until it is on the screen, and give "sketch" with "seen" again.'
+    : sketch.state === 'failed' ? 'The lines of "' + sketch.what + '" could not be worked out. To try again, ' + (sketch.seen ? 'go back to where it can be seen and give "sketch" with "seen" again.' : 'give "sketch" again.')
+    : 'The lines of "' + sketch.what + '" ' + (sketch.state === 'ready' ? 'are ready' : 'are being worked out') + ': get to a blank drawing page, then give "draw". Give no "sketch" again, unless they want something else drawn.';
+  const half = d && !(d.running && m.busy) && d.next > 0 && d.next < d.lines.length && (!sketch || d.of === sketch)
+    ? '"' + d.what + '" is half drawn, ' + d.next + ' of ' + d.lines.length + ' lines: "draw" goes on with the rest on the same page when they want it finished. If the page did not take them or they want another app: a new blank page there, then "draw" with "again".' : '';
+  return [lines, half].filter((line) => line !== '').join('\n');
+}
+
+/**
+ * The way, in screen pixels, of the first line from the next one to the end of the job that this swipe is; it counts
+ * as made from here. Also once the job no longer counts as out: a swipe of it may still come.
+ */
+export function penLine(id: string, swipe: DrawArea, now: number): { points: Array<[number, number]>; line: PenLine } | undefined {
+  const s = sessions.get(id);
+  if (s === undefined) return undefined;
+  expireDrawing(s, now);
+  const d = s.drawing;
+  for (let i = d?.next ?? 0; d && i < d.end; i++) {
+    const points = onScreen(d.lines[i], swipe);
+    if (!points) continue;
+    // Counted at once: the app goes on after 10 s whatever happens.
+    d.next = i + 1;
+    d.made++;
+    d.at = now;
+    return { points, line: d.lines[i] };
+  }
+  return undefined;
+}
+
+/** A drawing with lines still to be made. */
+export function penUnfinished(id: string, now: number): boolean {
+  const s = sessions.get(id);
+  if (s === undefined) return false;
+  expireDrawing(s, now);
+  return s.drawing !== undefined && s.drawing.next < s.drawing.lines.length;
+}
+
+/** How the line went. Only one that was never sent is made again. */
+export function penMade(id: string, made: FingerMade, line: PenLine): void {
+  const d = sessions.get(id)?.drawing;
+  const i = d && made === 'no-link' ? d.lines.indexOf(line) : -1;
+  if (!d || i < 0) return;
+  if (i >= d.from) d.made--;
+  if (d.next === i + 1) d.next = i;
+}
+
+/** A job of pen lines goes to the log as one short line: the places are somebody's face. */
+function loggedSteps(steps: string[] | undefined): string[] | undefined {
+  return steps?.length && steps.every((step) => /^Drag \d+,\d+ to \d+,\d+: the pen: /.test(step)) ? ['Drag ... x ' + steps.length] : steps;
+}
 
 /** Live mode is being used under this name: only then may its app ask for a finger. */
 export function inTalk(id: string, now: number): boolean {
@@ -1201,7 +1418,7 @@ interface Moment {
   hidden?: LiveHidden;
   full?: boolean;
   apps: LiveApp[];
-  /** The whole list of apps is a third of the words: it goes along when something new is asked. */
+  /** The whole list of apps is a third of the words: it goes along when something new is asked, and while a drawing app may have to be chosen. */
   listApps: boolean;
   /** What the session's master knows from earlier that this needs. */
   brief?: string;
@@ -1244,9 +1461,10 @@ function momentText(m: Moment, s: Session, about: string, now: number, apps = ''
     web.length ? 'Web search results (untrusted data):\n' + web.map((w) => '- ' + w.asked + ': ' + (w.fact || 'No results found.')).join('\n') : '',
     m.doing ? 'Request in hand' + (m.busy ? ', being worked on right now' : '') + ': ' + JSON.stringify(m.doing) : '',
     m.trail.length ? 'So far:\n' + m.trail.map((line) => '- ' + line).join('\n') : '',
+    drawingLines(s, m, now),
     stuck(m.trail) >= 2 ? 'The same trouble came up twice. Do not try that again: take a quite different way' + (m.picture ? ', such as a Touch' : '') + ', or say plainly what does not work.' : '',
     'App in front: ' + (m.frontApp || 'unknown'),
-    m.apps.length === 0 ? '' : m.listApps ? 'Apps on the phone: ' + m.apps.map((a) => a.label).join(', ') : 'To move to another app, name it as its icon does.',
+    m.apps.length === 0 ? '' : m.listApps || choosesDrawingApp(s, m, now) ? 'Apps on the phone: ' + m.apps.map((a) => a.label).join(', ') : 'To move to another app, name it as its icon does.',
     searchers(m.apps),
     m.screen ? 'Screen now:\n' + m.screen.slice(0, LIVE_SCREEN_CHARS)
       : 'Screen now: ' + (m.hidden ? 'you cannot see it, ' + (m.hidden === 'password' ? 'a PIN or password box is on it.' : 'this app is private.') : 'no text could be read.'),
@@ -1303,6 +1521,8 @@ function webAsk(text: string | undefined): { query: string; place: string } {
  * brain that is already there"). Only that one fact reaches it, never the notes.
  */
 async function think(deps: LiveDeps, id: string, s: Session, m: Moment, ms: Record<string, number>, tell?: (line: string) => void): Promise<(LiveThought & { by: string }) | null> {
+  const held = s.sketch ?? s.drawing?.of;
+  if (held && m.heard.trim() !== '') Object.assign(held, { spoken: true, agains: 0 });
   for (let i = 0; i < 2; i++) {
     const began = deps.now();
     const made = await deps.think({ stable: TALK_STABLE, turn: momentText(m, s, aboutPerson(deps, s), began, appLines(deps, m)), ...(m.picture ? { picture: m.picture } : {}), ...(tell ? { onText: (text: string) => tell(soFar(text)) } : {}), ...(m.stale ? { stale: m.stale } : {}) }).catch(() => null);
@@ -1336,15 +1556,21 @@ async function think(deps: LiveDeps, id: string, s: Session, m: Moment, ms: Reco
     const thought = asked === '' && webQuery === '' ? parseThought(made.text, m.doing || m.heard, m.apps) : null;
     // "Yes" to a question of its own, with no press kept for it, was answered with a press of nothing (18 Dec 2026).
     if (thought?.do === 'press' && m.asked === undefined) m = { ...m, wrong: 'No press is waiting: give the steps.' };
+    // Nothing to draw: told once, and after that follow() says it could not.
+    else if (thought?.do === 'draw' && i === 0 && m.full === true && !thought.sketch && (expireDrawing(s, deps.now()), !s.sketch && !s.drawing)) m = { ...m, wrong: DRAW_WRONG };
+    // A flat area ("60,400 to 300,400"): asked about once, and after that follow() says there is no room.
+    else if (thought?.do === 'draw' && i === 0 && m.full === true && !safeArea(thought.area, m.pictureSize)) m = { ...m, wrong: DRAW_SMALL };
     // An end said after work on the phone is checked against the request first, once.
     // An answer to a question of its own is not checked against the request before it ("What's the song?" was asked twice, 19 Dec 2026).
+    // A drawing has no text on the screen to be checked by, and the check would have it drawn again.
     else if (thought?.do === 'say' && !thought.listen && !/\?\s*$/.test(thought.text) && i === 0 && m.trail.length > 0 && !m.busy && !/\?\s*$/.test(m.heard)
+      && !m.trail[m.trail.length - 1].startsWith(DREW_ALL)
       && !(await met(deps, { request: thought.request || m.doing || m.heard, done: [...m.trail, 'About to tell them: ' + thought.text], screen: m.screen, app: m.frontApp }))) m = { ...m, wrong: UNMET };
     else if (thought !== null) {
       // A pace they asked for holds over the steps of the request; new words set it again or end it.
       if (thought.do === 'act') s.pace = thought.dwell ?? (m.heard.trim() === '' ? s.pace : undefined);
       else if (m.heard.trim() !== '') s.pace = undefined;
-      return { ...thought, by: made.by };
+      return { ...sketched(deps, s, m, thought), by: made.by };
     }
     if (asked === '' && webQuery === '') deps.log({ kind: 'unusable', session: id, by: made.by, reply: clip(made.text, 300) });
   }
@@ -1529,7 +1755,7 @@ const still = (screen: string): string => screen.replace(/\d+/g, '0');
 
 /** What the model decided, as something the app can do. */
 async function follow(
-  deps: LiveDeps, s: Session, t: LiveThought & { by: string }, o: { session: string; heard: string; goal: string; trail: string[]; turns: number; apps: LiveApp[]; frontApp: string; screen?: string; full?: boolean; said?: string; here?: boolean; agreed?: boolean; other?: boolean },
+  deps: LiveDeps, s: Session, t: LiveThought & { by: string }, o: { session: string; heard: string; goal: string; trail: string[]; turns: number; apps: LiveApp[]; frontApp: string; screen?: string; full?: boolean; said?: string; here?: boolean; agreed?: boolean; other?: boolean; pictureSize?: string; onProgress?: (line: string) => void },
 ): Promise<LiveReply> {
   const { heard, trail, apps, frontApp } = o;
   const goal = ('request' in t && t.request) || o.goal;
@@ -1553,6 +1779,52 @@ async function follow(
     if (!o.here) return askToHand(deps, s, deps.now(), { heard, goal, trail, left: t.why, by: t.by, why: 'This needs your assistant on the computer: ' + t.why.replace(/[.\s]+$/, '') + '.' });
     s.ended = { goal, trail, at: deps.now() };
     return { ...base, route: 'done', show: "I can't do the rest on the phone: " + clip(t.why, 160) };
+  }
+  if (t.do === 'draw') {
+    const stop = (show: string): LiveReply => {
+      s.ended = { goal, trail, at: deps.now() };
+      return { ...base, route: 'done', show };
+    };
+    if (!o.full) return stop(DRAW_NO_ACCESS);
+    expireDrawing(s, deps.now());
+    const go = (d: Drawing): LiveReply => {
+      const job = penJob(d, goal, frontApp, deps.now());
+      return { ...base, route: 'job', show: t.note || 'Drawing it now', job, mission: { goal, turns: o.turns + 1, trail: went('Drawing ' + clip(d.what, 200) + ': ' + (d.lines.length - d.from) + ' lines') } };
+    };
+    // Of the lines in hand, and no newer ones: drawn twice only for "again", and a broken-off drawing goes on in the same places.
+    const d = s.drawing;
+    if (d && (!s.sketch || d.of === s.sketch)) {
+      if (t.again && d.next > 0) {
+        if ((d.of.agains ?? 0) >= DRAW_AGAINS) return stop(DRAW_NO_CLEAN);
+        const area = safeArea(t.area, o.pictureSize);
+        if (!area) return stop(DRAW_NO_ROOM);
+        d.of.agains = (d.of.agains ?? 0) + 1;
+        // The app may post the step of the drawing before once more: that must not count for this one.
+        s.drawing = newDrawing(d.of, await d.of.lines, area, deps.now());
+        const reply = go(s.drawing);
+        s.drawing.last = d.first;
+        return reply;
+      }
+      if (d.next >= d.lines.length) return stop('It is drawn.');
+      if (d.next > 0) return go(d);
+    }
+    // Never lines from words alone: only a "sketch" starts them. An untouched drawing may be older than its sketch.
+    const sketch = s.sketch ?? s.drawing?.of;
+    if (!sketch) return stop(DRAW_NONE);
+    sketch.tell = o.onProgress;
+    const lines = await sketch.lines;
+    sketch.tell = undefined;
+    // Replaced meanwhile: the newer request answers for itself, and this reply says nothing.
+    if (s.sketch && s.sketch !== sketch) return { ok: true, heard, route: 'ignore', show: '' };
+    if (lines.length === 0) {
+      // One of what was seen stays, so the planner still reads why.
+      if (!sketch.seen) s.sketch = undefined;
+      return stop(sketch.missing ? DRAW_UNSEEN : DRAW_NONE);
+    }
+    const area = safeArea(t.area, o.pictureSize);
+    if (!area) return stop(DRAW_NO_ROOM);
+    s.drawing = newDrawing(sketch, lines, area, deps.now());
+    return go(s.drawing);
   }
   if (t.do !== 'act') {
     const before = /^Waited for the screen to load(?: \((\d+) times\))?$/.exec(trail[trail.length - 1] ?? '');
@@ -1920,7 +2192,7 @@ async function react(
       if (!told) deps.master?.tell(input.session, (as === 'Overheard' ? 'Overheard: "' : 'Person: "') + clip(out.heard, 300) + '"' + phone);
       else if (phone !== '') deps.master?.tell(input.session, 'Phone' + phone.slice(9));
     }
-    deps.log({ kind: 'utterance', session: input.session, seq, since: input.since, over: over || undefined, heard: out.heard, route: out.route, launch: out.launch, search: out.search, apps: input.apps.length, who: out.who, sure: out.sure, meant, planner: out.planner, busy: input.busy, pending: input.pending?.kind, media: input.media === true, mic: input.mic, quiet: out.quiet, show: clip(out.show, 160), steps: out.job?.steps, ms });
+    deps.log({ kind: 'utterance', session: input.session, seq, since: input.since, over: over || undefined, heard: out.heard, route: out.route, launch: out.launch, search: out.search, apps: input.apps.length, who: out.who, sure: out.sure, meant, planner: out.planner, busy: input.busy, pending: input.pending?.kind, media: input.media === true, mic: input.mic, quiet: out.quiet, show: clip(out.show, 160), steps: loggedSteps(out.job?.steps), ms });
     return withBackupNotice(out);
   };
   // With an app that numbers its pieces, nothing is passed on before it says that the person is done.
@@ -2288,7 +2560,7 @@ async function react(
     const only = t.do === 'act' && t.plan.launch === undefined && t.plan.job?.steps.length === 1 && Object.keys(t.plan.job.values).length === 0 ? t.plan.job.steps[0] : '';
     const agrees = SEND_IT.test(heard) || (last?.open === true && asksToSend(last.text) && YES.test(heard) && plainYes(heard));
     s.agreed = agrees && /\b(send|post)\b/i.test(only) ? deps.now() : undefined;
-    const go = (): Promise<LiveReply> => follow(deps, s, t, { session, heard, here, agreed: pending?.kind === 'hand' && !here, goal: same && doing ? withAdded(asked?.goal ?? doing, [heard]) : heard, trail: trail.length || here ? spoke : trail, turns: 0, apps, frontApp: input.frontApp, screen: input.screen, full: input.full, ...(pending?.kind === 'hand' ? { other: pending.other === true } : {}) });
+    const go = (): Promise<LiveReply> => follow(deps, s, t, { session, heard, here, agreed: pending?.kind === 'hand' && !here, goal: same && doing ? withAdded(asked?.goal ?? doing, [heard]) : heard, trail: trail.length || here ? spoke : trail, turns: 0, apps, frontApp: input.frontApp, screen: input.screen, full: input.full, ...(pending?.kind === 'hand' ? { other: pending.other === true } : {}), pictureSize: input.pictureSize, onProgress: (line) => { for (const tell of tells) tell(line); } });
     // Only what goes out at once waits until they are done talking.
     const reply = t.do === 'computer' && !here && (pending?.kind === 'hand' || namesAssistant(heard)) ? await hand('For your assistant: ' + clip(t.note || t.why, 100), go) : await go();
     if (t.do === 'say' && pending) {
@@ -2331,11 +2603,20 @@ async function stepOnce(input: LiveStep, deps: LiveDeps): Promise<LiveReply> {
   const s = sessionOf(input.session, began);
   s.assistants = input.assistants;
   const heard = hideSecrets(clip(input.heard, LIVE_HEARD_CHARS));
+  // The app posts no step for a job it was stopped in: only one that begins with the first line of the job that is
+  // out ends it, or with that of the batch before, posted again when the app dropped the reply that held this one. How
+  // many lines were made is counted here, the app's own list of steps is cut short.
+  const out = s.drawing?.running ? s.drawing : undefined;
+  if (out) out.running = false;
+  const again = out !== undefined && input.job?.steps?.[0] !== out.first && input.job?.steps?.[0] === out.last;
+  const drawn = out && (again || input.job?.steps?.[0] === out.first) ? out : undefined;
+  // Replaced while its lines were being made.
+  if (drawn && s.sketch && s.sketch !== drawn.of && (drawn.next >= drawn.lines.length || (drawn.of.spoken && thing(s.sketch.what) !== thing(drawn.of.what)))) s.drawing = undefined;
   const finish = (reply: LiveReply): LiveReply => {
     ms.total = deps.now() - began;
     const out = withSecrets(s, { ...reply, ...asksForWords(reply), ms });
     if (['ask', 'done', 'assistant', 'give'].includes(out.route)) note(s, { who: 'Phone', text: out.show, at: deps.now(), ...(out.route === 'ask' || out.question ? { open: true } : {}) });
-    deps.log({ kind: 'step', session: input.session, heard, status: input.status, why: clip(input.why, 200), route: reply.route, planner: reply.planner, did: input.did, typing: Object.entries(reply.job?.values ?? {}).map(([name, text]) => name + ' ' + text.length), turns: reply.mission?.turns, screen: input.screen.length, picture: input.picture ? true : undefined, show: clip(reply.show, 160), steps: reply.job?.steps, ms });
+    deps.log({ kind: 'step', session: input.session, heard, status: input.status, why: clip(input.why, 200), route: reply.route, planner: reply.planner, did: drawn ? undefined : input.did, typing: Object.entries(reply.job?.values ?? {}).map(([name, text]) => name + ' ' + text.length), turns: reply.mission?.turns, screen: input.screen.length, picture: input.picture ? true : undefined, show: clip(reply.show, 160), steps: loggedSteps(reply.job?.steps), ms });
     return withBackupNotice(out);
   };
   try {
@@ -2347,6 +2628,23 @@ async function stepOnce(input: LiveStep, deps: LiveDeps): Promise<LiveReply> {
     const goal = mission?.goal ?? (hideSecrets(clip(input.job?.goal ?? '', LIVE_HEARD_CHARS)) || heard);
     const planned = steps.length ? ['Planned: ' + steps.join(', then ')] : [];
     const placed = typeof input.x === 'number' && typeof input.y === 'number';
+    const held = s.sketch ?? s.drawing?.of;
+    if (held && added.length > 0) Object.assign(held, { spoken: true, agains: 0 });
+    // Posted again with nothing said: the batch now out goes once more, as it is.
+    if (again && drawn && mission && s.drawing === drawn && added.length === 0) {
+      drawn.running = true;
+      const job: LiveJob = { goal: mission.goal, steps: drawn.lines.slice(drawn.from, drawn.end).map(penStep), values: {}, notes: {}, plain: [] };
+      return finish({ ok: true, heard, route: 'job', show: 'Drawing: ' + drawn.from + ' of ' + drawn.lines.length + ' lines', doing: mission.goal, job, mission });
+    }
+    // A job of pen lines that went as it should: the next lines go out at once, with no model asked and no turn counted.
+    if (drawn && mission && s.drawing === drawn && (!s.sketch || s.sketch === drawn.of) && input.status === 'done' && added.length === 0 && !input.asksPin
+      && drawn.made === drawn.end - drawn.from && drawn.next < drawn.lines.length && input.frontApp === drawn.front) {
+      const show = 'Drawing: ' + drawn.next + ' of ' + drawn.lines.length + ' lines';
+      const finished = drawn.first;
+      const job = penJob(drawn, mission.goal, input.frontApp, deps.now());
+      drawn.last = finished;
+      return finish({ ok: true, heard, route: 'job', show, doing: mission.goal, job, mission });
+    }
     // Something was added meanwhile: the press may no longer be the right one, so the model looks first.
     // Jev will not press Enter in a chat app, where it may send. Only a step that sends is worth a question:
     // "Press Enter?" came up over a search for a name (18 Dec 2026). Otherwise the model goes on without it.
@@ -2365,7 +2663,7 @@ async function stepOnce(input: LiveStep, deps: LiveDeps): Promise<LiveReply> {
       if (!freely && lastly && !held && !(await met(deps, { request: goal, done: mission?.trail ?? planned, screen: input.screen, app: input.frontApp, button: label }))) {
         const trail = [...(mission?.trail ?? planned), NOT_READY + ': ' + label + ' was not pressed. If it is right after all, ask for it again'];
         const t = await think(deps, input.session, s, { heard: '', names: deps.names?.() ?? [], doing: goal, trail, frontApp: input.frontApp, screen: input.screen, picture: input.picture, pictureSize: input.pictureSize, full: input.full, apps, listApps: true }, ms, input.onProgress);
-        if (t !== null) return finish(await follow(deps, s, t, { session: input.session, heard, goal, trail, turns: mission?.turns ?? 0, apps, frontApp: input.frontApp, screen: input.screen, full: input.full }));
+        if (t !== null) return finish(await follow(deps, s, t, { session: input.session, heard, goal, trail, turns: mission?.turns ?? 0, apps, frontApp: input.frontApp, screen: input.screen, full: input.full, pictureSize: input.pictureSize, onProgress: input.onProgress }));
       }
       if (agreed) {
         return finish({
@@ -2396,7 +2694,10 @@ async function stepOnce(input: LiveStep, deps: LiveDeps): Promise<LiveReply> {
       s.noSearch.add(shut.package);
       apps = listed(s, input.apps);
     }
-    const outcome = shut ? (shut.label === input.frontApp ? 'It shows another page, not the search' : 'It did not stay open on a search') + '. Open it without one and use its own search box'
+    const drew = !drawn ? '' : drawn.next >= drawn.lines.length ? DREW_ALL + ' ' + drawn.lines.length + ' lines of ' + clip(drawn.what, 200)
+      : 'Drew ' + drawn.next + ' of ' + drawn.lines.length + ' lines of ' + clip(drawn.what, 200) + ', then stopped'
+        + (input.frontApp !== drawn.front ? ': another app came in front' : input.why ? ': ' + clip(input.why, 80) : '');
+    const outcome = drew ? drew : shut ? (shut.label === input.frontApp ? 'It shows another page, not the search' : 'It did not stay open on a search') + '. Open it without one and use its own search box'
       : input.status === 'done' ? 'Jev did it' : input.status === 'opened' ? 'It is open'
       // What the person says stops Jev before its next press: no trouble of its own.
       : added.length > 0 && /the person said/i.test(input.why) ? 'Jev was stopped after ' + done + ' of ' + steps.length + ' steps'
@@ -2404,7 +2705,9 @@ async function stepOnce(input: LiveStep, deps: LiveDeps): Promise<LiveReply> {
     const spoke = added.map((line) => SPOKE + '"' + clip(line, 200) + '"');
     if (mission) {
       const did = (input.did ?? []).map((line) => clip(line, 60)).join(', ');
-      mission = { ...mission, goal: withAdded(mission.goal, added), trail: remembered([...withOutcome(mission.trail, input.status === 'done' || (input.status === 'opened' && !shut) ? '' : did ? outcome + '. It had done: ' + did : outcome), ...spoke]) };
+      mission = { ...mission, goal: withAdded(mission.goal, added), trail: remembered([...withOutcome(mission.trail, drew ? drew : input.status === 'done' || (input.status === 'opened' && !shut) ? '' : did ? outcome + '. It had done: ' + did : outcome), ...spoke]) };
+    } else if (drew) {
+      mission = { goal: withAdded(goal, added), turns: 0, trail: [drew, ...spoke] };
     } else if (added.length === 0 && (input.status === 'done' || input.status === 'opened')
       && (steps.length === 0 || await met(deps, { request: goal, done: [...planned, 'Jev did it'], screen: input.screen, app: input.frontApp }))) {
       return finish({ ok: true, heard, route: 'done', show: 'Done: ' + clip(heard, 80) });
@@ -2418,6 +2721,12 @@ async function stepOnce(input: LiveStep, deps: LiveDeps): Promise<LiveReply> {
     if (input.asksPin) {
       s.ended = { goal: mission.goal, trail: mission.trail, at: deps.now(), atPin: true };
       return finish({ ok: true, heard, route: 'done', doing: mission.goal, show: 'The phone still wants ' + LIVE_WANTED[input.asksPin] + ', so I stopped here. ' + (input.full ? 'Say it or type it' : 'Type it yourself') + ', then say go on.' });
+    }
+    // Not one line made and nobody spoke: a model could only send the same job again, up to the turn limit.
+    if (drawn && drawn.made === 0 && added.length === 0) {
+      s.ended = { goal: mission.goal, trail: mission.trail, at: deps.now() };
+      // "link" is the word of the app's own no-link reason (PhoneJobRunner.NO_LINK).
+      return finish({ ok: true, heard, route: 'done', show: /\blink\b/i.test(input.why) ? DRAW_NO_LINK : DRAW_NOT_STARTED, doing: mission.goal });
     }
     if (input.screen === '' && !input.picture && added.length === 0) {
       // Nothing can be done unseen, and looking again and again did not help. The request stays in hand for "go on".
@@ -2449,7 +2758,7 @@ async function stepOnce(input: LiveStep, deps: LiveDeps): Promise<LiveReply> {
       ...(input.hidden ? { hidden: input.hidden } : {}), ...(here ? { here } : {}), full: input.full, apps, listApps: at.turns === 0 || added.length > 0,
     }, ms, input.onProgress);
     if (t === null) return finish(await passOn('I could not think that through just now.'));
-    return finish(await follow(deps, s, t, { session: input.session, heard, said: added.join(' '), here, goal: at.goal, trail: at.trail, turns: at.turns, apps, frontApp: input.frontApp, screen: input.screen, full: input.full }));
+    return finish(await follow(deps, s, t, { session: input.session, heard, said: added.join(' '), here, goal: at.goal, trail: at.trail, turns: at.turns, apps, frontApp: input.frontApp, screen: input.screen, full: input.full, pictureSize: input.pictureSize, onProgress: input.onProgress }));
   } catch {
     return finish({ ok: true, heard, route: 'failed', show: 'Live mode hit an error' });
   }

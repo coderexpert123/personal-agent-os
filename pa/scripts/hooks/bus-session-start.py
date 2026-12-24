@@ -167,7 +167,8 @@ def _pending_count(addr: str, reader: str) -> int:
         if not path.is_file():
             return 0
         n = 0
-        for line in path.read_text(encoding='utf-8').splitlines():
+        # "\n" only: a body may carry U+2028, U+2029 or U+0085 unescaped.
+        for line in path.read_text(encoding='utf-8').split('\n'):
             if not line.strip():
                 continue
             try:

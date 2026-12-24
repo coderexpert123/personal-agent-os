@@ -20,7 +20,10 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFile } from 'node:child_process';
 import type Database from 'better-sqlite3';
+import { resolvePythonCommand } from './python-command.js';
 import type { ApiRequest, ApiResponse } from './routes.js';
 
 /** An op not taken within this long is dropped: the script has given up on it. */
@@ -34,6 +37,7 @@ export function phoneQueueDir(db: Database.Database): string {
 /** GET /api/v1/phone/next and POST /api/v1/phone/result (below the session gate, operator only). */
 export function handlePhoneRoute(
   req: ApiRequest, method: string, rest: string[], role: string | null | undefined, dir: string, now: () => number = Date.now,
+  onAdbPort?: () => void,
 ): ApiResponse {
   const err = (status: number, error: string): ApiResponse => ({ status, body: { ok: false, error } });
   if (role !== 'operator') return err(403, 'forbidden');
@@ -92,9 +96,24 @@ export function handlePhoneRoute(
     mkdirSync(home, { recursive: true });
     writeFileSync(join(home, 'adb-port.tmp'), JSON.stringify({ port: port.port, at: new Date(now()).toISOString() }), { mode: 0o600 });
     renameSync(join(home, 'adb-port.tmp'), join(home, 'adb-port.json'));
+    try { onAdbPort?.(); } catch { /* a failed reconnect never fails the request */ }
     return { status: 200, body: { ok: true } };
   }
   return err(404, 'not found');
+}
+
+let repinning = false;
+
+/** Connects and re-pins adb on the phone in the background; one at a time. */
+export function repinPhoneLink(): void {
+  if (repinning) return;
+  repinning = true;
+  const cwd = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
+  execFile(
+    resolvePythonCommand(), ['-c', 'import phone_control as p; p.reach(p.load_config())'],
+    { cwd, timeout: 60_000, windowsHide: true },
+    () => { repinning = false; },
+  );
 }
 
 /** A job marker older than this no longer gets summaries. */

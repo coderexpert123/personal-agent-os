@@ -35,9 +35,16 @@ describe('phone remote route', () => {
 
   it('keeps the phone\'s debugging port beside the queue', () => {
     const dir = join(mkdtempSync(join(tmpdir(), 'phone-q-')), 'remote');
-    assert.equal(handlePhoneRoute(req('{"port":41235}'), 'POST', ['phone', 'adb-port'], 'operator', dir).status, 200);
+    let pinned = 0;
+    const hook = (): void => { pinned += 1; };
+    assert.equal(handlePhoneRoute(req('{"port":41235}'), 'POST', ['phone', 'adb-port'], 'operator', dir, Date.now, hook).status, 200);
     assert.equal(JSON.parse(readFileSync(join(dir, '..', 'adb-port.json'), 'utf8')).port, 41235);
-    assert.equal(handlePhoneRoute(req('{"port":"x"}'), 'POST', ['phone', 'adb-port'], 'operator', dir).status, 400);
+    assert.equal(pinned, 1);
+    assert.equal(handlePhoneRoute(req('{"port":"x"}'), 'POST', ['phone', 'adb-port'], 'operator', dir, Date.now, hook).status, 400);
+    assert.equal(pinned, 1);
+    assert.equal(handlePhoneRoute(req('{"port":41236}'), 'POST', ['phone', 'adb-port'], 'member', dir, Date.now, hook).status, 403);
+    assert.equal(pinned, 1);
+    assert.equal(handlePhoneRoute(req('{"port":41235}'), 'POST', ['phone', 'adb-port'], 'operator', dir, Date.now, () => { throw new Error('boom'); }).status, 200);
   });
 
   it('drops a stale op and refuses members and bad ids', () => {

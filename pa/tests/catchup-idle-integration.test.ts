@@ -147,6 +147,9 @@ describe('catchup x idle gate integration (phase 2, WP-B)', () => {
         // Every registry job that waits for idle, listed by the registry itself, so that a job added
         // later can no longer leak a gated-start envelope into this pin.
         ...Object.fromEntries(MAINTENANCE_JOBS.filter((j) => j.runWhen === 'idle').map((j) => [j.name, { enabled: false }])),
+        // claude-cli-refresh (2026-12-22): NOT idle-gated, so the spread above misses it, and its
+        // default deps spawn the real `claude` CLI and can rebuild the catalog. Same disable.
+        'claude-cli-refresh': { enabled: false },
       },
     });
     process.env.PA_IDLE_GATE = '1';

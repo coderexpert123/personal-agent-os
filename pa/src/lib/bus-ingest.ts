@@ -46,6 +46,7 @@ import {
   BUS_XM_MAX_BODY_CHARS,
   BUS_XM_MAX_BYTES,
   checkBusFence,
+  normaliseReplyTo,
   type BusRefusalCode,
 } from './bus-fence.js';
 import { BUS_DOOR_ADDRESS, gatePairing, isTurnProfile } from './bus-pairs.js';
@@ -585,13 +586,15 @@ export async function sendCrossMachine(
   if (!(BUS_MESSAGE_CLASSES as readonly string[]).includes(cls) || cls !== 'coordination') {
     return fail('class-denied', 'only the coordination class crosses machines');
   }
+  const reply = normaliseReplyTo(input.replyTo);
   const wire = buildPeerWire({
     id,
     selfName: topo.self.name,
     wireTo: `${peerName}/${local}`,
     from: input.from,
     body: input.body,
-    replyTo: input.replyTo ?? null,
+    // An invalid value is refused below, before anything is spooled.
+    replyTo: reply.ok ? reply.value : null,
     profile,
     cls,
     ts: iso(nowOf(deps)),
@@ -607,6 +610,7 @@ export async function sendCrossMachine(
   if (typeof input.replyTo === 'string' && containsCredential(input.replyTo)) {
     return fail('secret-pattern', 'reply_to matches a secret pattern');
   }
+  if (!reply.ok) return fail('bad-address', 'reply_to is not a bus id');
   await input.beforeSpool?.(id);
 
   // 3. Spool it on the peer. A local peer keeps no link health.
@@ -816,6 +820,9 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
             await unlink(f.path).catch(() => {});
             continue;
           }
+          // The fence allowed it, so this is a bus id or a null form.
+          const reply = normaliseReplyTo(env.reply_to);
+          const replyTo = reply.ok ? reply.value : null;
           // The pairing check: conversation and lane mail from one of the
           // operator's own profiles. Every other peer's mail skips it.
           let target = verdict.local;
@@ -827,7 +834,7 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
               kind: verdict.kind as 'conversation' | 'lane',
               local: verdict.local,
               fromLocal: (env.from as string).split('/')[1],
-              replyTo: (env.reply_to ?? null) as string | null,
+              replyTo,
               fresh: env.fresh === true,
               id,
               nowMs,
@@ -853,7 +860,7 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
           const common = {
             from: env.from as string,
             body: env.body as string,
-            reply_to: (env.reply_to ?? null) as string | null,
+            reply_to: replyTo,
             hops: (env.hops as number) + 1,
             sender_profile: env.sender_profile as BusSenderProfile,
             class: env.class as BusMessageClass,

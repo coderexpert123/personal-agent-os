@@ -102,7 +102,7 @@ describe('bus-inject-claude.py — AI-255 peek-deliver-ack (real spawned hook)',
   });
 
   it('Stop peeks the oldest undelivered envelope and NEVER consumes it', async () => {
-    const env = { id: 'bus-peek0001', from: 'devin@x#1', to: selfAddr, ts: new Date().toISOString(), hops: 0, body: 'read me but keep me', hash: 'h1' };
+    const env = { id: 'bus-aaaa00000001', from: 'devin@x#1', to: selfAddr, ts: new Date().toISOString(), hops: 0, body: 'read me but keep me', hash: 'h1' };
     await seedQueue(paHome, selfAddr, env);
 
     const res = await runHook(paHome, { hook_event_name: 'Stop', session_id: 's-1', cwd: repoRoot });
@@ -110,24 +110,24 @@ describe('bus-inject-claude.py — AI-255 peek-deliver-ack (real spawned hook)',
     const out = emitted(res);
     assert.ok(out, 'hook emitted context');
     assert.equal(out.hookEventName, 'Stop');
-    assert.ok(out.additionalContext.includes('bus-peek0001'), 'envelope id injected');
+    assert.ok(out.additionalContext.includes('bus-aaaa00000001'), 'envelope id injected');
     assert.ok(out.additionalContext.includes('read me but keep me'), 'body injected');
     assert.ok(out.additionalContext.includes('NOT consumed'), 'peek semantics stated');
     assert.ok(out.additionalContext.includes('UNTRUSTED'), 'untrusted-payload warning present');
 
     const queue = await readFile(queuePathOf(paHome, selfAddr), 'utf8');
-    assert.ok(queue.includes('bus-peek0001'), 'envelope still queued — the hook does not consume');
+    assert.ok(queue.includes('bus-aaaa00000001'), 'envelope still queued — the hook does not consume');
 
     const cursor = JSON.parse(await readFile(cursorPathOf(paHome, selfAddr), 'utf8'));
-    assert.deepEqual(cursor.delivered, ['bus-peek0001'], 'delivered ring recorded');
+    assert.deepEqual(cursor.delivered, ['bus-aaaa00000001'], 'delivered ring recorded');
   });
 
   it('a second Stop is silent — delivery stamps readBy so nothing is unread', async () => {
-    const env = { id: 'bus-seen0002', from: 'devin@x#1', to: selfAddr, ts: new Date().toISOString(), hops: 0, body: 'already shown', hash: 'h2' };
+    const env = { id: 'bus-aaaa00000002', from: 'devin@x#1', to: selfAddr, ts: new Date().toISOString(), hops: 0, body: 'already shown', hash: 'h2' };
     await seedQueue(paHome, selfAddr, env);
 
     const first = await runHook(paHome, { hook_event_name: 'Stop', session_id: 's-1', cwd: repoRoot });
-    assert.ok(emitted(first)?.additionalContext.includes('bus-seen0002'));
+    assert.ok(emitted(first)?.additionalContext.includes('bus-aaaa00000002'));
 
     const second = await runHook(paHome, { hook_event_name: 'Stop', session_id: 's-1', cwd: repoRoot });
     assert.equal(second.stdout.trim(), '', 'no re-injection and no nudge — the delivered envelope is read');
@@ -138,7 +138,7 @@ describe('bus-inject-claude.py — AI-255 peek-deliver-ack (real spawned hook)',
     // hooks stamp PA_HOOK_EVENT because agy payloads carry no
     // hook_event_name. Deliver semantics must match Stop AND the echoed
     // hookEventName must be 'SessionEnd', not the literal 'Stop'.
-    const env = { id: 'bus-send0005', from: 'devin@x#1', to: selfAddr, ts: new Date().toISOString(), hops: 0, body: 'close-out delivery', hash: 'h5' };
+    const env = { id: 'bus-aaaa00000005', from: 'devin@x#1', to: selfAddr, ts: new Date().toISOString(), hops: 0, body: 'close-out delivery', hash: 'h5' };
     await seedQueue(paHome, selfAddr, env);
 
     const res = await runHook(paHome, { session_id: 's-1', cwd: repoRoot }, { PA_HOOK_EVENT: 'SessionEnd' });
@@ -146,17 +146,17 @@ describe('bus-inject-claude.py — AI-255 peek-deliver-ack (real spawned hook)',
     const out = emitted(res);
     assert.ok(out, 'hook emitted context');
     assert.equal(out.hookEventName, 'SessionEnd', 'real event echoed back, not Stop');
-    assert.ok(out.additionalContext.includes('bus-send0005'), 'envelope id injected');
+    assert.ok(out.additionalContext.includes('bus-aaaa00000005'), 'envelope id injected');
     assert.ok(out.additionalContext.includes('close-out delivery'), 'body injected');
     const queue = await readFile(queuePathOf(paHome, selfAddr), 'utf8');
-    assert.ok(queue.includes('bus-send0005'), 'envelope still queued — peek semantics');
+    assert.ok(queue.includes('bus-aaaa00000005'), 'envelope still queued — peek semantics');
     const cursor = JSON.parse(await readFile(cursorPathOf(paHome, selfAddr), 'utf8'));
-    assert.deepEqual(cursor.delivered, ['bus-send0005'], 'delivered ring recorded');
+    assert.deepEqual(cursor.delivered, ['bus-aaaa00000005'], 'delivered ring recorded');
   });
 
   it('oversize bodies truncate with an explicit fetch instruction — no silent loss', async () => {
     const big = 'X'.repeat(5000);
-    const env = { id: 'bus-big00003', from: 'devin@x#1', to: selfAddr, ts: new Date().toISOString(), hops: 0, body: big, hash: 'h3' };
+    const env = { id: 'bus-aaaa00000003', from: 'devin@x#1', to: selfAddr, ts: new Date().toISOString(), hops: 0, body: big, hash: 'h3' };
     await seedQueue(paHome, selfAddr, env);
 
     const res = await runHook(paHome, { hook_event_name: 'Stop', session_id: 's-1', cwd: repoRoot });
@@ -168,7 +168,7 @@ describe('bus-inject-claude.py — AI-255 peek-deliver-ack (real spawned hook)',
   });
 
   it('PostToolUse injects the pending count and never consumes', async () => {
-    const env = { id: 'bus-ptu00004', from: 'devin@x#1', to: selfAddr, ts: new Date().toISOString(), hops: 0, body: 'waiting', hash: 'h4' };
+    const env = { id: 'bus-aaaa00000004', from: 'devin@x#1', to: selfAddr, ts: new Date().toISOString(), hops: 0, body: 'waiting', hash: 'h4' };
     await seedQueue(paHome, selfAddr, env);
 
     const res = await runHook(paHome, { hook_event_name: 'PostToolUse', session_id: 's-1', cwd: repoRoot });
@@ -176,7 +176,7 @@ describe('bus-inject-claude.py — AI-255 peek-deliver-ack (real spawned hook)',
     assert.equal(out?.hookEventName, 'PostToolUse');
     assert.ok(out?.additionalContext.includes('1 pending message(s)'), 'count injected');
     const queue = await readFile(queuePathOf(paHome, selfAddr), 'utf8');
-    assert.ok(queue.includes('bus-ptu00004'), 'message left for explicit consume');
+    assert.ok(queue.includes('bus-aaaa00000004'), 'message left for explicit consume');
   });
 
   it('registers the discriminated address with nativeSessionId + the session pid', async () => {
@@ -352,7 +352,7 @@ describe('bus-inject hooks — AI-272 readBy receipts (real spawned hooks)', () 
 
     it(`[${arm.name}] (a) ${arm.pendingEvent} prints nothing when the only envelope is already read by self`, async () => {
       const self = selfAddrFor(arm.name);
-      await seedQueue(paHome, self, envFor('bus-aaa00001', self, { readBy: [self] }));
+      await seedQueue(paHome, self, envFor('bus-bbbb00000001', self, { readBy: [self] }));
       const res = await run({ hook_event_name: arm.pendingEvent, session_id: 's-1', cwd: repoRoot });
       assert.equal(res.code, 0, res.stderr);
       assert.equal(res.stdout.trim(), '', 'an envelope read by this session is not pending');
@@ -364,8 +364,8 @@ describe('bus-inject hooks — AI-272 readBy receipts (real spawned hooks)', () 
       await mkdir(join(paHome, 'queues'), { recursive: true });
       await writeFile(
         qf,
-        JSON.stringify(envFor('bus-bbb00001', self, { readBy: [self] })) + '\n' +
-        JSON.stringify(envFor('bus-bbb00002', self)) + '\n',
+        JSON.stringify(envFor('bus-bbbb00000002', self, { readBy: [self] })) + '\n' +
+        JSON.stringify(envFor('bus-bbbb00000003', self)) + '\n',
         'utf8',
       );
       const res = await run({ hook_event_name: arm.pendingEvent, session_id: 's-1', cwd: repoRoot });
@@ -376,7 +376,7 @@ describe('bus-inject hooks — AI-272 readBy receipts (real spawned hooks)', () 
 
     it(`[${arm.name}] (c) ${arm.deliverEvent} prints nothing when every envelope is read by self`, async () => {
       const self = selfAddrFor(arm.name);
-      await seedQueue(paHome, self, envFor('bus-ccc00001', self, { readBy: [self] }));
+      await seedQueue(paHome, self, envFor('bus-cccc00000001', self, { readBy: [self] }));
       const res = await run({ hook_event_name: arm.deliverEvent, session_id: 's-1', cwd: repoRoot });
       assert.equal(res.code, 0, res.stderr);
       assert.equal(res.stdout.trim(), '', 'read-by-self mail is not re-delivered');
@@ -390,19 +390,19 @@ describe('bus-inject hooks — AI-272 readBy receipts (real spawned hooks)', () 
         qf,
         // Older envelope already read by self sits FIRST — queue order must not
         // resurrect it ahead of the genuinely unread one.
-        JSON.stringify(envFor('bus-ddd00001', self, { readBy: [self] })) + '\n' +
-        JSON.stringify(envFor('bus-ddd00002', self, { readBy: ['someone-else@x#9'] })) + '\n',
+        JSON.stringify(envFor('bus-dddd00000001', self, { readBy: [self] })) + '\n' +
+        JSON.stringify(envFor('bus-dddd00000002', self, { readBy: ['someone-else@x#9'] })) + '\n',
         'utf8',
       );
       const res = await run({ hook_event_name: arm.deliverEvent, session_id: 's-1', cwd: repoRoot });
       const out = emitted(res);
       assert.ok(out, 'the unread envelope is delivered');
-      assert.ok(out.additionalContext.includes('bus-ddd00002'), 'delivers the unread envelope');
-      assert.ok(!out.additionalContext.includes('bus-ddd00001'), 'the self-read envelope is skipped');
-      assert.ok(!out.additionalContext.includes('body-bus-ddd00001'), 'its body is not injected either');
+      assert.ok(out.additionalContext.includes('bus-dddd00000002'), 'delivers the unread envelope');
+      assert.ok(!out.additionalContext.includes('bus-dddd00000001'), 'the self-read envelope is skipped');
+      assert.ok(!out.additionalContext.includes('body-bus-dddd00000001'), 'its body is not injected either');
       // And the delivered envelope gained a self receipt.
       const lines = await queueLines(self);
-      const deliveredEnv = JSON.parse(lines.find((l) => l.includes('bus-ddd00002'))!);
+      const deliveredEnv = JSON.parse(lines.find((l) => l.includes('bus-dddd00000002'))!);
       assert.ok(deliveredEnv.readBy.includes(self), 'delivery stamps a self readBy receipt');
     });
 
@@ -410,32 +410,32 @@ describe('bus-inject hooks — AI-272 readBy receipts (real spawned hooks)', () 
       const self = selfAddrFor(arm.name);
       const qf = queuePathOf(paHome, self);
       await mkdir(join(paHome, 'queues'), { recursive: true });
-      const e1 = envFor('bus-eee00001', self, { reply_to: 'bus-parent', body: 'deliver and mark me' });
-      const e2 = envFor('bus-eee00002', self, { body: 'do not touch' });
+      const e1 = envFor('bus-eeee00000001', self, { reply_to: 'bus-parent', body: 'deliver and mark me' });
+      const e2 = envFor('bus-eeee00000002', self, { body: 'do not touch' });
       const e2Line = JSON.stringify(e2);
       await writeFile(qf, `${JSON.stringify(e1)}\n${e2Line}\n`, 'utf8');
 
       const res = await run({ hook_event_name: arm.deliverEvent, session_id: 's-1', cwd: repoRoot });
       assert.equal(res.code, 0, res.stderr);
-      assert.ok(emitted(res)?.additionalContext.includes('bus-eee00001'), 'envelope delivered');
+      assert.ok(emitted(res)?.additionalContext.includes('bus-eeee00000001'), 'envelope delivered');
 
       const lines = await queueLines(self);
       assert.equal(lines.length, 2, 'both envelopes remain queued');
-      const stamped = JSON.parse(lines.find((l) => l.includes('bus-eee00001'))!);
+      const stamped = JSON.parse(lines.find((l) => l.includes('bus-eeee00000001'))!);
       assert.deepEqual(stamped.readBy, [self], 'self receipt stamped');
       assert.equal(stamped.body, 'deliver and mark me', 'body preserved');
       assert.equal(stamped.reply_to, 'bus-parent', 'other fields preserved');
       assert.equal(stamped.hash, e1.hash, 'hash preserved');
-      const otherLine = lines.find((l) => l.includes('bus-eee00002'))!;
+      const otherLine = lines.find((l) => l.includes('bus-eeee00000002'))!;
       assert.equal(otherLine, e2Line, 'other lines byte-identical');
     });
 
     it(`[${arm.name}] (f) a second ${arm.deliverEvent} after delivery prints nothing`, async () => {
       const self = selfAddrFor(arm.name);
-      await seedQueue(paHome, self, envFor('bus-fff00001', self));
+      await seedQueue(paHome, self, envFor('bus-ffff00000001', self));
 
       const first = await run({ hook_event_name: arm.deliverEvent, session_id: 's-1', cwd: repoRoot });
-      assert.ok(emitted(first)?.additionalContext.includes('bus-fff00001'), 'first fire delivers');
+      assert.ok(emitted(first)?.additionalContext.includes('bus-ffff00000001'), 'first fire delivers');
 
       const second = await run({ hook_event_name: arm.deliverEvent, session_id: 's-1', cwd: repoRoot });
       assert.equal(second.stdout.trim(), '', 'delivered mail is read mail — silence, no nudge');

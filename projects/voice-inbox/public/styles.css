@@ -915,6 +915,8 @@ a.cmp-act[target="_blank"]::after { content: "\2197"; font-size: 0.9em; line-hei
    link while the sentence stays quiet. ------------------------------------ */
 .answer-routing { margin-top: 10px; font-size: var(--text-xs); color: var(--faint); }
 .answer-routing a { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
+.answer-rewrite { display: flex; flex-wrap: wrap; align-items: center; gap: 0 14px; margin-top: 10px; font-size: var(--text-xs); color: var(--faint); }
+.answer-rewrite .linkish { font-size: inherit; }
 /* --- answer provenance (WS3, 2026-09-18): quiet metadata chip + details.
    Secondary tone only — gold (--accent-*) means "ready" and stays off this
    chip; colours come from the token blocks above. ------------------------- */
@@ -3608,4 +3610,11 @@ a.set-line:active, button.set-line:active { background-color: var(--raised-hover
 /* v369: the list has no scroll box of its own: it is part of the page, so a
    swipe or fling through it is one page motion. */
 .work-log-end { height: 0; }
+/* v380: the flag on an answer's model and thinking. */
+.fit-box { display: flex; flex-direction: column; gap: 8px; width: 100%; text-align: center; }
+.fit-row { display: flex; gap: 8px; }
+.fit-act { width: 100%; }
+.fit-act > .act { flex: 1; }
+.fit-pick { flex: 1; min-height: 44px; padding: 0 6px; }
+.fit-pick[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 .chip-flash { background-color: var(--accent-tint-hover); }

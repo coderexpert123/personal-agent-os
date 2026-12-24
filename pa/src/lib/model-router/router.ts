@@ -29,6 +29,9 @@ import { constraintSetsAt } from '../constraint-rules.js';
 import { buildDispatchHops } from './dispatch-hops.js';
 import type { DispatchHop } from './dispatch-hops.js';
 import { decideRunLevels } from './run-level.js';
+import { readAnswerFlags } from './answer-flags.js';
+import type { AnswerFlag } from './answer-flags.js';
+import { runKey } from './model-scores.js';
 import { SUFFIX_EFFORT_WORKERS, splitSuffixEffort } from './suffix-effort.js';
 import type { CostTierConfig } from '../../types.js';
 import { resolveScoring, scoreCandidates, orderScoredChain, headroomDemotions, deterministicJudge } from './scoring.js';
@@ -85,6 +88,8 @@ export interface RouteTurnInput {
    *  pattern as `readContext`: tests inject a stub, production defaults to the
    *  real shadow-log tail reader. */
   readEffortHistory?: typeof readEffortHistory;
+  /** What the person said about earlier settings (answer-flags.ts). */
+  readFlags?: () => AnswerFlag[];
   ask?: (req: TypeSafeRequest, opts: AskOptions) => Promise<TypeSafeResult>;
   /** Test/legacy seam; when absent the TTL-cached availability (§7) serves. */
   availability?: (worker: string) => Promise<boolean>;
@@ -614,7 +619,19 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
     const fixedLevel = new Set(Object.keys(input.config.effort_projection ?? {}));
     if (sel !== undefined && (sel.effort !== undefined
       || (pinned !== undefined && SUFFIX_EFFORT_WORKERS.has(sel.cli) && splitSuffixEffort(pinned).effort !== ''))) fixedLevel.add(sel.cli);
+    // What the person said about earlier settings, and about this conversation's
+    // last run: a flag given after that run was sent, naming the same setting.
+    const flags = input.readFlags ? input.readFlags() : readAnswerFlags();
+    const lastSent = history[0];
+    const sameRun = (f: { model?: string; effort?: string }): boolean => {
+      const [a, b] = [runKey(f.model!, f.effort), runKey(lastSent.run!.model, lastSent.run!.effort)];
+      return a.key === b.key && a.level === b.level;
+    };
+    const lastFit = conversation === undefined || lastSent?.run === undefined || lastSent.at === undefined ? undefined
+      : flags.find((f) => f.conversation === conversation && Date.parse(f.at) > lastSent.at! && sameRun(f))?.fit;
     const judgment = await decideRunLevels({
+      flags,
+      ...(lastFit !== undefined ? { lastFit } : {}),
       hops: scoredHops,
       deps,
       text: input.text,

@@ -217,7 +217,9 @@ const INPUT_KINDS = ['secret', 'text', 'choice', 'oauth', 'file', 'confirm', 'fo
 // v377: messages answered together show one merge note in the progress log instead of one copy for every merged prompt and close receipt (app.js).
 // v378: picture viewer - the percentage bar sits at the bottom again instead of over Share/Save/Close, a tap hides the bars, zoom measures the loaded picture, Back closes the viewer, and a step screenshot opens again after closing (app.js, sw.js, styles.css).
 // v379: Settings, This app: a switch for live mode's full access (payments, bank and password screens, a spoken PIN), shown by Android app 2.1.47 and up; a phone with a newer app than the one on offer is no longer told to download it (app.js, sw.js).
-const SHELL_VERSION = 'v379';
+// v380: Give feedback on an answer can flag its model and thinking as too heavy, about right or too light, and say how the answer should have been; Save keeps it without starting work (app.js, sw.js, styles.css).
+// v381: a style note left on a finished answer rewrites that same answer, and the first text can be put back (app.js, sw.js, styles.css).
+const SHELL_VERSION = 'v381';
 /** WP-5 recap pagination: folded earlier turns render in pages of this size. */
 const RECAP_PAGE = 10;
 
@@ -14121,7 +14123,7 @@ function renderTurnContent(task, conv, newestAnswered, opts) {
     if (turnRequests.length >= 2) {
       for (const reqTask of turnRequests) {
         const said = h('div', { class: 'turn-said' }, sourceMark(reqTask, 14, 'currentColor', 4, 'tone-dim'), h('div', { class: 'said' }, turnRequestLabel(reqTask)), messageFeedbackButton(reqTask, conv));
-        wireFeedbackGestures(said, () => openFeedbackSheet({ about: reqTask.task_id, title: turnRequestLabel(reqTask) }));
+        wireFeedbackGestures(said, () => openFeedbackSheet({ about: reqTask.task_id, title: turnRequestLabel(reqTask), task: reqTask }));
         nodes.push(said);
         if (!hideQuestion) nodes.push(...originalWordsNodes(reqTask));
         // A voice request keeps its play button inside the joined turn (a
@@ -14136,7 +14138,7 @@ function renderTurnContent(task, conv, newestAnswered, opts) {
       const fu = task.followup;
       const queuedFu = !!fu && fu.state === 'queued';
       const said = h('div', { class: 'turn-said' + (queuedFu ? ' fu-queued-msg' : '') }, sourceMark(task, 14, 'currentColor', 4, 'tone-dim'), h('div', { class: 'said' }, turnRequestLabel(task)), queuedFu ? followupQueuedTag() : null, messageFeedbackButton(task, conv));
-      wireFeedbackGestures(said, () => openFeedbackSheet({ about: task.task_id, title: turnRequestLabel(task) }));
+      wireFeedbackGestures(said, () => openFeedbackSheet({ about: task.task_id, title: turnRequestLabel(task), task }));
       // Follow-ups v2: tap a follow-up for its options (long-press stays
       // feedback) — only while it has any (a settled one is just a message).
       if (fu && ['new', 'deciding', 'decided', 'queued', 'redirect_waiting', 'failed'].includes(fu.state)) {
@@ -14248,6 +14250,8 @@ function renderTurnContent(task, conv, newestAnswered, opts) {
       if (notesAct) turnActs.push(notesAct);
     }
     turnActs.push(messageFeedbackButton(task, conv, 'chip'));
+    const rewriteLine = answerRewriteLine(task);
+    if (rewriteLine) answerParts.push(rewriteLine);
     // Turn timing (2026-12-06): the bare reply-time line became the full
     // readout — asked · replied · total, plus the queue clause at >= 60 s and
     // the stopped/failed forms. Sits where the bare stamp sat.
@@ -14374,7 +14378,7 @@ function renderEarlierTurnItem(task, conv, newestAnswered) {
         return h('span', { class: 'meta' }, relativeTime(task.created_at || task.updated_at));
       })(),
       turnChevron));
-  wireFeedbackGestures(header, () => openFeedbackSheet({ about: task.task_id, title: prompt }));
+  wireFeedbackGestures(header, () => openFeedbackSheet({ about: task.task_id, title: prompt, task }));
 
   // The body repeats the question in full: the header clamps it to one line
   // now, so without this the un-truncated question is shown nowhere. (The
@@ -14736,7 +14740,7 @@ function extractAnswerBlocks(task, container) {
   const cur = { at: 0 };
   for (const el of container.children) {
     if (el.tagName === 'IFRAME') continue;
-    if (el.classList.contains('answer-provenance') || el.classList.contains('answer-routing')) continue;
+    if (el.classList.contains('answer-provenance') || el.classList.contains('answer-routing') || el.classList.contains('answer-rewrite')) continue;
     if (el.classList.contains('act-row') || el.classList.contains('suggest-chips') || el.classList.contains('cmp-actions') || el.classList.contains('answer-draft')) continue;
     if (el.tagName === 'TABLE') {
       if (el.classList.contains('answer-table')) {
@@ -14823,7 +14827,7 @@ function wireAnswerAnnotations(task, conv, container) {
   if (container.__annWired) return;
   container.__annWired = true;
   container.addEventListener('click', (e) => {
-    if (e.target.closest('a, button, .chip, .act-row, .cmp-act, .suggest-chips, .answer-provenance, .answer-routing, iframe')) return;
+    if (e.target.closest('a, button, .chip, .act-row, .cmp-act, .suggest-chips, .answer-provenance, .answer-routing, .answer-rewrite, iframe')) return;
     const sel = window.getSelection ? window.getSelection() : null;
     if (sel && !sel.isCollapsed) return;
     if (suppressClickOnce) { suppressClickOnce = false; return; }
@@ -19446,7 +19450,7 @@ function openFollowupSheet(task, conv) {
   if (f.state === 'failed' && f.kind) row('Retry', () => followupAction(task, 'retry'));
   rows.push(h('button', {
     class: 'menu-row', type: 'button',
-    onclick: closeThen(() => openFeedbackSheet({ about: task.task_id, title: turnRequestLabel(task) })),
+    onclick: closeThen(() => openFeedbackSheet({ about: task.task_id, title: turnRequestLabel(task), task })),
   }, flagIcon(18, 'currentColor'), h('span', {}, 'Give feedback')));
   const why = followupWhyText(f);
   scrimEl = h('div', { class: 'scrim' });
@@ -21644,7 +21648,7 @@ function messageFeedbackButton(task, conv, variant) {
     'aria-label': 'Give feedback on this message',
     title: 'Give feedback on this message',
     onpointerdown: (e) => e.stopPropagation(),
-    onclick: () => openFeedbackSheet({ about: task.task_id, title: turnRequestLabel(task) }),
+    onclick: () => openFeedbackSheet({ about: task.task_id, title: turnRequestLabel(task), task }),
   }, flagIcon(16, 'currentColor'));
 }
 
@@ -21665,22 +21669,87 @@ function conversationFeedbackButton(conv) {
   }, flagIcon(16, 'currentColor'));
 }
 
+/** Where a style note's rewrite of this answer stands (answer-rewrite.ts);
+ *  null when there is nothing to say. */
+function answerRewriteLine(task) {
+  const r = task.answer_rewrite;
+  if (!r) return null;
+  const path = '/tasks/' + encodeURIComponent(task.task_id);
+  const action = (label, run) => h('button', {
+    class: 'linkish', type: 'button',
+    onclick: async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      try {
+        await run();
+        b.disabled = false;
+        pollTick().catch(() => {});
+      } catch (err) {
+        b.disabled = false;
+        if (err.status !== 401) showNotice('That did not work: ' + err.message);
+      }
+    },
+  }, label);
+  const words = {
+    working: 'Rewriting this answer from your note…',
+    done: 'Rewritten from your note.',
+    'needs-work': 'Not rewritten: your note asks for new work.',
+    unchanged: 'Not rewritten: your note asks for no change to the text.',
+    failed: 'This answer could not be rewritten.',
+  }[r.state];
+  const actions = [];
+  if (r.state === 'needs-work') {
+    // The sheet opens with the note filled in; its own Look into it sends it.
+    actions.push(action('Look into it', async () => openFeedbackSheet({ about: task.task_id, title: turnRequestLabel(task), task })));
+  }
+  if (r.state === 'failed') {
+    actions.push(action('Try again', async () => {
+      const saved = await api(path + '/flag');
+      await api(path + '/flag', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fit: saved.flag.fit, note: r.note }) });
+    }));
+  }
+  if (r.rewritten && r.state !== 'working') {
+    actions.push(action('Put the original back', () => api(path + '/rewrite', { method: 'DELETE' })));
+  }
+  if (!words && !actions.length) return null;
+  return h('p', { class: 'answer-rewrite', role: 'status' }, words ? h('span', null, words) : null, ...actions);
+}
+
 /**
  * The feedback capture sheet (spec 2026-09-13 §5.1.4): typed feedback about a
  * conversation or task, or "Record instead" to switch to the existing record
  * control flow. Sending creates a NEW conversation carrying `feedback_about` —
  * never a reply into the target — and the operator stays put (no awaitRoute,
- * no pollRoute).
+ * no pollRoute). On an answer it also takes a flag (`task`), saved on its own.
  */
-function openFeedbackSheet({ about, title }) {
+function openFeedbackSheet({ about, title, task }) {
   if (sheetEl) closeSheet();
   sheetTrigger = document.activeElement;
   const textarea = h('textarea', { class: 'field', 'aria-label': 'What is the feedback about?' });
+  // A flag on one answer (2026-12-23): was its model and thinking too heavy or
+  // too light, and how the answer should have been. Save starts no work; the
+  // routing brain reads it. Only an answer with a recorded model has one.
+  const flaggable = !!(task && task.worker_model);
+  let fit = null;
+  let touched = false;
+  const fitButtons = flaggable ? [['heavy', 'Too heavy'], ['right', 'About right'], ['light', 'Too light']].map(([value, label]) => {
+    const b = h('button', {
+      class: 'act act-quiet fit-pick', type: 'button', 'aria-pressed': 'false',
+      onclick: () => { touched = true; fit = fit === value ? null : value; paintFit(); },
+    }, label);
+    b.dataset.fit = value;
+    return b;
+  }) : [];
+  function paintFit() {
+    for (const b of fitButtons) b.setAttribute('aria-pressed', String(b.dataset.fit === fit));
+  }
   const staging = makeAttachmentStaging();
   const send = h('button', {
     class: 'act act-primary icon-btn', type: 'button',
     'aria-label': 'Send feedback', title: 'Send feedback',
-  }, planeIcon(18, 'currentColor'));
+  }, flaggable ? 'Look into it' : planeIcon(18, 'currentColor'));
+  if (flaggable) send.className = 'act act-quiet';
+  const save = flaggable ? h('button', { class: 'act act-primary', type: 'button' }, 'Save') : null;
   const cancel = h('button', {
     class: 'act act-quiet icon-btn', type: 'button',
     'aria-label': 'Cancel', title: 'Cancel',
@@ -21700,9 +21769,47 @@ function openFeedbackSheet({ about, title }) {
     'aria-label': 'Send feedback',
   },
     h('div', { class: 'pill-row' }, ...pillChildren),
+    ...(flaggable ? [
+      h('div', { class: 'fit-box' },
+        h('div', { class: 'sheet-secondary' }, 'Model and thinking: ' + workProvenanceText(task)),
+        h('div', { class: 'fit-row', role: 'group', 'aria-label': 'Was the model and thinking right?' }, ...fitButtons)),
+    ] : []),
     textarea,
+    ...(flaggable ? [h('div', { class: 'sheet-secondary' }, task.state === 'done'
+      ? 'Save rewrites this answer from your note. Look into it starts new work.'
+      : 'Save keeps it for learning. Look into it starts work on it.')] : []),
     staging.row,
-    h('div', { class: 'act-row' }, staging.mediaButton, staging.fileButton, send, cancel, record));
+    ...(save ? [h('div', { class: 'act-row fit-act' }, save, send)] : []),
+    h('div', { class: 'act-row' }, staging.mediaButton, staging.fileButton, ...(save ? [] : [send]), cancel, record));
+  if (flaggable) {
+    textarea.placeholder = 'How should the answer have been? (optional)';
+    const flagPath = '/tasks/' + encodeURIComponent(about) + '/flag';
+    api(flagPath).then((r) => {
+      if (touched || !r || !r.flag) return;
+      fit = r.flag.fit;
+      if (!textarea.value) textarea.value = r.flag.note;
+      paintFit();
+    }).catch(() => { /* an older server: nothing saved to show */ });
+    const putFlag = () => api(flagPath, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fit, note: textarea.value.trim() }) });
+    // A pick made before Look into it or a recording is kept too.
+    const keepPick = () => { if (touched) putFlag().catch(() => showNotice('The flag on the model was not saved.')); };
+    send.addEventListener('click', () => { if (textarea.value.trim() || staging.files().length > 0) keepPick(); });
+    record.addEventListener('click', keepPick);
+    save.addEventListener('click', async () => {
+      if (staging.files().length > 0) { showNotice('Files only go with Look into it.'); return; }
+      save.disabled = true;
+      try {
+        const saved = await putFlag();
+        closeSheet();
+        const rewriting = !!(saved && saved.rewriting);
+        showNotice(rewriting ? 'Saved. Rewriting this answer.' : fit ? 'Saved. It will guide later choices.' : textarea.value.trim() ? 'Saved.' : 'Flag removed.');
+        if (rewriting) pollTick().catch(() => {});
+      } catch (e) {
+        save.disabled = false; // the sheet stays open, so nothing typed is lost
+        if (e.status !== 401) showNotice('Could not save: ' + e.message);
+      }
+    });
+  }
   cancel.addEventListener('click', closeSheet);
   scrimEl.addEventListener('click', closeSheet);
   send.addEventListener('click', async () => {

@@ -39,12 +39,15 @@ import {
   DEAD_GRACE_MS,
   VOICE_TASK_ID_RE,
   orchestrationTurnCloseJob,
+  servedWorkerIsLive,
+  WORKER_SUPERVISION_MAX_AGE_MS,
   type CloseText,
 } from '../src/lib/maintenance/jobs/orchestration-turn-close.js';
 import { readCompletionDedup } from '../src/lib/maintenance/jobs/orchestration-turn-complete-state.js';
 import type { AsyncWorkRow } from '../src/lib/observations.js';
 import { selectRunningWithoutDispatch } from '../src/lib/maintenance/jobs/voice-inbox-fallback.js';
 import { findJob } from '../src/lib/maintenance/registry.js';
+import type { WorkerPidEntry } from '../src/worker-pids.js';
 
 let tempDir: string;
 
@@ -69,6 +72,7 @@ interface CloseDetail {
   killed?: number[];
   waiting?: string[];
   skipped?: string[];
+  workerLive?: string[];
   pruned?: string[];
   stateWritten?: boolean;
   queued?: string[];
@@ -106,6 +110,7 @@ interface FixtureTask {
   origin?: string | null;
   updatedAt?: string;
   conversationId?: string;
+  dispatchId?: string;
 }
 
 /** The columns the two readers touch (selectRunningWithoutDispatch's SELECT
@@ -138,9 +143,9 @@ function seedLedger(dbPath: string, tasks: FixtureTask[]): void {
   for (const t of tasks) {
     const updatedAt = t.updatedAt ?? '2026-10-28T17:00:00.000Z';
     db.prepare(
-      `INSERT INTO tasks (task_id, tenant_id, conversation_id, routed_to, request_text, state, updated_at, created_at)
-       VALUES (?, 't-1', ?, NULL, 'the request', ?, ?, ?)`
-    ).run(t.taskId, t.conversationId ?? 'vi-000000000000', t.state, updatedAt, updatedAt);
+      `INSERT INTO tasks (task_id, tenant_id, conversation_id, routed_to, request_text, state, updated_at, created_at, worker_dispatch_id)
+       VALUES (?, 't-1', ?, NULL, 'the request', ?, ?, ?, ?)`
+    ).run(t.taskId, t.conversationId ?? 'vi-000000000000', t.state, updatedAt, updatedAt, t.dispatchId ?? null);
     if (t.origin !== null) {
       const payload = t.origin === undefined ? JSON.stringify({ source: 'text' }) : JSON.stringify({ source: 'text', origin: t.origin });
       db.prepare(
@@ -160,7 +165,11 @@ interface Harness {
   run: (nowMs: number, rows: AsyncWorkRow[]) => Promise<{ touched: number; detail?: Record<string, unknown> }>;
 }
 
-function makeHarness(tasks: FixtureTask[]): Harness {
+/** Default: no served turn has a live worker. */
+function makeHarness(
+  tasks: FixtureTask[],
+  isServedWorkerLive: (dispatchId: string | null, now: number) => Promise<boolean> = async () => false
+): Harness {
   const ledgerPath = join(tempDir, 'voice-inbox', 'ledger.sqlite');
   seedLedger(ledgerPath, tasks);
   const statePath = join(tempDir, 'orchestration-turn-close-state.json');
@@ -170,6 +179,7 @@ function makeHarness(tasks: FixtureTask[]): Harness {
   const run = async (nowMs: number, rows: AsyncWorkRow[]) =>
     runOrchestrationTurnClose(nowMs, {
       readLiveAsyncWork: async () => rows,
+      isServedWorkerLive,
       closeTask: async (taskId, text) => {
         closeCalls.push({ taskId, text });
         return true;
@@ -364,6 +374,127 @@ describe('orchestration-turn-close: the cancel binding (§2.5)', () => {
     await h.run(T0, [row({ live: true, pid: null, state: 'running' })]);
     assert.equal(h.killCalls.length, 0);
     assert.equal(h.closeCalls.length, 0);
+  });
+});
+
+// --- the turn's own worker, and one grace window per run --------------------------
+
+describe('orchestration-turn-close: never close a turn with a live worker', () => {
+  const state = () => [{ taskId: TASK, state: 'running' }];
+
+  it('T1: a live worker holds the turn open; once it is gone a fresh window runs', async () => {
+    let live = true;
+    const h = makeHarness(state(), async () => live);
+
+    await h.run(T0, [row()]);
+    let res = await h.run(T0 + DEAD_GRACE_MS, [row()]);
+    assert.equal(h.closeCalls.length, 0);
+    assert.deepEqual(detailOf(res).workerLive, [TASK]);
+
+    live = false;
+    res = await h.run(T0 + 2 * DEAD_GRACE_MS, [row()]);
+    assert.deepEqual(detailOf(res).waiting, [TASK]);
+    assert.equal(h.closeCalls.length, 0);
+    res = await h.run(T0 + 3 * DEAD_GRACE_MS, [row()]);
+    assert.deepEqual(detailOf(res).closed, [TASK]);
+  });
+
+  it('T2: a pass with no row drops the stamp', async () => {
+    const h = makeHarness(state());
+    await h.run(T0, [row()]);
+    await h.run(T0 + 60_000, []);
+    await h.run(T0 + DEAD_GRACE_MS, [row()]);
+    assert.equal(h.closeCalls.length, 0);
+  });
+
+  it('T3: a stamp older than the row transition restarts the window', async () => {
+    const h = makeHarness(state());
+    await h.run(T0, [row()]);
+    const later = row({ lastTransitionAt: new Date(T0 + 60_000).toISOString() });
+    await h.run(T0 + DEAD_GRACE_MS, [later]);
+    assert.equal(h.closeCalls.length, 0);
+    await h.run(T0 + 2 * DEAD_GRACE_MS, [later]);
+    assert.equal(h.closeCalls.length, 1);
+  });
+
+  it('T3b: a newer transition on a later row restarts the window before an older row can close', async () => {
+    const h = makeHarness(state());
+    await h.run(T0, [row()]);
+    const newer = row({ laneId: 'other', lastTransitionAt: new Date(T0 + 60_000).toISOString() });
+    await h.run(T0 + DEAD_GRACE_MS, [row(), newer]);
+    assert.equal(h.closeCalls.length, 0);
+    await h.run(T0 + 2 * DEAD_GRACE_MS, [row(), newer]);
+    assert.equal(h.closeCalls.length, 1);
+  });
+
+  it('T4: one live row among several keeps the task from closing, in either order', async () => {
+    const h = makeHarness(state());
+    const live = row({ live: true, laneId: 'other' });
+    await h.run(T0, [live, row()]);
+    await h.run(T0 + DEAD_GRACE_MS, [row(), live]);
+    assert.equal(h.closeCalls.length, 0);
+  });
+
+  it('T5: a throwing liveness check closes nothing and keeps the stamp', async () => {
+    let broken = false;
+    const h = makeHarness(state(), async () => {
+      if (broken) throw new Error('registry boom');
+      return false;
+    });
+    await h.run(T0, [row()]);
+    broken = true;
+    await h.run(T0 + DEAD_GRACE_MS, [row()]);
+    assert.equal(h.closeCalls.length, 0);
+    broken = false;
+    await h.run(T0 + DEAD_GRACE_MS + 60_000, [row()]);
+    assert.equal(h.closeCalls.length, 1);
+  });
+
+  it('T6: servedWorkerIsLive needs an alive pid under a fresh heartbeat, or a durable run between hosts', async () => {
+    const ID = 'abc123def456';
+    const entry = (over: Partial<WorkerPidEntry> = {}): WorkerPidEntry => ({
+      pid: 100,
+      spawnedBy: 1,
+      worker: 'claude',
+      skill: 'pwa',
+      dispatchId: ID,
+      startedAt: new Date(T0).toISOString(),
+      descendants: [101],
+      heartbeatAt: T0,
+      ...over,
+    });
+    const alive = (...up: number[]) => ({
+      areProcessesAliveFn: async (pids: number[]) => new Map(pids.map((p) => [p, up.includes(p)])),
+    });
+    const stale = T0 - WORKER_SUPERVISION_MAX_AGE_MS - 60_000;
+
+    assert.equal(await servedWorkerIsLive(ID, [entry()], T0, alive(101)), true);
+    assert.equal(await servedWorkerIsLive(ID, [entry({ heartbeatAt: stale })], T0, alive(101)), false);
+    assert.equal(await servedWorkerIsLive(ID, [entry()], T0, alive()), false);
+    assert.equal(await servedWorkerIsLive(ID, [], T0, alive(100)), false);
+    assert.equal(await servedWorkerIsLive(null, [entry()], T0, alive(100)), false);
+    // No process has this pid, so both the spawner and the run read dead.
+    const NO_PID = 2 ** 30;
+    const durable = entry({
+      pid: NO_PID,
+      spawnedBy: NO_PID,
+      descendants: [],
+      durable: { stdoutPath: 'o', stdoutOffset: 0, stderrPath: 'e', exitPath: 'x', promptPath: 'p', spawnedAtMs: T0 },
+    });
+    assert.equal(await servedWorkerIsLive(ID, [durable], T0, alive()), true);
+    // The default probe (no injected deps) reads a real running pid as alive.
+    const self = entry({ pid: process.pid, descendants: [] });
+    assert.equal(await servedWorkerIsLive(ID, [self], T0), true);
+  });
+
+  it('T7: the ledger worker_dispatch_id reaches the liveness check', async () => {
+    const seen: Array<string | null> = [];
+    const h = makeHarness([{ taskId: TASK, state: 'running', dispatchId: 'abc123def456' }], async (id) => {
+      seen.push(id);
+      return false;
+    });
+    await h.run(T0, [row()]);
+    assert.deepEqual(seen, ['abc123def456']);
   });
 });
 

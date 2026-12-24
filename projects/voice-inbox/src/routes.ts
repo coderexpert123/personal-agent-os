@@ -107,6 +107,8 @@ import {
   notesSummary,
   seedForkNotes,
 } from './thread-notes-store.js';
+import { parseFlag, readFlag, saveFlag } from './answer-flags.js';
+import { restoreAnswer, rewriteView, startRewrite, type RewriteModel } from './answer-rewrite.js';
 import { clearDoneTodos, createTodo, deleteTodo, listTodos, setTodo, TodoError, TODO_SHORT_MAX } from './todos.js';
 import { kickEngine } from './bridge-writer.js';
 import {
@@ -217,7 +219,7 @@ import type { ScreencastStore } from './screencast-store.js';
 import type { ScreencastInputStore } from './screencast-input-store.js';
 import { handleLiveRoute } from './routes-live.js';
 import { handleFrameTicketRoute } from './frame-ticket-route.js';
-import { handlePhoneRoute, handlePhoneSummary, phoneQueueDir } from './phone-remote-route.js';
+import { handlePhoneRoute, handlePhoneSummary, phoneQueueDir, repinPhoneLink } from './phone-remote-route.js';
 import { defaultLiveDeps, handleVoiceLiveRoute, liveDir } from './live-mode-route.js';
 import type { LiveOutcome } from './live-mode.js';
 import { createCommandPalette } from './command-palette.js';
@@ -945,6 +947,12 @@ export interface ApiResponse {
 }
 
 export interface RouteDeps {
+  /** The flags on answers (answer-flags.ts); PA_HOME/answer-flags.jsonl by default. */
+  answerFlagsPath?: string;
+  /** Where rewritten answers keep their first text, and the model that rewrites
+   *  (answer-rewrite.ts); PA_HOME/answer-rewrites and the tool-less ladder by default. */
+  answerRewriteDir?: string;
+  answerRewriteModel?: RewriteModel;
   db: Database.Database;
   config: VoiceInboxConfig;
   /** Follow-ups v2 (2026-11-15): the channel engine's follow-up engine —
@@ -1524,6 +1532,7 @@ export type Router = ((req: ApiRequest) => Promise<ApiResponse>) & {
 };
 
 export function createRouter(deps: RouteDeps): Router {
+  const rewriteDir = deps.answerRewriteDir ?? join(paHome(), 'answer-rewrites');
   // Sliding-window rate limiter state lives per-router (one per server).
   const exchangeHits = new Map<string, number[]>();
   const pairMintHits = new Map<string, number[]>();
@@ -1904,7 +1913,7 @@ export function createRouter(deps: RouteDeps): Router {
     if (rest[0] === 'phone' && rest.length === 2 && rest[1] === 'summary') {
       return handlePhoneSummary(req, method, tenant.role, phoneQueueDir(deps.db));
     }
-    if (rest[0] === 'phone') return handlePhoneRoute(req, method, rest, tenant.role, phoneQueueDir(deps.db));
+    if (rest[0] === 'phone') return handlePhoneRoute(req, method, rest, tenant.role, phoneQueueDir(deps.db), Date.now, repinPhoneLink);
     // Live voice control of the phone (live-mode.ts): what the phone heard comes here and
     // the answer says what it does next. Words for the assistant become a normal message.
     if (rest[0] === 'voice-live') {
@@ -1935,7 +1944,8 @@ export function createRouter(deps: RouteDeps): Router {
         return last.state === 'done' && turns.every((t) => ['done', 'failed', 'cancelled'].includes(t.state))
           ? { state: 'done', conversation, text: last.result_short ?? last.result_summary ?? '', more: last.result_summary ?? '' } : { state: 'working', conversation, text: '' };
       };
-      return handleVoiceLiveRoute(req, method, rest, tenant.role, defaultLiveDeps(liveDir(deps.db), { toAssistant, cancel, outcome }));
+      const dir = liveDir(deps.db), assistant = { toAssistant, cancel, outcome };
+      return handleVoiceLiveRoute(req, method, rest, tenant.role, defaultLiveDeps(dir, assistant), () => defaultLiveDeps(dir, assistant, undefined, undefined, 'mac'));
     }
 
     // --- Dictation endpoints (WP-1) -----------------------------------------
@@ -2715,6 +2725,29 @@ export function createRouter(deps: RouteDeps): Router {
     // GET /tasks/:id/events?after=
     if (rest.length === 3 && rest[2] === 'events' && method === 'GET') {
       return eventsHandler(req, task);
+    }
+
+    // /tasks/:id/flag — was the setting right, and how should the answer have
+    // been. Operator only: the flags steer the routing brain for the machine.
+    if (rest.length === 3 && rest[2] === 'flag') {
+      if (tenant.role !== 'operator') return errorBody(403, 'operator role required');
+      const path = deps.answerFlagsPath ?? join(paHome(), 'answer-flags.jsonl');
+      if (method === 'GET') return json({ ok: true, flag: readFlag(path, task.task_id) });
+      if (method !== 'PUT') return errorBody(405, 'method not allowed');
+      const body = asObject(req.body);
+      if (!body) return errorBody(400, 'invalid json');
+      const flag = parseFlag(body);
+      if (typeof flag === 'string') return errorBody(400, flag);
+      saveFlag(path, task, flag);
+      const rewrite = startRewrite({ db: deps.db, dir: rewriteDir, model: deps.answerRewriteModel }, task, flag.note);
+      return json({ ok: true, flag, rewriting: rewrite !== undefined });
+    }
+
+    // DELETE /tasks/:id/rewrite — put back the text a style note rewrote.
+    if (rest.length === 3 && rest[2] === 'rewrite') {
+      if (tenant.role !== 'operator') return errorBody(403, 'operator role required');
+      if (method !== 'DELETE') return errorBody(405, 'method not allowed');
+      return restoreAnswer({ db: deps.db, dir: rewriteDir }, task) ? json({ ok: true }) : errorBody(409, 'nothing to put back');
     }
 
     // GET /tasks/:id/audio — the original recording, voice tasks only.
@@ -4009,6 +4042,7 @@ export function createRouter(deps: RouteDeps): Router {
         ...(operatorInputAt !== null ? { operator_input_at: operatorInputAt } : {}),
         attachments: attachmentEntries(deps.filesDir, task.task_id),
         events: listEvents(deps.db, task.tenant_id, task.task_id).map(publicEvent),
+        ...rewriteView(rewriteDir, task.task_id),
         input_requests: listInputRequests(deps.db, task.tenant_id, task.task_id).map((r) =>
           detailInputRequest(r, deps.answersDir)
         ),
@@ -4288,6 +4322,7 @@ export function createRouter(deps: RouteDeps): Router {
         }),
         ...(partsOn ? { answer_parts: projectTurnParts({ turn: fresh, glanceLines: turnGlance, followupByTask, events: rawEvents }) } : {}),
         ...(followupByTask.has(t.task_id) ? { followup: followupByTask.get(t.task_id) } : {}),
+        ...rewriteView(rewriteDir, t.task_id),
         ...(redirectMarks.has(t.task_id) ? { redirect_marks: redirectMarks.get(t.task_id) } : {}),
       });
     }

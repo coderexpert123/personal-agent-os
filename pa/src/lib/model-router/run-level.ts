@@ -29,6 +29,8 @@ import { DIFFICULTY_BAR, modelScore, runKey, scoreKey } from './model-scores.js'
 import type { ModelScore } from './model-scores.js';
 import type { Allowance } from './quota-headroom.js';
 import { EFFORT_RANK, SUFFIX_EFFORT_WORKERS, splitSuffixEffort } from './suffix-effort.js';
+import { flagExamples } from './answer-flags.js';
+import type { AnswerFlag, Fit } from './answer-flags.js';
 
 const TEXT_CHARS = 4000;
 const CONTEXT_CHARS = 2000;
@@ -69,6 +71,11 @@ export const RUN_INSTRUCTIONS =
   'context_digest and running_now. A short go-ahead, answer or correction ("yes, do it", "fix everything", "continue") is ' +
   'as hard as the work it starts or continues; only passing on finished work (posting, sending, saving it) is light. What ' +
   'each option uses already counts reading this conversation again, so do not keep running_now for that reason. difficulty is a first estimate, from 1 (trivial) to 5 (hardest).';
+
+/** Added only when this person has flagged earlier settings (answer-flags.ts). */
+export const FLAGGED_INSTRUCTIONS =
+  ' flagged lists earlier requests of this person, what ran, and what they said about that setting. For work like it, follow ' +
+  'their verdict: lighter than what they called too heavy, stronger than what they called too light.';
 
 /** Asked only when the conversation has an earlier answer (operator,
  *  2026-12-17, vi-e7e4b4678d8b): the judgment above tends to pick the same light
@@ -315,6 +322,11 @@ export interface RunLevelInput {
    *  treated like an answer that missed, so only something above lastRun is
    *  offered, and the turn is stamped raised. */
   askedUp?: boolean;
+  /** What the person said about earlier settings, newest first. */
+  flags?: readonly AnswerFlag[];
+  /** Their verdict on lastRun itself. "light" moves this turn up like an answer
+   *  that missed; "heavy" keeps it below lastRun unless this message is harder. */
+  lastFit?: Fit;
   /** This conversation's earlier turns, newest first. */
   recent?: readonly RecentRun[];
   allowance?: ReadonlyMap<string, Allowance>;
@@ -505,13 +517,18 @@ async function decide(input: RunLevelInput, wish: string | undefined, settled: b
     // for when nothing else is good enough (operator, 2026-12-17, vi-b1a481c5979f).
     const careful = scored && !named && difficulty < 5 && [...offered].some((o) => !isDear(o) && clears(o));
     const judgesLast = input.lastRun !== undefined && (input.contextDigest ?? '').trim() !== '';
+    // They called the last setting too heavy: something lighter must be on offer.
+    const lighter = input.lastFit === 'heavy' && last !== undefined && input.askedUp !== true && difficulty <= (input.lastScore ?? difficulty)
+      ? cheap.filter((o) => o.strength < last.strength) : [];
+    if (last !== undefined && lighter.length > 0 && ![...offered].some((o) => o.strength < last.strength)) offered.add([...lighter].sort(byStrength).at(-1)!);
     const list = [...offered].filter((o) => !careful || judgesLast || input.askedUp === true || !isDear(o)).sort(byStrength);
     if (list.length === 0) return unchanged;
     const onDear = careful && judgesLast && last !== undefined && isDear(last);
 
     // 4. Ask.
+    const flagged = flagExamples(input.text, input.flags ?? []);
     const questions: Record<string, TypeSafeQuestion> = {};
-    if (list.length > 1) questions.run = choice(RUN_INSTRUCTIONS, list.map((o) => [o.id, optionText(o)] as const));
+    if (list.length > 1) questions.run = choice(RUN_INSTRUCTIONS + (flagged.length > 0 ? FLAGGED_INSTRUCTIONS : ''), list.map((o) => [o.id, optionText(o)] as const));
     // A hand-up has no finished answer to judge: the run asked for more itself.
     if (judgesLast && input.askedUp !== true) questions.last_answer = choice(LAST_ANSWER_INSTRUCTIONS, LAST_ANSWER_OPTIONS);
     if (input.askedUp === true && last !== undefined) questions.hand_up = choice(HAND_UP_INSTRUCTIONS, HAND_UP_OPTIONS);
@@ -532,6 +549,7 @@ async function decide(input: RunLevelInput, wish: string | undefined, settled: b
         ...(input.askedBefore !== undefined ? { asked_before: input.askedBefore.replace(':', ' ') } : {}),
         ...(input.runningNow ? { running_now: input.runningNow } : {}),
         ...(Object.keys(allowance).length > 0 ? { allowance } : {}),
+        ...(questions.run && flagged.length > 0 ? { flagged } : {}),
       },
       questions,
     }, { purpose: 'run-level', lenient: true });
@@ -551,18 +569,20 @@ async function decide(input: RunLevelInput, wish: string | undefined, settled: b
     const handUp = answers.hand_up;
     const raiseP = handUp?.type === 'choice' ? handUp.probabilities?.raise ?? (handUp.choice === 'raise' ? 1 : 0) : undefined;
     const handUpStays = input.askedUp === true && last !== undefined && raiseP !== undefined && raiseP < RAISE_SURE;
-    const missed = (input.askedUp === true && !handUpStays) || (missedP ?? 0) >= MISSED_SURE;
+    const missed = (input.askedUp === true && !handUpStays) || (missedP ?? 0) >= MISSED_SURE || input.lastFit === 'light';
     const stay = answers.stay?.type === 'choice' ? answers.stay.probabilities?.still_hard ?? 0 : 0;
     // Off the expensive model again, unless its answer missed or the work is still
     // that hard. A recent raise then holds at the run from before it, which has most
     // of the conversation read already; a run on another assistant is never gone
     // back to, so there a cheaper model of this one takes over.
     const noDear = careful && !missed && !(onDear && stay >= STAY_SURE);
-    const allowed = noDear ? list.filter((o) => !isDear(o)) : list;
+    const noted = noDear ? list.filter((o) => !isDear(o)) : list;
+    const below = !missed && lighter.length > 0 ? noted.filter((o) => o.strength < last!.strength) : [];
+    const allowed = below.length > 0 ? below : noted;
     const base = !noDear || !last || !isDear(last) ? last
       : (input.recent ?? []).map((r) => (r.model !== undefined ? findRun(pool, { model: r.model, effort: r.effort }) : undefined)).find((o) => o && !isDear(o));
     // A wish that left the last run's model out leaves nothing to stay above.
-    const floor = limit !== undefined && !base ? undefined : missed ? (input.effortTried ? 'model' : 'above') : input.hold ? 'hold' : undefined;
+    const floor = limit !== undefined && !base ? undefined : missed ? (input.effortTried ? 'model' : 'above') : input.hold && below.length === 0 ? 'hold' : undefined;
     const options = floor === 'hold' && base && base !== last && !allowed.includes(base) ? [...allowed, base].sort(byStrength) : allowed;
     const left = floor && base && !(input.fixedModel && floor === 'model') ? withFloor(options, base, floor) : options;
     const run = answers.run;

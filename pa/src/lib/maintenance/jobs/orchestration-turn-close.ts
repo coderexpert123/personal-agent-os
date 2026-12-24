@@ -32,6 +32,14 @@
  * close a turn whose run is about to come back. The first dead reading is
  * recorded in the state file below; a row that reads live again clears it.
  *
+ * The window belongs to ONE run. A pass in which a task takes no dead reading
+ * drops its stamp, and a stamp older than the newest transition across the
+ * task's rows restarts the window.
+ *
+ * THE TURN'S OWN WORKER. A turn whose own worker is still running (ledger
+ * `worker_dispatch_id` in the worker-pids registry) is never closed by this
+ * job, whatever the run's row reads: that worker still owes the real answer.
+ *
  * THE CANCEL BINDING (§2.5). `recordFooter`'s stop control POSTs
  * `/tasks/<conv.latest_task_id>/cancel`, and when the served turn is still
  * open that id IS the served turn. Cancelling it must actually stop the run:
@@ -74,6 +82,8 @@ import Database from 'better-sqlite3';
 import { log } from '../../log.js';
 import { paHome } from '../../../paths.js';
 import { killProcessTree } from '../../../process-tree.js';
+import { isDurableAwaitingHost, isProcessAlive, listWorkerPids, type WorkerPidEntry } from '../../../worker-pids.js';
+import { collectDispatchAliveTargets, freshestSupervisionAgeMs } from './voice-inbox-fallback.js';
 import { voiceInboxLedgerPath, VOICE_INBOX_TERMINAL_STATES } from '../../voice-inbox-ledger.js';
 import { openReadonly } from '../../voice-inbox-transcribe.js';
 import { completeVoiceTask } from '../../decision-card.js';
@@ -91,6 +101,10 @@ export const JOB_EVERY_MS = DEAD_GRACE_MS;
  *  within the awareness window (2 h) of the lane's last write, so 24 h is
  *  comfortably past the point where a remembered close could matter. */
 export const CLOSED_RETENTION_MS = 24 * 60 * 60 * 1000;
+/** The served turn's worker counts as running only while its executor heartbeat
+ *  is younger than this, so lingering children of a finished worker never hold
+ *  a turn open forever. */
+export const WORKER_SUPERVISION_MAX_AGE_MS = 10 * 60 * 1000;
 
 /** The voice-inbox task-id grammar. A run launched without a resolvable
  *  `LANE_TASK_ID` names no turn — there is nothing to close. */
@@ -159,6 +173,8 @@ export function deriveCloseText(row: Pick<AsyncWorkRow, 'state' | 'brief'>): Clo
 /** The ledger state of one served turn. */
 export interface ServedTurnInfo {
   state: string;
+  /** The turn's own worker dispatch; null when the ledger records none. */
+  dispatchId: string | null;
 }
 
 /**
@@ -179,12 +195,12 @@ export function readTurnStates(
     const placeholders = ids.map(() => '?').join(',');
     const rows = db
       .prepare(
-        `SELECT task_id, state FROM tasks WHERE task_id IN (${placeholders})`
+        `SELECT task_id, state, worker_dispatch_id FROM tasks WHERE task_id IN (${placeholders})`
       )
-      .all(...ids) as Array<{ task_id: string; state: string }>;
+      .all(...ids) as Array<{ task_id: string; state: string; worker_dispatch_id: string | null }>;
     const out = new Map<string, ServedTurnInfo>();
     for (const row of rows) {
-      out.set(row.task_id, { state: row.state });
+      out.set(row.task_id, { state: row.state, dispatchId: row.worker_dispatch_id || null });
     }
     return out;
   } catch (err) {
@@ -199,6 +215,50 @@ export function readTurnStates(
       /* already closed or never opened */
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// The served turn's own worker
+// ---------------------------------------------------------------------------
+
+export interface ServedWorkerLiveDeps {
+  areProcessesAliveFn?: (pids: number[]) => Promise<Map<number, boolean>>;
+}
+
+/** Signal 0 per pid. Not `areProcessesAlive`: its Windows process query reads
+ *  every pid as dead when it fails under load, and a failed query must never
+ *  read as a dead worker. Heartbeat freshness covers recycled pids. */
+async function signalZeroAlive(pids: number[]): Promise<Map<number, boolean>> {
+  return new Map(pids.map((pid) => [pid, isProcessAlive(pid)]));
+}
+
+/** True while the turn's own worker is running: a durable run waiting for its
+ *  next host, or a tracked pid alive under a fresh executor heartbeat. No
+ *  command-line scan: the registry entry is the only evidence. */
+export async function servedWorkerIsLive(
+  dispatchId: string | null,
+  entries: WorkerPidEntry[],
+  now: number,
+  deps: ServedWorkerLiveDeps = {}
+): Promise<boolean> {
+  if (!dispatchId) return false;
+  const own = entries.filter((entry) => entry.dispatchId === dispatchId);
+  if (own.length === 0) return false;
+  if (own.some((entry) => isDurableAwaitingHost(entry, now))) return true;
+  const alive = await collectDispatchAliveTargets(
+    dispatchId,
+    own,
+    deps.areProcessesAliveFn ?? signalZeroAlive,
+    async () => []
+  );
+  if (alive.size === 0) return false;
+  const age = freshestSupervisionAgeMs(dispatchId, own, now);
+  return age !== undefined && age < WORKER_SUPERVISION_MAX_AGE_MS;
+}
+
+async function defaultIsServedWorkerLive(dispatchId: string | null, now: number): Promise<boolean> {
+  if (!dispatchId) return false;
+  return servedWorkerIsLive(dispatchId, await listWorkerPids(), now);
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +364,9 @@ export interface OrchestrationTurnCloseDeps {
   readLiveAsyncWork?: ReadLiveAsyncWorkFn;
   /** §2.5's close. Default: `completeVoiceTask` — the ONE spawn. */
   closeTask?: CloseTaskFn;
+  /** Is the served turn's own worker running? Default: `servedWorkerIsLive`
+   *  over the real worker-pids registry. */
+  isServedWorkerLive?: (dispatchId: string | null, now: number) => Promise<boolean>;
   /** The stop-request kill. Default: `killProcessTree`. */
   killTree?: KillTreeFn;
   /** State file path for the close arm. Resolved at call time. */
@@ -336,6 +399,7 @@ export async function runOrchestrationTurnClose(
   const read = deps.readLiveAsyncWork ?? readLiveAsyncWork;
   const closeTask = deps.closeTask ?? defaultCloseTask;
   const killTree = deps.killTree ?? killProcessTree;
+  const isServedWorkerLive = deps.isServedWorkerLive ?? defaultIsServedWorkerLive;
   const queueVerificationTurn = deps.queueVerificationTurn ?? defaultQueueVerificationTurn;
 
   const stored = readCloseState(statePath);
@@ -382,6 +446,17 @@ export async function runOrchestrationTurnClose(
   const skippedIds: string[] = [];
   const queuedCompletionIds: string[] = [];
   const completionSkippedIds: string[] = [];
+  const workerLiveIds: string[] = [];
+  // Any live row for a task means the task is not dead, whatever its other rows read.
+  const liveTaskIds = new Set(rows.filter((row) => row.live === true).map((row) => row.taskId));
+  // Tasks that took or kept a dead reading this pass; every other stamp is dropped.
+  const deadThisPass = new Set<string>();
+  // Newest parseable transition across a task's rows, so row order never matters.
+  const newestTransition = new Map<string, number>();
+  for (const row of rows) {
+    const at = Date.parse(row.lastTransitionAt);
+    if (at > (newestTransition.get(row.taskId ?? '') ?? -Infinity)) newestTransition.set(row.taskId ?? '', at);
+  }
 
   for (const row of rows) {
     const taskId = typeof row.taskId === 'string' ? row.taskId : '';
@@ -392,7 +467,8 @@ export async function runOrchestrationTurnClose(
     const turn = turns.get(taskId);
     if (!turn) {
       // The ledger does not know this task (or it could not be read). Doing
-      // nothing is the only safe answer.
+      // nothing is the only safe answer, and an earlier stamp is kept.
+      deadThisPass.add(taskId);
       skippedIds.push(`${row.laneId}=unknown-task`);
       continue;
     }
@@ -481,7 +557,7 @@ export async function runOrchestrationTurnClose(
       continue;
     }
 
-    if (row.live === true) {
+    if (liveTaskIds.has(taskId)) {
       // The lane is alive: a relaunch or a slow brief. Clear any earlier dead
       // reading — the grace window restarts from scratch (§2.5).
       if (state.deadSince[taskId] !== undefined) {
@@ -491,8 +567,31 @@ export async function runOrchestrationTurnClose(
       continue;
     }
 
+    let workerIsLive: boolean;
+    try {
+      workerIsLive = await isServedWorkerLive(turn.dispatchId, nowMs);
+    } catch (err) {
+      log('warn', MODULE, 'the served worker liveness check threw; not closing this pass', {
+        taskId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      deadThisPass.add(taskId);
+      waitingIds.push(taskId);
+      continue;
+    }
+    if (workerIsLive) {
+      if (state.deadSince[taskId] !== undefined) {
+        delete state.deadSince[taskId];
+        dirty = true;
+      }
+      workerLiveIds.push(taskId);
+      continue;
+    }
+
+    deadThisPass.add(taskId);
     const deadSince = state.deadSince[taskId];
-    if (deadSince === undefined) {
+    // A stamp older than the task's newest transition belongs to an earlier state.
+    if (deadSince === undefined || (newestTransition.get(taskId) ?? -Infinity) > Date.parse(deadSince)) {
       state.deadSince[taskId] = new Date(nowMs).toISOString();
       dirty = true;
       waitingIds.push(taskId);
@@ -526,6 +625,12 @@ export async function runOrchestrationTurnClose(
     closedIds.push(taskId);
   }
 
+  for (const taskId of Object.keys(state.deadSince)) {
+    if (deadThisPass.has(taskId)) continue;
+    delete state.deadSince[taskId];
+    dirty = true;
+  }
+
   const stateWritten = dirty ? persist(statePath, state) : false;
   // Write completion dedup if we stamped any new entries (or pruned).
   let completionStateWritten = false;
@@ -548,6 +653,7 @@ export async function runOrchestrationTurnClose(
       closed: closedIds,
       killed: killedPids,
       waiting: waitingIds,
+      workerLive: workerLiveIds,
       skipped: skippedIds,
       pruned,
       stateFile: statePath,
@@ -659,7 +765,7 @@ export const orchestrationTurnCloseJob: MaintenanceJob = {
   host: 'pa',
   everyMs: JOB_EVERY_MS,
   description:
-    'Closes the OPERATOR turn a detached free stack waterfall run serves when the run DIED (async-work-visibility WP-2, SPEC §2.5; reattached 2026-10-28 when the dedicated orchestration turn retired). A waterfall run is an internal construct of the operator turn: its progress posts into that turn\'s task id (LANE_TASK_ID) and it closes nothing itself — a turn left open behind a dead run would show "working" forever. Every 5 minutes this job reads the async-work registry (readLiveAsyncWork over ~/.pa/observations/*.jsonl) and closes the turn every dead row names (row.taskId = LANE_TASK_ID = the operator turn the run belongs to) — the registry proves liveness from the run dispatch file\'s freshness and its pid, never from the executor\'s own say-so. The row must read dead on TWO consecutive passes at least 5 minutes apart (~/.pa/orchestration-turn-close-state.json), because lane-silence-watchdog kills and RELAUNCHES a silent lane and a relaunch writes a new pid; a row that reads live again clears the window. A turn whose ledger state is already cancelled is the app\'s stop control (recordFooter POSTs /tasks/<id>/cancel), so the job kills the row\'s pid before anything else — gated on the registry\'s live flag so a stale row\'s recycled pid is never killed. A turn already terminal is skipped (the orchestrating worker\'s own answer is history), and a closed turn is remembered for 24 h so a registry row outliving its close is not re-closed. The close text comes from the row alone (finished / finished-but-escalated / stopped before it finished, plus the last brief\'s display name) and is written through task_complete.py --task, the same spawn decision-card.ts uses (completeVoiceTask); task mode resolves the tenant from the row. Non-destructive (it writes the ledger, deletes no data), sheddable.',
+    'Closes the OPERATOR turn a detached free stack waterfall run serves when the run DIED (async-work-visibility WP-2, SPEC §2.5; reattached 2026-10-28 when the dedicated orchestration turn retired). A waterfall run is an internal construct of the operator turn: its progress posts into that turn\'s task id (LANE_TASK_ID) and it closes nothing itself — a turn left open behind a dead run would show "working" forever. Every 5 minutes this job reads the async-work registry (readLiveAsyncWork over ~/.pa/observations/*.jsonl) and closes the turn every dead row names (row.taskId = LANE_TASK_ID = the operator turn the run belongs to) — the registry proves liveness from the run dispatch file\'s freshness and its pid, never from the executor\'s own say-so. The row must read dead on TWO consecutive passes at least 5 minutes apart (~/.pa/orchestration-turn-close-state.json), because lane-silence-watchdog kills and RELAUNCHES a silent lane and a relaunch writes a new pid; a row that reads live again clears the window. A turn whose ledger state is already cancelled is the app\'s stop control (recordFooter POSTs /tasks/<id>/cancel), so the job kills the row\'s pid before anything else — gated on the registry\'s live flag so a stale row\'s recycled pid is never killed. A turn whose own worker is still running (worker_dispatch_id in the worker-pids registry) is never closed, and the dead-reading window belongs to one run. A turn already terminal is skipped (the orchestrating worker\'s own answer is history), and a closed turn is remembered for 24 h so a registry row outliving its close is not re-closed. The close text comes from the row alone (finished / finished-but-escalated / stopped before it finished, plus the last brief\'s display name) and is written through task_complete.py --task, the same spawn decision-card.ts uses (completeVoiceTask); task mode resolves the tenant from the row. Non-destructive (it writes the ledger, deletes no data), sheddable.',
   destructive: false,
   shedWhenDegraded: true,
   targets: [],

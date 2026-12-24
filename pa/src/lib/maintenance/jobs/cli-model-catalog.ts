@@ -34,7 +34,9 @@
  *     opencode/kilo rows; the docs fetch happens AT MOST ONCE per build.
  *  3. CLI CATALOG read (claude and its auth-only mirrors, e.g. aclaude): read the model catalog cache Claude Code
  *     itself keeps at `~/.claude/cache/model-catalog/<account>-cc.json`, with
- *     an installed-version gate from `.last-update-result.json`. Unreadable ⇒
+ *     an installed-version gate from `.last-update-result.json` AND the
+ *     `~/.local/share/claude/versions` directory (the higher wins: a manual
+ *     `claude update` leaves the result file stale). Unreadable ⇒
  *     the settings.json class below as a fallback.
  *  4. SETTINGS read (claude fallback, and its auth-only mirrors): re-read `~/.claude/settings.json`
  *     modelSettings keys every run, minus the alias ladder exclusions, plus the
@@ -1097,10 +1099,21 @@ function cliVersionGreater(a: [number, number, number], b: [number, number, numb
  * empty `models` list), or a version gate that rejects every candidate yields
  * null (the caller falls back). A sibling `published-floor.json` does not match
  * `-cc.json` and is ignored.
+ *
+ * The installed version is the HIGHEST of the version file's `version_to` and
+ * the `X.Y.Z` directory names under `versionsDir`: `claude update` run by hand
+ * does not rewrite `.last-update-result.json` (verified 2026-12-22: it still
+ * said 2.1.347 after an update to 2.1.355), and a gate from the stale value
+ * would hide models newer than it.
  */
-export function readClaudeModelCatalog(dir?: string, versionFile?: string): ClaudeModelCatalog | null {
+export function readClaudeModelCatalog(dir?: string, versionFile?: string, versionsDir?: string): ClaudeModelCatalog | null {
   const catalogDir = dir ?? join(homedir(), '.claude', 'cache', 'model-catalog');
   const versionPath = versionFile ?? join(homedir(), '.claude', '.last-update-result.json');
+  // The default versions directory is read only when the caller passed neither
+  // a version file nor a versions directory, so a test that injects versionFile
+  // never touches the real machine.
+  const versionsPath =
+    versionsDir ?? (versionFile === undefined ? join(homedir(), '.local', 'share', 'claude', 'versions') : undefined);
   let names: string[];
   try {
     names = readdirSync(catalogDir);
@@ -1112,7 +1125,19 @@ export function readClaudeModelCatalog(dir?: string, versionFile?: string): Clau
     const versionDoc: unknown = JSON.parse(readFileSync(versionPath, 'utf8'));
     if (isPlainObject(versionDoc)) installed = parseCliVersion(versionDoc['version_to']);
   } catch {
-    installed = null; // unreadable version file ⇒ no gate
+    installed = null; // unreadable version file ⇒ no gate from it
+  }
+  if (versionsPath !== undefined) {
+    try {
+      for (const name of readdirSync(versionsPath)) {
+        const version = parseCliVersion(name);
+        if (version !== null && (installed === null || cliVersionGreater(version, installed))) {
+          installed = version;
+        }
+      }
+    } catch {
+      // unreadable versions dir ⇒ keep whatever the version file said
+    }
   }
   let best: ClaudeModelCatalog | null = null;
   for (const name of names) {
