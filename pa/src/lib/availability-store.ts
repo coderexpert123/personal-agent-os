@@ -55,6 +55,8 @@ export interface WorkerCooldown {
   last_event: string;
   reason: string;
   classification?: RateLimitClassification;
+  /** The machine this rest was taken over from (shared limits); absent on this machine's own. */
+  shared_from?: string;
 }
 
 /** Per-worker fault-streak record — lives in worker-fault-streaks.json, NOT on

@@ -7,10 +7,8 @@ import { createWorld, World, localIso, PRIVATE_TOKEN } from './helpers/flow-worl
 const T = { timeout: 600_000 };
 const BROKEN_SUM = "export const tag = 'seed';\nexport function sum(a, b) {\n  return a - b;\n}\n";
 const sha12 = (x: string): string => x.slice(0, 12);
-// Every night here starts at a pinned 23:05 local, inside the 23:00-06:00 window, so the
-// fix-admission deadline is 06:00 (415 min away) whatever the wall clock reads. Unpinned, a
-// suite run at 03:38 local had 142 min left, under one fix attempt's caps: the loop admitted
-// nothing and these tests went red by time of day (public CI on merge 7af2711, 2026-12-10).
+// Every night here starts at a pinned 23:05 local, inside the 23:00-06:00 window, so the night's date never depends
+// on the wall clock.
 const NIGHT = (): { env: NodeJS.ProcessEnv } => ({ env: { PA_FLOW_NOW: localIso(0, 23, 5) } });
 
 async function world(fn: (w: World) => Promise<void>): Promise<void> {
@@ -71,18 +69,31 @@ test('a repaired night still runs the privacy read before main', T, () => world(
   } finally { await loop.stop(); }
 }));
 
-test('red that needs a protected path stops and pages', T, () => world(async (w) => {
-  w.outsiderMerge({ 'lib/sum.mjs': BROKEN_SUM }, 23);
+test('a repair that touches a protected path is thrown away and the next one is released', T, () => world(async (w) => {
+  const { q: m } = w.outsiderMerge({ 'lib/sum.mjs': BROKEN_SUM }, 26);
+  w.setFixerMode('protected-then-repair');
+  const loop = w.startPeerLoop(2_000);
+  try {
+    const r = await w.runRelease(NIGHT()).done;
+    assert.match(r.last, /^RELEASE FIXED-PROMOTED /, r.stdout + r.stderr);
+    const f = w.publicTip('main');
+    assert.equal(w.bare(w.pub, ['rev-list', '--parents', '-n', '1', f]), `${f} ${m}`, 'only the second repair is public');
+    assert.equal(w.bare(w.pub, ['diff', '--name-only', m, f]), 'lib/sum.mjs');
+  } finally { await loop.stop(); }
+}));
+
+test('red that needs a protected path stops after two tries and publishes nothing', T, () => world(async (w) => {
+  const { q: m } = w.outsiderMerge({ 'lib/sum.mjs': BROKEN_SUM }, 23);
   w.setFixerMode('protected');
   const r = await w.runRelease(NIGHT()).done;
   assert.equal(r.last, 'RELEASE STOPPED reason=protected-path', r.stdout + r.stderr);
+  assert.equal(w.fixerCalls(), 2);
   assert.equal(w.publicTip('main'), w.S0);
-  const pages = w.pages();
-  assert.equal(pages.length, 1, JSON.stringify(pages));
-  assert.equal(pages[0].subject, 'Nightly release stopped: protected-path');
+  assert.equal(w.publicTip('merge'), m);
+  assert.equal(w.pages().length, 0, 'the release-nightly job retries it and owns the page');
 }));
 
-test('red that survives the fix loop stops and pages', T, () => world(async (w) => {
+test('red that survives the fix loop stops', T, () => world(async (w) => {
   w.outsiderMerge({ 'lib/sum.mjs': BROKEN_SUM }, 24);
   w.setFixerMode('ineffective');
   const loop = w.startPeerLoop(2_000);
@@ -90,6 +101,6 @@ test('red that survives the fix loop stops and pages', T, () => world(async (w) 
     const r = await w.runRelease(NIGHT()).done;
     assert.equal(w.fixerCalls(), 2, 'two fix attempts expected');
     assert.equal(r.last, 'RELEASE STOPPED reason=red-after-fixes', r.stdout + r.stderr);
-    assert.equal(w.pagesWithSubject('Nightly release stopped: red-after-fixes'), 1);
+    assert.equal(w.pages().length, 0, 'the release-nightly job retries it and owns the page');
   } finally { await loop.stop(); }
 }));

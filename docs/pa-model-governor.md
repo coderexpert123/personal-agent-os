@@ -30,6 +30,20 @@ This is a second, independent cap on how many runs of ONE model group run at onc
 - **Operator commands**: `pa model-cap --list` prints the state; `--set <tag> <cap>` writes an operator row. `pa hop --from <ctx> [--model <id>] [--timeout <s>] [--guard git-stash] [--dispatch <id>] [--log <path>] -- <cmd>` wraps one CLI call and appends a row (tokens, timing, rate-limit evidence, `to`, `tag`, `log`) to `<PA_HOME>/logs/cli-hops.jsonl`, capped at the last 5,000 rows; `pa hop log` prints the tail. `--guard git-stash` puts a PATH shim ahead of `git` that refuses `git stash` (escape: `PA_ALLOW_GIT_STASH=1`); an absolute-path `git` bypasses it. Lanes wrap every CLI in `pa hop`; the opencode and kilo branches prefix `bash <shim>` because `pa hop` cannot exec extensionless npm shims on Windows.
 - **Doctor**: `pa doctor`'s workers section derives its probe list from config `workers:` (the historic four only when config has none), so a CLI added with `pa cli add` is probed without a code change.
 
+## Worker limits on the Models page, shared between machines (2026-12-24)
+
+- Settings → Models calls a tag's cap "Workers". `PATCH /api/v1/settings/models {workers: {"<cli>/<model>": n|null}}` goes through `setOperatorCaps`: a number (1 to `OPERATOR_CAP_MAX`, 32) writes an operator row, `null` hands the tag back to learning. `PA_MODEL_CAP_MAX` still bounds learned raises and `pa model-cap --set`.
+
+### One computer owns the shared limits (`lib/shared-limits/`)
+
+- **Owner**: the app server of one computer holds the numbers of all of them in memory (`owner.ts`), with a backup in `<PA_HOME>/shared-limits/memory.json` written a second after a change. It answers `POST /api/v1/shared-limits/sync` and `/claim` directly (tailnet or loopback, never through the relay), one key per computer; `owner.json` keeps only key hashes.
+- **Every linked computer**, the owner's own included, exchanges every 5 seconds and right after a change on its Models page (`exchange.ts`, started by the app server). No `link.json`: nothing is shared and nothing waits.
+  - Shared by all: assistant switches, model switches, operator worker limits. The change that reaches the owner last wins; a computer linking for the first time takes the owner's values. An unreadable or missing file never counts as a change.
+  - Shared only where the assistant is on the SAME subscription (one-way fingerprints, `lib/subscription-id.ts`): the newer usage and credit reading, account-wide limits hit (`shared_from` on the cooldown row; lifted when the other lifts it), a cap learned from a later refusal, running work.
+- **A worker starts only with the owner's yes**: `claimModelSlot` takes its local slot, then `roomFor` asks whether this computer's runs plus those elsewhere fit the cap; a no gives the slot back and asks again about once a second. The owner answers one question at a time, so two computers never take the last place together.
+- **Owner not answering** (1.5 s): the last numbers heard decide, and the total can pass the cap until it is back. A computer silent for 5 minutes counts as running nothing. `shared-limits-check` (every 5 minutes) refreshes the fingerprints half-hourly and alerts once a day after an hour out of touch.
+- **Linking a computer**: on the owner `pa shared-limits add <computer> --url <address of the owner's app> --out <file>`; copy the file over ssh; there `pa shared-limits join <file>`, then delete the file. The owner links itself the same way with its loopback address. `pa shared-limits remove <computer>` ends it; `status` shows both sides. Installs that share a computer each need their own name.
+
 ## Cap raises, catalogue copies and defaults (2026-12-04/05)
 
 - **Cap raise rule (2026-12-05)**: `noteModelRunSuccess`'s quiet window runs from the last penalty or raise. Never re-add a prior-penalty precondition; it froze healthy tags at the default cap. Pin: `model-concurrency.test.ts`.

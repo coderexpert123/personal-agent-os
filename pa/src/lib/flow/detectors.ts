@@ -19,9 +19,10 @@ import { loadState, type DetectorState } from './detector-state.js';
 import { lsRemoteTip, runGit, scriptsDir, type FlowContext } from './run-git.js';
 
 // ------------------------------------------------------------------------------------ subjects ----
-/** The seven page subjects of 2.12 (exact prefixes). None may be demoted by alert-demotion.ts. */
+/** The page subjects of 2.12 (exact prefixes). None may be demoted by alert-demotion.ts. */
 export const FLOW_SUBJECTS = {
   stopped: (reason: string): string => `Nightly release stopped: ${reason}`,
+  failing: (n: number, reason: string): string => `Nightly release failed ${n} times in a row: ${reason}`,
   skipped2: (reason: string): string => `Nightly release skipped two nights: ${reason}`,
   queued24: (approval: string): string => `Publication waiting over 24 hours: ${approval}`,
   alarm: (check: string): string => `Release flow alarm: ${check}`,
@@ -133,7 +134,7 @@ export function runnerCaps(ctx: FlowContext): RunnerCaps | null {
 export function journalDir(ctx: FlowContext): string {
   return join(ctx.paHome, 'push-flow-journal', 'framework.release');
 }
-export interface JournalDoc { runId?: string; status?: string; pid?: number; startedAtMs?: number; heartbeatAtMs?: number; currentStep?: string; steps?: Record<string, { status?: string; completedAtMs?: number }> }
+export interface JournalDoc { runId?: string; status?: string; pid?: number; startedAtMs?: number; heartbeatAtMs?: number; currentStep?: string; currentStepAtMs?: number; steps?: Record<string, { status?: string; completedAtMs?: number }> }
 export function readJournals(ctx: FlowContext): Array<{ path: string; doc: JournalDoc }> {
   const dir = journalDir(ctx);
   if (!existsSync(dir)) return [];
@@ -148,19 +149,39 @@ export function readJournals(ctx: FlowContext): Array<{ path: string; doc: Journ
   return out.sort((a, b) => (b.doc.startedAtMs ?? 0) - (a.doc.startedAtMs ?? 0));
 }
 
-/** Current step of a journal and when it began (the later of the run start and the last completed step).
- *  `order` is the runner's step order (from `--print-caps`), used only when the journal names none. */
+const IN_FLIGHT = new Set(['running', 'judgment', 'rerun']);
+export const inFlight = (doc: JournalDoc): boolean => IN_FLIGHT.has(doc.status ?? 'running');
+
+/** The run that is working now: an unfinished journal with a fresh heartbeat. Whatever the clock says, such a run is
+ *  never reported missing, stopped or doubled. */
+export function liveRunner(ctx: FlowContext, now: Date): JournalDoc | null {
+  const live = readJournals(ctx).find((j) => inFlight(j.doc) && now.getTime() - (j.doc.heartbeatAtMs ?? 0) <= HEARTBEAT_MAX_MIN * MIN);
+  return live ? live.doc : null;
+}
+
+/** The night's last word: its newest `terminal` row after its newest `dispatched` row (the file is append-only, so file
+ *  order is time order). Undefined while the newest attempt has not ended. */
+export function latestTerminal(rows: NightRow[], night: string): NightRow | undefined {
+  const own = rows.filter((r) => r.night === night);
+  const last = own[own.length - 1];
+  return last?.event === 'terminal' ? last : undefined;
+}
+
+/** Current step of a journal and when it began: the journal's own `currentStepAtMs`, else the later of the run start and
+ *  the last completed step. `order` is the runner's step order (from `--print-caps`), used only when the journal names none. */
 export function currentStepOf(doc: JournalDoc, order: string[] = []): { step: string; sinceMs: number } {
   const steps = doc.steps ?? {};
   let since = doc.startedAtMs ?? 0;
   for (const s of Object.values(steps)) if (s.status === 'done' && typeof s.completedAtMs === 'number') since = Math.max(since, s.completedAtMs);
   const step = typeof doc.currentStep === 'string' ? doc.currentStep : order.find((s) => steps[s]?.status !== 'done') ?? 'report';
-  return { step, sinceMs: since };
+  return { step, sinceMs: typeof doc.currentStepAtMs === 'number' ? doc.currentStepAtMs : since };
 }
 
 /** The cap of `step` in minutes: the runner's own number, overridden by `flow.caps` where the runner
- *  would override it; null when the runner cannot be read or does not know the step. */
-export function capMinutes(ctx: FlowContext, step: string): number | null {
+ *  would override it; null when the runner cannot be read or does not know the step. A fix-loop step carries its
+ *  attempt number (`fixci-2`), and `fixprivacy` runs under the cap of `privacy`, as in the runner. */
+export function capMinutes(ctx: FlowContext, name: string): number | null {
+  const step = name === 'fixprivacy' ? 'privacy' : name.replace(/-\d+$/, '');
   const rc = runnerCaps(ctx);
   if (!rc || !(step in rc.caps)) return null;
   const override = ctx.flow.caps?.[step];
@@ -171,22 +192,22 @@ export function evalOnHost(ctx: FlowContext, now: Date, input: DetectInput = {})
   const w = currentWindow(ctx, now);
   if (!w) return { alarms: [] };
   const nowMs = now.getTime();
-  const rows = (input.nights ?? readNights(ctx.paHome)).filter((r) => r.night === w.night);
-  const dispatched = rows.find((r) => r.event === 'dispatched');
-  const terminal = rows.find((r) => r.event === 'terminal');
-  if (terminal) return { alarms: [] };
-  if (!dispatched) {
-    return nowMs >= w.startMs + DISPATCH_GRACE_MIN * MIN ? { alarms: [{ reason: 'not-dispatched' }] } : { alarms: [] };
-  }
-  if (nowMs >= w.deadlineMs) return { alarms: [{ reason: 'no-terminal' }] };
-  const dispatchedMs = new Date(dispatched.at).getTime();
-  const j = readJournals(ctx).find((x) => (x.doc.startedAtMs ?? 0) >= dispatchedMs - MIN);
-  if (!j) {
+  const rows = input.nights ?? readNights(ctx.paHome);
+  if (latestTerminal(rows, w.night)) return { alarms: [] };
+  const live = liveRunner(ctx, now);
+  const dispatched = rows.filter((r) => r.night === w.night && r.event === 'dispatched').pop();
+  if (!live) {
+    if (!dispatched) {
+      return nowMs >= w.startMs + DISPATCH_GRACE_MIN * MIN ? { alarms: [{ reason: 'not-dispatched' }] } : { alarms: [] };
+    }
+    const dispatchedMs = new Date(dispatched.at).getTime();
+    // A run sent in the last minutes of the window is not yet missing its result.
+    if (nowMs >= w.deadlineMs && nowMs - dispatchedMs > HEARTBEAT_MAX_MIN * MIN) return { alarms: [{ reason: 'no-terminal' }] };
+    const j = readJournals(ctx).find((x) => (x.doc.startedAtMs ?? 0) >= dispatchedMs - MIN);
+    if (j) return inFlight(j.doc) ? { alarms: [{ reason: 'heartbeat-stale' }] } : { alarms: [] };
     return nowMs - dispatchedMs > HEARTBEAT_MAX_MIN * MIN ? { alarms: [{ reason: 'heartbeat-stale' }] } : { alarms: [] };
   }
-  if (j.doc.status !== undefined && j.doc.status !== 'running') return { alarms: [] };
-  if (nowMs - (j.doc.heartbeatAtMs ?? 0) > HEARTBEAT_MAX_MIN * MIN) return { alarms: [{ reason: 'heartbeat-stale' }] };
-  const cur = currentStepOf(j.doc, runnerCaps(ctx)?.order ?? []);
+  const cur = currentStepOf(live, runnerCaps(ctx)?.order ?? []);
   const cap = capMinutes(ctx, cur.step);
   if (cap !== null && nowMs - cur.sinceMs > cap * MIN) return { alarms: [{ reason: `step-overrun:${cur.step}` }] };
   return { alarms: [] };
@@ -236,18 +257,17 @@ export function offHostRead(ctx: FlowContext, now: Date, input: DetectInput = {}
   return { failed, status };
 }
 
-/** The off-host judgement of an obtained status (O14 order: not-started, heartbeat-stale, no-terminal). */
+/** The off-host judgement of an obtained status. A run with a fresh heartbeat raises nothing, whichever night it
+ *  finishes and however late; one that went silent is `no-terminal` after the deadline and `heartbeat-stale` before it. */
 export function judgeOffHost(ctx: FlowContext, now: Date, status: StatusWithAge | null): Evaluation {
   const w = currentWindow(ctx, now);
   if (!w) return { alarms: [] };
   const nowMs = now.getTime();
+  if (status?.phase.startsWith('release-running:') && nowMs - new Date(status.heartbeatAt).getTime() <= HEARTBEAT_MAX_MIN * MIN) return { alarms: [] };
   const started = !!status && status.night === w.night && status.phase.startsWith('release-');
   if (!started) return nowMs >= w.startMs + DISPATCH_GRACE_MIN * MIN ? { alarms: [{ reason: 'not-started' }] } : { alarms: [] };
-  const st = status as StatusWithAge;
-  if (st.phase.startsWith('release-done:')) return { alarms: [] };
-  if (nowMs - new Date(st.heartbeatAt).getTime() > HEARTBEAT_MAX_MIN * MIN) return { alarms: [{ reason: 'heartbeat-stale' }] };
-  if (nowMs >= w.deadlineMs) return { alarms: [{ reason: 'no-terminal' }] };
-  return { alarms: [] };
+  if ((status as StatusWithAge).phase.startsWith('release-done:')) return { alarms: [] };
+  return { alarms: [{ reason: nowMs >= w.deadlineMs ? 'no-terminal' : 'heartbeat-stale' }] };
 }
 
 /** Dry off-host evaluation: any failed read is `cannot-check` (the two-in-a-row rule belongs to the cycle). */
@@ -424,10 +444,12 @@ export function backupMachines(ctx: FlowContext): string[] {
 export function evalMorning(ctx: FlowContext, now: Date, state: DetectorState | null, input: DetectInput = {}): Evaluation {
   const w = lastFinishedNight(ctx, now);
   if (!w) return { alarms: [] };
-  const rows = (input.nights ?? readNights(ctx.paHome)).filter((r) => r.night === w.night);
   const alarms: Alarm[] = [];
-  const terminal = rows.find((r) => r.event === 'terminal');
-  if (!terminal) alarms.push({ reason: 'no-terminal' });
+  const rows = input.nights ?? readNights(ctx.paHome);
+  const terminal = latestTerminal(rows, w.night);
+  const sent = rows.filter((r) => r.night === w.night && r.event === 'dispatched').pop();
+  const justSent = !!sent && now.getTime() - new Date(sent.at).getTime() <= HEARTBEAT_MAX_MIN * MIN;
+  if (!terminal && !justSent && !liveRunner(ctx, now)) alarms.push({ reason: 'no-terminal' });
   // every backup machine's backup done since 22:00 of that night (flow.backup_machines; default every machine).
   // A machine left out has no nightly push: its branch reaches the private repo through the 15-minute exchange,
   // whose own absence detector pages after 2 hours of failed exchanges.
@@ -438,7 +460,7 @@ export function evalMorning(ctx: FlowContext, now: Date, state: DetectorState | 
     if (staged && staged.phase === 'backup-done') seen = Math.max(seen, new Date(staged.at).getTime());
     if (seen < since) alarms.push({ reason: `backup-missing:${m}` });
   }
-  const items = rows.filter((r) => r.event === 'terminal' && r.class === 'minor');
+  const items = terminal?.class === 'minor' ? [terminal] : []; // an attempt that a later one made good is not an item
   return { alarms, items };
 }
 
@@ -463,20 +485,20 @@ export function dispatchNow(ctx: FlowContext, night: string, now: Date): boolean
   return true;
 }
 
-/** Safe recovery of heartbeat-stale and step-overrun: resume the newest journal. */
+/** Safe recovery of heartbeat-stale and step-overrun: resume the newest journal, when its run did not end. */
 export function resumeNow(ctx: FlowContext): boolean {
   const j = readJournals(ctx)[0];
-  return j ? spawnCadence(ctx, ['--resume', j.path]) : false;
+  return j && inFlight(j.doc) ? spawnCadence(ctx, ['--resume', j.path]) : false;
 }
 
 /** Recovery of `no-terminal`: stop the runner's process group and write the terminal row. */
 export function stopRunner(ctx: FlowContext, night: string, now: Date): void {
   const j = readJournals(ctx)[0];
   const pid = j?.doc.pid;
-  if (typeof pid === 'number' && pid > 1 && pidAlive(pid)) {
+  if (j && inFlight(j.doc) && typeof pid === 'number' && pid > 1 && pidAlive(pid)) {
     try { process.kill(process.platform === 'win32' ? pid : -pid, 'SIGTERM'); } catch { try { process.kill(pid, 'SIGTERM'); } catch { /* gone */ } }
   }
-  const disp = readNights(ctx.paHome).find((r) => r.night === night && r.event === 'dispatched');
+  const disp = readNights(ctx.paHome).filter((r) => r.night === night && r.event === 'dispatched').pop();
   appendNight(ctx.paHome, { v: 1, night, event: 'terminal', at: isoOf(now), runId: disp?.runId ?? 'none', result: 'STOPPED', class: 'major', reason: 'detector-unrecovered', detail: null });
 }
 

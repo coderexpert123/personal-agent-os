@@ -32,11 +32,22 @@ STUBS = {
     "am": """
 [ "$1" = start ] && { echo "am $*" >> "$PHONE/touched"; exit 0; }
 mode=$(cat "$PHONE/mode"); op=""; prev=""
-for a in "$@"; do [ "$prev" = op ] && op=$a; [ "$prev" = edge ] && echo "$a" > "$PHONE/edge"; prev=$a; done
+for a in "$@"; do [ "$prev" = op ] && op=$a; [ "$prev" = edge ] && echo "$a" > "$PHONE/edge"; [ "$prev" = text ] && printf '%s' "$a" > "$PHONE/live-text"; prev=$a; done
 # The app's own step runner (PhoneJobRunner): "do" starts a job, "do-status" reports it.
 if [ "$op" = do ]; then echo "$*" >> "$PHONE/jobs"; echo "Broadcast completed: result=0, data=\\"$(cat "$PHONE/do-answer")\\""; exit 0; fi
 if [ "$op" = do-status ]; then echo "Broadcast completed: result=0, data=\\"job:$(base64 < "$PHONE/job-status" | tr -d '\n')\\""; exit 0; fi
 if [ "$op" = jev-key ]; then echo "$*" >> "$PHONE/keys"; echo "Broadcast completed: result=0, data=\\"stored\\""; exit 0; fi
+# The app's live mode (LiveModeService.overAdb): start, say (text), status, end.
+if [ "$op" = live-start ]; then echo "$op" >> "$PHONE/live"; touch "$PHONE/live-on"; echo 'Broadcast completed: result=0, data="ok"'; exit 0; fi
+if [ "$op" = live-say ]; then echo "$op" >> "$PHONE/live"; cp "$PHONE/live-text" "$PHONE/live-said"; echo 'Broadcast completed: result=0, data="ok"'; exit 0; fi
+if [ "$op" = live-end ]; then echo "$op" >> "$PHONE/live"; rm -f "$PHONE/live-on"; echo 'Broadcast completed: result=0, data="ok"'; exit 0; fi
+if [ "$op" = live-status ]; then
+  echo "$op" >> "$PHONE/live"
+  if [ -e "$PHONE/live-on" ]; then
+    if [ -s "$PHONE/live-answer" ]; then a=$(cat "$PHONE/live-answer"); else a="working | "; fi
+  else a="off"; fi
+  echo "Broadcast completed: result=0, data=\\"$a\\""; exit 0
+fi
 if [ "$op" = read ] && [ "$mode" = ok ]; then
   touch "$PHONE/read"
   if [ -s "$PHONE/no-tree" ]; then d="tree-none:$(cat "$PHONE/no-tree")"; else
@@ -427,6 +438,12 @@ class App:
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
 
+    def answer(self, name):
+        value = self.answers.get(name, "done")
+        if isinstance(value, list):
+            return value.pop(0) if len(value) > 1 else value[0]
+        return value
+
     def serve(self):
         while self.on:
             for path in self.dir.glob("*.op.json") if self.dir.exists() else []:
@@ -434,7 +451,7 @@ class App:
                 path.unlink()
                 self.seen.append(op)
                 (self.dir / (op["id"] + ".result.json")).write_text(
-                    json.dumps({"id": op["id"], "result": self.answers.get(op["op"], "done")}))
+                    json.dumps({"id": op["id"], "result": self.answer(op["op"])}))
             time.sleep(0.02)
 
 
@@ -492,3 +509,108 @@ def test_a_move_the_app_could_not_make_is_an_error_and_jev_still_goes_first(phon
 def test_member_is_refused(phone):
     assert phone.run("begin", "--request", REQUEST, PA_WORKER_TENANT_ROLE="member") == {}
     assert not phone.banner
+
+
+def test_live_starts_says_and_reports(phone):
+    assert phone.begin()["ok"]
+    out = phone.run("live", "--say", "turn on the café light", "--wait", "0")
+    assert out["ok"] and out["state"] == "working"
+    assert (phone.dir / "live-said").read_text() == "turn on the café light"
+    lines = (phone.dir / "live").read_text().splitlines()
+    assert lines[:2] == ["live-status", "live-start"]
+    assert lines.index("live-start") < lines.index("live-say")
+    state = json.loads((phone.home / "voice-inbox" / "phone-control" / "session.json").read_text())
+    assert state["live"] is True
+
+
+def test_live_asking_state(phone):
+    phone.begin()
+    phone.set(**{"live-on": "1", "live-answer": "asking | Which option do you want?"})
+    out = phone.run("live", "--wait", "5")
+    assert out["ok"] and out["state"] == "asking" and out["said"] == "Which option do you want?"
+    assert "asking a question" in out["note"] and "screen" in out["note"]
+
+
+def test_live_stopped_banner_sends_nothing(phone):
+    phone.begin()
+    phone.set(mode="stopped")
+    out = phone.run("live", "--say", "do the thing", "--wait", "0")
+    assert not out["ok"] and "stopped" in out["error"]
+    assert not (phone.dir / "live").exists()
+    assert not (phone.dir / "live-on").exists()
+    assert not (phone.dir / "live-said").exists()
+    assert not phone.banner
+
+
+def test_live_over_the_apps_link_starts_says_and_reports(phone, app):
+    opened = phone.begin()
+    assert opened["ok"] and opened["via"] == "app"
+    app.answers.update({"live-start": "ok", "live-say": "ok",
+                        "live-status": ["off", "off", "working | turn on the light"]})
+    out = phone.run("live", "--say", "turn on the café light", "--wait", "0")
+    assert out["ok"] and out["state"] == "working" and out["said"] == "turn on the light"
+    live = [{k: v for k, v in op.items() if k not in ("id", "sid")}
+            for op in app.seen if op["op"].startswith("live-")]
+    assert live == [
+        {"op": "live-status"},
+        {"op": "live-start"},
+        {"op": "live-status"},
+        {"op": "live-status"},
+        {"op": "live-say", "text": "turn on the café light"},
+        {"op": "live-status"}]
+    state = json.loads((phone.home / "voice-inbox" / "phone-control" / "session.json").read_text())
+    assert state["live"] is True
+    assert all(op["sid"] == state["sid"] for op in app.seen if op["op"].startswith("live-"))
+    assert phone.touched == ""
+
+
+def test_live_asking_over_the_apps_link(phone, app):
+    assert phone.begin()["ok"]
+    app.answers["live-status"] = "asking | Which option do you want?"
+    out = phone.run("live", "--wait", "5")
+    assert out["ok"] and out["state"] == "asking" and out["said"] == "Which option do you want?"
+    assert "asking a question" in out["note"] and "screen" in out["note"]
+    assert [op["op"] for op in app.seen if op["op"].startswith("live-")] == ["live-status"]
+
+
+def test_live_stopped_over_the_apps_link_sends_nothing_more(phone, app):
+    assert phone.begin()["ok"]
+    app.answers["live-status"] = "stopped"
+    out = phone.run("live", "--say", "open settings", "--wait", "0")
+    assert not out["ok"] and "stopped" in out["error"]
+    ops = [op["op"] for op in app.seen]
+    assert "live-start" not in ops and "live-say" not in ops and "end" in ops
+    assert "no phone session" in phone.run("live", "--wait", "0")["error"]
+
+
+def test_end_over_the_apps_link_turns_live_mode_off(phone, app):
+    assert phone.begin()["ok"]
+    app.answers.update({"live-start": "ok", "live-say": "ok",
+                        "live-status": ["off", "working | "]})
+    assert phone.run("live", "--say", "open the clock", "--wait", "0")["ok"]
+    done = phone.run("end")
+    assert done["ok"] and done["session"] == "closed"
+    ops = [op["op"] for op in app.seen]
+    assert "live-end" in ops and ops.index("live-end") < ops.index("end")
+    state = json.loads((phone.home / "voice-inbox" / "phone-control" / "session.json").read_text())
+    assert "live" not in state
+
+
+def test_live_over_an_old_app_says_to_use_do(phone, app):
+    assert phone.begin()["ok"]
+    app.answers["live-status"] = "bad-op"
+    out = phone.run("live", "--say", "open settings", "--wait", "0")
+    assert not out["ok"] and "old" in out["error"] and "do" in out["error"]
+    assert not any(op["op"] in ("live-start", "live-say") for op in app.seen)
+
+
+def test_end_turns_live_mode_off(phone):
+    phone.begin()
+    out = phone.run("live", "--say", "open the clock", "--wait", "0")
+    assert out["ok"] and (phone.dir / "live-on").exists()
+    done = phone.run("end")
+    assert done["ok"] and done["banner"] == "gone"
+    assert not (phone.dir / "live-on").exists()
+    assert (phone.dir / "live").read_text().splitlines()[-1] == "live-end"
+    state = json.loads((phone.home / "voice-inbox" / "phone-control" / "session.json").read_text())
+    assert "live" not in state

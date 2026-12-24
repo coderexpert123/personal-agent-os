@@ -17,7 +17,7 @@ Example skills ship in `examples/skills/`, including:
 
 - **reminders** — Natural-language reminders with timezone-aware scheduling.
 - **daily-digest** — End-of-day summary of activity and skill runs.
-- **daily-mail-brief** — Gmail triage → AI executive briefing.
+- **daily-mail-brief** — Gmail triage → AI executive briefing. An example to read: its scripts are not included, so it does not run as it is.
 - **update-brain** — Nightly sweeps of enrolled `CLAUDE.md` files.
 - **topic-brain-distill** — Per-topic memory consolidation.
 - **self-improver** — Autonomous analysis and fix proposal loop.

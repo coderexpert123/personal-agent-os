@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { findActiveWorkerEntry } from '../src/worker-exec.js';
 import type { WorkerPidEntry } from '../src/worker-pids.js';
-import type { ProcessRecord } from '../src/process-tree.js';
+import { getProcessSnapshot, type ProcessRecord } from '../src/process-tree.js';
 
 // 2026-11-11 dispatch-self-adoption incident (plans/2026-11-11-dispatch-self-adoption-fix-briefs/WL-2.md):
 // findActiveWorkerEntry is the DDS-C gate — it refuses a dispatch when an entry
@@ -43,7 +43,17 @@ describe('worker-exec: findActiveWorkerEntry refuses only on verified live worke
     return pid;
   }
 
-  const rec = (cmdline: string): ProcessRecord => ({ parentPid: 1, cmdline });
+  /** Synthetic snapshot record. `parentPid` defaults to 1 (a pid outside every
+   *  entry family) — descendant cases that must VERIFY as family members have to
+   *  pass realistic parentage explicitly: the wrapper (`entry.pid`) for a direct
+   *  child, or a dead pid recorded in the entry's own descendants for a
+   *  grandchild whose intermediate exited (2026-12-24 descendant-identity fix).
+   *  Off Windows, pid 1 is also how a recorded orphan looks, and it counts. */
+  const rec = (cmdline: string, createdMs?: number, parentPid = 1): ProcessRecord => ({
+    parentPid,
+    cmdline,
+    ...(createdMs !== undefined ? { createdMs } : {}),
+  });
 
   /** Supervision windows hold: fresh heartbeat, live-ish recent start. The
    *  windows are UNCHANGED by the fix — every case here pins liveness-ness,
@@ -67,10 +77,156 @@ describe('worker-exec: findActiveWorkerEntry refuses only on verified live worke
     assert.ok(active, 'alive wrapper = active, exactly as today');
   });
 
+  /** A live wrapper pid, registered 10 min ago, as the snapshot describes it:
+   *  `createdOffsetMs` is its creation time relative to `startedAt`. */
+  function wrapperCase(createdOffsetMs: number | undefined): WorkerPidEntry | null {
+    const wrapper = spawnDummy();
+    const startedMs = Date.now() - 10 * MIN;
+    const created = createdOffsetMs === undefined ? undefined : startedMs + createdOffsetMs;
+    return findActiveWorkerEntry(
+      RESOURCE,
+      [entry({ pid: wrapper, startedAt: new Date(startedMs).toISOString() })],
+      Date.now(),
+      { snapshot: new Map([[wrapper, rec('cmd.exe /d /s /c claude', created)]]) },
+    );
+  }
+
+  it('wrapper created inside the registration window keeps the entry active', () => {
+    assert.ok(wrapperCase(-1_000), 'created just before registration');
+    assert.ok(wrapperCase(1 * MIN), 'inside the late slack');
+  });
+
+  it('wrapper pid recycled: created well after startedAt never keeps the entry active', () => {
+    assert.equal(wrapperCase(5 * MIN), null, 'a process created after registration is not the wrapper');
+  });
+
+  it('wrapper pid created before the worker start window never keeps the entry active', () => {
+    assert.equal(wrapperCase(-1 * MIN), null, 'a process older than the run is not the wrapper');
+  });
+
+  it('live wrapper with no createdMs, or no snapshot record, stays active (no evidence = fail open)', () => {
+    assert.ok(wrapperCase(undefined), 'record without createdMs');
+    const wrapper = spawnDummy();
+    const snapshot = new Map([[process.pid, rec('node.exe')]]);
+    assert.ok(findActiveWorkerEntry(RESOURCE, [entry({ pid: wrapper })], Date.now(), { snapshot }), 'no record');
+  });
+
+  it('recycled wrapper pid + a live verified-worker descendant still stays active', () => {
+    const wrapper = spawnDummy();
+    const worker = spawnDummy();
+    const startedMs = Date.now() - 10 * MIN;
+    const snapshot = new Map([
+      [wrapper, rec('nvcontainer.exe', startedMs + 5 * MIN)],
+      // Direct child of the wrapper: the parent chain reaches entry.pid, so the
+      // descendant verifies as a family member even though the wrapper pid
+      // itself is proven recycled.
+      [worker, rec('claude.exe --session x', startedMs + 1_000, wrapper)],
+    ]);
+    const active = findActiveWorkerEntry(
+      RESOURCE,
+      [entry({ pid: wrapper, descendants: [worker], startedAt: new Date(startedMs).toISOString() })],
+      Date.now(),
+      { snapshot },
+    );
+    assert.ok(active, 'the real worker still holds the resource');
+  });
+
+  // 2026-12-24 descendant-identity incident (real-incident-proof.log): stale
+  // entry 12952's wrapper pid was correctly proven recycled (NVIDIA), but its
+  // recorded descendant 24700 had ALSO been reused — by an unrelated
+  // `node.exe ... npx -y @upstash/context7-mcp@latest` hanging off a foreign
+  // live process. isVerifiedWorkerCmdline is true for ANY node process, so the
+  // cmdline rule alone still adopted the impostor and the lane stayed locked.
+  // The three cases below pin the partitionVerifiedTreeMembers rule: family
+  // membership is decided by the LIVE parent chain, not by the cmdline.
+  it('regression 2026-12-24: worker-shaped descendant hanging off a FOREIGN live process never keeps a recycled-wrapper entry active', () => {
+    const wrapper = spawnDummy();
+    const reused = spawnDummy();  // the pid-reuse victim: live and node-shaped, but foreign-parented
+    const foreign = spawnDummy(); // the unrelated live process it now hangs off
+    const startedMs = Date.now() - 10 * MIN;
+    const snapshot = new Map([
+      // Wrapper pid proven recycled (created after the registration window) —
+      // exactly the NVIDIA shape the 01-wrapper-identity fix already rejects.
+      [wrapper, rec('nvcontainer.exe', startedMs + 5 * MIN)],
+      // createdMs inside the run window, so the phantom check does NOT fire:
+      // only the foreign live parent chain may refuse this pid.
+      [reused, rec('node.exe" "npx -y @upstash/context7-mcp@latest', startedMs + 1_000, foreign)],
+      [foreign, rec('node.exe" "D:/example/unrelated/server.js', startedMs + 30_000, 1)],
+    ]);
+    const active = findActiveWorkerEntry(
+      RESOURCE,
+      [entry({ pid: wrapper, descendants: [reused], startedAt: new Date(startedMs).toISOString() })],
+      Date.now(),
+      { snapshot },
+    );
+    assert.equal(active, null, 'a reused descendant pid hanging off a foreign live process is not evidence of a live worker');
+  });
+
+  it('a worker-shaped orphan re-parented to pid 1 counts off Windows only', async () => {
+    const wrapper = await deadPid();
+    const worker = spawnDummy();
+    const snapshot = new Map([[worker, rec('claude.exe --session x', undefined, 1)]]);
+    const active = findActiveWorkerEntry(RESOURCE, [entry({ pid: wrapper, descendants: [worker] })], Date.now(), { snapshot });
+    assert.equal(active !== null, process.platform !== 'win32');
+  });
+
+  it('the SAME worker-shaped descendant keeps the entry active when parented directly to the wrapper pid', () => {
+    const wrapper = spawnDummy();
+    const worker = spawnDummy();
+    const startedMs = Date.now() - 10 * MIN;
+    const snapshot = new Map([
+      [wrapper, rec('nvcontainer.exe', startedMs + 5 * MIN)],
+      // Byte-identical cmdline to the regression case — what flips the verdict
+      // is the parent chain reaching entry.pid, nothing else. (A real worker
+      // legitimately spawns `npx`-shaped MCP children under its wrapper.)
+      [worker, rec('node.exe" "npx -y @upstash/context7-mcp@latest', startedMs + 1_000, wrapper)],
+    ]);
+    const active = findActiveWorkerEntry(
+      RESOURCE,
+      [entry({ pid: wrapper, descendants: [worker], startedAt: new Date(startedMs).toISOString() })],
+      Date.now(),
+      { snapshot },
+    );
+    assert.ok(active, 'a verified in-family descendant IS evidence — the worker-outlived-wrapper shape');
+  });
+
+  it('a worker-shaped descendant whose parent is a DEAD in-family intermediate still keeps the entry active', async () => {
+    const wrapper = await deadPid();
+    const intermediate = await deadPid(); // recorded descendant, already exited — absent from the snapshot
+    const worker = spawnDummy();
+    // The grandchild's chain terminates at a dead ancestor that is itself in
+    // the entry's recorded descendants — the orphan shape a live worker tree
+    // degenerates into as intermediate shells exit.
+    const snapshot = new Map([[worker, rec('claude.exe --session x', undefined, intermediate)]]);
+    const active = findActiveWorkerEntry(
+      RESOURCE,
+      [entry({ pid: wrapper, descendants: [intermediate, worker] })],
+      Date.now(),
+      { snapshot },
+    );
+    assert.ok(active, 'chain ending at a dead in-family ancestor is still the worker');
+  });
+
+  it('real OS snapshot: a process created long after startedAt does not hold the resource', async () => {
+    const wrapper = spawnDummy();
+    const snapshot = await getProcessSnapshot(undefined, true);
+    assert.notEqual(snapshot.get(wrapper)?.createdMs, undefined, 'the producer supplies createdMs');
+    const at = (ageMs: number) => findActiveWorkerEntry(
+      RESOURCE,
+      [entry({ pid: wrapper, startedAt: new Date(snapshot.get(wrapper)!.createdMs! - ageMs).toISOString() })],
+      Date.now(),
+      { snapshot },
+    );
+    assert.ok(at(-1_000), 'registered just after the spawn');
+    assert.equal(at(10 * MIN), null, 'registered 10 min before this process existed');
+  });
+
   it('wrapper dead + a live verified-worker descendant (claude) stays active (the real worker-outlived-wrapper case)', async () => {
     const wrapper = await deadPid();
     const worker = spawnDummy();
-    const snapshot = new Map([[worker, rec('claude.exe --session x')]]);
+    // Windows never rewrites ParentProcessId: the survivor's chain still
+    // reaches the dead wrapper's pid value, which IS the family root.
+    const snapshot = new Map([[worker, rec('claude.exe --session x', undefined, wrapper)]]);
     const active = findActiveWorkerEntry(RESOURCE, [entry({ pid: wrapper, descendants: [worker] })], Date.now(), { snapshot });
     assert.ok(active, 'a genuine live worker still holds the resource');
   });
@@ -99,7 +255,9 @@ describe('worker-exec: findActiveWorkerEntry refuses only on verified live worke
   it('wrapper dead + only survivor is junk (conhost) never keeps the entry active', async () => {
     const wrapper = await deadPid();
     const junk = spawnDummy();
-    const snapshot = new Map([[junk, rec('conhost.exe')]]);
+    // Parented to the wrapper on purpose: the chain VERIFIES as family, so what
+    // refuses this pid is the worker-image rule alone, never the parentage rule.
+    const snapshot = new Map([[junk, rec('conhost.exe', undefined, wrapper)]]);
     const active = findActiveWorkerEntry(RESOURCE, [entry({ pid: wrapper, descendants: [junk] })], Date.now(), { snapshot });
     assert.equal(active, null, 'a shell/system-image survivor set is leftover work, not a live worker');
   });

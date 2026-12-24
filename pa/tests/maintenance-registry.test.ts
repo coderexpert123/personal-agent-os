@@ -33,8 +33,11 @@ describe('MAINTENANCE_JOBS registry', () => {
   // 2026-12-11 (no scheduled new-skill proposals): -weekly-learn → 70.
   // 2026-12-17 (one score per model and level): +model-scores-refresh → 71.
   // 2026-12-22 (claude-cli-refresh brief 01): +claude-cli-refresh (15-minute Claude CLI update + model-list refresh, rebuild only on change) → 72.
-  it('registry declares 72 jobs (72 pa + 0 bot) with the expected names', () => {
-    assert.equal(MAINTENANCE_JOBS.length, 72);
+  // 2026-12-24 (shared Models-page settings): +settings-sync → 73.
+  // 2026-12-24 (one subscription, one allowance): +usage-share → 74.
+  // 2026-12-24 (one computer owns the shared limits): -settings-sync, -usage-share, +shared-limits-check → 73.
+  it('registry declares 73 jobs (73 pa + 0 bot) with the expected names', () => {
+    assert.equal(MAINTENANCE_JOBS.length, 73);
     const names = MAINTENANCE_JOBS.map((j) => j.name).sort();
     assert.deepEqual(names, [
       'alert-census',
@@ -99,6 +102,7 @@ describe('MAINTENANCE_JOBS registry', () => {
       'self-improver-review',
       'session-copies-gc',
       'session-gc',
+      'shared-limits-check',
       'shared-tmp-sweep',
       'skill-engagement-audit',
       'skill-log-rotate',
@@ -141,8 +145,8 @@ describe('MAINTENANCE_JOBS registry', () => {
     );
   });
 
-  it('splits jobs correctly by host (72 pa, 0 bot)', () => {
-    assert.equal(jobsForHost('pa').length, 72);
+  it('splits jobs correctly by host (73 pa, 0 bot)', () => {
+    assert.equal(jobsForHost('pa').length, 73);
     assert.equal(jobsForHost('bot').length, 0);
     assert.deepEqual(jobsForHost('bot').map((j) => j.name), []);
   });

@@ -514,9 +514,10 @@ export function parseExtraTests(env = process.env) {
 }
 
 /** Split extra test paths into per-phase BASENAMES ({pa, vi, py}). A path is
- *  matched by its owning gate-test root; an unclassifiable path lands in EVERY
- *  test phase (the cheap direction: an npm filter that matches nothing is
- *  silently ignored, a unittest pattern matching nothing runs zero tests). */
+ *  matched by its owning gate-test root; an unclassifiable path lands in both
+ *  npm phases (a filter that matches nothing is silently ignored) and in python
+ *  only as a `.py` file: a unittest pattern matching nothing runs zero tests,
+ *  which exits 5 on Python 3.12+ and would turn the phase red. */
 export function splitExtrasByPhase(paths) {
   const out = { pa: [], vi: [], py: [] };
   const seen = { pa: new Set(), vi: new Set(), py: new Set() };
@@ -527,7 +528,7 @@ export function splitExtrasByPhase(paths) {
     if (n.includes('/pa/scripts/tests/') || n.startsWith('pa/scripts/tests/')) add('py', base);
     else if (n.includes('/pa/tests/') || n.startsWith('pa/tests/')) add('pa', base);
     else if (n.includes('projects/voice-inbox/')) add('vi', base);
-    else { add('pa', base); add('vi', base); add('py', base); }
+    else { add('pa', base); add('vi', base); if (base.endsWith('.py')) add('py', base); }
   }
   return out;
 }

@@ -4,18 +4,23 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createTempConfig, createTempPaHome, createTempSecrets, cleanup } from './helpers.js';
 import {
   DURABLE_FINISHED_WAIT_MS,
   DURABLE_HOSTLESS_MAX_MS,
+  addWorkerPid,
   cleanupOrphanedWorkers,
   isDurableAwaitingHost,
+  isPlausibleWorkerWrapperPid,
   isProcessAlive,
   listWorkerPids,
+  workerPidsDir,
   type WorkerPidEntry,
 } from '../src/worker-pids.js';
+import { getProcessSnapshot, type ProcessRecord } from '../src/process-tree.js';
+import { findLiveWorkerPid } from '../src/lib/lane-engine/lane-liveness.js';
 import {
   executeLaneThread,
   followReattachedRun,
@@ -154,6 +159,19 @@ describe('a run outlives its host', () => {
     assert.equal(starts().length, 1, 'nothing was started twice');
     assert.deepEqual(await listWorkerPids(), [], 'registry entry removed');
     assert.deepEqual(readdirSync(join(home, 'worker-runs')), [], 'side files removed');
+  });
+
+  it('a real registry entry and a real snapshot read a left run as still working', async () => {
+    await leftRun();
+    const entries = await listWorkerPids();
+    assert.equal(entries.length, 1);
+    const snapshot = await getProcessSnapshot(undefined, true);
+    const rec = snapshot.get(entries[0].pid);
+    assert.notEqual(rec?.createdMs, undefined, 'the producer supplies createdMs');
+    assert.equal(isPlausibleWorkerWrapperPid(entries[0], rec), true);
+    // Past the finished-run bound, so only a wrapper read as still working passes.
+    assert.equal(isDurableAwaitingHost(entries[0], Date.now() + DURABLE_FINISHED_WAIT_MS + 60_000, snapshot), true);
+    assert.equal(findLiveWorkerPid(RESOURCE, undefined, entries, snapshot), entries[0].pid);
   });
 
   it('a host that gave up waiting for the runner never gets a late worker', async () => {
@@ -300,6 +318,41 @@ describe('a run between two hosts is left alone for a bounded time', () => {
     assert.equal(isDurableAwaitingHost(entry({ pid: 999_998 }), now + DURABLE_FINISHED_WAIT_MS + 1), false);
     assert.equal(isDurableAwaitingHost(entry({ spawnedBy: process.pid }), now), false);
     assert.equal(isDurableAwaitingHost(entry({ durable: undefined }), now), false);
+  });
+
+  const snap = (createdMs?: number): Map<number, ProcessRecord> =>
+    new Map([[process.pid, { parentPid: 1, cmdline: 'node.exe D:/example/worker.js', createdMs }]]);
+
+  it('with a snapshot, a recycled wrapper pid gets only the finished-run bound', () => {
+    const recycled = snap(now + 5 * 60_000);
+    assert.equal(isDurableAwaitingHost(entry({}), now + DURABLE_FINISHED_WAIT_MS - 1, recycled), true);
+    assert.equal(isDurableAwaitingHost(entry({}), now + DURABLE_FINISHED_WAIT_MS + 1, recycled), false);
+    assert.equal(isDurableAwaitingHost(entry({}), now + DURABLE_FINISHED_WAIT_MS + 1), true, 'no snapshot: pid alive is enough');
+  });
+
+  it('with a snapshot that does not disprove the wrapper, the long bound holds', () => {
+    for (const snapshot of [snap(now - 1_000), snap(undefined), new Map<number, ProcessRecord>()]) {
+      assert.equal(isDurableAwaitingHost(entry({}), now + DURABLE_HOSTLESS_MAX_MS - 1, snapshot), true);
+      assert.equal(isDurableAwaitingHost(entry({}), now + DURABLE_HOSTLESS_MAX_MS + 1, snapshot), false);
+    }
+  });
+
+  it('the orphan sweep drops a finished run whose wrapper pid was recycled, without killing the new owner', async () => {
+    const home = await createTempPaHome();
+    const owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+    try {
+      const startedMs = Date.now() - 30 * 60_000;
+      await addWorkerPid(entry({ pid: owner.pid!, startedAt: new Date(startedMs).toISOString() }));
+      const stale = new Date(Date.now() - DURABLE_FINISHED_WAIT_MS - 60_000);
+      await utimes(join(workerPidsDir(), `${owner.pid}.json`), stale, stale);
+      const snapshot = new Map([[owner.pid!, { parentPid: 1, cmdline: 'node.exe', createdMs: startedMs + 5 * 60_000 }]]);
+      await cleanupOrphanedWorkers(undefined, { snapshot });
+      assert.deepEqual(await listWorkerPids(), []);
+      assert.equal(isProcessAlive(owner.pid!), true);
+    } finally {
+      owner.kill();
+      await cleanup(home);
+    }
   });
 
   it('the record\'s dispatch decides which run is its own; an older run of the lane is not taken', () => {

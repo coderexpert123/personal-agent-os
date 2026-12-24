@@ -1,8 +1,8 @@
 # Live mode: talk to your Android phone
 
-Live mode lets you talk to your Android phone while your assistant uses your apps for you. You say "compare cab prices to the airport" or "send Sam the address on WhatsApp", and it opens the apps, reads the screens and presses the buttons. Before anything that sends, pays, books or deletes, it asks you first.
+Live mode lets you talk to your Android phone while your assistant uses your apps for you. You say "compare cab prices to the airport" or "send Sam the address on WhatsApp", and it opens the apps, reads the screens and presses the buttons. It is built to ask you before a press that sends, pays, books or deletes, but that check can miss.
 
-This guide sets up everything live mode uses, on your own computer and your own free accounts:
+This guide sets up everything live mode uses, on your own computer and your own accounts:
 
 - **Google sign-in** for the app, so only your Google account gets in
 - **Tailscale**, a private link between your phone and your computer
@@ -20,7 +20,7 @@ Live mode hears you through a speech service, decides with Claude, and presses w
 
 - **Claude Code**, installed and signed in on this computer. Live mode keeps a Claude model ready so each answer starts in about two seconds.
 - **Deepgram**, for hearing. New accounts get free credit: [sign up](https://console.deepgram.com/signup), make an API key.
-- **TypeSafe**, for the small model (Jev) that sorts what you say and picks what to press on each screen: get a key at [typesafe.ai](https://typesafe.ai).
+- **TypeSafe**, for the small model (Jev) that sorts what you say and picks what to press on each screen: get a key at [typesafe.ai](https://typesafe.ai). It is pay as you go: [$0.042 per million input tokens](https://typesafe.ai/pricing), checked in December 2026.
 - **Groq**, optional, as a free backup for hearing and thinking: [make a key](https://console.groq.com/keys).
 
 Add them to `~/.pa/secrets.env` (on Windows `%USERPROFILE%\.pa\secrets.env`):

@@ -1,7 +1,8 @@
 import './test-env-guard.js';
 
-import { describe, it, beforeEach } from 'node:test';
+import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
 import {
   classifyLaneRun,
   findLiveWorkerPid,
@@ -11,8 +12,8 @@ import {
   resolveWorkerStartDeadlineMs,
 } from '../src/lib/lane-engine/lane-liveness.js';
 import type { ThreadRecord } from '../src/lib/lane-engine/thread-store.js';
-import type { WorkerPidEntry } from '../src/worker-pids.js';
-import type { ProcessRecord } from '../src/process-tree.js';
+import { verifiedEntryDescendants, type WorkerPidEntry } from '../src/worker-pids.js';
+import { getProcessSnapshot, type ProcessRecord } from '../src/process-tree.js';
 
 function makeRec(overrides: Partial<ThreadRecord> = {}): ThreadRecord {
   const now = new Date().toISOString();
@@ -90,7 +91,7 @@ describe('findLiveWorkerPid', () => {
 
   it('returns descendant pid when entry pid not live but descendant is', () => {
     const entriesWithDesc = [makeEntry(100, { descendants: [101] })];
-    const snapshotWithDesc = new Map<number, ProcessRecord>([[101, makeProc(101)]]);
+    const snapshotWithDesc = new Map<number, ProcessRecord>([[101, makeProc(101, { parentPid: 100 })]]);
     const pid = findLiveWorkerPid('pwa-0_5-th1', undefined, entriesWithDesc, snapshotWithDesc);
     assert.equal(pid, 101);
   });
@@ -119,6 +120,134 @@ describe('findLiveWorkerPid', () => {
     const otherEntry = makeEntry(100, { skill: 'topic-foo-th1' });
     const pid = findLiveWorkerPid('pwa-0_5-th1', undefined, [otherEntry], snapshot);
     assert.equal(pid, null);
+  });
+});
+
+// 2026-12-24 pid-reuse incident: a finished worker's wrapper pid and a recorded
+// descendant pid were both handed to unrelated processes.
+describe('findLiveWorkerPid: recycled pids', () => {
+  const MIN = 60_000;
+  const startedMs = Date.now() - 10 * MIN;
+  const live = (snapshot: Map<number, ProcessRecord>, descendants: number[] = []) =>
+    findLiveWorkerPid('pwa-0_5-th1', undefined,
+      [makeEntry(100, { startedAt: new Date(startedMs).toISOString(), descendants })], snapshot);
+  const at = (offsetMs: number, parentPid = 1): ProcessRecord => makeProc(0, { parentPid, createdMs: startedMs + offsetMs });
+  const impostor = 'node.exe D:/example/unrelated/server.js';
+
+  it('a wrapper pid created well after startedAt is not live', () => {
+    assert.equal(live(new Map([[100, at(5 * MIN)]])), null);
+  });
+
+  it('a descendant hanging off a foreign live process is not live', () => {
+    const foreign = { ...at(30_000), cmdline: impostor };
+    // Wrapper absent, so only parentage can refuse pid 101.
+    assert.equal(live(new Map([[101, at(1_000, 200)], [200, foreign]]), [101]), null);
+    // Wrapper recycled as well: the incident shape.
+    assert.equal(live(new Map([[100, at(5 * MIN)], [101, at(1_000, 200)], [200, foreign]]), [101]), null);
+  });
+
+  it('a genuine child of a dead wrapper is live, whatever its cmdline', () => {
+    assert.equal(live(new Map([[101, { ...at(1_000, 100), cmdline: 'conhost.exe' }]]), [101]), 101);
+  });
+
+  it('a genuine child of a recycled wrapper is live and is the pid returned', () => {
+    assert.equal(live(new Map([[100, at(5 * MIN)], [101, at(1_000, 100)]]), [101]), 101);
+  });
+
+  it('a grandchild whose in-family parent has exited is live', () => {
+    assert.equal(live(new Map([[102, at(2_000, 101)]]), [101, 102]), 102);
+  });
+
+  it('missing createdMs is still live, for the wrapper and for a child', () => {
+    const noCreated = (parentPid: number): ProcessRecord => makeProc(0, { parentPid, createdMs: undefined });
+    assert.equal(live(new Map([[100, noCreated(1)]])), 100);
+    assert.equal(live(new Map([[101, noCreated(100)]]), [101]), 101);
+  });
+});
+
+// POSIX re-parents an orphan to pid 1; Windows never rewrites the parent pid.
+describe('verifiedEntryDescendants: re-parented orphans', () => {
+  const startedMs = Date.now() - 10 * 60_000;
+  const entry = makeEntry(100, { startedAt: new Date(startedMs).toISOString(), descendants: [101, 102] });
+  const init = makeProc(1, { parentPid: 0, createdMs: startedMs - 60_000 });
+  const proc = (parentPid: number, offsetMs = 1_000): ProcessRecord =>
+    makeProc(0, { parentPid, createdMs: startedMs + offsetMs });
+  const verify = (records: Array<[number, ProcessRecord]>, plat: NodeJS.Platform, pids = [101]) =>
+    verifiedEntryDescendants(entry, pids, new Map([[1, init], ...records]), plat);
+
+  it('darwin: a recorded descendant re-parented to pid 1 is verified', () => {
+    assert.deepEqual(verify([[101, proc(1)]], 'darwin'), [101]);
+  });
+
+  it('darwin: pids come back in input order, orphan or not', () => {
+    assert.deepEqual(verify([[101, proc(1)], [102, proc(100)]], 'darwin', [101, 102]), [101, 102]);
+  });
+
+  it('win32: the same orphan is not verified', () => {
+    assert.deepEqual(verify([[101, proc(1)]], 'win32'), []);
+  });
+
+  it('darwin: parent pid 1 but created before the run is not verified', () => {
+    assert.deepEqual(verify([[101, proc(1, -60_000)]], 'darwin'), []);
+  });
+
+  it('darwin: a child of a foreign live process is not verified', () => {
+    assert.deepEqual(verify([[101, proc(200)], [200, proc(1)]], 'darwin'), []);
+  });
+
+  it('darwin: a pid the entry never recorded is not verified by parent pid 1', () => {
+    assert.deepEqual(verify([[300, proc(1)]], 'darwin', [300]), []);
+  });
+
+  it('findLiveWorkerPid follows the platform it runs on', () => {
+    const snapshot = new Map([[1, init], [101, proc(1)]]);
+    assert.equal(findLiveWorkerPid('pwa-0_5-th1', undefined, [entry], snapshot),
+      process.platform === 'win32' ? null : 101);
+  });
+});
+
+describe('findLiveWorkerPid over a real OS snapshot', () => {
+  const RES = 'pwa-0_5-th1';
+  const IDLE = 'setInterval(() => {}, 1000)';
+  const pids: number[] = [];
+
+  afterEach(() => {
+    for (const pid of pids.splice(0)) {
+      try { process.kill(pid); } catch { /* gone */ }
+    }
+  });
+
+  const spawnNode = (script: string): ChildProcess => {
+    const child = spawn(process.execPath, ['-e', script], { detached: true, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    pids.push(child.pid!);
+    return child;
+  };
+
+  it('a process holding the pid long after startedAt is not the worker', async () => {
+    const pid = spawnNode(IDLE).pid!;
+    const snapshot = await getProcessSnapshot(undefined, true);
+    const created = snapshot.get(pid)?.createdMs;
+    assert.notEqual(created, undefined, 'the producer supplies createdMs');
+    const live = (startedMs: number) =>
+      findLiveWorkerPid(RES, undefined, [makeEntry(pid, { startedAt: new Date(startedMs).toISOString() })], snapshot);
+    assert.equal(live(created! + 1_000), pid);
+    assert.equal(live(created! - 10 * 60_000), null);
+  });
+
+  it('a genuine child stays live after its wrapper dies', async () => {
+    const startedAt = new Date().toISOString();
+    const wrapper = spawnNode(
+      `const c = require('child_process').spawn(process.execPath, ['-e', '${IDLE}'], { detached: true, stdio: 'ignore', windowsHide: true });` +
+      `c.unref(); console.log(c.pid); ${IDLE};`,
+    );
+    const child = await new Promise<number>((resolve) => wrapper.stdout!.once('data', (d) => resolve(Number(String(d).trim()))));
+    pids.push(child);
+    const exited = new Promise((resolve) => wrapper.once('exit', resolve));
+    wrapper.kill();
+    await exited;
+    const snapshot = await getProcessSnapshot(undefined, true);
+    const entry = makeEntry(wrapper.pid!, { startedAt, descendants: [child] });
+    assert.equal(findLiveWorkerPid(RES, undefined, [entry], snapshot), child);
   });
 });
 

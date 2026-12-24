@@ -219,7 +219,10 @@ const INPUT_KINDS = ['secret', 'text', 'choice', 'oauth', 'file', 'confirm', 'fo
 // v379: Settings, This app: a switch for live mode's full access (payments, bank and password screens, a spoken PIN), shown by Android app 2.1.47 and up; a phone with a newer app than the one on offer is no longer told to download it (app.js, sw.js).
 // v380: Give feedback on an answer can flag its model and thinking as too heavy, about right or too light, and say how the answer should have been; Save keeps it without starting work (app.js, sw.js, styles.css).
 // v381: a style note left on a finished answer rewrites that same answer, and the first text can be put back (app.js, sw.js, styles.css).
-const SHELL_VERSION = 'v381';
+// v382: Settings, Models: each model shows its workers (how many runs at once) with − and +, plus how many are busy (app.js, sw.js, styles.css).
+// v383: Settings, Models: an assistant says whether another profile uses the same subscription, and workers busy there are shown (app.js, sw.js).
+// v384: Settings, Models says which profile the numbers are shared with, and when the link is down (app.js, sw.js).
+const SHELL_VERSION = 'v384';
 /** WP-5 recap pagination: folded earlier turns render in pages of this size. */
 const RECAP_PAGE = 10;
 
@@ -1119,6 +1122,7 @@ const state = {
   kb: null,                // the knowledge-base payload (GET /kb, loaded once per app session)
   kbError: null,           // its last load error, for the retry state
   settingsModels: null,    // GET /settings/models payload (WP3)
+  settingsCapacity: null,  // { busy, ceiling, max_per_model } for the workers line
   settingsError: null,     // last settings load error, for the retry state
   settingsOpen: new Set(),  // CLI ids whose metadata block is expanded (WP3)
   settingsSectionOpen: new Map(), // "<cliId>:<section>" → explicit operator open/closed choice (brief 03)
@@ -9541,6 +9545,7 @@ function benchLimitReason(b) {
  * every settings UI element.
  */
 function adaptSettingsSnapshot(body) {
+  if (body && !Array.isArray(body)) state.settingsCapacity = body.capacity || null;
   // Body may be the server response: { ok, generated_at, summary, workers } or the
   // raw workers array (the new PATCH adopts a real snapshot via this adapter).
   const workers = Array.isArray(body) ? body : (body?.workers ?? []);
@@ -9678,6 +9683,7 @@ function adaptSettingsSnapshot(body) {
       // toggle PATCHes every folded key (brief 03).
       keys: model.toggle_keys || [model.key],
       family: model.family || null,
+      workers: model.workers || null,
       retired: !!(model.retired || model.deprecated)
     })) || [];
     const liveModels = models.filter(m => !m.retired);
@@ -9710,6 +9716,7 @@ function adaptSettingsSnapshot(body) {
       benches,
       quota,
       credit,
+      subscription: worker.subscription || null,
       cost,
       price_summary,
       models
@@ -9963,11 +9970,36 @@ function settingsModelsPane() {
       nodes.push(settingsLine('How a model is picked', 'Tap a model\'s name to see what the routing brain reads about it.',
         settingsChevron(), { onclick: () => openBrainSheet(null) }));
     }
+    const cap = state.settingsCapacity;
+    if (!narrowed && cap) {
+      nodes.push(settingsLine('Workers busy now: ' + cap.busy,
+        (cap.ceiling ? 'This computer runs up to ' + cap.ceiling + ' at once. ' : '')
+        + 'Set each model\'s number under its name.', null));
+      if (cap.shared) nodes.push(settingsSharedLine(cap.shared));
+    }
     if (matched.length === 0) nodes.push(emptyBlock('Nothing matches', 'Try different words.'));
     if (on.length > 0) nodes.push(settingsCliList(on));
     if (off.length > 0) nodes.push(settingsOffGroup(off));
   }
   return h('div', { class: 'settings-models-pane' }, ...nodes);
+}
+
+/** Whether the numbers shared with the other profiles are live. */
+function settingsSharedLine(shared) {
+  const name = (p) => p.profile.charAt(0).toUpperCase() + p.profile.slice(1);
+  const when = (iso) => {
+    const d = new Date(iso);
+    const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return d.toDateString() === new Date().toDateString() ? time : d.toLocaleDateString([], { day: 'numeric', month: 'short' }) + ', ' + time;
+  };
+  const all = shared.with.map(name).join(' and ');
+  if (shared.down_since) {
+    return settingsLine('Not in touch with ' + all, 'Since ' + when(shared.down_since) + '. Using the last numbers until the link is back.', null);
+  }
+  const quiet = shared.with.filter((p) => !p.live);
+  return settingsLine('Shared with ' + all, quiet.length
+    ? quiet.map((p) => name(p) + ' was last heard from at ' + when(p.heard)).join('. ') + '.'
+    : 'Live. Same switches and worker numbers everywhere.', null);
 }
 
 /** The assistants that are switched off, folded by default. */
@@ -10400,6 +10432,16 @@ function settingsHasOwnPrices(c) {
  *  price. Mirrors the mock's metaBlock(). */
 function settingsMetaBlock(c) {
   const box = h('div', { class: 'settings-meta' });
+
+  // The operator's other profile on the same subscription: one allowance.
+  if (c.subscription) {
+    const names = (list) => list.map((n) => n.charAt(0).toUpperCase() + n.slice(1)).join(' and ');
+    const { same, different } = c.subscription;
+    box.appendChild(h('div', { class: 'settings-meta-line' },
+      h('span', { class: 'settings-meta-k' }, 'Subscription'),
+      h('span', { class: 'settings-meta-v' }, same.length ? 'Same as ' + names(same) : 'Separate from ' + names(different))));
+    if (same.length) box.appendChild(h('div', { class: 'settings-q-sub' }, 'Usage, limits and workers are counted together'));
+  }
 
   if (c.credit) {
     box.appendChild(h('div', { class: 'settings-meta-line' },
@@ -10875,7 +10917,65 @@ function settingsModelGroupRow(c, group) {
     'aria-checked': gs === 'mixed' ? 'mixed' : null,
     onclick: (ev) => { ev.stopPropagation(); settingsToggleModelGroup(c, members); },
   }));
+  settingsAddWorkersLine(li, c, members);
   return li;
+}
+
+/** Puts the workers control on its own line under a model row. */
+function settingsAddWorkersLine(li, c, members) {
+  const line = settingsWorkersLine(c, members);
+  if (!line) return;
+  li.classList.add('settings-model-has-workers');
+  li.appendChild(line);
+}
+
+/** "Workers − 3 +": how many runs of this model may work at once. One control
+ *  covers every member of a row (the effort levels), each getting the same
+ *  number. A number the operator sets stays put; "Auto" hands it back. Null
+ *  when the server states no limits. */
+function settingsWorkersLine(c, members) {
+  const known = members.filter((m) => m.workers);
+  if (known.length === 0) return null;
+  const limit = Math.max(...known.map((m) => m.workers.limit));
+  const busy = known.reduce((n, m) => n + m.workers.busy, 0);
+  const fixed = known.some((m) => m.workers.fixed);
+  const max = (state.settingsCapacity && state.settingsCapacity.max_per_model) || 32;
+  const step = (label, say, next, off) => h('button', {
+    class: 'settings-workers-step', type: 'button', 'aria-label': say, disabled: off ? '' : null,
+    onclick: (ev) => { ev.stopPropagation(); settingsSetWorkers(known, next); },
+  }, label);
+  const notes = [];
+  if (known.length > 1) notes.push('each level');
+  if (busy > 0) notes.push(busy + ' busy');
+  const away = new Map();
+  for (const m of known) for (const p of m.workers.away || []) away.set(p.profile, (away.get(p.profile) || 0) + p.busy);
+  for (const [profile, n] of away) notes.push(n + ' busy on ' + profile.charAt(0).toUpperCase() + profile.slice(1));
+  if (!fixed) notes.push('automatic');
+  return h('div', { class: 'settings-workers' },
+    h('span', { class: 'settings-workers-label' }, 'Workers'),
+    step('−', 'One fewer worker', limit - 1, limit <= 1),
+    h('span', { class: 'settings-workers-num' }, String(limit)),
+    step('+', 'One more worker', limit + 1, limit >= max),
+    notes.length ? h('span', { class: 'settings-workers-note' }, notes.join(' · ')) : null,
+    fixed ? h('button', {
+      class: 'settings-workers-auto', type: 'button', 'aria-label': 'Set workers automatically',
+      onclick: (ev) => { ev.stopPropagation(); settingsSetWorkers(known, null); },
+    }, 'Auto') : null);
+}
+
+/** Optimistic: the number moves at once; the server's snapshot settles it. */
+function settingsSetWorkers(members, next) {
+  const before = members.map((m) => m.workers);
+  const body = {};
+  for (const m of members) {
+    if (next !== null) m.workers = { ...m.workers, limit: next, fixed: true };
+    for (const k of m.keys || [m.key]) body[k] = next;
+  }
+  renderSettingsBody();
+  settingsPatch({ workers: body }, () => {
+    members.forEach((m, i) => { m.workers = before[i]; });
+    renderSettingsBody();
+  });
 }
 
 /** One live model row — per-model switch, Default badge, one fact on the
@@ -10933,6 +11033,7 @@ function settingsModelRow(c, m) {
     li.appendChild(h('span', { class: 'settings-badge settings-badge-quiet settings-m-effort' }, effortTag));
   }
   li.appendChild(settingsSwitch(on, () => settingsToggleModel(c, m), true));
+  settingsAddWorkersLine(li, c, [m]);
   return li;
 }
 
@@ -11014,6 +11115,7 @@ function settingsSinglePriceRow(c, group) {
     'aria-checked': gs === 'mixed' ? 'mixed' : null,
     onclick: (ev) => { ev.stopPropagation(); settingsToggleModelGroup(c, members); },
   }));
+  settingsAddWorkersLine(li, c, members);
   return li;
 }
 
@@ -11051,7 +11153,11 @@ function settingsPriceTable(c, groups, cols) {
     ...cols.map((e) => h('span', { class: 'settings-grid-label' }, settingsEffortWord(e))),
     h('span', { class: 'settings-ptable-edge' }),
     h('span', { class: 'settings-ptable-switch' })));
-  for (const group of groups) table.appendChild(settingsPriceTableRow(c, group, cols, template, table));
+  for (const group of groups) {
+    table.appendChild(settingsPriceTableRow(c, group, cols, template, table));
+    const line = settingsWorkersLine(c, group.members);
+    if (line) { line.classList.add('settings-workers-pinned'); table.appendChild(line); }
+  }
   // Hints need real layout: measure once the table is in the page.
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => settingsUpdatePriceHints(table));
   return table;

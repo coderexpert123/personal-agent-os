@@ -1,12 +1,9 @@
 """Caps arithmetic of the nightly release flow (branch-merge-flow WP-16, 2026-12-05).
 
-Spec 2.8 / 10.1: the base path must fit the 410-minute wall cap, and a fix attempt is
-admitted only when the sum of its step caps ends before the deadline minus 10 minutes.
-Since 2026-12-10 the one privacy read before main has a 120-minute cap and also runs on a
-repaired commit, so a worst-case night (base 408 + fix 177 + read 120 = 705 min) no longer
-guarantees room for a repair: the runner admits one only when the time actually left covers
-the fix caps plus the read (push-flow-run fixLoop). The old "base + one fix fits" invariant
-was retired with that decision; the admission tests below are the contract now. The numbers come from
+A run has 1260 minutes (21 h) from its start. The base path and a first repair with every step
+at its cap fit into it, so arithmetic never refuses the first repair. A further attempt is
+admitted only when the sum of its step caps, plus the steps after the repair, ends before the
+deadline minus 10 minutes. push-cadence.mjs stops a run at the same number. The numbers come from
 `node pa/scripts/push-flow-run.mjs --print-caps` (JSON, minutes); the admission rule is
 the runner's exported `admitFixAttempt`, called through node so the real function runs.
 
@@ -60,13 +57,30 @@ class ReleaseCapsTest(unittest.TestCase):
         for v in list(c['base'].values()) + list(c['fix'].values()):
             self.assertIsInstance(v, (int, float))
             self.assertGreater(v, 0)
-        self.assertEqual(c['wallCapMin'], 410)
+        self.assertEqual(c['wallCapMin'], 1260)
+        self.assertEqual((c['base']['ci'], c['fix']['fixci']), (240, 240), 'a CI run takes up to an hour, plus the wait for a runner')
+        self.assertEqual(c['fix']['fixgate'], 120, 'a wide repair runs the whole affected lane')
         self.assertEqual(c['deadlineMarginMin'], 10)
         self.assertEqual(c['maxFixAttempts'], 2)
 
     def test_base_path_fits_the_wall_cap(self):
         c = self.caps()
         self.assertLessEqual(sum(c['base'].values()), c['wallCapMin'])
+
+    def test_a_first_repair_always_fits(self):
+        c = self.caps()
+        b = c['base']
+        before = sum(v for k, v in b.items() if k not in ('promote', 'pullback', 'report'))
+        repair = sum(c['fix'].values()) + b['privacy'] + b['promote'] + b['pullback'] + b['report']
+        self.assertLessEqual(before + repair, c['wallCapMin'] - c['deadlineMarginMin'])
+
+    def test_the_wrapper_stops_a_run_at_the_runners_own_limit(self):
+        code = "import { capMs } from %s; process.stdout.write(String(capMs({})));" % json.dumps(
+            (_REPO_ROOT / 'pa' / 'scripts' / 'push-cadence.mjs').as_uri())
+        res = subprocess.run([_NODE, '--input-type=module', '-e', code], cwd=str(self.tmp), env=self._env(),
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(int(res.stdout), self.caps()['wallCapMin'] * 60_000)
 
     def test_the_old_gate_cap_that_equalled_the_wall_cap_is_gone(self):
         c = self.caps()

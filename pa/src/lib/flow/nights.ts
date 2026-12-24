@@ -1,5 +1,5 @@
 /** Nights log of the Mac (build-spec 2.3): `<PA_HOME>/flow/nights.jsonl`, append-only; the dispatcher writes
- *  `dispatched`, the runner writes `terminal`. */
+ *  `dispatched` (once for the night and once per retry), the runner writes `terminal`. */
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { flowDir } from './ledger.js';
@@ -16,6 +16,9 @@ export interface NightRow {
   reason: string | null;
   detail: string | null;
 }
+/** Stops that only a person can clear: the runner pages them at once and nothing retries them. */
+export const HUMAN_REASONS: readonly string[] = ['privacy-hit', 'main-not-ancestor', 'unexplained-public-commit', 'publisher-key'];
+
 export const nightsPath = (paHome: string): string => join(flowDir(paHome), 'nights.jsonl');
 
 export function appendNight(paHome: string, row: NightRow): void {

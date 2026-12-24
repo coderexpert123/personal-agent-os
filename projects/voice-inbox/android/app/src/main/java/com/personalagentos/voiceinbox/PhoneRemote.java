@@ -44,10 +44,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * What the app can do itself: the banner (start, beat, end), reading the screen
  * as text or as a picture, a whole job of steps (PhoneJobRunner), opening an app
- * or a web address, and one press, text, key or scroll on the item at a spot
- * (PhoneJobRunner.single, 18 Dec 2026: "make the backup link good enough"). A
- * real finger gesture still needs adb. The same banner, Stop button and session
- * rules apply as over adb.
+ * or a web address, one press, text, key or scroll on the item at a spot
+ * (PhoneJobRunner.single, 18 Dec 2026: "make the backup link good enough"), and
+ * the phone's live mode (live-start, live-say, live-status, live-end: starting
+ * it, telling it the operator's words, its state, and turning it off, which
+ * works even when the phone is locked or the banner is gone). Full access
+ * ("live-full") stays on adb only. A real finger gesture still needs adb. The
+ * same banner, Stop button and session rules apply as over adb.
  */
 final class PhoneRemote {
 
@@ -295,14 +298,20 @@ final class PhoneRemote {
     if (sid.isEmpty()) return "bad-op";
     KeyguardManager keyguard = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
     boolean locked = keyguard != null && keyguard.isKeyguardLocked();
-    if (locked && !"end".equals(kind) && !"beat".equals(kind)) return "locked";
+    if (locked && !"end".equals(kind) && !"beat".equals(kind) && !"live-end".equals(kind)) return "locked";
     final String purpose = text(op, "purpose");
     final boolean bottom = "bottom".equals(text(op, "edge"));
     if ("start".equals(kind) || "beat".equals(kind) || "end".equals(kind) || "status".equals(kind)) {
       return banner(context, kind, sid, purpose, bottom);
     }
+    // Live mode over the app's own link, the backup for adb: these four names and no other
+    // ("live-full" stays adb-only). Turning it off goes before the session check, like "end".
+    if ("live-end".equals(kind)) return live(context, kind, "");
     String status = banner(context, "beat", sid, "", bottom);
     if (!PhoneControlSession.ACTIVE.equals(status)) return status;
+    if ("live-start".equals(kind) || "live-say".equals(kind) || "live-status".equals(kind)) {
+      return live(context, kind, text(op, "text"));
+    }
     if ("read".equals(kind)) {
       DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
       if (service == null) return "no-service";
@@ -386,6 +395,51 @@ final class PhoneRemote {
       return PhoneControlSession.NONE;
     }
     return result[0];
+  }
+
+  /** One call to the phone's live mode, worked out on the main thread (it touches views and starts the service). */
+  private static String liveCall(final Context context, final String op, final String text) {
+    final String[] result = {""};
+    final CountDownLatch done = new CountDownLatch(1);
+    MAIN.post(new Runnable() {
+      @Override
+      public void run() {
+        try {
+          result[0] = LiveModeService.overAdb(context, op, text);
+        } finally {
+          done.countDown();
+        }
+      }
+    });
+    try {
+      if (!done.await(3, TimeUnit.SECONDS)) return "failed";
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return "failed";
+    }
+    return result[0];
+  }
+
+  /**
+   * Live mode's answer. A start that answers "ok" can still fail quietly: the service
+   * stops itself when it lacks the microphone permission or the dictation service, in a
+   * call, or while another session holds the phone (LiveModeService.begin). So after a
+   * start, wait briefly for its status to leave "off" and answer "failed" if it does not.
+   */
+  private static String live(final Context context, final String op, final String text) {
+    String answer = liveCall(context, op, text);
+    if ("live-start".equals(op) && "ok".equals(answer)) {
+      long until = SystemClock.elapsedRealtime() + 4000;
+      while (SystemClock.elapsedRealtime() < until) {
+        SystemClock.sleep(200);
+        String status = liveCall(context, "live-status", "");
+        String word = status == null ? "" : status.split(" \\|", 2)[0].trim();
+        if ("bad-op".equals(word)) return "bad-op";
+        if (!word.isEmpty() && !"off".equals(word)) return "ok";
+      }
+      return "failed";
+    }
+    return answer;
   }
 
   /** The body on 200, null on any other answer. */

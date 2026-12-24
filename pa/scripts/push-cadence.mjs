@@ -89,7 +89,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 // The job uses the same threshold for its `push-still-in-flight` skip
 // (spec §1 / WP-1): > 6h old means the prior wrapper died without writing.
 const STALE_INFLIGHT_MS = 21_600_000;
-const DEFAULT_CAP_MS = 24_600_000; // 410 min: the release flow's wall cap (spec 2.8)
+const DEFAULT_CAP_MS = 75_600_000; // 1260 min: the runner's WALL_CAP_MIN, so a run is never killed before its own limit
+const BACKUP_PUSH_CAP_MS = 24_600_000; // the backup flow's one git push
 const LS_REMOTE_TIMEOUT_MS = 30_000;
 const NOTIFY_TIMEOUT_MS = 120_000;
 const PAGE_TAIL_LINES = 30;
@@ -139,13 +140,13 @@ const MARKERS = [
 // landing check disagreed; the sha rides the marker line.
 const CI_SHA_RE = /⚠️ push: pushed ([0-9a-fA-F]{7,40}), but CI failed/;
 
-export function capMs(env = process.env) {
+export function capMs(env = process.env, fallback = DEFAULT_CAP_MS) {
   const raw = env.PA_PUSH_CADENCE_CAP_MS;
   if (raw !== undefined && raw !== '') {
     const n = Number(raw);
     if (Number.isInteger(n) && n > 0) return n;
   }
-  return DEFAULT_CAP_MS;
+  return fallback;
 }
 
 /** PA_PUSH_CADENCE_PUSH_CMD seam value: a JSON argv ARRAY (e.g. taken from
@@ -588,7 +589,7 @@ function runBackup({ args, repoRoot, paHome, logPath, cfg, distEntry }) {
   const tip = tipRes.out.split(/\r?\n/)[0].trim();
   const before = lsRemoteTip(repoRoot, t.remote, t.branch);
   const push = spawnSync('git', ['-C', repoRoot, 'push', t.remote, `refs/heads/${t.branch}:refs/heads/${t.branch}`],
-    { encoding: 'utf8', windowsHide: true, timeout: capMs() });
+    { encoding: 'utf8', windowsHide: true, timeout: capMs(process.env, BACKUP_PUSH_CAP_MS) });
   if (push.status !== 0) {
     const text = `${push.stdout || ''}${push.stderr || ''}`;
     const diverged = /rejected|non-fast-forward|fetch first|diverged/i.test(text);
@@ -657,7 +658,10 @@ async function main() {
   state.refId = refId;
   const today = localDate();
 
-  const page = (subject, severity, body) => sendPage(paHome, repoRoot, distEntry, subject, severity, body, refId, dedupKey);
+  // A non-degenerate release is paged by the runner (a stop only a person can clear) and by the release-nightly job
+  // (three failed attempts in a row); this wrapper only counts it.
+  const page = (subject, severity, body) => (runnerJudges ? undefined
+    : sendPage(paHome, repoRoot, distEntry, subject, severity, body, refId, dedupKey));
 
   if (!resumeMode) {
     // Step 3 — stale-inFlight accounting BEFORE idempotence (spec §1 fixed
@@ -669,8 +673,10 @@ async function main() {
       const { subject, severity } = pageForCount(state.consecutiveFailures);
       const detail = 'previous run never completed';
       page(subject, severity, buildPageBody('crashed', detail, logTail(logPath, PAGE_TAIL_LINES), refId));
-    } else if (state.inFlight) {
-      return; // fresh inFlight — belt-and-braces; the job already guards
+    } else if (state.inFlight && !(runnerJudges && args.force)) {
+      // Fresh inFlight — belt-and-braces; the job already guards. Not for a forced release: a wrapper that died leaves
+      // this row behind for hours, and the runner's own single-flight lock (pid-checked) already stops a double run.
+      return;
     }
 
     // Step 4 — idempotence: one dispatch per LOCAL day.

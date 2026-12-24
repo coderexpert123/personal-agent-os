@@ -65,6 +65,14 @@ public final class DevAccessWiringTest {
     check("main sources found for read-ban scan", !all.isEmpty());
     for (File f : all) {
       String src = stripComments(readRelaxed(f.toPath())).replaceAll("\\s+", " ");
+      // BackupTouch is the one allowed reader: ENABLED_ACCESSIBILITY_SERVICES is
+      // readable and is needed to add the backup service without dropping another.
+      if (f.getName().equals("BackupTouch.java")) {
+        check("BackupTouch has the one allowed settings read (ENABLED_ACCESSIBILITY_SERVICES)",
+            count(src, "Settings.Secure.getString") == 1
+                && src.contains("Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES"));
+        src = src.replace("Settings.Secure.getString", "Settings.Secure.allowedRead");
+      }
       check("no Settings.(Global|Secure|System).get in " + f.getName(),
           !find("Settings\\s*\\.\\s*(Global|Secure|System)\\s*\\.\\s*get", src));
       boolean nestedImport = find(
@@ -107,6 +115,15 @@ public final class DevAccessWiringTest {
 
   private static boolean find(String regex, String text) {
     return Pattern.compile(regex).matcher(text).find();
+  }
+
+  private static int count(String haystack, String needle) {
+    int n = 0, at = 0;
+    while ((at = haystack.indexOf(needle, at)) >= 0) {
+      n++;
+      at += needle.length();
+    }
+    return n;
   }
 
   private static String stripXmlComments(String x) {

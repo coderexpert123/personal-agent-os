@@ -1,6 +1,7 @@
 import './test-env-guard.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { writeFile, mkdir } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -31,9 +32,26 @@ beforeEach(async () => {
   await mkdir(scriptDir, { recursive: true });
 });
 
+/** Pids of every dummy wrapper this file spawns — killed in afterEach, no leaks. */
+const spawnedDummyPids: number[] = [];
+
+/** A freshly spawned, definitely-live dummy process — the same shape production
+ *  registers as a worker wrapper. */
+function spawnDummyWrapper(): number {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    detached: true, stdio: 'ignore', windowsHide: true,
+  });
+  child.unref();
+  spawnedDummyPids.push(child.pid!);
+  return child.pid!;
+}
+
 afterEach(async () => {
   delete process.env.PA_CONCURRENT_HOLD_MAX_MS;
   delete process.env.PA_CONCURRENT_HOLD_BACKOFF_MS;
+  for (const pid of spawnedDummyPids.splice(0)) {
+    try { process.kill(pid); } catch { /* already gone */ }
+  }
   await cleanup(tempDir);
   const { rm } = await import('fs/promises');
   try { await rm(scriptDir, { recursive: true, force: true }); } catch {}
@@ -46,17 +64,27 @@ async function writeScript(name: string, code: string): Promise<string> {
   return path;
 }
 
-/** Register a live worker-pids entry for `resource` whose pid is provably
- *  alive (this test process) — the same shape a real live dispatch leaves, and
- *  exactly what the DDS-C probe in executeWorker reads. */
-async function registerLiveDispatch(resource: string): Promise<void> {
+/** Register a live worker-pids entry for `resource` whose wrapper is a FRESHLY
+ *  SPAWNED live dummy child — the same shape a real live dispatch leaves
+ *  (production registers the wrapper immediately after its spawn), and exactly
+ *  what the DDS-C probe in executeWorker reads. Never the test process itself:
+ *  `startedAt = now` on a minutes-old process is positive evidence of a
+ *  RECYCLED wrapper pid under the 2026-12-24 wrapper-identity rule — correct
+ *  production behavior this fixture must not trip (verifier finding,
+ *  02-verify-wrapper-identity-REPORT.md). Returns the dummy wrapper's pid so a
+ *  test can settle the dispatch by removing its entry. The supervisor stays
+ *  `process.pid`: no identity rule applies to `spawnedBy`, and a long-lived
+ *  spawner is exactly what production entries carry. */
+async function registerLiveDispatch(resource: string): Promise<number> {
+  const wrapperPid = spawnDummyWrapper();
   await addWorkerPid({
-    pid: process.pid,
+    pid: wrapperPid,
     spawnedBy: process.pid,
     worker: 'previous_w',
     skill: resource,
     startedAt: new Date().toISOString(),
   });
+  return wrapperPid;
 }
 
 function withHoldEnv(maxMs: number, backoffMs: number): void {
@@ -78,10 +106,10 @@ describe('runWithFailover — concurrent-dispatch hold (same-resource follow-up)
       { name: 'w1', command: 'node', args: [okScript], check: 'echo ok', priority: 1, rate_limit_patterns: [] },
       { name: 'w2', command: 'node', args: [backupScript], check: 'echo ok', priority: 2, rate_limit_patterns: [] },
     ]);
-    await registerLiveDispatch(resource);
+    const wrapperPid = await registerLiveDispatch(resource);
     // The live dispatch settles at ~400ms — START the removal then (deferring
     // only the await would unlink immediately and vacuously skip the refusal).
-    setTimeout(() => { void removeWorkerPid(process.pid); }, 400);
+    setTimeout(() => { void removeWorkerPid(wrapperPid); }, 400);
 
     withHoldEnv(10_000, 100);
     const switches: string[] = [];

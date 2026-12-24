@@ -222,6 +222,10 @@ export function applyModelPrefsBody(
   }
   const knownClis =
     opts.knownClis ?? new Set(readModelRoster({ configPath: opts.configPath }).map((w) => w.id));
+  // Worker limits are their own request, never mixed with switches.
+  if ('workers' in toggleBody) {
+    return applyWorkerLimits(toggleBody['workers'], knownClis, opts.home ?? paHome());
+  }
   const validated = validatePatch(toggleBody, knownClis);
   if (!validated.ok) {
     return Promise.resolve({ ok: false, error: validated.error, status: 400 });
@@ -268,8 +272,14 @@ export function applyModelPrefsBody(
       return { ok: false, status: 409, error: 'no_auto_helper', warning, check };
     }
     try {
-      writeModelPrefsNow(next, path);
-      return { ok: true, prefs: next, changed };
+      // Read again: the check above takes a while, and another computer's change may have landed meanwhile.
+      const latest = readModelPrefs(path);
+      const merged: ModelPrefs = {
+        cli: { ...latest.cli, ...validated.patch.cli },
+        model: { ...latest.model, ...validated.patch.model },
+      };
+      writeModelPrefsNow(merged, path);
+      return { ok: true, prefs: merged, changed };
     } catch {
       return { ok: false, error: 'could not write model preferences', status: 500 };
     }
@@ -1128,6 +1138,139 @@ function availabilityModule(overridePath?: string): AvailabilityModuleShape | nu
   }
 }
 
+// --- Workers: how many runs of one model at once (operator, 2026-12-24) --------
+
+interface LimitModule {
+  OPERATOR_CAP_MAX: number;
+  modelTag(cli: string, model?: string | null): string;
+  readModelConcurrency(home?: string): Promise<{ groups: Record<string, { source: string }> }>;
+  effectiveCap(state: unknown, tag: string, nowMs?: number): number;
+  inheritedOperatorRow(state: unknown, tag: string): unknown;
+  heldSlotCounts(home?: string): Record<string, number>;
+  setOperatorCaps(caps: Record<string, number | null>, home?: string): Promise<void>;
+}
+
+/** pa's limit store, lazily from `pa/dist`. Absent build ⇒ null: the page
+ *  shows no worker numbers rather than invented ones. */
+function limitModule(): LimitModule | null {
+  try {
+    const m = paRequire('../../../pa/dist/src/lib/model-concurrency.js') as LimitModule;
+    return typeof m.setOperatorCaps === 'function' ? m : null;
+  } catch {
+    return null;
+  }
+}
+
+function slotCeiling(): number | null {
+  try {
+    const m = paRequire('../../../pa/dist/src/lib/dynamic-slots.js') as { resolveCeiling(): { ceiling: number } };
+    return m.resolveCeiling().ceiling;
+  } catch {
+    return null;
+  }
+}
+
+interface SharedPeerView { profile: string; at: number; same: string[]; different: string[]; busy: Record<string, number> }
+
+/** What this computer last heard about the operator's other ones (pa's shared limits). */
+function sharedPeers(home: string): { peers: SharedPeerView[]; freshMs: number; downSince: number | null } {
+  try {
+    const m = paRequire('../../../pa/dist/src/lib/shared-limits/store.js') as {
+      PEER_FRESH_MS: number;
+      readLink(home: string): unknown;
+      readView(home: string): { peers: SharedPeerView[]; down_since: number | null } | null;
+    };
+    const view = m.readLink(home) ? m.readView(home) : null;
+    return { peers: view?.peers ?? [], freshMs: m.PEER_FRESH_MS, downSince: view?.down_since ?? null };
+  } catch {
+    return { peers: [], freshMs: 0, downSince: null };
+  }
+}
+
+/** Write each row's limit and busy count onto the snapshot, in place. */
+async function addWorkerLimits(
+  snapshot: SettingsModelsSnapshot, home: string, nowMs: number,
+): Promise<SettingsModelsSnapshot> {
+  const lim = limitModule();
+  if (lim === null) return snapshot;
+  try {
+    const state = await lim.readModelConcurrency(home);
+    const held = lim.heldSlotCounts(home);
+    const { peers, freshMs, downSince } = sharedPeers(home);
+    const busyIn = (counts: Record<string, number>, row: SettingsModelRow): number =>
+      row.toggle_keys.reduce((n, k) => {
+        const slash = k.indexOf('/');
+        return n + (counts[lim.modelTag(k.slice(0, slash), k.slice(slash + 1))] ?? 0);
+      }, 0);
+    for (const w of snapshot.workers) {
+      const same = peers.filter((p) => p.same.includes(w.id));
+      const different = peers.filter((p) => p.different.includes(w.id));
+      if (same.length + different.length > 0) {
+        w.subscription = { same: same.map((p) => p.profile), different: different.map((p) => p.profile) };
+      }
+      for (const row of w.models) {
+        const tag = lim.modelTag(w.id, row.id);
+        const own = state.groups[tag];
+        row.workers = {
+          limit: lim.effectiveCap(state, tag, nowMs),
+          fixed: own ? own.source === 'operator' : lim.inheritedOperatorRow(state, tag) !== undefined,
+          busy: busyIn(held, row),
+        };
+        const away = same.filter((p) => nowMs - p.at <= freshMs)
+          .map((p) => ({ profile: p.profile, busy: busyIn(p.busy, row) })).filter((p) => p.busy > 0);
+        if (away.length > 0) row.workers.away = away;
+      }
+    }
+    // A CLI-wide claim is a second dir for the same run: count model tags only.
+    const clis = new Set(snapshot.workers.map((w) => w.id));
+    const busy = Object.entries(held).reduce((n, [tag, c]) => (clis.has(tag) ? n : n + c), 0);
+    snapshot.capacity = { busy, ceiling: slotCeiling(), max_per_model: lim.OPERATOR_CAP_MAX };
+    if (peers.length > 0) {
+      snapshot.capacity.shared = {
+        down_since: downSince === null ? null : new Date(downSince).toISOString(),
+        with: peers.map((p) => ({ profile: p.profile, live: nowMs - p.at <= freshMs, heard: new Date(p.at).toISOString() })),
+      };
+    }
+  } catch {
+    /* an unreadable limit store leaves the page without worker numbers */
+  }
+  return snapshot;
+}
+
+/** `PATCH { workers: { "<cli>/<model>": n | null } }` — a number pins the limit,
+ *  null hands it back to automatic. */
+async function applyWorkerLimits(
+  raw: unknown, knownClis: ReadonlySet<string>, home: string,
+): Promise<ModelPrefsWriteResult> {
+  const lim = limitModule();
+  if (lim === null) return { ok: false, error: 'worker limits are not available yet', status: 503 };
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'workers must be an object', status: 400 };
+  }
+  const caps: Record<string, number | null> = {};
+  const changed: string[] = [];
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const slash = key.indexOf('/');
+    const cli = key.slice(0, slash);
+    if (slash <= 0 || slash === key.length - 1 || (knownClis.size > 0 && !knownClis.has(cli))) {
+      return { ok: false, error: `unknown model: ${key}`, status: 400 };
+    }
+    const okNumber = typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= lim.OPERATOR_CAP_MAX;
+    if (value !== null && !okNumber) {
+      return { ok: false, error: `workers must be 1 to ${lim.OPERATOR_CAP_MAX}`, status: 400 };
+    }
+    caps[lim.modelTag(cli, key.slice(slash + 1))] = value as number | null;
+    changed.push(`workers:${key}`);
+  }
+  if (changed.length === 0) return { ok: false, error: 'no changes', status: 400 };
+  try {
+    await lim.setOperatorCaps(caps, home);
+  } catch {
+    return { ok: false, error: 'could not save the worker limit', status: 500 };
+  }
+  return { ok: true, prefs: readModelPrefs(modelPrefsPath(home)), changed };
+}
+
 // --- What the routing brain reads (operator, 2026-12-17) ----------------------
 
 /** pa's own view of it (brain-view.ts), built from the functions the routing
@@ -1213,6 +1356,10 @@ export interface SettingsModelRow {
    *  this visible row. The UI PATCHes all toggle_keys so a disabled model is also
    *  disabled when dispatched as its `[1m]` form. */
   variants?: string[];
+  /** How many runs of this model may work at once, whether the operator set
+   *  that number (else it learns by itself), and how many are working now.
+   *  Absent without a pa build that has the limit store. */
+  workers?: { limit: number; fixed: boolean; busy: number; away?: { profile: string; busy: number }[] };
   /** ALWAYS present: the pref keys the UI must toggle together. `[row.key,
    *  ...variants.map(v => \`${worker.id}/${v}\`)]`. */
   toggle_keys: string[];
@@ -1261,6 +1408,9 @@ export interface SettingsModelWorker {
   /** Prepaid credit left, for a worker that has a reading; null otherwise. */
   credit: SettingsModelCredit | null;
   price: PriceSummary | null;
+  /** The operator's other profiles on the same subscription / on another one.
+   *  Absent while no other machine has said. */
+  subscription?: { same: string[]; different: string[] };
 }
 
 export interface SettingsModelsSnapshot {
@@ -1277,6 +1427,14 @@ export interface SettingsModelsSnapshot {
     all_on: boolean;
   };
   workers: SettingsModelWorker[];
+  /** Runs working now across every model, and the most this computer runs at
+   *  once (null when the pa build cannot say). Absent without the limit store. */
+  capacity?: {
+    busy: number; ceiling: number | null; max_per_model: number;
+    /** The operator's other computers the numbers are shared with. `down_since`: the computer that keeps
+     *  them has not answered since then, so the last numbers heard are in use. Absent when not linked. */
+    shared?: { down_since: string | null; with: { profile: string; live: boolean; heard: string }[] };
+  };
 }
 
 export interface SettingsModelsOptions {
@@ -1651,7 +1809,7 @@ export async function buildSettingsModelsSnapshot(
   const modelsEnabled = workers.reduce((n, w) => n + w.models_enabled, 0);
   const modelsDeprecated = workers.reduce((n, w) => n + w.models_deprecated, 0);
   const clisEnabled = workers.filter((w) => w.enabled).length;
-  return {
+  return addWorkerLimits({
     generated_at: new Date(nowMs).toISOString(),
     summary: {
       clis_total: workers.length,
@@ -1662,7 +1820,7 @@ export async function buildSettingsModelsSnapshot(
       all_on: clisEnabled === workers.length && modelsEnabled === modelsTotal,
     },
     workers,
-  };
+  }, home, nowMs);
 }
 
 // --- No-auto-helper check (2026-11-29 incident) ------------------------------

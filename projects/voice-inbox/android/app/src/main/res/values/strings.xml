@@ -59,4 +59,6 @@
   <string name="live_mode_loud">It\u2019s loud here. Hold the phone closer when you speak.</string>
   <string name="live_mode_locked">Unlock the phone first</string>
   <string name="live_mode_need_service">Live mode needs the Voice Inbox accessibility service switched on</string>
+  <string name="touch_backup_label">Voice Inbox backup touch</string>
+  <string name="touch_backup_description">Lets live mode make a touch when the computer cannot. Off unless that happens.</string>
 </resources>

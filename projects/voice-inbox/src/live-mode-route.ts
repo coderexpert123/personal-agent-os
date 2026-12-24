@@ -26,6 +26,7 @@ import { execFile } from 'node:child_process';
 import { paHome } from './config.js';
 import { PhoneFinger, type Finger, type FingerLine } from './live-finger.js';
 import { DRAW_STABLE } from './live-draw.js';
+import { findTalk, keepTalk } from './live-talk.js';
 import { WarmChain, WarmModel, type LiveProviderId, type WarmCommand } from './live-warm.js';
 import { MAC_MASTER_STABLE, MAC_TALK_STABLE, macDeps, macReply } from './live-mac.js';
 import { LiveMaster, MASTER_STABLE, type MasterFallback, type MasterProvider } from './live-master.js';
@@ -1419,6 +1420,8 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       for (const old of all.slice(0, Math.max(0, all.length - LIVE_UNHEARD_KEEP))) rmSync(join(at, old), { force: true });
       return name;
     },
+    keepTalk: (lines) => keepTalk(dir, lines),
+    findTalk: (ask) => findTalk(dir, ask),
     keepHeard: (session, wav) => {
       const root = join(dir, 'heard');
       const stamp = new Date().toISOString();

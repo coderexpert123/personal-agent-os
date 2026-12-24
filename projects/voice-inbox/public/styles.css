@@ -3069,6 +3069,21 @@ button.system-row:active { background-color: var(--raised-hover); }
 .settings-models li.settings-model-chips { flex-wrap: wrap; }
 .settings-models li.settings-model-chips .settings-effort-chips { order: 9; flex: 1 0 100%; flex-wrap: wrap; }
 .settings-models li.settings-model-chips .settings-m-name { overflow-wrap: normal; word-break: normal; }
+.settings-models li.settings-model-has-workers { flex-wrap: wrap; row-gap: 4px; }
+.settings-workers {
+  order: 10; flex: 1 0 100%;
+  display: flex; align-items: center; gap: 6px;
+  color: var(--dim); font-size: var(--text-xs);
+}
+.settings-workers-pinned { position: sticky; left: 0; width: max-content; padding: 0 0 7px; }
+.settings-workers-step, .settings-workers-auto {
+  min-width: 32px; min-height: 30px;
+  border: 1px solid var(--hairline); border-radius: var(--r-md);
+  background: var(--raised); color: var(--ink); font: inherit;
+}
+.settings-workers-auto { padding: 0 10px; }
+.settings-workers-step[disabled] { opacity: .4; }
+.settings-workers-num { min-width: 2ch; text-align: center; color: var(--ink); font-weight: 600; font-size: var(--text-sm); }
 .settings-family-block { margin: 0 0 6px; border-top: 1px solid var(--hairline); }
 .settings-family-toggle { flex-wrap: wrap; align-content: center; padding: 6px 0; }
 .settings-family-note {

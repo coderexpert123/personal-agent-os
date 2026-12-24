@@ -18,7 +18,7 @@ Publishing runs from the publisher clone at `<PA_HOME>/flow/publisher.git`. Its 
 | `refs/tags/approval/<machine>/<stamp>` | the candidate commit | `pa flow handover` | immutable |
 | `refs/tags/verdict/<scanner>/<machine>/<stamp>` | the candidate commit | `scan_verdict.py --record-tag`, only for a read started by hand | immutable |
 | `refs/tags/outcome/<machine>/<stamp>` | the published commit | the Mac publisher | one per approval, immutable |
-| `refs/heads/fix/<YYYYMMDD>-<n>` | the fix commit | the Mac nightly runner | fast-forward only |
+| `refs/heads/fix/<YYYYMMDD>-<n>` | the fix commit; `<n>` is the run's start time and the attempt number | the Mac nightly runner | fast-forward only |
 | `refs/heads/status/<machine>` | one parentless empty-tree commit | that machine | the only force-updated ref |
 
 An approval tag message carries the machine, the candidate, the base merge tip, the task id, a `message-sha256` of the public message, and then `---` and the public commit message itself. A verdict tag records the scanner, the approval it answers, the content id of the candidate, the tool counts and the result `CLEAN`, `DIRTY` or `INCOMPLETE`. An outcome tag records what the publisher did with the approval: `published`, `refused` or `superseded`.
@@ -29,7 +29,7 @@ Three files on the Mac hold the state of the flow.
 |---|---|
 | `<PA_HOME>/flow/ledger.jsonl` | one row per public push: an `intent` row before it, a `done` or `void` row after it |
 | `<PA_HOME>/flow/public-write.lock` | the writer holding the public repo, with its pid and age |
-| `<PA_HOME>/flow/nights.jsonl` | one `dispatched` row when a night starts and one `terminal` row when it ends |
+| `<PA_HOME>/flow/nights.jsonl` | one `dispatched` row when a night starts and one for each retry, and one `terminal` row when a run ends |
 
 `pa flow recover` closes any `intent` row that never got a `done` or `void` row. It reads the live tip of the ref and appends `done` when the push landed, `void` when it did not, and reports anything else as an unexplained public ref.
 
@@ -94,21 +94,21 @@ The nightly release puts the publisher's finished changes on `merge`, then moves
 | install | runs `npm ci` in `pa` and `projects/voice-inbox` of that worktree |
 | gate | runs the full push gate on the pinned sha; a red gate is re-run once on the same sha |
 | privacy | the privacy read before `main`: the full read of `merge`'s tree and every commit message since `main` |
-| ci | requires every workflow run for the sha to end `success` or `skipped` |
+| ci | waits up to 4 hours for every workflow run of the sha to end `success` or `skipped` |
 | promote | opens or reuses the pull request from `merge` to `main` and fast-forwards `main` to `merge`'s tip, which closes it as merged |
 | pullback | runs `pa update --from release` on the trunk and records `pullback=<done\|overlap\|conflict>` |
 | report | writes the `terminal` night row, sends any page and releases the lock |
 
-A red gate or red CI starts the fix loop, at most two attempts. Each attempt runs only while its own caps fit before the deadline minus ten minutes, and an attempt edits inside its own worktree under the `release-fix` skill. A fix never touches a protected path and never weakens a test. A repaired commit gets its own privacy read (`fixprivacy`) before promotion, so a read gates every move to `main`. An attempt is admitted only when its caps plus that read's cap fit, so a worst-case night may have no room for a repair.
+A red gate or red CI starts the fix loop, and a failed night is started again. Reruns, limits, retries and the backup line are in [`pa-push-scripts.md`](../pa/docs/pa-push-scripts.md#release-limits-and-retries).
 
-The run ends with one terminal line: `RELEASE QUIET`, `RELEASE PROMOTED`, `RELEASE FIXED-PROMOTED`, `RELEASE STOPPED reason=<key>` or `RELEASE DEFERRED reason=<key>`. The backup flow, which pushes a machine branch to the private repository with no build and no tests, ends with `BACKUP LANDED repo=<id> ref=<b> tip=<sha40>`.
+The run ends with one terminal line: `RELEASE QUIET`, `RELEASE PROMOTED`, `RELEASE FIXED-PROMOTED`, `RELEASE STOPPED reason=<key>` or `RELEASE DEFERRED reason=<key>`.
 
 ## Maintenance jobs
 
 | Job | Runs | Does |
 |---|---|---|
 | `end-of-day-commit` | both machines, 22:30, idle-gated | the nightly commit, and the push arm that starts the backup or release flow |
-| `release-nightly` | Mac, every 5 minutes in the nightly window | dispatches the release once per night and records `dispatched` |
+| `release-nightly` | Mac, every 5 minutes | dispatches the release once per night, starts a failed night again, records every `dispatched` row, pages after three failed runs in a row |
 | `flow-watch` | both machines, every 5 minutes | the Mac's watch cycle: disk, recover, pending publications, pull requests, public state, rulesets, queue age, detectors, morning note; on Windows the peer cycle |
 | `flow-pullback` | Mac, hourly when idle | pulls `main` back into the trunk when promotion has left it behind |
 | `flow-exchange` | both machines, every 15 minutes | runs `pa update --from peers` when this branch is unshared or another machine has new commits; pages when exchanges have kept failing for over 2 hours while there is something to exchange |
@@ -124,20 +124,21 @@ Eight detectors cover the unattended runs.
 
 | Detector | Asserts | Alarm |
 |---|---|---|
-| on-host | the night was dispatched, its heartbeat is fresh, its step is inside its cap, and a terminal row exists by the deadline | `not-dispatched`, `heartbeat-stale`, `step-overrun:<step>`, `no-terminal` |
+| on-host | the night was dispatched, and its last run has a fresh heartbeat, a step inside its cap, or a terminal row by the deadline | `not-dispatched`, `heartbeat-stale`, `step-overrun:<step>`, `no-terminal` |
 | off-host | the Mac's status ref shows the run starting, staying alive and finishing | `not-started`, `heartbeat-stale`, `no-terminal`, `cannot-check` |
 | freshness | the other machine's status ref is under 26 hours old | `stale:<machine>` |
 | public-state | public tips match the ledger, `main` is an ancestor of `merge`, and no extra branch exists | `unexplained:<ref>`, `main-not-ancestor`, `extra-branch:<name>` |
 | rulesets | the live rulesets and deploy keys match the expected set, checked on `flow.owner_checks_machine` | `differ:<keys>`, `cannot-check`, `probe-accepted:<names>` |
-| morning | last night has a terminal row and every machine in `flow.backup_machines` (default: every machine) ran its backup | `no-terminal`, `backup-missing:<machine>` |
+| morning | last night's last run has a terminal row or is still working, and every machine in `flow.backup_machines` (default: every machine) ran its backup | `no-terminal`, `backup-missing:<machine>` |
 | scans | every running scan still has a live pid and fresh progress | `scan-stalled:<label>` |
 | queue | no approval waits longer than 24 hours for an outcome | `FLOW DETECT queue ALARM approval=<tag> ageH=<n>` |
 
-Every alarm gets one safe recovery first. If the alarm still stands at the next evaluation, the detecting machine pages in that same pass; a disk floor, an unexplained public ref, a ruleset change and a stopped night page at once.
+Every alarm gets one safe recovery first. If the alarm still stands at the next evaluation, the detecting machine pages in that same pass; a disk floor, an unexplained public ref, a ruleset change and a stop only a person can clear page at once.
 
 | Page subject | Fires on |
 |---|---|
-| `Nightly release stopped: <reason key>` | any stopped night |
+| `Nightly release stopped: <reason key>` | a stop only a person can clear |
+| `Nightly release failed <n> times in a row: <reason key>` | the third failed run in a row, once per night |
 | `Nightly release skipped two nights: <reason key>` | a minor terminal class on two nights running |
 | `Publication waiting over 24 hours: <approval>` | the queue detector |
 | `Release flow alarm: <check>` | a detector alarm still standing, and the disk floor |

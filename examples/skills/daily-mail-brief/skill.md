@@ -12,6 +12,8 @@ cmd: "python3 scripts/run_brief.py || python scripts/run_brief.py"
 
 # Daily mail brief
 
+> This is an example to read. The scripts it calls (`projects/daily-mail-brief/`) are not included in this repository, so it does not run as it is.
+
 Twice daily (13:30 and 23:30 UTC by default — adjust to your timezone), fetch new
 Gmail headers, triage them via an LLM, and deliver a concise briefing as an app card to the operator's inbox.
 

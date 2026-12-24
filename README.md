@@ -186,21 +186,25 @@ The simplest way uses [Tailscale](https://tailscale.com/download), a free app th
 
 Your laptop must be on and awake, because that is where the work happens.
 
-### Live mode on Android
+### Live mode on Android and Mac
 
-Talk to your Android phone, and your assistant uses your apps for you: it opens them, reads the screens and presses the buttons, and asks before anything that sends, pays or books. It needs Google sign-in, Tailscale, Cloudflare and an app you build on your own computer. All of it is free and in one guide: [set up live mode](docs/LIVE-MODE.md).
+Talk to your Android phone, and your assistant uses your apps for you: it opens them, reads the screens and presses the buttons. It is built to ask before a press that sends, pays, books or deletes, but that check can miss. The same live mode works the apps on a Mac, with less to set up. There is no Windows or Linux version.
+
+On Android it needs Google sign-in, Tailscale, Cloudflare and an app you build on your own computer. Two services it uses charge by use: hearing (Deepgram, with free credit to start) and the small model that picks what to press (TypeSafe, a few cents per million tokens). All the steps are in one guide: [set up live mode](docs/LIVE-MODE.md).
 
 ## Good to know
 
 - **Your data.** Conversations are stored on your computer, in the `.pa` folder. What you ask is sent to the AI tool that does the work, the same as when you use that tool directly.
 - **Voice.** Typing works straight away. Speaking needs a key from a speech-to-text service, which can be free: [turn on voice](docs/QUICKSTART.md#4-configure-secrets).
 - **Windows, Mac and Linux.** It is tested on all three. Linux has the least everyday use so far.
+- **Passwords.** You can keep logins and six-digit login codes in an encrypted store on your computer. It takes a short setup: [saved passwords](docs/PASSWORDS.md).
 - **It is young.** Expect rough edges.
 
 ## Learn more
 
 - [Step-by-step setup](docs/QUICKSTART.md)
-- [Live mode on Android](docs/LIVE-MODE.md)
+- [Live mode on Android and Mac](docs/LIVE-MODE.md)
+- [Saved passwords and login codes](docs/PASSWORDS.md)
 - [Everything it can do](docs/FEATURES.md)
 - [AI tools, models and limits](docs/WORKERS_GUIDE.md)
 - [Make it do something every day](docs/SKILLS_GUIDE.md)

@@ -85,6 +85,18 @@ public final class PhoneControlTest {
     int single = remote.indexOf("PhoneJobRunner.SINGLE.contains(kind)");
     check("a single move over the app's link comes only after the session check",
         single > 0 && remote.indexOf("if (!PhoneControlSession.ACTIVE.equals(status)) return status;") < single);
+    check("live mode over the app's link routes the four ops through LiveModeService",
+        remote.contains("\"live-start\".equals(kind)") && remote.contains("\"live-say\".equals(kind)")
+            && remote.contains("\"live-status\".equals(kind)") && remote.contains("\"live-end\".equals(kind)")
+            && remote.contains("LiveModeService.overAdb(context, op, text)")
+            && remote.contains("live(context, kind, text(op, \"text\"))"));
+    check("live-end works when the phone is locked and before the session check",
+        remote.contains("!\"live-end\".equals(kind)")
+            && remote.indexOf("if (\"live-end\".equals(kind))") > 0
+            && remote.indexOf("if (\"live-end\".equals(kind))") < remote.indexOf(
+                "String status = banner(context, \"beat\", sid, \"\", bottom);"));
+    check("full access never goes over the app's link",
+        !remote.contains("\"live-full\".equals(kind)"));
     check("a password field is never typed into from afar", runner.contains("if (field.isPassword()) return \"password\""));
     check("start needs the overlay permission", src.contains("Settings.canDrawOverlays(context)"));
 

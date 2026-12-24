@@ -227,11 +227,12 @@ This adds one entry to your system's own scheduler (Task Scheduler on Windows, c
 
 ## 10. Connect Gmail (optional)
 
-The sample `daily-mail-brief` skill sends you a summary of your mail. It needs your own Google sign-in file. Follow [the Google setup guide](../examples/oauth/README.md).
+A skill that reads your mail needs your own Google sign-in file. Follow [the Google setup guide](../examples/oauth/README.md). The sample `daily-mail-brief` shows how such a skill is written, but its scripts are not included, so it does not run as it is.
 
 ## Next steps
 
 - [Live mode: talk to your Android phone](LIVE-MODE.md)
+- [Saved passwords and login codes](PASSWORDS.md)
 - [Everything it can do](FEATURES.md)
 - [AI tools, models and limits](WORKERS_GUIDE.md)
 - [Write your own skills](SKILLS_GUIDE.md)

@@ -324,7 +324,8 @@ hooks silently degrade. Pan-OS checklist (macOS, Windows, ubuntu):
    `$PYTHON` → `python3` → `python` (`pa-hook.sh`).
 3. `config.yaml`, `model-prefs.json`, `model-capabilities.json` — each machine
    owns its own; differences are expected. Check the Model Settings page
-   reflects the CLIs actually installed.
+   reflects the CLIs actually installed. To share switches, usage and worker
+   limits instead, link the machines: `docs/pa-model-governor.md` § shared limits.
 4. Verify the typed path end-to-end: `pa typesafe check` must answer (HTTP
    200), and after restarting the voice-inbox server the router shadow log
    (`model-router-shadow.jsonl`) must show classified lines (`tier` present),

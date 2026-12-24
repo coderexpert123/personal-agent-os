@@ -2,7 +2,7 @@ import { writeFile, readFile, readdir, unlink, mkdir, stat } from 'fs/promises';
 import { mkdirSync, renameSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { paHome } from './paths.js';
-import { killProcessTree, getProcessSnapshot } from './process-tree.js';
+import { killProcessTree, getProcessSnapshot, partitionVerifiedTreeMembers } from './process-tree.js';
 import type { ProcessRecord } from './process-tree.js';
 import { log } from './lib/log.js';
 import { renameWithRetry } from './lib/atomic-write.js';
@@ -96,12 +96,19 @@ export const DURABLE_HOSTLESS_MAX_MS = 2 * 60 * 60 * 1000;
 
 /** A durable run between two hosts: its spawner is gone and the next one has
  *  not picked it up yet. The clean-up jobs leave it alone. `heartbeatAt` is the
- *  last time a host held it. */
-export function isDurableAwaitingHost(entry: WorkerPidEntry, now: number): boolean {
+ *  last time a host held it. With a `snapshot`, a recycled wrapper pid does not
+ *  count as the run still working. */
+export function isDurableAwaitingHost(
+  entry: WorkerPidEntry,
+  now: number,
+  snapshot?: ReadonlyMap<number, ProcessRecord>,
+): boolean {
   if (entry.durable === undefined || isProcessAlive(entry.spawnedBy)) return false;
   const age = now - (entry.heartbeatAt ?? Date.parse(entry.startedAt));
   if (!Number.isFinite(age)) return false;
-  return age < (isProcessAlive(entry.pid) ? DURABLE_HOSTLESS_MAX_MS : DURABLE_FINISHED_WAIT_MS);
+  const working = isProcessAlive(entry.pid)
+    && (snapshot === undefined || isPlausibleWorkerWrapperPid(entry, snapshot.get(entry.pid)));
+  return age < (working ? DURABLE_HOSTLESS_MAX_MS : DURABLE_FINISHED_WAIT_MS);
 }
 
 /**
@@ -251,6 +258,39 @@ export const ADOPTION_HARVEST_REARM_MS = ORPHAN_HARVEST_WINDOW_MS;
  *  is a recycled pid, not the worker. */
 const WRAPPER_CREATED_SLACK_MS = 2 * 60 * 1000;
 
+/** False only on positive evidence that the process now holding `entry.pid`
+ *  was created outside the worker's start window. A missing record, missing
+ *  `createdMs` or unparseable `startedAt` proves nothing. */
+export function isPlausibleWorkerWrapperPid(entry: WorkerPidEntry, rec: ProcessRecord | undefined): boolean {
+  const startedMs = Date.parse(entry.startedAt);
+  const created = rec?.createdMs;
+  if (created === undefined || Number.isNaN(startedMs)) return true;
+  return created >= startedMs - 5_000 && created <= startedMs + WRAPPER_CREATED_SLACK_MS;
+}
+
+/** The `pids` that belong to this entry's process family, in input order.
+ *  Off Windows an orphan is re-parented to pid 1, so parentage can no longer
+ *  prove a recorded descendant foreign: it counts unless it was created before
+ *  the run. Windows never rewrites the parent pid. */
+export function verifiedEntryDescendants(
+  entry: WorkerPidEntry,
+  pids: readonly number[],
+  snapshot: ReadonlyMap<number, ProcessRecord>,
+  plat: NodeJS.Platform = process.platform,
+): number[] {
+  const startedMs = Date.parse(entry.startedAt);
+  const notBeforeMs = Number.isNaN(startedMs) ? undefined : startedMs - 5_000;
+  const recorded = entry.descendants ?? [];
+  const { verified } = partitionVerifiedTreeMembers([...pids], entry.pid, [entry.pid, ...recorded], snapshot, notBeforeMs);
+  return pids.filter((pid) => {
+    if (verified.includes(pid)) return true;
+    if (plat === 'win32' || !recorded.includes(pid)) return false;
+    const rec = snapshot.get(pid);
+    if (rec?.parentPid !== 1) return false;
+    return rec.createdMs === undefined || notBeforeMs === undefined || rec.createdMs >= notBeforeMs;
+  });
+}
+
 /** Tracked pids (wrapper + recorded descendants) that are alive AND plausibly
  *  still the worker's own: a recycled wrapper pid (created well after
  *  startedAt) or a pre-start phantom descendant (AI-328) does not count.
@@ -277,11 +317,10 @@ function liveTrackedPids(
     const rec = snapshot?.get(pid);
     if (isSupervisorCmdline(rec?.cmdline)) return false;
     if (requireVerified && pid !== entry.pid && !isVerifiedWorkerCmdline(rec?.cmdline)) return false;
+    if (pid === entry.pid) return isPlausibleWorkerWrapperPid(entry, rec);
     const created = rec?.createdMs;
     if (created === undefined || Number.isNaN(startedMs)) return true;
-    if (created < startedMs - 5_000) return false;
-    if (pid === entry.pid && created > startedMs + WRAPPER_CREATED_SLACK_MS) return false;
-    return true;
+    return created >= startedMs - 5_000;
   });
 }
 
@@ -427,7 +466,7 @@ export async function cleanupOrphanedWorkers(
       if (excludeSkills?.has(entry.skill)) continue; // reaper-protected (AI-095)
       if (entry.durable !== undefined) {
         const heartbeatAt = (await stat(join(dir, file))).mtimeMs;
-        if (isDurableAwaitingHost({ ...entry, heartbeatAt }, now)) continue;
+        if (isDurableAwaitingHost({ ...entry, heartbeatAt }, now, snapshot ?? opts?.snapshot)) continue;
         if (!isProcessAlive(entry.spawnedBy)) removeDurableRunFiles(entry.durable);
       }
       // Only act if the spawning process is dead. If the spawner is alive, the

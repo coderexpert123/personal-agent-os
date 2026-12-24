@@ -1617,3 +1617,57 @@ describe('prepaid credit reading', () => {
     }
   });
 });
+
+describe('settings models: workers per model', () => {
+  it('says which profiles the numbers are shared with, and since when the link is down', async () => {
+    const home = makeHome();
+    const now = Date.now();
+    const dir = join(home, 'shared-limits');
+    mkdirSync(dir, { recursive: true });
+    const view = (down_since: number | null) => writeFileSync(join(dir, 'view.json'), JSON.stringify({
+      at: now, down_since, held: false, workers: ['claude'], imported: {},
+      peers: [{ machine: 'b', profile: 'personal', at: now - 1000, same: ['claude'], different: ['agy'], busy: { 'claude-sonnet': 2 } }],
+    }));
+    view(null);
+    const snap = () => buildSettingsModelsSnapshot({ home, nowMs: now });
+    assert.equal((await snap()).capacity!.shared, undefined, 'a view without a link says nothing');
+    writeFileSync(join(dir, 'link.json'), JSON.stringify({ machine: 'a', url: 'http://127.0.0.1:1', key: 'k' }));
+    const s = await snap();
+    assert.deepEqual(s.capacity!.shared, { down_since: null, with: [{ profile: 'personal', live: true, heard: new Date(now - 1000).toISOString() }] });
+    const claude = s.workers.find((w) => w.id === 'claude')!;
+    assert.deepEqual(claude.subscription, { same: ['personal'], different: [] });
+    assert.deepEqual(claude.models.find((m) => m.id === 'sonnet')!.workers!.away, [{ profile: 'personal', busy: 2 }]);
+    view(now - 60_000);
+    assert.equal((await snap()).capacity!.shared!.down_since, new Date(now - 60_000).toISOString());
+  });
+
+  it('states each row\'s limit, pins one by PATCH and hands it back to automatic', async () => {
+    const home = makeHome();
+    const fx = makeFixture(home);
+    try {
+      await withHome(home, async () => {
+        const auth = authToken(fx);
+        const call = async (method: string, json?: unknown) =>
+          fx.handle(req(method, '/api/v1/settings/models', { auth, json }));
+        const row = async () => {
+          const snap = await buildSettingsModelsSnapshot({ home });
+          return snap.workers.find((w) => w.id === 'claude')!.models.find((m) => m.id === 'sonnet')!;
+        };
+        assert.deepEqual((await row()).workers, { limit: 3, fixed: false, busy: 0 });
+
+        assert.equal((await call('PATCH', { workers: { 'claude/sonnet': 8 } })).status, 200);
+        assert.deepEqual((await row()).workers, { limit: 8, fixed: true, busy: 0 });
+
+        assert.equal((await call('PATCH', { workers: { 'claude/sonnet': null } })).status, 200);
+        assert.deepEqual((await row()).workers, { limit: 3, fixed: false, busy: 0 });
+
+        for (const bad of [0, 33, 1.5, '4']) {
+          assert.equal((await call('PATCH', { workers: { 'claude/sonnet': bad } })).status, 400);
+        }
+        assert.equal((await call('PATCH', { workers: { 'nope/x': 2 } })).status, 400);
+      });
+    } finally {
+      fx.cleanup();
+    }
+  });
+});

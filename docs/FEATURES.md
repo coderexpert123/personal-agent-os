@@ -20,6 +20,19 @@ A plain list of what Personal Agent OS does today, with a link to the guide for 
 - **Use it on your iPhone or Android phone,** from the home screen. → [Set up phone access](QUICKSTART.md#6-use-it-from-your-phone)
 - **Turn speech into text** with an online service or fully on your computer. → [Voice settings](CONFIGURATION.md#voice-transcription-env-vars)
 
+- **Share a conversation** as a read-only link. Others can open it only if your app has a public web address.
+- **Let others in.** Each person you add has separate conversations. It keeps things tidy; it is not a strong privacy wall. → [Add someone](LIVE-MODE.md#2-google-sign-in)
+
+## Live mode, by voice
+
+- **Talk to your Android phone** and it uses your apps: it opens them, reads the screens and presses the buttons. It is built to ask before a press that sends, pays, books or deletes, but that check can miss. → [Set up live mode](LIVE-MODE.md)
+- **Do the same on a Mac,** with less to set up. There is no Windows or Linux version. → [On a Mac](LIVE-MODE.md#9-on-a-mac)
+- **Dictate into most other Android apps** with a floating microphone button. It comes with the Android app and stays out of password boxes. → [Build the app](LIVE-MODE.md#6-build-and-install-the-app)
+
+## Passwords and login codes
+
+- **Keep logins in an encrypted store** on your computer, and see six-digit login codes in the app. It takes a short setup. → [Saved passwords and login codes](PASSWORDS.md)
+
 ## Things it can do on a schedule
 
 These are sample **skills**: short text files that say what to do and when. None is switched on until you copy it. → [Make your first one](QUICKSTART.md#8-make-it-do-things-regularly) · [Use a sample](SKILLS_GUIDE.md#use-a-sample)
@@ -27,7 +40,6 @@ These are sample **skills**: short text files that say what to do and when. None
 **For everyday use**
 
 - [reminders](../examples/skills/reminders/skill.md): reminders at times you set
-- [daily-mail-brief](../examples/skills/daily-mail-brief/skill.md): a daily summary of your Gmail
 - [daily-digest](../examples/skills/daily-digest/skill.md): an end-of-day summary of what your assistant did
 
 **To remember more**

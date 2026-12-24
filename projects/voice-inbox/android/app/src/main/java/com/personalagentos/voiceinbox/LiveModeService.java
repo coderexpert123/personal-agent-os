@@ -1770,6 +1770,11 @@ public class LiveModeService extends Service {
       try {
         String answer = client.postJson("api/v1/voice-live/finger", MiniJson.write(body), 10_000);
         Object made = answer == null ? null : ((Map<?, ?>) MiniJson.parse(answer)).get("made");
+        if ("no-link".equals(made)) {
+          String result = BackupTouch.make(LiveModeService.this, kind, x1, y1, x2, y2, ms);
+          Log.i(TAG, "live mode backup touch kind=" + kind + " result=" + result);
+          return result;
+        }
         return made instanceof String ? (String) made : "no-link";
       } catch (java.net.SocketTimeoutException e) {
         return "unsure"; // it may have landed, so it is not made again

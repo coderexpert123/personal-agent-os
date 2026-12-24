@@ -8,6 +8,7 @@ import { FLOW_SUBJECTS } from '../src/lib/flow/detectors.js';
 
 const CASES: Array<[string, string, RegExp]> = [
   ['stopped', FLOW_SUBJECTS.stopped('red-after-fixes'), /^Nightly release stopped: red-after-fixes$/],
+  ['failing', FLOW_SUBJECTS.failing(3, 'ci-timeout'), /^Nightly release failed 3 times in a row: ci-timeout$/],
   ['skipped two nights', FLOW_SUBJECTS.skipped2('gh-unavailable'), /^Nightly release skipped two nights: gh-unavailable$/],
   ['queued 24 hours', FLOW_SUBJECTS.queued24('approval/mac/20261205T100000Z'), /^Publication waiting over 24 hours: approval\/mac\/20261205T100000Z$/],
   ['alarm', FLOW_SUBJECTS.alarm('off-host heartbeat-stale'), /^Release flow alarm: off-host heartbeat-stale$/],

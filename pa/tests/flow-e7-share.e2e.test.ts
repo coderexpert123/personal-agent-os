@@ -74,6 +74,18 @@ test('an earlier publication by hand does not hold the night back', T, () => wor
   assert.ok(w.bareTry(w.pub, ['cat-file', '-e', 'refs/heads/main:lib/y.txt']).ok, 'the later change must be in the release');
 }));
 
+// The state of 19-23 Dec 2026: the flow's own publication, whose candidate commit is not in this trunk's history, sat on
+// merge and every night said "waits", so nothing finished here was released.
+test("another machine's publication does not hold this machine's changes back", T, () => world(async (w) => {
+  w.commit(w.win, { 'lib/win.txt': 'from the other machine\n' }, 'win change');
+  const h = await w.handover(w.win, w.writeMessage(w.win, 'From the other machine\n\nBody.\n'));
+  assert.match((await w.publish(h.tag)).last, /^FLOW PUBLISH PUBLISHED /);
+  w.commit(w.mac, { 'lib/mac.txt': 'mine\n' }, 'mac change');
+  const r = await w.runRelease(NIGHT).done;
+  assert.match(r.last, /^RELEASE PROMOTED /, r.stdout + r.stderr);
+  for (const f of ['lib/win.txt', 'lib/mac.txt']) assert.ok(w.bareTry(w.pub, ['cat-file', '-e', `refs/heads/main:${f}`]).ok, f);
+}));
+
 test('an outside pull request is released first, this machine follows the next night', T, () => world(async (w) => {
   w.commit(w.mac, { 'lib/x.txt': 'mine\n' }, 'mac change');
   const { q } = w.outsiderMerge({ 'contrib.txt': 'theirs\n' }, 61);

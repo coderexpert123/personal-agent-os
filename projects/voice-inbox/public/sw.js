@@ -577,7 +577,10 @@
 // v379: Settings, This app: a switch for live mode's full access (payments, bank and password screens, a spoken PIN), shown by Android app 2.1.47 and up; a phone with a newer app than the one on offer is no longer told to download it (app.js, sw.js).
 // v380: Give feedback on an answer can flag its model and thinking as too heavy, about right or too light, and say how the answer should have been; Save keeps it without starting work (app.js, sw.js, styles.css).
 // v381: a style note left on a finished answer rewrites that same answer, and the first text can be put back (app.js, sw.js, styles.css).
-const SHELL_CACHE = 'voice-inbox-shell-v381';
+// v382: Settings, Models: each model shows its workers (how many runs at once) with − and +, plus how many are busy (app.js, sw.js, styles.css).
+// v383: Settings, Models: an assistant says whether another profile uses the same subscription, and workers busy there are shown (app.js, sw.js).
+// v384: Settings, Models says which profile the numbers are shared with, and when the link is down (app.js, sw.js).
+const SHELL_CACHE = 'voice-inbox-shell-v384';
 
 const SHELL_ASSETS = [
   './',

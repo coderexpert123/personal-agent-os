@@ -443,7 +443,7 @@ export class World {
     const p = join(this.root, name);
     return existsSync(p) ? readFileSync(p, 'utf8').split('\n').filter(Boolean).length : 0;
   }
-  setFixerMode(mode: 'repair' | 'protected' | 'ineffective'): void { writeFileSync(join(this.root, 'fixer-mode.txt'), `${mode}\n`); }
+  setFixerMode(mode: 'repair' | 'protected' | 'protected-then-repair' | 'ineffective'): void { writeFileSync(join(this.root, 'fixer-mode.txt'), `${mode}\n`); }
   setGateSleepOnce(ms: number): void { writeFileSync(join(this.root, 'gate-sleep-once-ms.txt'), String(ms)); }
 
   async destroy(): Promise<void> {

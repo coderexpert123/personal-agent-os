@@ -8,6 +8,7 @@ import { runFlowPullback } from '../src/lib/maintenance/jobs/flow-pullback.js';
 import { runFlowExchange } from '../src/lib/maintenance/jobs/flow-exchange.js';
 import { runFlowWatch } from '../src/lib/maintenance/jobs/flow-watch.js';
 import { runReleaseNightly } from '../src/lib/maintenance/jobs/release-nightly.js';
+import { appendNight, readNights, type NightRow } from '../src/lib/flow/nights.js';
 import { runEndOfDayCommit } from '../src/lib/maintenance/jobs/end-of-day-commit.js';
 import type { EndOfDayCommitDeps } from '../src/lib/maintenance/jobs/end-of-day-commit.js';
 import { resolveFlow } from '../src/lib/git-cadence.js';
@@ -211,6 +212,182 @@ describe('release-nightly (2.9)', () => {
     const healthy = await runReleaseNightly(ctxAt(IN_WINDOW), deps);
     assert.equal(healthy.touched, 1, JSON.stringify(healthy.detail));
     assert.equal(spawns.length, 1);
+  });
+});
+
+// A night that ended STOPPED or DEFERRED is started again by the same job until it is PROMOTED or QUIET.
+describe('release-nightly finishes a failed night', () => {
+  const MIN = 60_000;
+  const ENDED = new Date(2026, 11, 6, 1, 0, 0); // the first run of night 2026-12-05 ended at 01:00
+  const after = (min: number): Date => new Date(ENDED.getTime() + min * MIN);
+  const row = (event: NightRow['event'], at: Date, over: Partial<NightRow> = {}): void => appendNight(home, {
+    v: 1, night: NIGHT, event, at: at.toISOString(), runId: 'r', result: null, class: null, reason: null, detail: null, ...over,
+  });
+  const failed = (at: Date, reason: string, over: Partial<NightRow> = {}): void =>
+    row('terminal', at, { result: 'DEFERRED', class: 'minor', reason, ...over });
+  const night = (reason: string, over: Partial<NightRow> = {}): void => {
+    row('dispatched', new Date(2026, 11, 5, 22, 0, 0), { detail: 'release-nightly-dispatch' });
+    failed(ENDED, reason, over);
+  };
+  const journal = (doc: Record<string, unknown>): void => {
+    const dir = join(home, 'push-flow-journal', 'framework.release');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'pf-20261205-220000-aaaa.json'), JSON.stringify({ runId: 'pf-20261205-220000-aaaa', ...doc }));
+  };
+  function job() {
+    const spawns: string[][] = [];
+    const flow = flowCtx();
+    return {
+      spawns,
+      run: async (now: Date) => (await runReleaseNightly(ctxAt(now), {
+        flowContextFn: () => flow,
+        spawnCadenceFn: (_c: FlowContext, extra: string[]) => { spawns.push(extra); return true; },
+      })).detail as { skipped?: string; dispatched?: boolean; night?: string; retry?: number },
+    };
+  }
+
+  for (const [reason, over] of [
+    ['ci-timeout', {}], ['ci-infra', {}], ['privacy-unfinished', {}], ['not-on-ac-power', {}],
+    ['red-after-fixes', { result: 'STOPPED', class: 'major' }], ['crashed', { result: 'STOPPED', class: 'major' }],
+  ] as Array<[string, Partial<NightRow>]>) {
+    it(`starts the release again 15 minutes after ${reason}`, async () => {
+      night(reason, over);
+      const j = job();
+      assert.equal((await j.run(after(14))).skipped, 'backoff');
+      const r = await j.run(after(15));
+      assert.deepEqual([r.dispatched, r.night, r.retry], [true, NIGHT, 1]);
+      assert.deepEqual(j.spawns, [['--force']], 'a fresh run, not a resumed journal');
+      const last = readNights(home).pop();
+      assert.deepEqual([last?.event, last?.night], ['dispatched', NIGHT], 'the retry belongs to the night it finishes');
+      assert.equal((await j.run(after(20))).skipped, 'already-dispatched', 'one retry per failure');
+    });
+  }
+
+  it('waits 15, 30, 60, 120, then every 240 minutes', async () => {
+    night('ci-timeout');
+    const j = job();
+    let end = ENDED;
+    for (const wait of [15, 30, 60, 120, 240, 240]) {
+      assert.equal((await j.run(new Date(end.getTime() + (wait - 1) * MIN))).skipped, 'backoff', `before ${wait}`);
+      const at = new Date(end.getTime() + wait * MIN);
+      assert.equal((await j.run(at)).dispatched, true, `after ${wait}`);
+      end = new Date(at.getTime() + MIN);
+      failed(end, 'ci-timeout');
+    }
+  });
+
+  for (const reason of ['privacy-hit', 'main-not-ancestor', 'unexplained-public-commit', 'publisher-key']) {
+    it(`never retries ${reason}: only a person can clear it`, async () => {
+      night(reason, { result: 'STOPPED', class: 'major' });
+      const j = job();
+      assert.equal((await j.run(after(600))).skipped, 'human-needed');
+      assert.equal(j.spawns.length, 0);
+    });
+  }
+
+  it('leaves a released or quiet night alone', async () => {
+    for (const [result, cls] of [['PROMOTED', 'ok'], ['QUIET', 'quiet']] as const) {
+      night('', { result, class: cls, reason: null });
+      const j = job();
+      assert.equal((await j.run(after(300))).skipped, 'released', result);
+      assert.equal(j.spawns.length, 0);
+    }
+  });
+
+  it('starts nothing within three hours of the next window', async () => {
+    night('ci-timeout');
+    const j = job();
+    assert.equal((await j.run(new Date(2026, 11, 6, 19, 1, 0))).skipped, 'near-next-window');
+    assert.equal((await j.run(new Date(2026, 11, 6, 19, 0, 0))).dispatched, true, '19:00 is exactly three hours before 22:00');
+  });
+
+  it('never doubles a run that is still working, not even at the start of the next window', async () => {
+    const now = new Date(2026, 11, 6, 22, 5, 0);
+    night('ci-timeout');
+    row('dispatched', after(15), { detail: 'release-nightly-retry' });
+    journal({ status: 'running', startedAtMs: after(16).getTime(), heartbeatAtMs: now.getTime() - MIN });
+    const j = job();
+    assert.equal((await j.run(now)).skipped, 'runner-live');
+    journal({ status: 'succeeded', startedAtMs: after(16).getTime(), heartbeatAtMs: now.getTime() - MIN });
+    assert.deepEqual((await j.run(now)), { dispatched: true, night: '2026-12-06' }, 'the new night starts once the run has ended');
+  });
+
+  it('pages once per night, on the third failed run in a row', async () => {
+    night('ci-timeout');
+    const j = job();
+    await j.run(after(1));
+    failed(after(2), 'not-on-ac-power');
+    await j.run(after(3));
+    assert.equal(pages.read().length, 0, 'two failures stay quiet');
+    failed(after(4), 'red-after-fixes', { result: 'STOPPED', class: 'major' });
+    await j.run(after(5));
+    failed(after(6), 'ci-timeout');
+    await j.run(after(7));
+    assert.deepEqual(pages.read().map((p) => [p.subject, p.dedupKey]),
+      [['Nightly release failed 3 times in a row: red-after-fixes', `flow:failing:${NIGHT}`]]);
+  });
+
+  it('stops after three runs of a night that spent their repairs', async () => {
+    night('red-after-fixes', { result: 'STOPPED', class: 'major' });
+    const j = job();
+    let end = ENDED;
+    for (const wait of [15, 30]) {
+      const at = new Date(end.getTime() + wait * MIN);
+      assert.equal((await j.run(at)).dispatched, true);
+      end = new Date(at.getTime() + MIN);
+      failed(end, 'red-after-fixes', { result: 'STOPPED', class: 'major' });
+    }
+    assert.equal((await j.run(new Date(end.getTime() + 300 * MIN))).skipped, 'repair-limit');
+    assert.equal(j.spawns.length, 2);
+  });
+
+  it('does not count a main gate that died toward the repair limit', async () => {
+    const died = { result: 'STOPPED', class: 'major', detail: 'gate died without GATE_EXIT (code 137)' } as const;
+    night('crashed', died);
+    const j = job();
+    let end = ENDED;
+    for (const wait of [15, 30, 60]) {
+      const at = new Date(end.getTime() + wait * MIN);
+      assert.equal((await j.run(at)).dispatched, true);
+      end = new Date(at.getTime() + MIN);
+      failed(end, 'crashed', died);
+    }
+  });
+
+  it('counts a repair gate that died without a verdict toward the repair limit', async () => {
+    const died = { result: 'STOPPED', class: 'major', detail: 'fixgate died without GATE_EXIT (code 124, cap)' } as const;
+    night('crashed', died);
+    const j = job();
+    let end = ENDED;
+    for (const wait of [15, 30]) {
+      const at = new Date(end.getTime() + wait * MIN);
+      assert.equal((await j.run(at)).dispatched, true);
+      end = new Date(at.getTime() + MIN);
+      failed(end, 'crashed', died);
+    }
+    assert.equal((await j.run(new Date(end.getTime() + 300 * MIN))).skipped, 'repair-limit');
+    assert.equal(j.spawns.length, 2);
+  });
+
+  it('pages a stop only a person can clear, once, under the runner\'s own key', async () => {
+    night('privacy-hit', { result: 'STOPPED', class: 'major' });
+    const j = job();
+    await j.run(after(5));
+    await j.run(after(600));
+    assert.deepEqual(pages.read().map((p) => [p.subject, p.dedupKey]),
+      [['Nightly release stopped: privacy-hit', `flow:stopped:${NIGHT}`]]);
+  });
+
+  it('a dispatch that never became a run counts as a failure after 45 minutes; an unfinished journal does not', async () => {
+    row('dispatched', ENDED, { detail: 'release-nightly-dispatch' });
+    const j = job();
+    assert.equal((await j.run(after(44))).skipped, 'already-dispatched');
+    journal({ status: 'running', startedAtMs: after(1).getTime(), heartbeatAtMs: after(2).getTime() });
+    assert.equal((await j.run(after(46))).skipped, 'already-dispatched', 'push-flow-resume owns an unfinished journal');
+    rmSync(join(home, 'push-flow-journal'), { recursive: true });
+    assert.equal((await j.run(after(46))).skipped, 'backoff');
+    assert.deepEqual([readNights(home).pop()?.event, readNights(home).pop()?.reason], ['terminal', 'run-lost']);
+    assert.equal((await j.run(after(61))).dispatched, true);
   });
 });
 

@@ -914,7 +914,7 @@ class PushCadenceTestCase(unittest.TestCase):
         self.assertEqual(st['lastOutcome'], 'stopped')
         self.assertIn('privacy-hit', st['detail'])
         self.assertEqual(st['consecutiveFailures'], 2)
-        self.assertEqual(len(self._notifies()), 1)
+        self.assertEqual(self._notifies(), [])          # counted here, paged by the runner or the release-nightly job
         self._seed_state(consecutiveFailures=2)
         res = self._run(push_cmd=self._release_child('RELEASE DEFERRED reason=not-on-ac-power'),
                         extra_args=['--force'])
@@ -922,7 +922,16 @@ class PushCadenceTestCase(unittest.TestCase):
         st = self._read_state()
         self.assertEqual(st['lastOutcome'], 'deferred')
         self.assertEqual(st['consecutiveFailures'], 2)  # neither ++ nor reset: the runner owns the two-night page
-        self.assertEqual(len(self._notifies()), 1)      # still just the earlier page
+        self.assertEqual(self._notifies(), [])
+
+    def test_p30d_a_forced_release_is_not_swallowed_by_the_row_of_a_dead_wrapper(self):
+        self._set_config(degenerate=False, public_remote='public', merge_branch='merge', machine_branch='mac')
+        self._seed_state(lastDispatchDay=self._today(), inFlight=True,
+                         lastDispatchAtMs=int(datetime.datetime.now().timestamp() * 1000))
+        res = self._run(push_cmd=self._release_child('RELEASE QUIET release=abcdef012345'), extra_args=['--force'])
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self._push_marks(), ['started', 'finished'])
+        self.assertFalse(self._read_state()['inFlight'])
 
     def test_p30d_non_degenerate_release_without_a_terminal_line_is_crashed(self):
         self._set_config(degenerate=False, public_remote='public', merge_branch='merge', machine_branch='mac')

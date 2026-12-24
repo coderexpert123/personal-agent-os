@@ -79,11 +79,21 @@ if a[:2] == ['flow', 'status']:
     sys.exit(0)
 if a[:2] == ['flow', 'privacy-check']:
     record('pa-flow-privacy')
+    seq = CFG.get('privacy_lines')  # one [line, exit] per read; the last one repeats
+    if seq:
+        line, code = seq[min(bump('privacy'), len(seq) - 1)]
+        emit(line)
+        sys.exit(code)
     emit(CFG.get('privacy_line', 'FLOW PRIVACY CLEAN commits=1'))
-    sys.exit(0)
+    sys.exit(CFG.get('privacy_exit', 0))
 if a[:2] == ['flow', 'promote']:
     record('pa-flow-promote', to=a[a.index('--to') + 1], expect=a[a.index('--expect') + 1])
     to = a[a.index('--to') + 1]
+    if CFG.get('promote_refuses'):
+        if CFG.get('promote_lands'):
+            subprocess.run(['git', 'push', 'public', to + ':refs/heads/main'], check=True, capture_output=True)
+        emit('FLOW PROMOTE REFUSED reason=' + CFG['promote_refuses'])
+        sys.exit(4)
     subprocess.run(['git', 'push', 'public', to + ':refs/heads/main'], check=True, capture_output=True)
     emit('FLOW PROMOTE PROMOTED release=%s..%s' % (a[a.index('--expect') + 1][:12], to[:12]))
     sys.exit(0)
@@ -95,8 +105,42 @@ if a[:2] == ['flow', 'share']:
     emit(line)
     sys.exit(CFG.get('share_exit', 0))
 if a[:2] == ['run', 'release-fix']:
-    record('pa-release-fix')
-    emit('FIX GAVE-UP not in this suite')
+    n = bump('fixer')
+    record('pa-release-fix', failure=pathlib.Path(a[a.index('--failure') + 1]).read_text(encoding='utf-8'))
+    if CFG.get('fixer'):
+        (pathlib.Path(a[a.index('--worktree') + 1]) / ('repair-%d.txt' % n)).write_text('repair %d\n' % n)
+        emit('FIX DONE')
+    else:
+        emit('FIX GAVE-UP not in this test')
+    sys.exit(0)
+if a[:2] == ['run', 'release-fix-verify']:
+    seq = CFG.get('verdicts', ['FIX VERDICT: ACCEPT'])
+    n = bump('verify')
+    record('pa-release-fix-verify')
+    emit(seq[min(n, len(seq) - 1)])
+    sys.exit(0)
+if a[:2] == ['flow', 'handover']:
+    # The private repo's view: a branch that exists only moves forward.
+    branch, commit = a[a.index('--branch') + 1], a[a.index('--commit') + 1]
+    record('pa-flow-handover', branch=branch)
+    store = SHIM_DIR / 'fix-branches.json'
+    seen = json.loads(store.read_text()) if store.exists() else {}
+    if branch in seen and subprocess.run(['git', 'merge-base', '--is-ancestor', seen[branch], commit]).returncode != 0:
+        emit('FLOW HANDOVER DIVERGED')
+        sys.exit(5)
+    seen[branch] = commit
+    store.write_text(json.dumps(seen))
+    (SHIM_DIR / 'candidate.txt').write_text(commit)
+    emit('APPROVAL: approval/mac/20261205T230000Z\nFLOW HANDOVER OK')
+    sys.exit(0)
+if a[:2] == ['flow', 'publish']:
+    record('pa-flow-publish')
+    subprocess.run(['git', 'push', 'public', (SHIM_DIR / 'candidate.txt').read_text() + ':refs/heads/merge'], check=True, capture_output=True)
+    emit('FLOW PUBLISH PUBLISHED approval=approval/mac/20261205T230000Z')
+    sys.exit(0)
+if a[:3] == ['update', '--from', 'merge'] and '--abort' in a:
+    record('pa-share-abort', worktree=a[a.index('--abort') + 1])
+    emit('UPDATE FROM merge ABORTED')
     sys.exit(0)
 if a[:3] == ['update', '--from', 'merge']:
     record('pa-share-sync', dry='--dry-run' in a)
@@ -106,7 +150,9 @@ if a[:3] == ['update', '--from', 'merge']:
             emit(l)
         emit('SYNC-IN DRY tip=x')
     else:
-        emit('UPDATE FROM merge DONE')
+        for l in CFG.get('share_sync', ['UPDATE FROM merge DONE']):
+            emit(l)
+        sys.exit(CFG.get('share_sync_exit', 0))
     sys.exit(0)
 if a[:2] == ['update', '--from']:
     record('pa-update-from', which=a[2] if len(a) > 2 else '')
@@ -195,6 +241,14 @@ if CFG.get('gh_fail'):
     sys.exit(1)
 if a[:2] == ['run', 'list']:
     record('gh-list', argv=a)
+    if bump('gh-list') < CFG.get('gh_pending_polls', 0):
+        emit(json.dumps([{'name': 'CI', 'status': 'in_progress', 'conclusion': '', 'databaseId': 777}]))
+        sys.exit(0)
+    if CFG.get('gh_runs'):  # one answer per rerun that was asked for
+        done = SHIM_DIR / 'count-gh-rerun.txt'
+        n = int(done.read_text()) if done.exists() else 0
+        emit(json.dumps(CFG['gh_runs'][min(n, len(CFG['gh_runs']) - 1)]))
+        sys.exit(0)
     emit(json.dumps(CFG.get('gh_list', [{'name': 'CI', 'status': 'completed', 'conclusion': 'success',
                                          'databaseId': 777}])))
     sys.exit(0)
@@ -203,7 +257,14 @@ if a[:1] == ['api']:
     emit(CFG.get('gh_annotations', ''))
     sys.exit(0)
 if a[:2] == ['run', 'rerun']:
+    bump('gh-rerun')
     record('gh-rerun', argv=a)
+    sys.exit(0)
+if a[:2] == ['run', 'view'] and '--log-failed' in a:
+    record('gh-log', argv=a)
+    if not CFG.get('gh_log_file'):
+        sys.exit(1)
+    sys.stdout.buffer.write(pathlib.Path(CFG['gh_log_file']).read_bytes())
     sys.exit(0)
 if a[:2] == ['run', 'view']:
     record('gh-view')
@@ -845,6 +906,21 @@ class TestReleaseFlow(FlowCase):
     def pages(self):
         return [json.dumps(c) for c in self.calls('notify')]
 
+    @staticmethod
+    def caps_env(**caps):
+        return {'PA_PUSH_FLOW_CAPS': json.dumps({'backoffMs': 50, 'ciPollMs': 100, **caps})}
+
+    @staticmethod
+    def tonight():
+        return datetime.date.today().strftime('%Y-%m-%d')
+
+    def seed_terminal(self, night, reason):
+        flowdir = self.pa_home / 'flow'
+        flowdir.mkdir(parents=True, exist_ok=True)
+        (flowdir / 'nights.jsonl').write_text(json.dumps(
+            {'v': 1, 'night': night, 'event': 'terminal', 'at': '2026-12-04T23:05:00Z', 'runId': 'old',
+             'result': 'DEFERRED', 'class': 'minor', 'reason': reason, 'detail': None}) + '\n', encoding='utf-8')
+
     def test_battery_is_a_deferred_night_before_any_lock_or_worktree(self):
         res = self.run_flow(extra={'PA_PUSH_FLOW_POWER_CMD':
                                    f'{_PY} -c "print(\\"Now drawing from \'Battery Power\'\\")"'})
@@ -914,15 +990,25 @@ class TestReleaseFlow(FlowCase):
         self.assertEqual(len(self.pages()), 1)
         self.assertIn('nothing was published', self.calls('notify')[0]['body'])
 
-    def test_a_read_that_does_not_finish_never_shares_and_pages(self):
+    def test_a_read_that_does_not_finish_never_shares_and_defers_the_night(self):
         self.machine_branch(self._commit('g.txt', 'three'))
         self.cfg(share_line='FLOW SHARE FAILED reason=scan-incomplete detail=strict judged 1/9, stopped class=quota', share_exit=1)
         res = self.run_flow()
-        self.assertIn('flow crashed at share', res.stdout)
-        self.assertEqual(len(self.calls('pa-flow-share')), 2, 'one retry')
-        self.assertEqual(self.public_ref('main'), self.sha0)
+        self.assertEqual(_last(res), 'RELEASE DEFERRED reason=privacy-unfinished', res.stdout)
+        self.assertEqual(len(self.calls('pa-flow-share')), 1)
+        self.assertEqual((self.public_ref('merge'), self.public_ref('main')), (self.sha1, self.sha0), 'nothing moved')
         self.assertEqual(self.calls('gate'), [])
-        self.assertIn('stopped class=quota', self.calls('notify')[0]['body'])
+        self.assertEqual(self.pages(), [])
+        self.assertIn('stopped class=quota', self.nights()[0]['detail'])
+        self.assertTrue(self.statuses()[0].startswith('release-running:'), 'the share step is already visible to the other machine')
+
+    def test_an_unfinished_read_before_main_defers_the_night_too(self):
+        self.cfg(privacy_line='FLOW PRIVACY FAILED reason=scan-incomplete detail=strict judged 1/9', privacy_exit=1)
+        res = self.run_flow()
+        self.assertEqual(_last(res), 'RELEASE DEFERRED reason=privacy-unfinished', res.stdout)
+        self.assertEqual(self.calls('pa-flow-promote'), [])
+        self.assertEqual(self.public_ref('main'), self.sha0)
+        self.assertEqual([c['verb'] for c in self.calls('pa-flow-lock')], ['acquire', 'release'])
 
     def test_nothing_new_skips_the_read_and_still_releases_merge(self):
         self.machine_branch(self.sha1)
@@ -946,6 +1032,295 @@ class TestReleaseFlow(FlowCase):
         self.assertTrue(_last(res).startswith('RELEASE PROMOTED'), res.stdout)
         self.assertEqual([c['dry'] for c in self.calls('pa-share-sync')], [True, False])
         self.assertEqual(len(self.calls('pa-flow-share')), 1)
+
+    def test_the_flows_own_publication_with_a_candidate_this_trunk_lacks_is_shared_the_same_night(self):
+        sha2 = self._commit('g.txt', 'three')
+        self.machine_branch(sha2)
+        self.cfg(share_plan=['SYNC-IN PLAN aaaaaaaaaaaa own candidate=bbbbbbbbbbbb'],
+                 share_publishes=sha2, share_line=f'FLOW SHARE PUBLISHED approval=a merge=x..y commit={sha2}')
+        res = self.run_flow()
+        self.assertEqual(_last(res), f'RELEASE PROMOTED release={self.sha0[:12]}..{sha2[:12]} pullback=done', res.stdout)
+        self.assertEqual([c['dry'] for c in self.calls('pa-share-sync')], [True, False])
+
+    def test_an_own_publication_that_does_not_merge_leaves_no_worktree_and_merge_is_still_released(self):
+        self.machine_branch(self._commit('g.txt', 'three'))
+        self.cfg(share_plan=['SYNC-IN PLAN aaaaaaaaaaaa own candidate=bbbbbbbbbbbb'], share_sync_exit=3,
+                 share_sync=['SYNC-IN CONFLICT worktree=D:/example/sync files=1', 'UPDATE FROM merge CONFLICT'])
+        res = self.run_flow()
+        self.assertEqual(_last(res), f'RELEASE PROMOTED release={self.sha0[:12]}..{self.sha1[:12]} pullback=done', res.stdout)
+        self.assertEqual([c['worktree'] for c in self.calls('pa-share-abort')], ['D:/example/sync'])
+        self.assertEqual(self.calls('pa-flow-share'), [])
+
+    def test_changes_that_cannot_be_shared_are_not_a_quiet_night(self):
+        self._git('push', 'public', f'{self.sha1}:refs/heads/main')
+        self.machine_branch(self._commit('g.txt', 'three'))
+        self.cfg(share_plan=['SYNC-IN PLAN aaaaaaaaaaaa stretch'])
+        self.assertEqual(_last(self.run_flow()), 'RELEASE DEFERRED reason=share-blocked')
+
+    # ---- CI: jobs that never got a runner, slow runs, one rerun of a red ----
+    NEVER_RAN = {'jobs': [{'name': 'macos', 'conclusion': 'cancelled', 'steps': [], 'databaseId': 1},
+                          {'name': 'linux', 'conclusion': 'success', 'steps': [{'name': 's'}], 'databaseId': 2}]}
+    RED = {'jobs': [{'name': 'linux', 'conclusion': 'failure', 'steps': [{'name': 's', 'conclusion': 'failure'}], 'databaseId': 2}]}
+
+    @staticmethod
+    def ci(conclusion):
+        return [{'name': 'CI', 'status': 'completed', 'conclusion': conclusion, 'databaseId': 777}]
+
+    def test_a_ci_job_that_never_got_a_runner_is_rerun_and_the_night_is_released(self):
+        self.cfg(gh_runs=[self.ci('failure'), self.ci('success')], gh_view=self.NEVER_RAN)
+        res = self.run_flow()
+        self.assertTrue(_last(res).startswith('RELEASE PROMOTED'), res.stdout)
+        self.assertEqual([c['argv'] for c in self.calls('gh-rerun')], [['run', 'rerun', '777', '--failed', '-R', 'owner/name']])
+        self.assertEqual(self.calls('pa-release-fix'), [], 'nothing in the code to repair')
+
+    def test_a_ci_job_that_never_gets_a_runner_defers_after_three_reruns(self):
+        self.cfg(gh_list=self.ci('failure'), gh_view=self.NEVER_RAN)
+        res = self.run_flow()
+        self.assertEqual(_last(res), 'RELEASE DEFERRED reason=ci-infra', res.stdout)
+        self.assertEqual(len(self.calls('gh-rerun')), 3)
+        self.assertEqual(self.calls('pa-release-fix'), [])
+
+    def test_a_ci_run_that_never_appears_defers_without_a_fixer(self):
+        self.cfg(gh_list=[])
+        res = self.run_flow(extra=self.caps_env(ciNoRunMs=500))
+        self.assertEqual(_last(res), 'RELEASE DEFERRED reason=ci-infra', res.stdout)
+        self.assertEqual(self.calls('pa-release-fix'), [])
+
+    def test_a_red_ci_run_that_passes_its_rerun_is_released(self):
+        self.cfg(gh_runs=[self.ci('failure'), self.ci('success')], gh_view=self.RED)
+        res = self.run_flow()
+        self.assertTrue(_last(res).startswith('RELEASE PROMOTED'), res.stdout)
+        self.assertEqual(len(self.calls('gh-rerun')), 1)
+
+    def test_a_ci_run_that_stays_red_goes_to_the_fixer_after_one_rerun(self):
+        self.cfg(gh_list=self.ci('failure'), gh_view=self.RED)
+        res = self.run_flow()
+        self.assertEqual(_last(res), 'RELEASE STOPPED reason=red-after-fixes', res.stdout)
+        self.assertEqual(len(self.calls('gh-rerun')), 1)
+        self.assertEqual(len(self.calls('pa-release-fix')), 2)
+        self.assertEqual(self.pages(), [], 'the retry job owns this page')
+
+    def test_ci_of_a_published_repair_is_waited_for_under_its_own_cap(self):
+        self.cfg(gate=[{'exit': 1, 'out': 'GATE_EXIT=1'}, {'exit': 1, 'out': 'GATE_EXIT=1'}, {'exit': 0, 'out': 'GATE_EXIT=0'}],
+                 fixer=True, gh_pending_polls=8)
+        res = self.run_flow(extra=self.caps_env(ci=300, fixci=60_000))
+        self.assertTrue(_last(res).startswith('RELEASE FIXED-PROMOTED'), res.stdout)
+
+    def test_a_retry_after_a_ci_wait_finishes_the_same_merge_tip(self):
+        self.seed_terminal(self.tonight(), 'ci-timeout')
+        self.machine_branch(self._commit('g.txt', 'three'))
+        res = self.run_flow()
+        self.assertEqual(_last(res), f'RELEASE PROMOTED release={self.sha0[:12]}..{self.sha1[:12]} pullback=done', res.stdout)
+        self.assertEqual(self.calls('pa-flow-share'), [], 'a new share would start the CI wait over')
+
+    # ---- repairs ----
+    RED_GATE = {'exit': 1, 'out': 'not ok 7 - the clock test\nGATE_EXIT=1'}
+    GREEN_GATE = {'exit': 0, 'out': 'GATE_EXIT=0'}
+
+    def test_a_fix_gate_that_is_red_once_is_run_again_before_the_repair_is_thrown_away(self):
+        self.cfg(gate=[self.RED_GATE, self.RED_GATE, self.RED_GATE, self.GREEN_GATE], fixer=True)
+        res = self.run_flow()
+        self.assertTrue(_last(res).startswith('RELEASE FIXED-PROMOTED'), res.stdout)
+        self.assertEqual(len(self.calls('pa-release-fix')), 1, 'the accepted repair is kept')
+
+    def test_the_next_repair_is_told_why_the_last_one_was_thrown_away(self):
+        red2 = {'exit': 1, 'out': 'not ok 9 - the second story\nGATE_EXIT=1'}
+        self.cfg(gate=[self.RED_GATE, self.RED_GATE, red2, red2, self.GREEN_GATE], fixer=True)
+        res = self.run_flow()
+        self.assertTrue(_last(res).startswith('RELEASE FIXED-PROMOTED'), res.stdout)
+        first, second = [c['failure'] for c in self.calls('pa-release-fix')]
+        self.assertNotIn('the second story', first)
+        self.assertIn('the clock test', second)
+        self.assertIn('Repair attempt 1 was thrown away (fix gate red', second)
+        self.assertIn('not ok 9 - the second story', second)
+
+    @staticmethod
+    def red_far_above_the_tail(*failed, gap=500):
+        noise = [f'noise {i}' for i in range(gap)]
+        lines = [l for name in failed for l in (name, *noise)]
+        return {'exit': 1, 'out': '\n'.join([*lines, 'GATE_EXIT=1'])}
+
+    def test_a_failed_test_far_above_the_tail_reaches_the_fixer(self):
+        main = self.red_far_above_the_tail('not ok 1 - the first story')
+        fix = self.red_far_above_the_tail('    not ok 2 - the second story')
+        self.cfg(gate=[main, main, fix, fix, self.GREEN_GATE], fixer=True)
+        res = self.run_flow()
+        self.assertTrue(_last(res).startswith('RELEASE FIXED-PROMOTED'), res.stdout)
+        first, second = [c['failure'] for c in self.calls('pa-release-fix')]
+        self.assertIn('not ok 1 - the first story', first)
+        self.assertIn('noise 499', first, 'the last lines still follow')
+        self.assertNotIn('noise 100\n', first, 'only 25 lines follow a failed test before the tail')
+        self.assertIn('not ok 2 - the second story', second, 'a red fix gate is composed the same way')
+
+    def test_failed_test_sections_are_deduplicated_and_capped(self):
+        adjacent = 'not ok 1 - alpha story\nnot ok 2 - beta story'
+        many = [f'not ok {i} - story number {i:02d}' for i in range(3, 43)]
+        red = self.red_far_above_the_tail(adjacent, *many, gap=300)
+        self.cfg(gate=[red, red, self.GREEN_GATE], fixer=True)
+        res = self.run_flow()
+        self.assertTrue(_last(res).startswith('RELEASE FIXED-PROMOTED'), res.stdout)
+        failure = self.calls('pa-release-fix')[0]['failure']
+        self.assertEqual(failure.count('beta story'), 1, 'overlapping sections are written once')
+        # 27 lines for the adjacent pair and 26 for each later one: 22 later sections fit whole in 600.
+        self.assertIn('story number 24', failure)
+        self.assertNotIn('story number 26', failure)
+
+    def test_the_next_repair_reads_the_verifiers_objection(self):
+        self.cfg(gate=[self.RED_GATE, self.RED_GATE, self.GREEN_GATE], fixer=True,
+                 verdicts=['The change hides the failure.\nFIX VERDICT: REJECT hides it', 'FIX VERDICT: ACCEPT'])
+        res = self.run_flow()
+        self.assertTrue(_last(res).startswith('RELEASE FIXED-PROMOTED'), res.stdout)
+        self.assertIn('The change hides the failure.', self.calls('pa-release-fix')[1]['failure'])
+
+    def test_a_repair_still_starts_an_hour_before_the_end_of_the_window(self):
+        self.set_config(non_degenerate=True, flow={'nightly': {'start': '23:00', 'deadline': '06:00'}})
+        self.cfg(gate=[self.RED_GATE, self.RED_GATE, self.GREEN_GATE], fixer=True)
+        res = self.run_flow(extra={'PA_FLOW_NOW': '2026-12-06T05:00:00'})
+        self.assertTrue(_last(res).startswith('RELEASE FIXED-PROMOTED'), res.stdout)
+
+    def test_a_retry_of_the_night_publishes_its_repair_on_a_branch_of_its_own(self):
+        self.cfg(gate=[self.RED_GATE, self.RED_GATE, self.GREEN_GATE, self.RED_GATE, self.RED_GATE, self.GREEN_GATE],
+                 fixer=True, gh_list=[{'name': 'CI', 'status': 'in_progress', 'conclusion': '', 'databaseId': 777}])
+        first = self.run_flow(extra=self.caps_env(ci=500, fixci=500))
+        self.assertEqual(_last(first), 'RELEASE DEFERRED reason=ci-timeout', first.stdout)
+        self._git('push', '--force', 'public', f'{self.sha1}:refs/heads/merge')  # the second repair does not descend from the first
+        self.cfg(gh_list=self.ci('success'))
+        second = self.run_flow()
+        self.assertTrue(_last(second).startswith('RELEASE FIXED-PROMOTED'), second.stdout)
+        branches = [c['branch'] for c in self.calls('pa-flow-handover')]
+        self.assertEqual(len(set(branches)), 2, branches)
+        for b in branches:
+            self.assertRegex(b, r'^fix/\d{8}-\d+$')
+
+    def privacy_commits(self):
+        return [c['argv'][c['argv'].index('--commit') + 1] for c in self.calls('pa-flow-privacy')]
+
+    def test_a_resumed_run_moves_main_only_to_a_commit_it_read_itself(self):
+        repair = self._commit('fix.txt', 'repair')
+        self._git('push', 'public', f'{repair}:refs/heads/merge')
+        path = self.seed_journal(runId='pf-20261223-230000-aaaa', night='2026-12-23', finalSha=repair,
+                                 attempts={'gate': 2, 'fixprivacy': 1}, fix={'started': 1, 'rejected': 0})
+        res = self.run_flow(['--resume', str(path)])
+        self.assertIn(self.public_ref('main'), self.privacy_commits(), 'main holds a commit no read passed in this run')
+        self.assertTrue(_last(res).startswith('RELEASE PROMOTED'), res.stdout)
+
+    def resume_after_a_landed_repair(self, **attempts):
+        """A repaired run died after main moved and before the promotion was journalled."""
+        repair = self._commit('fix.txt', 'repair')
+        self._git('push', 'public', f'{repair}:refs/heads/merge', f'{repair}:refs/heads/main')
+        path = self.seed_journal(runId='pf-20261223-230000-cccc', night='2026-12-23', finalSha=repair,
+                                 attempts={'gate': 2, 'fixprivacy': 1, **attempts}, fix={'started': 1, 'rejected': 0},
+                                 steps={'fixprivacy': {'status': 'done'}})
+        self.cfg(gate=[self.RED_GATE])  # the pinned commit is as red as it was: that is why it was repaired
+        return repair, self.run_flow(['--resume', str(path)])
+
+    def test_a_resume_after_a_landed_repair_finishes_and_moves_nothing(self):
+        repair, res = self.resume_after_a_landed_repair(promote=1)
+        self.assertEqual(_last(res), f'RELEASE FIXED-PROMOTED release={self.sha0[:12]}..{repair[:12]} '
+                                     f'fix={repair[:12]} pullback=done', res.stdout)
+        self.assertEqual((self.public_ref('main'), self.public_ref('merge')), (repair, repair))
+        self.assertEqual([self.calls(t) for t in ('gate', 'pa-release-fix', 'pa-flow-promote')], [[], [], []])
+        self.assertEqual(self.journal()['steps']['promote']['key'], repair)
+
+    def test_a_resume_without_a_promote_attempt_judges_the_pinned_commit_again(self):
+        _, res = self.resume_after_a_landed_repair()
+        self.assertEqual(_last(res), 'RELEASE STOPPED reason=red-after-fixes', res.stdout)
+        self.assertTrue(self.calls('gate'))
+
+    def test_a_fix_gate_that_dies_without_a_verdict_is_started_again(self):
+        self.cfg(gate=[self.RED_GATE, self.RED_GATE, {'exit': 124, 'out': 'killed'}, self.GREEN_GATE], fixer=True)
+        res = self.run_flow()
+        self.assertTrue(_last(res).startswith('RELEASE FIXED-PROMOTED'), res.stdout)
+        self.assertEqual(len(self.calls('pa-release-fix')), 1)
+
+    def test_a_fix_gate_that_dies_twice_is_recorded_as_a_gate_that_died(self):
+        self.cfg(gate=[self.RED_GATE, self.RED_GATE, {'exit': 124, 'out': 'killed'}], fixer=True)
+        self.run_flow()
+        row = self.nights()[-1]
+        self.assertEqual(row['reason'], 'crashed')
+        self.assertTrue(row['detail'].startswith('fixgate died'), row['detail'])  # release-nightly counts on these words
+
+    UNEXPLAINED = ['FLOW PRIVACY UNEXPLAINED commit=abc', 7]
+
+    def test_an_unexplained_commit_is_read_again_before_it_counts(self):
+        self.cfg(privacy_lines=[self.UNEXPLAINED, self.UNEXPLAINED, ['FLOW PRIVACY CLEAN commits=1', 0]])
+        res = self.run_flow()
+        self.assertTrue(_last(res).startswith('RELEASE PROMOTED'), res.stdout)
+        self.assertEqual(len(self.privacy_commits()), 3)
+
+    def test_a_commit_unexplained_three_times_stops_the_night(self):
+        self.cfg(privacy_lines=[self.UNEXPLAINED])
+        res = self.run_flow()
+        self.assertEqual(_last(res), 'RELEASE STOPPED reason=unexplained-public-commit', res.stdout)
+        self.assertEqual(len(self.privacy_commits()), 3)
+
+    def test_a_privacy_hit_is_never_read_again(self):
+        self.cfg(privacy_line='FLOW PRIVACY HIT locations=2', privacy_exit=6)
+        self.run_flow()
+        self.assertEqual(len(self.privacy_commits()), 1)
+
+    def test_a_promotion_that_already_landed_is_promoted(self):
+        self.cfg(promote_refuses='expect-mismatch', promote_lands=True)
+        res = self.run_flow()
+        self.assertEqual(_last(res), f'RELEASE PROMOTED release={self.sha0[:12]}..{self.sha1[:12]} pullback=done', res.stdout)
+        self.assertEqual(self.pages(), [])
+
+    def test_a_mismatch_with_main_somewhere_else_still_stops(self):
+        self.cfg(promote_refuses='expect-mismatch')
+        res = self.run_flow()
+        self.assertEqual(_last(res), 'RELEASE STOPPED reason=main-not-ancestor', res.stdout)
+
+    def test_the_fixer_reads_the_failed_steps_of_a_red_ci_run(self):
+        # The line shape of `gh run view --log-failed`: job, step, then a timestamp (a BOM before a job's first one).
+        prefix = 'Build + test (ubuntu)\tUNKNOWN STEP\t'
+        stamp = '2026-12-24T08:37:14.1220831Z '
+        filler = (prefix + stamp + 'x' * 100 + '\n') * 30_000  # more than the runner keeps of a command's output
+        log = self.tmp / 'ci.log'
+        log.write_text(prefix + '\ufeff' + stamp + 'not ok 3 - the ci story\n' + filler, encoding='utf-8')
+        self.cfg(gh_list=self.ci('failure'), gh_view=self.RED, gh_log_file=str(log))
+        res = self.run_flow()
+        self.assertEqual(_last(res), 'RELEASE STOPPED reason=red-after-fixes', res.stdout[-2000:])
+        self.assertIn('\nnot ok 3 - the ci story\n', self.calls('pa-release-fix')[0]['failure'])
+        self.assertEqual(self.calls('gh-log')[0]['argv'], ['run', 'view', '777', '--log-failed', '-R', 'owner/name'])
+
+    def test_a_ci_log_that_cannot_be_fetched_leaves_the_failure_text_as_it_was(self):
+        self.cfg(gh_list=self.ci('failure'), gh_view=self.RED)
+        self.run_flow()
+        self.assertEqual(self.calls('pa-release-fix')[0]['failure'],
+                         f'The CI run for {self.sha1[:12]} ended red: CI: failure\n'
+                         'https://github.com/owner/name/actions/runs/777\n')
+
+    def test_a_retry_after_no_ci_run_appeared_shares_again(self):
+        self.machine_branch(self.sha1)
+        self.cfg(gh_list=[])
+        first = self.run_flow(extra=self.caps_env(ciNoRunMs=500))
+        self.assertEqual(_last(first), 'RELEASE DEFERRED reason=ci-infra', first.stdout)
+        sha2 = self._commit('g.txt', 'three')
+        self.machine_branch(sha2)
+        self.cfg(gh_list=self.ci('success'), share_publishes=sha2,
+                 share_line=f'FLOW SHARE PUBLISHED approval=a merge=x..y commit={sha2}')
+        second = self.run_flow()
+        self.assertEqual(_last(second), f'RELEASE PROMOTED release={self.sha0[:12]}..{sha2[:12]} pullback=done', second.stdout)
+
+    # ---- a long run stays the only one, and belongs to the night it finishes ----
+    def test_a_run_past_midnight_keeps_the_night_it_started_for(self):
+        self.set_config(non_degenerate=True, flow={'nightly': {'start': '23:00', 'deadline': '06:00'}})
+        self.run_flow(extra={'PA_FLOW_NOW': '2026-12-06T02:00:00'})
+        self.assertEqual([r['night'] for r in self.nights()], ['2026-12-05'])
+
+    def test_a_long_run_keeps_both_of_its_locks_young(self):
+        barrier = self.tmp / 'barrier'
+        self.cfg(gate_barrier=str(barrier))
+        p = self.start_flow(extra={**self.caps_env(statusEveryMs=700), 'PA_PUSH_FLOW_HEARTBEAT_MS': '150'})
+        self.assertTrue(self.wait_for(lambda: (self.shim / 'gate-started').exists(), 120), self.out_of(p))
+        at = lambda: json.loads(self.lock.read_text(encoding='utf-8'))['atMs']
+        first = at()
+        verbs = lambda: [c['verb'] for c in self.calls('pa-flow-lock')]
+        self.assertTrue(self.wait_for(lambda: at() > first and len(verbs()) >= 2, 60), verbs())
+        barrier.write_text('go')
+        p.wait(timeout=120)
+        self.assertEqual(verbs()[-1], 'release', 'no refresh may land after the release')
+        self.assertEqual(set(verbs()[:-1]), {'acquire'})
 
     def test_a_run_that_is_already_pinned_does_not_share_again(self):
         self.machine_branch(self._commit('g.txt', 'three'))
@@ -1020,7 +1395,7 @@ class TestCaps(FlowCase):
         res = self.run_flow(['--print-caps'])
         self.assertEqual(res.returncode, 0, res.stderr)
         doc = json.loads(res.stdout.strip())
-        self.assertEqual(doc['wallCapMin'], 410)
+        self.assertEqual(doc['wallCapMin'], 1260)
         self.assertEqual(self.journals(), [])
 
 
@@ -1083,6 +1458,12 @@ class TestRedFilesOnSha(unittest.TestCase):
         res = subprocess.run([_NODE, str(helper)], capture_output=True, text=True, timeout=60)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         return json.loads(res.stdout.strip().splitlines()[-1])
+
+    def test_a_module_that_does_not_import_is_named_by_its_own_file(self):
+        log = self.tmp / 'gate.log'
+        log.write_text('ERROR: test_broken (unittest.loader._FailedTest.test_broken)\n'
+                       'ImportError: Failed to import test module: test_broken\n', encoding='utf-8')
+        self.assertEqual(self._read(self.tmp / 'pa-home', 'a' * 40, log), ['pa/scripts/tests/test_broken.py'])
 
     def test_failed_journal_entries_and_log_modules_are_returned(self):
         sha = 'a' * 40

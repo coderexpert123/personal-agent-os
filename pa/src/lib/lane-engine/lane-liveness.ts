@@ -1,6 +1,7 @@
 import type { ThreadRecord } from './thread-store.js';
 import type { WorkerPidEntry } from '../../worker-pids.js';
 import type { ProcessRecord } from '../../process-tree.js';
+import { isPlausibleWorkerWrapperPid, verifiedEntryDescendants } from '../../worker-pids.js';
 import { WORKER_START_DEADLINE_ERROR, resolveWorkerStartDeadlineMs } from '../worker-start.js';
 
 export { WORKER_START_DEADLINE_ERROR, resolveWorkerStartDeadlineMs } from '../worker-start.js';
@@ -35,9 +36,10 @@ export function laneResourceFor(key: string, n: number): string {
   if (m) return `pwa-0_${m[1]}${m[2] ?? ''}-th${n}`;
   return `topic-${key}-th${n}`;
 }
-/** Entries with skill === resource (and dispatchId match when both sides carry one); a pid counts when present in
- *  the snapshot AND (createdMs undefined OR createdMs >= Date.parse(entry.startedAt) - 5000). Checks entry.pid then
- *  entry.descendants. Returns the first live pid, null when none, undefined when snapshot.size === 0. */
+/** Entries with skill === resource (and dispatchId match when both sides carry one). Both pid kinds must be in the
+ *  snapshot: the wrapper must also pass isPlausibleWorkerWrapperPid, a recorded descendant must also pass
+ *  verifiedEntryDescendants (any image counts). Missing createdMs never excludes.
+ *  Returns the first live pid (wrapper before descendants), null when none, undefined when snapshot.size === 0. */
 export function findLiveWorkerPid(resource: string, dispatchId: string | undefined,
   entries: readonly WorkerPidEntry[], snapshot: ReadonlyMap<number, ProcessRecord>): number | null | undefined {
   if (snapshot.size === 0) return undefined;
@@ -45,16 +47,13 @@ export function findLiveWorkerPid(resource: string, dispatchId: string | undefin
     if (entry.skill !== resource) continue;
     if (dispatchId !== undefined && entry.dispatchId !== undefined && entry.dispatchId !== dispatchId) continue;
     const pid = entry.pid;
-    if (pid !== undefined && snapshot.has(pid)) {
-      const proc = snapshot.get(pid)!;
-      if (proc.createdMs === undefined || proc.createdMs >= (entry.startedAt ? Date.parse(entry.startedAt) - 5000 : 0)) return pid;
-    }
-    for (const descPid of entry.descendants ?? []) {
-      if (snapshot.has(descPid)) {
-        const proc = snapshot.get(descPid)!;
-        if (proc.createdMs === undefined || proc.createdMs >= (entry.startedAt ? Date.parse(entry.startedAt) - 5000 : 0)) return descPid;
-      }
-    }
+    if (snapshot.has(pid) && isPlausibleWorkerWrapperPid(entry, snapshot.get(pid))) return pid;
+    const verified = verifiedEntryDescendants(
+      entry,
+      (entry.descendants ?? []).filter((d) => d !== pid && snapshot.has(d)), // the wrapper is judged above only
+      snapshot,
+    );
+    if (verified.length > 0) return verified[0];
   }
   return null;
 }

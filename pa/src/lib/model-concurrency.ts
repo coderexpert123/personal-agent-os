@@ -1,7 +1,9 @@
 // Operational switch kept on purpose (operator 2026-12-01): PA_MODEL_CONCURRENCY. Only rollout safety switches are retired.
+import { readdirSync, readFileSync } from 'fs';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'fs/promises';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
+import { roomFor } from './shared-limits/store.js';
 
 export function modelTag(cli: string, model?: string | null): string {
   const m = model ?? 'default';
@@ -340,15 +342,27 @@ export async function claimModelSlot(
 
   await ensureSlotsDir(home);
 
+  // One subscription on several computers has one limit (2026-12-24): the place taken here stands only when
+  // the owner of the shared limits counts room for it (shared-limits/store.ts). Not linked: always.
+  const keepsPlace = async (dir: string): Promise<boolean> => {
+    if (await roomFor(paHome(home), tag, cap, () => heldSlotCounts(home)[tag] ?? 1).catch(() => true)) return true;
+    await releaseVerified({ tag, dir }, holder);
+    return false;
+  };
+
   while (deps.clock() < deadline) {
-    for (let k = 1; k <= cap; k++) {
+    let full = false;
+    for (let k = 1; !full && k <= cap; k++) {
       const dir = slotDir(tag, k, home);
       if ((await deps.stat(dir)) === null) {
         // Absent — the staging rename onto the absent path IS the exclusive
         // claim (WP2e); a dir observable at the final path always carries a
         // complete pid, so the mid-creation window below cannot arise for a
         // same-binary claimant.
-        if (await tryStageClaim(dir, writer, opts?.heartbeat === true, holder)) return { tag, dir };
+        if (await tryStageClaim(dir, writer, opts?.heartbeat === true, holder)) {
+          if (await keepsPlace(dir)) return { tag, dir };
+          full = true;
+        }
         continue; // lost the rename race — the winner's claim is there now
       }
       // Slot dir exists. Holder state decides (D1 rule, 2026-12-07) — a dir
@@ -386,7 +400,10 @@ export async function claimModelSlot(
         } catch {
           continue;
         }
-        if (await tryStageClaim(dir, writer, opts?.heartbeat === true, holder)) return { tag, dir };
+        if (await tryStageClaim(dir, writer, opts?.heartbeat === true, holder)) {
+          if (await keepsPlace(dir)) return { tag, dir };
+          full = true;
+        }
         continue;
       } else {
         let deadHolder: boolean;
@@ -413,11 +430,15 @@ export async function claimModelSlot(
         // (closes the two-reapers residual the rename-then-rm idiom left).
         const verdict = await moveVerifyReap(dir);
         if (verdict !== 'reaped') continue; // lost/lost-restore/restored* — all mean stand down, held or orphaned
-        if (await tryStageClaim(dir, writer, opts?.heartbeat === true, holder)) return { tag, dir };
+        if (await tryStageClaim(dir, writer, opts?.heartbeat === true, holder)) {
+          if (await keepsPlace(dir)) return { tag, dir };
+          full = true;
+        }
         continue;
       }
     }
-    await new Promise((r) => setTimeout(r, 50));
+    // Waiting for another computer: ask about once a second, never two in step.
+    await new Promise((r) => setTimeout(r, full ? Math.min(500 + Math.random() * 1000, Math.max(50, deadline - deps.clock())) : 50));
   }
   return null;
 }
@@ -640,6 +661,71 @@ export async function setOperatorCap(tag: string, cap: number, home?: string): P
     row.events = 0;
   });
   await writeState(newState, home);
+}
+
+/** Highest limit the Models page can set (the dispatch pool's own ceiling is lower on most machines). */
+export const OPERATOR_CAP_MAX = 32;
+
+/**
+ * Set or clear several operator limits in one write (Settings → Models and the
+ * shared-settings sync). A number pins the tag; `null` hands it back to
+ * automatic learning, including a tag that only inherited a `<cli>-default` pin.
+ */
+export async function setOperatorCaps(caps: Record<string, number | null>, home?: string): Promise<void> {
+  if (isKillSwitch()) return;
+  const state = await readState(home);
+  const groups = { ...state.groups };
+  const fresh = (cap: number, source: ModelCapRow['source']): ModelCapRow => (
+    { cap, source, lastRateLimitedAtMs: null, lastRaiseAtMs: null, successSinceDrop: 0, events: 0 });
+  for (const [tag, cap] of Object.entries(caps)) {
+    if (cap !== null) {
+      groups[tag] = fresh(Math.max(1, Math.min(Math.floor(cap), OPERATOR_CAP_MAX)), 'operator');
+    } else {
+      delete groups[tag];
+      if (inheritedOperatorRow({ ...state, groups }, tag)) groups[tag] = fresh(getDefaultCap(), 'learned');
+    }
+  }
+  await writeState({ ...state, savedAtMs: deps.clock(), groups }, home);
+}
+
+/** Take over limits another machine on the same subscription learned from a LATER
+ *  refusal than any seen here. Operator rows are never touched. */
+export async function adoptLearnedCaps(
+  rows: Record<string, { cap: number; lastRateLimitedAtMs: number }>, home?: string,
+): Promise<string[]> {
+  if (isKillSwitch()) return [];
+  const state = await readState(home);
+  const groups = { ...state.groups };
+  const adopted: string[] = [];
+  for (const [tag, row] of Object.entries(rows)) {
+    const own = groups[tag];
+    if (own ? own.source === 'operator' : inheritedOperatorRow(state, tag)) continue;
+    if ((own?.lastRateLimitedAtMs ?? 0) >= row.lastRateLimitedAtMs) continue;
+    groups[tag] = {
+      cap: Math.max(1, Math.min(Math.floor(row.cap), getMaxCap())), source: 'learned',
+      lastRateLimitedAtMs: row.lastRateLimitedAtMs, lastRaiseAtMs: own?.lastRaiseAtMs ?? null,
+      successSinceDrop: 0, events: (own?.events ?? 0) + 1,
+    };
+    adopted.push(tag);
+  }
+  if (adopted.length > 0) await writeState({ ...state, savedAtMs: deps.clock(), groups }, home);
+  return adopted;
+}
+
+/** How many runs hold a slot right now, per tag (live holder processes only). */
+export function heldSlotCounts(home?: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  let names: string[];
+  try { names = readdirSync(slotsDir(home)); } catch { return out; }
+  for (const name of names) {
+    const m = /^(.+)\.\d+$/.exec(name);
+    if (!m) continue;
+    try {
+      const pid = parseInt(readFileSync(join(slotsDir(home), name, 'pid'), 'utf8'), 10);
+      if (Number.isFinite(pid) && defaultAlive(pid)) out[m[1]] = (out[m[1]] ?? 0) + 1;
+    } catch { /* claim released mid-read */ }
+  }
+  return out;
 }
 
 export function modelFromArgs(

@@ -137,6 +137,21 @@
           android:resource="@xml/dictation_accessibility" />
     </service>
 
+    <!-- The backup touch service: perform-gesture only, switched on for the
+         one touch the computer cannot make and off the rest of the time. -->
+    <service
+        android:name=".TouchBackupService"
+        android:exported="true"
+        android:label="@string/touch_backup_label"
+        android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+      <intent-filter>
+        <action android:name="android.accessibilityservice.AccessibilityService" />
+      </intent-filter>
+      <meta-data
+          android:name="android.accessibilityservice"
+          android:resource="@xml/touch_backup_accessibility" />
+    </service>
+
     <!-- "Assistant is using your phone" banner, driven over adb by
          scripts/phone_control.py. DUMP is held by the adb shell and cannot be
          requested by ordinary apps, so nothing else can raise or drop it. -->

@@ -66,7 +66,9 @@ $sources = @(
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveTurn.java'),
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveWords.java'),
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveText.java'),
-  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LivePin.java')
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LivePin.java'),
+  # backup touch (2026-12-23): the pure policy for the app's own touch on "no-link"
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\TouchBackupPolicy.java')
 )
 $sources += @(Get-ChildItem -Recurse -Filter *.java (Join-Path $root 'test\java') | ForEach-Object FullName)
 
@@ -120,7 +122,9 @@ $testClasses = @(
   'PhoneControlTest',
   'PhoneStepsTest',
   'PhonePortsTest',
-  'LiveModeTest'
+  'LiveModeTest',
+  # backup touch (2026-12-23): policy cases + declaration/lifecycle/fallback pins
+  'TouchBackupTest'
 )
 # GatewayContractPinTest reads <vi package>/relay/gateway-protocol.js (the WP-04
 # codec) through this property; the other suites ignore it.

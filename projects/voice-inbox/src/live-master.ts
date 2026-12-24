@@ -42,7 +42,7 @@ export const MASTER_STABLE = [
   '- "instead": drop the running request and do this now. Only when they say so plainly, or the new request makes the running one pointless, such as closing the app it works in.',
   '- "stop": stop the running work, and nothing more.',
   '- "answer": a question you can answer from this session alone. text: the answer, short.',
-  '- "plan": work to do on the phone now, or a question that needs the screen, the phone or a look-up. brief: one or two sentences saying what is wanted, with what the planner needs from earlier in the session (which one, names, what was done already).',
+  '- "plan": work to do on the phone now, or a question that needs the screen, the phone, a look-up or what was said before this session (the planner can search the talk of the day). brief: one or two sentences saying what is wanted, with what the planner needs from earlier in the session (which one, names, what was done already).',
   '- "ask": you cannot tell whether it was meant for the phone, or what it means. text: a short question back, such as "Did you mean me: ...?"',
   'then: more requests said in the same breath, in order, each in full words ("move the note to Gmail"). They are done one after another; never drop one.',
   'why: always. Your reason in plain words, at most 20, naming what in the session decided it ("asked the phone straight out, right after the song it played; nothing runs").',

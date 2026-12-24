@@ -23,6 +23,7 @@ import {
   filesDir,
   ledgerPath,
   loadConfig,
+  paHome,
   pairingCodesPath,
   routeQueuePath,
   requestLogPath,
@@ -437,6 +438,21 @@ async function main(): Promise<number> {
   // map are per-process; see event-stream.ts for the policy.
   const shellNudge = createShellNudge(shellVersionReader);
 
+  // Shared limits (2026-12-24, pa/src/lib/shared-limits/): the computer that owns them answers the others
+  // from this process's memory; every linked computer keeps in step from here. Loaded lazily like every pa
+  // module: without a pa build there is nothing to share.
+  const shared = await (async () => {
+    const [{ createLimitsOwner }, { startSharedLimits }, { API_PREFIX }] = await Promise.all([
+      import('../../../pa/dist/src/lib/shared-limits/owner.js'),
+      import('../../../pa/dist/src/lib/shared-limits/exchange.js'),
+      import('../../../pa/dist/src/lib/shared-limits/store.js'),
+    ]);
+    return { owner: createLimitsOwner(paHome()), loop: startSharedLimits(paHome()), prefix: API_PREFIX };
+  })().catch((e) => {
+    console.error('voice-inbox: shared limits not started:', e instanceof Error ? e.message : e);
+    return null;
+  });
+
   // WebSocket server (ws-push SPEC §2.1.1): noServer mode, upgrade handled
   // on /api/v1/ws in server.on('upgrade') below.
   const wss = new WebSocketServer({ noServer: true });
@@ -467,6 +483,7 @@ async function main(): Promise<number> {
     const isApi = url !== undefined && url.pathname.startsWith('/api/');
     const record: RequestRecord = { status: 0, bytesOut: 0 };
     let bytesIn = 0;
+    let logged = true;
     try {
       if (!url) throw new Error('unparseable request target');
       // Pre-router zone: nudge-token endpoint (unauthenticated by design —
@@ -524,6 +541,20 @@ async function main(): Promise<number> {
         res.end(frameBody);
         return;
       }
+      // Another computer of the operator, with its own key. Never through the relay: only the tailnet and
+      // this computer itself reach here directly. A working exchange every few seconds is not logged.
+      if (shared && url.pathname.startsWith(shared.prefix) && method === 'POST' && edgeFactsOf(req.headers).via === 'direct') {
+        const raw = await readBody(req, 4 * 1024 * 1024);
+        const out = raw && shared.owner.handle(url.pathname.slice(shared.prefix.length), req.headers.authorization, raw.toString('utf8'));
+        if (!out) {
+          sendJson(res, raw ? 404 : 413, { ok: false, error: raw ? 'not found' : 'payload too large' }, record);
+          return;
+        }
+        logged = out.status !== 200;
+        sendJson(res, out.status, out.body, record);
+        if (out.changed) shared.loop.nudge();
+        return;
+      }
       if (!url.pathname.startsWith('/api/')) {
         if (req.method === 'GET' || req.method === 'HEAD') {
           serveStatic(url.pathname, res, record);
@@ -547,6 +578,8 @@ async function main(): Promise<number> {
         remoteAddress: req.socket.remoteAddress ?? undefined,
       };
       const apiRes = await handle(apiReq);
+      // A switch or a worker limit changed here: the other computers hear it now, not at the next round.
+      if (method === 'PATCH' && url.pathname === '/api/v1/settings/models' && apiRes.status === 200) shared?.loop.nudge();
       if (apiRes.file !== undefined) {
         sendFile(res, apiRes.file, record);
       } else if (apiRes.html !== undefined) {
@@ -567,7 +600,7 @@ async function main(): Promise<number> {
       // reach here.
       sendJson(res, 500, { ok: false, error: 'internal error' }, record);
     } finally {
-      logRequest({
+      if (logged) logRequest({
         ts: new Date(startedAt).toISOString(),
         method,
         path: loggedPath,
@@ -702,6 +735,8 @@ async function main(): Promise<number> {
     console.log(`voice-inbox: ${signal} — closing`);
     clearInterval(waitingSweepTimer);
     clearInterval(quotaTimer);
+    shared?.loop.stop();
+    shared?.owner.flush();
     void channelEngine.stop();
     changeWatcher.stop();
     phoneQueueWatcher.stop();

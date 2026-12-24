@@ -3678,7 +3678,7 @@ export async function runVoiceInboxFallback(
         }
         // The app server is between two runs: this worker outlived the old one
         // (or finished while none was up) and the next one picks it up.
-        if (registeredEntries.some((e) => e.dispatchId !== undefined && e.dispatchId === task.worker_dispatch_id && isDurableAwaitingHost(e, now))) {
+        if (registeredEntries.some((e) => e.dispatchId !== undefined && e.dispatchId === task.worker_dispatch_id && isDurableAwaitingHost(e, now, processSnapshot))) {
           logAction(task.task_id, `${lp}-skipped-awaiting-server`, {
             dispatchId: task.worker_dispatch_id,
             reason: 'the run outlived its app server and waits for the next one to pick it up',

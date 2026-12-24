@@ -52,19 +52,21 @@ const MIN = 60_000;
 /** Step caps in minutes (spec 2.8). `flow.caps` in config overrides single entries. */
 export const BASE_CAPS_MIN = {
   share: 75, precheck: 2, env: 1, power: 1, disk: 1, lock: 15, status: 1, worktree: 5, install: 15, gate: 120,
-  privacy: 120, ci: 30, promote: 5, pullback: 15, report: 2,
+  privacy: 120, ci: 240, promote: 5, pullback: 15, report: 2,
 };
 export const FIX_CAPS_MIN = {
-  fixwt: 5, fix: 45, fixcheck: 1, verify: 20, fixcommit: 1, fixgate: 45, fixpublish: 30, fixci: 30,
+  fixwt: 5, fix: 45, fixcheck: 1, verify: 20, fixcommit: 1, fixgate: 120, fixpublish: 30, fixci: 240,
 };
-export const WALL_CAP_MIN = 410;
+/** 21 h: a run that starts at 23:00 ends by 20:00, three hours before the next one. push-cadence.mjs kills at the same number. */
+export const WALL_CAP_MIN = 1260;
 export const DEADLINE_MARGIN_MIN = 10;
 export const MAX_FIX_ATTEMPTS = 2;
 const toMs = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v * MIN]));
 export const STEP_CAPS = { ...toMs(BASE_CAPS_MIN), ...toMs(FIX_CAPS_MIN) };
 
 /** Admission rule of the fix loop: an attempt starts only when the sum of its step caps ends before the
- *  deadline minus the margin (never a reason to stop the WP for arithmetic: no admission = night skipped). */
+ *  deadline minus the margin. The deadline is the run's start plus the wall cap, never the end of the nightly
+ *  window, so a first attempt always fits. */
 export function admitFixAttempt(nowMs, deadlineMs, fixSumMs) {
   return nowMs + fixSumMs <= deadlineMs - DEADLINE_MARGIN_MIN * MIN;
 }
@@ -76,25 +78,16 @@ export function printCaps() {
   };
 }
 
-/** The fix-admission deadline: with a `flow.nightly` block and a run started inside its window, the next
- *  deadline clock time; otherwise (a run started by hand) the run's start plus the wall cap. */
-export function nightlyDeadlineMs(startMs, nightly) {
-  const wall = startMs + WALL_CAP_MIN * MIN;
-  const hm = (s) => { const m = /^(\d{1,2}):(\d{2})$/.exec(String(s || '')); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
-  const start = hm(nightly && nightly.start);
-  const dead = hm(nightly && nightly.deadline);
-  if (start === null || dead === null) return wall;
-  const d = new Date(startMs);
-  const tod = d.getHours() * 60 + d.getMinutes();
-  const inWindow = start > dead ? (tod >= start || tod < dead) : (tod >= start && tod < dead);
-  if (!inWindow) return wall;
-  const t = new Date(startMs);
-  t.setHours(Math.floor(dead / 60), dead % 60, 0, 0);
-  if (t.getTime() <= startMs) t.setDate(t.getDate() + 1);
-  return t.getTime();
+/** The night a run belongs to: the date of the latest window start at or before now, so a retry past midnight or
+ *  during the day keeps the night it finishes. Without a `flow.nightly` block: the local date. */
+export function nightOf(nowMs, nightly) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String((nightly && nightly.start) || ''));
+  const d = new Date(nowMs);
+  if (m && d.getHours() * 60 + d.getMinutes() < Number(m[1]) * 60 + Number(m[2])) d.setDate(d.getDate() - 1);
+  return localNight(d.getTime());
 }
 
-const RETRIES = { share: 1, worktree: 2, install: 2, gate: 1, report: 1 };
+const RETRIES = { share: 1, worktree: 2, install: 2, gate: 1, fixgate: 1, report: 1 };
 /** Resume-kill cap: extra interrupted entries a step may accrue (journal attempts persist across
  *  resumes) beyond its in-process retry budget before the flow gives up. Env PA_PUSH_FLOW_RESUME_KILL_CAP
  *  (positive int; junk => 3). promote/ci/pullback/report are exempt: a landed promotion must never be
@@ -124,11 +117,11 @@ class GateRed extends Error {
 }
 /** A CI run that ended red. */
 class CiRed extends Error {
-  constructor(summary, url, sha) { super(`ci red: ${summary}`); this.summary = summary; this.url = url; this.sha = sha; }
+  constructor(summary, url, sha, runId) { super(`ci red: ${summary}`); this.summary = summary; this.url = url; this.sha = sha; this.runId = runId; }
 }
-/** A failed fix attempt (the loop goes on with the next attempt). */
+/** A failed fix attempt (the loop goes on with the next attempt, whose fixer reads `why` and `output`, already cut to size). */
 class AttemptFail extends Error {
-  constructor(why, rejected = false) { super(why); this.why = why; this.rejected = rejected; }
+  constructor(why, rejected = false, output = '') { super(why); this.why = why; this.rejected = rejected; this.output = output; }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -230,6 +223,17 @@ export function singleFlight(lockPath, maxAgeMs, nowFn = Date.now) {
     try { rmSync(lockPath, { force: true }); } catch { /* raced */ }
   }
   return { acquired: false, pid: null };
+}
+
+/** A live run keeps its lock young, so a run longer than the maximum lock age is never taken over. */
+function refreshLock(lockPath) {
+  try {
+    const doc = JSON.parse(readFileSync(lockPath, 'utf8'));
+    if (!doc || doc.pid !== process.pid) return;
+    const tmp = `${lockPath}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ pid: process.pid, atMs: Date.now() }));
+    renameSync(tmp, lockPath);
+  } catch { /* the next heartbeat tries again */ }
 }
 
 /** Release the single-flight lock ONLY when it is still ours (an aged-out
@@ -459,7 +463,7 @@ class Flow {
     this.s = seams; this.doc = doc; this.path = path;
     this.env = null; this.ghOk = true; this.advisories = []; this.currentStep = 'startup';
     this.hb = null; this.cfg = null; this.degenerate = false; this.flowCfg = {}; this.refs = {};
-    this.startReal = Date.now(); this.statusOn = false; this.statusTimer = null; this.lockHeld = false;
+    this.startReal = Date.now(); this.statusOn = false; this.statusTimer = null; this.lockHeld = false; this.lockRefresh = null;
     this.fixWts = []; this.releaseWtMade = false; this.ciLine = null; this.ciLegs = null; this.ciUrl = null;
     this.frameworkRoot = resolve(SCRIPT_DIR, '..', '..');
   }
@@ -469,8 +473,11 @@ class Flow {
     return Number.isFinite(n) ? n + (Date.now() - this.startReal) : Date.now();
   }
   startHeartbeat() {
-    this.hb = setInterval(() => { this.doc.heartbeatAtMs = Date.now(); try { this.save(); } catch { /* best effort */ } },
-      this.s.heartbeatMs);
+    this.hb = setInterval(() => {
+      this.doc.heartbeatAtMs = Date.now();
+      try { this.save(); } catch { /* best effort */ }
+      refreshLock(this.s.lockPath);
+    }, this.s.heartbeatMs);
   }
   stopHeartbeat() { if (this.hb) clearInterval(this.hb); this.hb = null; }
   setStep(name, patch) {
@@ -515,7 +522,13 @@ class Flow {
   }
   startStatus() {
     this.statusOn = true;
-    this.statusTimer = setInterval(() => { void this.pushStatus(`release-running:${this.currentStep}`); }, this.s.caps.statusEveryMs);
+    this.statusTimer = setInterval(() => {
+      void this.pushStatus(`release-running:${this.currentStep}`);
+      // The same holder string refreshes the stamp of the public-write lock, which other writers take over after 8 h.
+      if (!this.lockHeld || this.lockRefresh) return;
+      this.lockRefresh = this.pa(['flow', 'lock', 'acquire', '--holder', this.holder, '--pid', String(process.pid), '--wait-sec', '0'], { capMs: 60_000 })
+        .catch(() => { /* the next tick tries again */ }).finally(() => { this.lockRefresh = null; });
+    }, this.s.caps.statusEveryMs);
     if (this.statusTimer.unref) this.statusTimer.unref();
   }
   stopStatus() { if (this.statusTimer) clearInterval(this.statusTimer); this.statusTimer = null; this.statusOn = false; }
@@ -558,6 +571,7 @@ async function runStep(fl, name, fn, { skipKey, canSkip, fail, nonFatal = false 
   let lastErr = null;
   for (let attempt = 1; attempt <= retries + 1; attempt++) {
     fl.doc.attempts[name] = (fl.doc.attempts[name] || 0) + 1;
+    fl.doc.currentStep = name; fl.doc.currentStepAtMs = Date.now(); // the on-host detector judges this step's cap
     fl.save();
     try {
       const r = (await fn()) || {};
@@ -615,12 +629,32 @@ function lsRemoteTip(fl, remote, branch) {
   return { ok: true, tip: ls.out.split(/\s+/)[0] || null };
 }
 
+/** A privacy read that did not finish (quota, usage limit, no reader, the step's cap) defers the night: the retry reads
+ *  only the pieces that are still unread. Nothing is published on it. */
+const unfinishedRead = (r, last) => new End('DEFERRED', 'minor', 'privacy-unfinished', {
+  detail: r.timedOut ? 'the read ran past its cap' : oneLine(last).slice(0, 200) });
+
+/** The newest terminal row of nights.jsonl that another run wrote, or null. */
+async function lastTerminal(fl) {
+  const nights = await loadDist('nights.js');
+  try {
+    return nights.readNights(fl.s.paHome).filter((r) => r.event === 'terminal' && r.runId !== fl.doc.runId).pop() || null;
+  } catch { return null; }
+}
+
 /** Put this machine branch's finished commits on the public merge branch, privacy read first (`pa flow share`).
- *  Nothing new = no read, no power or disk check. When merge holds commits this branch does not have (an outside pull
+ *  Nothing new = no read, no power or disk check. The flow's own publications (a nightly repair, another machine's
+ *  publication) come back into this trunk first and do not hold the night. When merge holds outside commits (a pull
  *  request), they are released first and come back with the pullback; this machine's changes follow the next night, so
- *  code that has not passed the release never enters the live trunk here. */
+ *  outside code that has not passed the release never enters the live trunk here. A retry of a night that was only
+ *  waiting for CI shares nothing, so it finishes the commit CI is testing instead of starting over. */
 async function stepShare(fl) {
   const tail = (r, re) => r.output.split(/\r?\n/).filter((l) => re.test(l)).pop() || '';
+  const prior = await lastTerminal(fl);
+  // With no CI run at all there is no verdict to wait for, so that night shares again.
+  if (prior && prior.night === fl.doc.night && ['ci-timeout', 'ci-infra'].includes(prior.reason) && prior.detail !== 'no CI run appeared') {
+    return { verdict: 'held', detail: `finishing the merge tip that was waiting for CI (${prior.reason})` };
+  }
   const plan = await fl.pa(['update', '--from', 'merge', '--dry-run'], { capMs: 5 * MIN });
   if (plan.code !== 0) throw new Error(`pa update --from merge --dry-run failed (exit ${plan.code}): ${oneLine(tail(plan, /\S/)).slice(0, 200)}`);
   const steps = plan.output.split(/\r?\n/).filter((l) => l.startsWith('SYNC-IN PLAN '));
@@ -628,14 +662,21 @@ async function stepShare(fl) {
   const mine = treeOf(`refs/heads/${fl.refs.machine_branch}`);
   const merge = treeOf(`refs/remotes/${fl.refs.public_remote}/${fl.refs.merge_branch}`);
   if (mine && mine === merge) return { verdict: 'nothing-new' };
-  if (steps.some((l) => !/ own$/.test(l))) {
+  if (steps.some((l) => !/ own( candidate=[0-9a-f]+)?$/.test(l))) {
     emit('push-flow: the merge branch holds commits this machine does not have; they are released first, this machine shares the next night');
     return { verdict: 'waits', detail: 'merge holds commits this machine does not have' };
   }
   await stepPower(fl);
   await stepDisk(fl);
-  if (steps.length > 0) { // this machine's own earlier publications: recorded, no file changes
-    const rec = await fl.pa(['update', '--from', 'merge'], { capMs: 10 * MIN });
+  if (steps.length > 0) { // the flow's own earlier publications: recorded; a candidate this trunk lacks is merged first
+    const rec = await fl.pa(['update', '--from', 'merge'], { capMs: fl.cap('pullback') });
+    const word = (/ (CONFLICT|REFUSED-OVERLAP)$/.exec(tail(rec, /^UPDATE FROM merge /).trim()) || [])[1];
+    if (word) {
+      const wt = (/^SYNC-IN CONFLICT worktree=(.+) files=\d+$/.exec(tail(rec, /^SYNC-IN CONFLICT /).trim()) || [])[1];
+      if (wt) await fl.pa(['update', '--from', 'merge', '--abort', wt], { capMs: 5 * MIN });
+      emit(`push-flow: an earlier publication does not merge into this trunk (${word}); the merge branch is released without this machine's changes`);
+      return { verdict: 'waits', detail: `an earlier publication does not merge into this trunk: ${word}` };
+    }
     if (rec.code !== 0) throw new Error(`pa update --from merge failed (exit ${rec.code}): ${oneLine(tail(rec, /^UPDATE FROM merge /)).slice(0, 200)}`);
   }
   const r = await fl.pa(['flow', 'share', '--task', 'nightly-release'], { capMs: fl.cap('share') });
@@ -644,6 +685,7 @@ async function stepShare(fl) {
   if (/^FLOW SHARE NOTHING-NEW/.test(last)) return { verdict: 'nothing-new' };
   const hit = /^FLOW SHARE HIT locations=(\d+)/.exec(last);
   if (hit) throw new End('STOPPED', 'major', 'privacy-hit', { detail: `found in ${hit[1]} place(s) before anything went public; nothing was published` });
+  if (r.timedOut || /^FLOW SHARE FAILED reason=scan-incomplete/.test(last)) throw unfinishedRead(r, last);
   throw new Error(`pa flow share gave no verdict (exit ${r.code}): ${oneLine(last).slice(0, 200)}`);
 }
 
@@ -681,7 +723,12 @@ async function stepPrecheck(fl, resuming) {
   const fresh = !resuming || !fl.target; // a run killed during `share` resumes with nothing pinned yet
   if (fresh) fl.doc.pinned = { targetSha: M, originTipAtStart: R };
   fl.save();
-  if (fresh && M === R) throw new End('QUIET', 'quiet', null, { release: R });
+  if (fresh && M === R) {
+    // Nothing to release, yet this machine's changes could not be shared: not a quiet night.
+    const shared = fl.doc.steps.share;
+    if (shared && shared.verdict === 'waits') throw new End('DEFERRED', 'minor', 'share-blocked', { detail: shared.detail });
+    throw new End('QUIET', 'quiet', null, { release: R });
+  }
   if (!pushDone) {
     const f = fl.git(['fetch', pub, `refs/heads/${mergeBranch}`, `refs/heads/${relBranch}`], undefined, 100_000);
     if (!f.ok) throw new Error(`git fetch ${pub} failed: ${f.err}`);
@@ -693,7 +740,11 @@ async function stepPrecheck(fl, resuming) {
   if (gh.code !== 0) throw new End('DEFERRED', 'minor', 'gh-unavailable');
   // publisher key
   const pc = fl.flowCfg.publisher_clone;
-  const key = pc ? fl.git(['-C', pc, 'ls-remote', 'public', 'HEAD'], undefined, 90_000) : { ok: false };
+  let key = { ok: false };
+  for (let i = 0; pc && !key.ok && i < 3; i++) { // a person has to fix a key problem, so one network failure must not look like one
+    if (i > 0) await sleep(fl.s.caps.backoffMs);
+    key = fl.git(['-C', pc, 'ls-remote', 'public', 'HEAD'], undefined, 90_000);
+  }
   if (!key.ok) throw new End('STOPPED', 'major', 'publisher-key');
   return { verdict: 'pinned', detail: `${sha12(R)}..${sha12(M)}` };
 }
@@ -850,7 +901,8 @@ export function redFilesOnSha({ paHome, sha, gateLogPath }) {
   if (gateLogPath) {
     try {
       for (const line of readFileSync(gateLogPath, 'utf8').split(/\r?\n/)) {
-        const m = /^(?:FAIL|ERROR): \S+ \((\w+)\./.exec(line);
+        // A module that does not import is reported under unittest's own loader class; its name is the test word.
+        const m = /^ERROR: (\w+) \(unittest\.loader\._FailedTest/.exec(line) || /^(?:FAIL|ERROR): \S+ \((\w+)\./.exec(line);
         if (m) out.add(`pa/scripts/tests/${m[1]}.py`);
       }
     } catch { /* no log = no python names */ }
@@ -885,7 +937,7 @@ async function runGateIn(fl, { wt, sha, base = null, full = true, stepName, logS
   if (Array.isArray(extraTests) && extraTests.length > 0) env.PA_GATE_EXTRA_TESTS = JSON.stringify(extraTests);
   const r = await fl.run(command, { cwd: wt, env, capMs: fl.cap(stepName), tee: logPath, relay: true });
   const exits = [...r.output.matchAll(/GATE_EXIT=(\d+)/g)];
-  if (exits.length === 0) throw new Error(`gate died without GATE_EXIT (code ${r.code}${r.timedOut ? ', cap' : ''})`);
+  if (exits.length === 0) throw new Error(`${stepName} died without GATE_EXIT (code ${r.code}${r.timedOut ? ', cap' : ''})`);
   assertWtPinned('after');
   const code = Number(exits[exits.length - 1][1]);
   if (code === 0) return { verdict: 'green', detail: logPath };
@@ -900,14 +952,29 @@ async function stepGate(fl) {
 const gateLine = (red) => `⚠️ push: local ${red.phase} tests failed — NOT pushed. gate exit ${red.code}; see the gate log in the run journal directory.`;
 const tailLines = (s, n) => String(s || '').split(/\r?\n/).slice(-n).join('\n');
 
-/** The gate step, re-run once on the same sha when red (the per-file journal re-runs only non-green files). */
-async function gateWithRerun(fl) {
+/** What the fixer reads of a red gate: each failed test (`not ok`) with the 25 lines after it, every line once and
+ *  600 lines at most, then the last 200 lines. A failure far above the tail would otherwise never be seen. */
+function failureExcerpt(output) {
+  const lines = String(output || '').split(/\r?\n/);
+  const failed = [];
+  let next = 0; // first line not taken yet
+  for (let i = 0; i < lines.length && failed.length < 600; i++) {
+    if (!/^\s*not ok /.test(lines[i])) continue;
+    const end = Math.min(i + 26, lines.length);
+    for (let j = Math.max(i, next); j < end && failed.length < 600; j++) failed.push(lines[j]);
+    next = end;
+  }
+  return [...failed, tailLines(output, 200)].join('\n');
+}
+
+/** A gate step, re-run once on the same sha when red (the per-file journal re-runs only non-green files). */
+async function gateWithRerun(fl, name = 'gate', fn = () => stepGate(fl)) {
   try {
-    await runStep(fl, 'gate', () => stepGate(fl));
+    await runStep(fl, name, fn);
   } catch (e) {
     if (!(e instanceof GateRed)) throw e;
-    emit(`push-flow: gate red (exit ${e.code}, ${e.phase}); re-running once on the same sha`);
-    await runStep(fl, 'gate', () => stepGate(fl));
+    emit(`push-flow: ${name} red (exit ${e.code}, ${e.phase}); re-running once on the same sha`);
+    await runStep(fl, name, fn);
   }
 }
 
@@ -927,11 +994,18 @@ async function stepPrivacy(fl, commit = fl.target) {
     if (r.code === 1) throw new End('STOPPED', 'major', 'privacy-hit', { marker: '⚠️ push: privacy scan found a hit — NOT pushed.' });
     throw new Error(`scan_verdict failed (exit ${r.code})`);
   }
-  const r = await fl.pa(['flow', 'privacy-check', '--commit', commit, '--since', fl.relTip], { capMs: fl.cap('privacy') });
-  const last = r.output.split(/\r?\n/).filter((l) => l.trim()).pop() || '';
+  let r;
+  let last = '';
+  for (let i = 0; i < 3; i++) { // one failed lookup must not stop the night for a person; a hit is never read again
+    if (i > 0) await sleep(fl.s.caps.backoffMs);
+    r = await fl.pa(['flow', 'privacy-check', '--commit', commit, '--since', fl.relTip], { capMs: fl.cap('privacy') });
+    last = r.output.split(/\r?\n/).filter((l) => l.trim()).pop() || '';
+    if (!/^FLOW PRIVACY UNEXPLAINED/.test(last)) break;
+  }
   if (/^FLOW PRIVACY CLEAN/.test(last)) return { verdict: 'clean' };
   if (/^FLOW PRIVACY HIT/.test(last)) throw new End('STOPPED', 'major', 'privacy-hit');
   if (/^FLOW PRIVACY UNEXPLAINED/.test(last)) throw new End('STOPPED', 'major', 'unexplained-public-commit');
+  if (r.timedOut || /^FLOW PRIVACY FAILED reason=scan-incomplete/.test(last)) throw unfinishedRead(r, last);
   throw new Error(`pa flow privacy-check gave no verdict (exit ${r.code}): ${oneLine(last).slice(0, 200)}`);
 }
 
@@ -943,11 +1017,19 @@ function repoSlug(fl) {
   return m ? m[1] : null;
 }
 
-/** CI step on `sha`: every run must end success or skipped; a cancelled run is re-run once; no run at all
- *  after ciNoRunMs is red; a billing-blocked run is an information line, never a red. Throws CiRed. */
-async function stepCi(fl, sha) {
+/** Failed-job reruns one CI run gets before its verdict stands: for jobs that never ran, and for a real red. */
+const INFRA_RERUNS = 3;
+const RED_RERUNS = 1;
+const VIEW_FAILURES_MAX = 5;
+
+/** CI step on `sha`, bounded by the cap of `stepName` (queued and running jobs are waited for). Every run must end
+ *  success or skipped. A run whose bad jobs never ran (cancelled, or no steps: no runner took them) is rerun up to
+ *  INFRA_RERUNS times and then defers the night; it is never a red. A real red is rerun once before it counts. No run
+ *  at all after ciNoRunMs defers too. A billing-blocked run is an information line, never a red. The degenerate flow
+ *  has already pushed when it gets here: it reruns a cancelled run once and reports. Throws CiRed. */
+async function stepCi(fl, sha, stepName = 'ci') {
   const started = Date.now();
-  const capMs = fl.cap('ci');
+  const capMs = fl.cap(stepName);
   const slug = repoSlug(fl);
   const unverified = () => {
     const line = `ℹ️ push: CI still running after ${Math.round((Date.now() - started) / 1000)}s — landed ${sha12(sha)}; CI verdict unverified tonight.`;
@@ -955,12 +1037,15 @@ async function stepCi(fl, sha) {
     fl.ciLine = line;
     return { verdict: 'unverified' };
   };
+  const infraOut = (detail) => new End('DEFERRED', 'minor', 'ci-infra', { detail });
   if (fl.degenerate && !fl.ghOk) return unverified();
   const R = slug ? ['-R', slug] : [];
   const gh = (args) => fl.run(seamCmd(process.env.PA_PUSH_FLOW_GH_CMD, [fl.flowCfg.gh_bin || 'gh'], args), { capMs: 60_000 });
   const ok = (c) => ['success', 'skipped', 'neutral'].includes(c);
-  const reran = new Set();
+  const neverRan = (j) => j.conclusion === 'cancelled' || !Array.isArray(j.steps) || j.steps.length === 0;
+  const reruns = new Map(); // run id -> { infra, red, at, seen }: seen = the rerun showed up as unfinished
   const url = (id) => (slug ? `https://github.com/${slug}/actions/runs/${id}` : `actions run ${id}`);
+  let unreadable = 0;
   while (Date.now() - started < capMs) {
     const l = await gh(['run', 'list', ...R, '--commit', sha, '--limit', '100', '--json', 'name,status,conclusion,databaseId']);
     let rows = null;
@@ -973,18 +1058,20 @@ async function stepCi(fl, sha) {
     if (rows.length === 0) {
       if (Date.now() - started >= fl.s.caps.ciNoRunMs) {
         if (fl.degenerate) return unverified();
-        throw new CiRed('no CI run appeared', null, sha);
+        throw infraOut('no CI run appeared');
       }
       await sleep(fl.s.caps.ciPollMs);
       continue;
     }
-    if (rows.some((x) => x && x.status !== 'completed')) { await sleep(fl.s.caps.ciPollMs); continue; }
-    const cancelled = rows.filter((x) => x && x.conclusion === 'cancelled' && !reran.has(x.databaseId));
-    if (cancelled.length > 0) {
-      for (const c of cancelled) { reran.add(c.databaseId); await gh(['run', 'rerun', String(c.databaseId), ...R]); }
-      await sleep(fl.s.caps.ciPollMs);
-      continue;
+    // A rerun shows up a moment after it is asked for; until then the list still holds the old result.
+    let settling = false;
+    for (const x of rows) {
+      const t = x && reruns.get(x.databaseId);
+      if (!t || t.seen) continue;
+      if (x.status !== 'completed') t.seen = true;
+      else if (Date.now() - t.at < 10 * fl.s.caps.ciPollMs) settling = true;
     }
+    if (settling || rows.some((x) => x && x.status !== 'completed')) { await sleep(fl.s.caps.ciPollMs); continue; }
     const failed = rows.filter((x) => x && !ok(x.conclusion));
     if (failed.length === 0) {
       fl.ciLegs = rows.length; fl.ciUrl = url(rows[0].databaseId);
@@ -992,11 +1079,15 @@ async function stepCi(fl, sha) {
     }
     // billing-blocked: every failed run has jobs without steps and a billing annotation
     let billing = 0;
+    let unread = false;
+    const views = [];
     for (const f of failed) {
       const v = await gh(['run', 'view', String(f.databaseId), ...R, '--json', 'jobs']);
-      let jobs = [];
-      try { jobs = JSON.parse(v.output).jobs || []; } catch { jobs = []; }
-      const bad = jobs.filter((j) => j && !ok(j.conclusion));
+      let jobs = null;
+      if (v.code === 0) { try { jobs = JSON.parse(v.output).jobs || []; } catch { jobs = null; } }
+      if (jobs === null) unread = true;
+      const bad = (jobs || []).filter((j) => j && !ok(j.conclusion));
+      views.push({ run: f, infra: f.conclusion === 'cancelled' || (bad.length > 0 && bad.every(neverRan)) });
       if (bad.length > 0 && bad.every((j) => !Array.isArray(j.steps) || j.steps.length === 0) && slug) {
         for (const j of bad) {
           if (!j.databaseId) continue;
@@ -1011,8 +1102,27 @@ async function stepCi(fl, sha) {
       fl.ciLine = line;
       return { verdict: 'billing-blocked' };
     }
-    const bad = failed[0];
-    throw new CiRed(`${bad.name || 'unknown run'}: ${bad.conclusion || 'failed'}`, url(bad.databaseId), sha);
+    if (unread && !fl.degenerate) { // no verdict without the job list
+      if (++unreadable >= VIEW_FAILURES_MAX) throw infraOut('the CI job list could not be read');
+      await sleep(fl.s.caps.ciPollMs);
+      continue;
+    }
+    unreadable = 0;
+    const limit = (v) => (fl.degenerate ? (v.run.conclusion === 'cancelled' ? 1 : 0) : (v.infra ? INFRA_RERUNS : RED_RERUNS));
+    const used = (v) => { const t = reruns.get(v.run.databaseId); return t ? (v.infra ? t.infra : t.red) : 0; };
+    const spent = views.filter((v) => used(v) >= limit(v));
+    const red = spent.find((v) => !v.infra || fl.degenerate);
+    if (red) throw new CiRed(`${red.run.name || 'unknown run'}: ${red.run.conclusion || 'failed'}`, url(red.run.databaseId), sha, red.run.databaseId);
+    if (spent.length > 0) throw infraOut(`${spent[0].run.name || 'a run'}: jobs never ran, ${INFRA_RERUNS} reruns; ${url(spent[0].run.databaseId)}`);
+    for (const v of views) {
+      const t = reruns.get(v.run.databaseId) || { infra: 0, red: 0 };
+      t[v.infra ? 'infra' : 'red'] += 1;
+      t.at = Date.now(); t.seen = false;
+      reruns.set(v.run.databaseId, t);
+      emit(`push-flow: CI run ${v.run.databaseId} ${v.infra ? 'has jobs that never ran' : 'is red'}; rerunning (${v.infra ? t.infra : t.red}/${limit(v)})`);
+      await gh(['run', 'rerun', String(v.run.databaseId), ...(v.run.conclusion === 'cancelled' ? [] : ['--failed']), ...R]);
+    }
+    await sleep(fl.s.caps.ciPollMs);
   }
   if (fl.degenerate) return unverified();
   throw new End('DEFERRED', 'minor', 'ci-timeout');
@@ -1046,6 +1156,8 @@ async function stepPromote(fl, to) {
   if (/^FLOW PROMOTE PROMOTED/.test(last)) return { verdict: 'promoted', key: to };
   const m = /^FLOW PROMOTE REFUSED reason=(\S+)/.exec(last);
   if (m) {
+    // An earlier run's push can land before its journal row: the release branch already holds `to`.
+    if (m[1] === 'expect-mismatch' && lsRemoteTip(fl, fl.refs.public_remote, fl.refs.release_branch).tip === to) return { verdict: 'promoted', key: to };
     if (m[1] === 'push-rejected') throw new End('DEFERRED', 'minor', 'push-timeout', { detail: 'promote push-rejected' });
     throw new End('STOPPED', 'major', 'main-not-ancestor', { detail: `promote refused: ${m[1]}` });
   }
@@ -1083,6 +1195,7 @@ async function stepFixWt(fl, n) {
   return { verdict: 'created', detail: wt };
 }
 
+const PROTECTED_WHY = 'protected-path';
 const lastLine = (s) => String(s || '').split(/\r?\n/).filter((l) => l.trim()).pop() || '';
 
 async function stepFix(fl, n, failureFile) {
@@ -1125,7 +1238,9 @@ async function stepFixCheck(fl, n) {
   }
   const all = changes.flatMap((c) => (c.from ? [c.path, c.from] : [c.path]));
   const hits = pp.protectedHits(all);
-  if (hits.length > 0) throw new End('STOPPED', 'major', 'protected-path', { detail: `fix attempt ${n} touched ${hits.length} protected path(s)` });
+  if (hits.length > 0) { // its worktree is dropped, nothing is committed
+    throw new AttemptFail(`${PROTECTED_WHY}: touched ${hits.length} protected path(s)`, false, `Leave protected paths alone. It changed: ${hits.join(', ')}`);
+  }
   const files = changes.map((c) => {
     const o = { path: c.path, status: c.status };
     if (c.status === 'M' || c.status === 'D') {
@@ -1146,7 +1261,7 @@ async function stepVerify(fl, n, failureFile) {
   const r = await fl.pa(['run', 'release-fix-verify', '--', '--worktree', wt, '--failure', failureFile], { capMs: fl.cap('verify'), cwd: fl.s.repoRoot });
   const last = lastLine(r.output);
   if (/^FIX VERDICT: ACCEPT\s*$/.test(last)) return { verdict: 'accept' };
-  if (/^FIX VERDICT: REJECT/.test(last)) throw new AttemptFail(`verifier rejected: ${oneLine(last).slice(0, 160)}`, true);
+  if (/^FIX VERDICT: REJECT/.test(last)) throw new AttemptFail(`verifier rejected: ${oneLine(last).slice(0, 160)}`, true, tailLines(r.output, 200));
   if (r.timedOut) throw new AttemptFail('verifier-timeout');
   if (/usage limit|rate.?limit|quota/i.test(r.output)) throw new End('DEFERRED', 'minor', 'usage-limit');
   throw new End('DEFERRED', 'minor', 'fixer-unavailable', { detail: `release-fix-verify exit ${r.code}, no verdict line` });
@@ -1172,27 +1287,22 @@ async function stepFixCommit(fl, n) {
 async function stepFixGate(fl, n, F) {
   // Spec 2.8 fixgate: blast-radius lane on F (PA_GATE_BASE=M) PLUS the files
   // red on M by name. The names come from M's per-file journal + M's gate log
-  // (both still pointed at by the journal doc — this step runs before any
-  // other gate sets artifacts.gateLog).
+  // (named by path: artifacts.gateLog already points at an earlier fix gate).
   const extras = redFilesOnSha({
     paHome: fl.s.paHome,
     sha: fl.target,
-    gateLogPath: fl.doc.artifacts.gateLog || '',
+    gateLogPath: join(fl.s.journalDir, `${fl.doc.runId}-gate.log`),
   });
   if (extras.length) emit(`push-flow: fix gate re-runs ${extras.length} file(s) red on ${sha12(fl.target)}`);
-  try {
-    return await runGateIn(fl, { wt: fixWtPath(fl, n), sha: F, base: fl.target, full: false, stepName: 'fixgate', logSuffix: `-fix${n}`, extraTests: extras });
-  } catch (e) {
-    if (e instanceof GateRed) throw new AttemptFail(`fix gate red (${e.phase})`);
-    throw e;
-  }
+  return runGateIn(fl, { wt: fixWtPath(fl, n), sha: F, base: fl.target, full: false, stepName: 'fixgate', logSuffix: `-fix${n}`, extraTests: extras });
 }
 
 async function stepFixPublish(fl, n, F) {
   const d = (fl.doc.night || localNight(fl.now())).replace(/-/g, '');
   const msgFile = join(fl.s.journalDir, `${fl.doc.runId}-fix-${n}-message.txt`);
   writeFileSync(msgFile, `Fix the red nightly release check on ${sha12(fl.target)}\n\nAutomated fix attempt ${n} of the nightly release flow.\n`, 'utf8');
-  const h = await fl.pa(['flow', 'handover', '--fix', '--commit', F, '--branch', `fix/${d}-${n}`, '--message-file', msgFile], { capMs: 5 * MIN });
+  // The run's start time keeps the branch unique: a retry of the same night never pushes onto an earlier run's branch.
+  const h = await fl.pa(['flow', 'handover', '--fix', '--commit', F, '--branch', `fix/${d}-${fl.doc.runId.split('-')[2]}${n}`, '--message-file', msgFile], { capMs: 5 * MIN });
   const hl = h.output.split(/\r?\n/);
   const tag = (hl.find((l) => l.startsWith('APPROVAL: ')) || '').slice('APPROVAL: '.length).trim();
   if (!tag || !/^FLOW HANDOVER OK/.test(lastLine(h.output))) {
@@ -1217,10 +1327,15 @@ async function fixAttempt(fl, n, failure) {
   await runStep(fl, `verify-${n}`, () => stepVerify(fl, n, failureFile));
   const c = await runStep(fl, `fixcommit-${n}`, () => stepFixCommit(fl, n));
   const F = c.sha;
-  await runStep(fl, `fixgate-${n}`, () => stepFixGate(fl, n, F));
+  try {
+    await gateWithRerun(fl, `fixgate-${n}`, () => stepFixGate(fl, n, F));
+  } catch (e) {
+    if (e instanceof GateRed) throw new AttemptFail(`fix gate red (${e.phase})`, false, failureExcerpt(e.output));
+    throw e;
+  }
   await runStep(fl, `fixpublish-${n}`, () => stepFixPublish(fl, n, F));
   try {
-    await runStep(fl, `fixci-${n}`, () => stepCi(fl, F));
+    await runStep(fl, `fixci-${n}`, () => stepCi(fl, F, 'fixci'));
   } catch (e) {
     if (e instanceof CiRed) throw new End('STOPPED', 'major', 'red-after-fixes', { detail: `attempts=${n}; the published fix ${sha12(F)} is red in CI` });
     throw e;
@@ -1229,11 +1344,12 @@ async function fixAttempt(fl, n, failure) {
 }
 
 async function fixLoop(fl, failure) {
-  // An admitted attempt must also leave room for the privacy read of the fixed commit before promotion.
-  const fixSumMs = Object.keys(FIX_CAPS_MIN).reduce((a, k) => a + fl.s.caps[k], 0) + fl.s.caps.privacy;
-  const startNow = fl.now() - (Date.now() - fl.doc.startedAtMs);
-  const deadline = nightlyDeadlineMs(startNow, fl.flowCfg.nightly);
+  // An admitted attempt must also leave room for the privacy read of the fixed commit and the steps after it.
+  const c = fl.s.caps;
+  const fixSumMs = Object.keys(FIX_CAPS_MIN).reduce((a, k) => a + c[k], 0) + c.privacy + c.promote + c.pullback + c.report;
+  const deadline = fl.now() - (Date.now() - fl.doc.startedAtMs) + WALL_CAP_MIN * MIN;
   let rejected = fl.doc.fix.rejected || 0;
+  let guarded = fl.doc.fix.protected || 0;
   let ran = fl.doc.fix.started || 0;
   while (ran < MAX_FIX_ATTEMPTS) {
     if (!admitFixAttempt(fl.now(), deadline, fixSumMs)) {
@@ -1249,12 +1365,16 @@ async function fixLoop(fl, failure) {
       if (!(e instanceof AttemptFail)) throw e;
       ran = n;
       if (e.rejected) rejected++;
+      if (e.why.startsWith(PROTECTED_WHY)) guarded++;
+      failure.text += `\n\nRepair attempt ${n} was thrown away (${e.why}); the next one starts from the same commit.${e.output ? ` Output:\n${e.output}` : ''}`;
       fl.doc.fix.rejected = rejected;
+      fl.doc.fix.protected = guarded;
       emit(`push-flow: fix attempt ${n} failed (${e.why})`);
       fl.save();
     }
   }
   if (ran >= MAX_FIX_ATTEMPTS && rejected === ran) throw new End('STOPPED', 'major', 'verifier-rejected-all', { detail: `attempts=${ran}` });
+  if (ran >= MAX_FIX_ATTEMPTS && guarded === ran) throw new End('STOPPED', 'major', 'protected-path', { detail: `attempts=${ran}; every repair changed a protected path` });
   throw new End('STOPPED', 'major', 'red-after-fixes', { detail: `attempts=${ran}` });
 }
 
@@ -1275,13 +1395,7 @@ function terminalLine(o) {
 async function reportNonDegenerate(fl, o) {
   const night = fl.doc.night;
   const nights = await loadDist('nights.js');
-  let prior = null;
-  if (nights && typeof nights.readNights === 'function') {
-    try {
-      const rows = nights.readNights(fl.s.paHome).filter((r) => r.event === 'terminal' && r.runId !== fl.doc.runId);
-      prior = rows.length ? rows[rows.length - 1] : null;
-    } catch { prior = null; }
-  }
+  const prior = await lastTerminal(fl);
   if (nights && typeof nights.appendNight === 'function') {
     try {
       nights.appendNight(fl.s.paHome, {
@@ -1293,7 +1407,10 @@ async function reportNonDegenerate(fl, o) {
   const log = fl.doc.artifacts.gateLog || fl.s.journalDir;
   const body = (extra) => `check: nightly release\nnight: ${night}\nreason: ${o.reason}\n${extra ? `${extra}\n` : ''}log: ${log}`;
   if (o.result === 'STOPPED') {
-    await fl.page(`Nightly release stopped: ${o.reason}`, body(o.detail), `flow:stopped:${night}`);
+    // A stop that only a person can clear pages now. The release-nightly job retries every other one and pages when
+    // three attempts in a row have failed.
+    const human = nights && nights.HUMAN_REASONS;
+    if (!Array.isArray(human) || human.includes(o.reason)) await fl.page(`Nightly release stopped: ${o.reason}`, body(o.detail), `flow:stopped:${night}`);
     if (o.alarm) await fl.page(`Release flow alarm: ${o.alarm}`, body(o.detail), `flow:alarm:disk:${night}`);
   }
   if (o.result === 'DEFERRED' && prior && prior.class === 'minor') {
@@ -1309,6 +1426,7 @@ async function reportNonDegenerate(fl, o) {
 /** The finally path: report, release the lock, remove worktrees; the terminal line is printed LAST. */
 async function finalizeRun(fl, o) {
   fl.stopStatus();
+  if (fl.lockRefresh) await fl.lockRefresh; // never let a refresh land after the release below
   if (!fl.degenerate && fl.cfg) {
     try { await reportNonDegenerate(fl, o); } catch (e) { emit(`push-flow: report failed (${oneLine(e.message)})`); }
   }
@@ -1349,8 +1467,19 @@ async function stepReportDegenerate(fl) {
 }
 
 // ------------------------------------------------------------------ flow ---
-function ciFailureText(e) {
-  return `The CI run for ${sha12(e.sha)} ended red: ${e.summary}${e.url ? `\n${e.url}` : ''}`;
+/** What the fixer reads of a red CI run: its verdict and, when gh can fetch them, the failed tests of the failed steps.
+ *  Read from the tee file, because the runner keeps only the end of a long command output. */
+async function ciFailureText(fl, e) {
+  const head = `The CI run for ${sha12(e.sha)} ended red: ${e.summary}${e.url ? `\n${e.url}` : ''}`;
+  const file = join(fl.s.journalDir, `${fl.doc.runId}-ci.log`);
+  rmSync(file, { force: true }); // the tee appends
+  const slug = repoSlug(fl);
+  const args = ['run', 'view', String(e.runId), '--log-failed', ...(slug ? ['-R', slug] : [])];
+  const r = await fl.run(seamCmd(process.env.PA_PUSH_FLOW_GH_CMD, [fl.flowCfg.gh_bin || 'gh'], args), { capMs: 60_000, tee: file });
+  if (r.code !== 0 || !existsSync(file)) return head;
+  // Each line starts with the job, the step and a timestamp.
+  const log = readFileSync(file, 'utf8').replace(/^[^\t\n]*\t[^\t\n]*\t\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z /gm, '');
+  return log.trim() ? `${head}\n${failureExcerpt(log)}` : head;
 }
 
 /** The degenerate flow: today's gated push minus the judge. Returns the terminal outcome. */
@@ -1386,6 +1515,7 @@ async function flowDegenerate(fl, resuming) {
 
 /** The non-degenerate release flow. Returns the terminal outcome. */
 async function flowRelease(fl, resuming) {
+  fl.startStatus(); // before share: its privacy read can outlast the off-host detector's start grace
   // Never again once the release is pinned: what is being released must not change under it.
   if (!fl.target) await runStep(fl, 'share', () => stepShare(fl));
   await runStep(fl, 'precheck', () => stepPrecheck(fl, resuming));
@@ -1393,10 +1523,17 @@ async function flowRelease(fl, resuming) {
   await runStep(fl, 'power', () => stepPower(fl));
   await runStep(fl, 'disk', () => stepDisk(fl));
   await runStep(fl, 'lock', () => stepLock(fl));
-  fl.startStatus();
   await runStep(fl, 'status', () => ({ verdict: 'set' }));
-  const promoteDone = Boolean(fl.doc.steps.promote && fl.doc.steps.promote.status === 'done');
-  let finalSha = fl.doc.finalSha || fl.target;
+  let promoteDone = Boolean(fl.doc.steps.promote && fl.doc.steps.promote.status === 'done');
+  // A repair that this run read and sent to the release branch, with the run dying before it recorded that: the
+  // pinned commit is still red, so judging it again would start another repair of what is already released.
+  if (resuming && !promoteDone && fl.doc.attempts.promote > 0 && fl.doc.steps.fixprivacy?.status === 'done' && fl.doc.finalSha
+      && lsRemoteTip(fl, fl.refs.public_remote, fl.refs.release_branch).tip === fl.doc.finalSha) {
+    fl.setStep('promote', { key: fl.doc.finalSha, verdict: 'promoted', detail: 'landed before the run ended' });
+    promoteDone = true;
+  }
+  // Until the promotion is recorded, this run promotes only what it judges itself: an earlier run's repair is not it.
+  let finalSha = promoteDone ? (fl.doc.finalSha || fl.target) : fl.target;
   if (!promoteDone) {
     await runStep(fl, 'worktree', () => stepWorktree(fl), { skipKey: fl.target, canSkip: () => worktreeIsReady(fl, fl.s.wt, fl.target) });
     await runStep(fl, 'install', () => stepInstall(fl));
@@ -1405,7 +1542,7 @@ async function flowRelease(fl, resuming) {
       await gateWithRerun(fl);
     } catch (e) {
       if (!(e instanceof GateRed)) throw e;
-      failure = { kind: 'gate', text: `The full gate is red on ${sha12(fl.target)} (phase ${e.phase}, exit ${e.code}). Last gate output:\n${tailLines(e.output, 200)}` };
+      failure = { kind: 'gate', text: `The full gate is red on ${sha12(fl.target)} (phase ${e.phase}, exit ${e.code}). Last gate output:\n${failureExcerpt(e.output)}` };
     }
     if (!failure) {
       await runStep(fl, 'privacy', () => stepPrivacy(fl));
@@ -1413,7 +1550,7 @@ async function flowRelease(fl, resuming) {
         await runStep(fl, 'ci', () => stepCi(fl, fl.target));
       } catch (e) {
         if (!(e instanceof CiRed)) throw e;
-        failure = { kind: 'ci', text: ciFailureText(e) };
+        failure = { kind: 'ci', text: await ciFailureText(fl, e) };
       }
     }
     if (failure) {
@@ -1467,13 +1604,13 @@ export async function main(argv = process.argv.slice(2)) {
     doc.attempts = doc.attempts || {}; doc.steps = doc.steps || {};
     doc.artifacts = doc.artifacts || { gateLog: null };
     doc.fix = doc.fix || { started: 0, rejected: 0 };
-    doc.night = doc.night || localNight(fl.now());
     fl.env = fl.buildEnv(); // usable by config + precheck git; the `env` step re-builds + probes
     fl.save();
     fl.startHeartbeat();
     if (resuming) emit(`push-flow: resuming ${doc.runId} (pinned ${sha12(doc.pinned.targetSha)})`);
     try {
       await loadConfig(fl);
+      doc.night = doc.night || nightOf(fl.now(), fl.flowCfg.nightly);
       doc.mode = fl.degenerate ? 'degenerate' : 'release';
       fl.save();
       outcome = fl.degenerate ? await flowDegenerate(fl, resuming) : await flowRelease(fl, resuming);

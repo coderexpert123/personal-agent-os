@@ -815,6 +815,30 @@ class GatePushLaneTestCase(unittest.TestCase):
         self.assertIn('test_lane_py.py', entry['command'])
         self.assertIn('red_extra.py', entry['command'])
 
+    def test_an_unplaced_extra_test_reaches_python_only_when_it_is_a_python_file(self):
+        self._commit('pa/scripts/tests/test_keep.py', '')
+        self._git('update-ref', 'refs/remotes/origin/main', self._git('rev-parse', 'HEAD').strip())
+        self._commit('plans/guide.md', '# guide\n')
+        # Neither test phase is injected here: an injected command takes no extras.
+        cmds = self.tmp / 'commands-builds-only.json'
+        cmds.write_text(json.dumps({name: {'cwd': '.', 'command': _marker_command(name)}
+                                    for name in ['pa-build', 'vi-build']}), encoding='utf-8')
+        self._build_commands_file = lambda: cmds
+        res = self._run_gate(extra_env={
+            'PA_GATE_EXTRA_TESTS': json.dumps(['elsewhere-turns.e2e.test.js']),
+            'PA_PYTHON': sys.executable,
+        })
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual([l for l in self._marker_lines() if l.startswith('npm')],
+                         ['npm test -- elsewhere-turns.e2e.test.js'] * 2)
+        self.assertEqual(self._phase(self._journal(), 'py-test')['status'], 'skipped')
+        code = (f'import {{ splitExtrasByPhase }} from {json.dumps(_GATE_SCRIPT.as_uri())};'
+                'process.stdout.write(JSON.stringify(splitExtrasByPhase(["elsewhere/loose_check.py"])));')
+        out = subprocess.run(['node', '--input-type=module', '-e', code], capture_output=True,
+                             text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), {k: ['loose_check.py'] for k in ('pa', 'vi', 'py')})
+
     def test_extra_tests_do_not_scope_a_full_gate(self):
         self._commit('scripts/tool.js', 'x\n')
         res = self._run_gate(extra_env={

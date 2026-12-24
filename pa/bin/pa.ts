@@ -60,6 +60,7 @@ import { routingPolicyCommand } from '../src/commands/routing-policy-cmd.js';
 import { runTrackedCommand } from '../src/commands/run-tracked.js';
 import { hopCommand } from '../src/commands/hop.js';
 import { runModelCapCommand } from '../src/commands/model-cap.js';
+import { sharedLimitsCommand } from '../src/commands/shared-limits.js';
 import { runCliCommand } from '../src/commands/cli-add.js';
 import { profileCommand } from '../src/commands/profile.js';
 import { enforceMemberCliGate } from '../src/lib/member-cli-gate.js';
@@ -249,6 +250,8 @@ Usage:
   pa hop log [--tail N]       Print recent hop ledger rows.
   pa model-cap --cap <tag> | --penalize <tag> [--reset <s>] | --success <tag> | --take <tag> | --release <dir> | --list | --set <tag> <cap>
                               Per-model concurrency governor (caps, slots, learning).
+  pa shared-limits status | add <computer> --url <address> --out <file> | join <file> | remove <computer>
+                              One computer keeps the usage, limits and worker counts of all of them.
   pa cli add <name> [--answers <file>] [--probe-only]
                               Onboard a new CLI: manifest -> workers block, router rows, sync wrapper, hooks.
   pa cli remove <name>        Reverse pa cli add (config splice, hooks, manifest, wrapper).
@@ -705,6 +708,10 @@ async function main(): Promise<void> {
 
       case 'model-cap':
         await runModelCapCommand(args.slice(1));
+        break;
+
+      case 'shared-limits':
+        process.exitCode = sharedLimitsCommand(args.slice(1));
         break;
 
       case 'cli':

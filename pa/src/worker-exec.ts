@@ -14,7 +14,7 @@ import { resolveStateDir, scopeStateDirForCwd, getLatestStateMtime, analyzeAgent
 import { hasChildProcesses, killProcessTree, getDescendantPids, getCommandLines, areProcessesAlive, getProcessSnapshot, partitionVerifiedTreeMembers } from './process-tree.js';
 import type { ProcessRecord } from './process-tree.js';
 import { evaluateWorkerState } from './worker-evaluator.js';
-import { addWorkerPid, addWorkerPidSync, removeWorkerPid, updateWorkerPidDescendants, listWorkerPids, isProcessAlive, workerPidsDir, type WorkerPidEntry } from './worker-pids.js';
+import { addWorkerPid, addWorkerPidSync, removeWorkerPid, updateWorkerPidDescendants, listWorkerPids, isProcessAlive, isPlausibleWorkerWrapperPid, verifiedEntryDescendants, workerPidsDir, type WorkerPidEntry } from './worker-pids.js';
 import { logger } from './lib/log.js';
 import { isSupervisorCmdline, isVerifiedWorkerCmdline } from './lib/worker-liveness.js';
 import { modelTag, modelFromArgs, claimModelSlot, claimCliScopeSlot, releaseModelSlot, noteModelRunSuccess, type ModelSlotClaim } from './lib/model-concurrency.js';
@@ -81,7 +81,8 @@ export function findActiveWorkerEntry(
     if (entry.skill !== resource) continue;
     if (opts?.excludeDispatchId !== undefined && entry.dispatchId === opts.excludeDispatchId) continue;
 
-    const pidAlive = isProcessAlive(entry.pid);
+    // A recycled wrapper pid is alive but is not this worker.
+    const pidAlive = isProcessAlive(entry.pid) && (blind || isPlausibleWorkerWrapperPid(entry, snapshot!.get(entry.pid)));
     // Descendant filtering, applied BEFORE the alive check: drop the executor's
     // own pid, the entry's spawner, and (when a snapshot exists) any
     // supervisor-shaped process — a worker's child can never be its parent
@@ -94,12 +95,27 @@ export function findActiveWorkerEntry(
       }
       return isProcessAlive(d);
     });
-    const descendantsAlive = blind
-      ? survivors.length > 0 // degraded: today's behavior for the remaining pids
-      : survivors.some((d) => {
-          const rec = snapshot!.get(d);
-          return rec !== undefined && isVerifiedWorkerCmdline(rec.cmdline);
-        });
+    let descendantsAlive: boolean;
+    if (blind) {
+      descendantsAlive = survivors.length > 0; // degraded: today's behavior for the remaining pids
+    } else {
+      // Descendant identity (2026-12-24 pid-reuse incident, the wrapper fix's
+      // sibling hole): a worker-shaped cmdline is necessary but NOT sufficient —
+      // Windows recycles descendant pids too, and isVerifiedWorkerCmdline is
+      // true for ANY node process. Stale entry 12952's recorded descendant
+      // 24700 was reused by an unrelated `npx -y @upstash/context7-mcp@latest`
+      // hanging off a foreign live process, and the cmdline rule alone adopted
+      // the impostor. The survivor must also verify as a member of THIS entry's
+      // process family: its live parent chain reaches entry.pid or terminates
+      // at a dead in-family ancestor, or off Windows it was re-parented to pid 1
+      // (verifiedEntryDescendants). A real worker can outlive its wrapper, so
+      // verified descendants still count; a reused pid hanging off a foreign
+      // live process is not evidence. notBeforeMs mirrors the other
+      // partitionVerifiedTreeMembers callers (worker-stop-core, kill sweeps):
+      // a descendant created before the run started is a stale-PPID phantom.
+      const verified = verifiedEntryDescendants(entry, survivors, snapshot!);
+      descendantsAlive = verified.some((d) => isVerifiedWorkerCmdline(snapshot!.get(d)?.cmdline));
+    }
     if (!pidAlive && !descendantsAlive) continue;
 
     let supervised = false;

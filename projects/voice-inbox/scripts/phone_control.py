@@ -8,6 +8,15 @@ it down at the end.
   1. ask    --task T --purpose "approve the GitHub sign-in"
             One yes/no question in the app. END YOUR TURN; the answer resumes it.
   2. begin  --task T --request ir-...      checks the yes, raises the banner
+   * live   --task T [--say "the operator's words"] [--wait SECONDS (default 90, max 240)]
+            FIRST CHOICE for any phone request: the phone app's own live mode
+            does the job, listening and looking at the screen itself. With --say it
+            sends the operator's words (UTF-8 fine) and starts live mode when it is
+            off; then waits until it is asking, listening (two polls after 4 s), or
+            off, or the wait runs out. Check the result with `screen`; answer an
+            asking question with --say only if the operator's yes covers it.
+            Works over both links: the direct link (adb) and the app's own link
+            when adb is down. Use `do` (Jev) only when live mode cannot finish it.
   3. screen --task T                       what is on screen as text; a picture only where
                                          there is no usable text (--only both for both)
      Every move goes through Jev (operator, 18 Dec 2026): tap, type, swipe and key are
@@ -38,7 +47,8 @@ it down at the end.
             covers it. "handed_back" means doubt, nothing leading toward the goal,
             going in circles, or the three-minute check-in: read "why" and "did",
             then look with screen and send it on with do, or do the step yourself.
-  4. end    --task T                       always, also after a failure
+  4. end    --task T                       always, also after a failure; turns
+                                          live mode off when live was started
 
 Every step re-checks the session on the phone in the same shell call as the
 action, so nothing is touched once the operator pressed Stop, or on a screen
@@ -285,8 +295,8 @@ def remote_step(state: dict, op: str, wait: float = 25, **extras: str) -> str:
 
 JEV_FIRST = ("every move goes through Jev: do --goal \"<the whole mission>\" with your planned steps; "
              "tap, type, swipe and key work only to finish a step Jev handed back or left to you")
-APP_ONLY = ("the phone is reached through the app right now (adb is down): everything works, except that a swipe only "
-            "scrolls what can scroll by itself, and drag, pinch, tab and delete need adb")
+APP_ONLY = ("the phone is reached through the app right now (adb is down): everything works, live mode too, except "
+            "that a swipe only scrolls what can scroll by itself, and drag, pinch, tab and delete need adb")
 
 
 def phone_sh(config: dict, serial: str, script: str) -> str:
@@ -406,15 +416,56 @@ def live_session(task_id: str) -> dict:
 
 def close(config: dict, state: dict, why: str) -> bool:
     """Take the banner down and close this yes for good. True when it is gone."""
+    live = bool(state.pop("live", False))
     state["closed"] = why
     save_state(state)
     drop_screens()
     if via_app(state):
+        if live:
+            remote_call("live-end", state["sid"], wait=15)
         return remote_call("end", state["sid"], wait=15) == "none"
-    out = phone_sh(config, state["serial"], "\n".join([
-        banner_call("end", state["sid"]),
-        f"dumpsys window windows | grep -c {BANNER_TITLE}"]))
+    steps = [job_call("live-end", state["sid"])] if live else []
+    steps += [banner_call("end", state["sid"]),
+              f"dumpsys window windows | grep -c {BANNER_TITLE}"]
+    out = phone_sh(config, state["serial"], "\n".join(steps))
     return banner_state(out) == "none" and re.search(r"^0$", out, re.M) is not None
+
+
+def banner_guard(start: str, beat: str) -> str:
+    """The shell guard every move runs first: renew the banner, Stop is final, no hidden or locked screen."""
+    return "\n".join([
+        f"r=$({beat})",
+        # A slow step can outlast the lease; only Stop is final.
+        f"case \"$r\" in *'data=\"none\"'*) r=$({start});; esac",
+        "echo \"$r\"",
+        "case \"$r\" in *'data=\"active\"'*) ;; *) exit 0;; esac",
+        LOCKED,
+        # A layer needs a moment to appear when the banner comes back or moves.
+        VISIBLE,
+        "seen=$(pa_vis); for n in 1 2 3 4 5 6 7 8; do [ -n \"$seen\" ] && break; sleep 0.25; seen=$(pa_vis); done",
+        "[ -n \"$seen\" ] || { echo PA_HIDDEN; exit 0; }",
+    ])
+
+
+def guard_ok(config: dict, state: dict, out: str) -> None:
+    """What the guard's answer means: fail unless the banner was active and nothing blocked the move."""
+    status = banner_state(out, last=True)
+    if status == "stopped":
+        close(config, state, "stopped")
+        fail("stopped: the operator pressed Stop. The session is closed; do not continue.", 3)
+    if status == "not-moved":
+        fail("the banner did not move out of the way, so nothing was touched; try again")
+    if status != "active":
+        fail(f"the banner is not up ({status}), so nothing was touched")
+    if "PA_LOCKED" in out:
+        fail("the phone is locked; ask the operator to unlock it")
+    if "PA_HIDDEN" in out:
+        fail("this screen hides the banner, so nothing was touched. Run end; if the dictation "
+             "service is off in the phone's accessibility settings, protected screens stay out of reach", 5)
+    if "PA_NO_APP" in out:
+        fail("that app is not on the phone, or has no icon to open it with")
+    if "PA_NO_FRONT" in out:
+        fail("the phone did not say which app is in front, so nothing was touched; try again")
 
 
 def act(task_id: str, action: str, y: int | None = None, check_front: bool = True,
@@ -448,18 +499,7 @@ def act(task_id: str, action: str, y: int | None = None, check_front: bool = Tru
                  f"if [ {y} -lt $((h / 2)) ]; then edge=bottom; else edge=top; fi")
     start = banner_call("start", state["sid"], state["purpose"], edge).replace("PA_EDGE", '"$edge"')
     beat = banner_call("beat", state["sid"], edge=edge).replace("PA_EDGE", '"$edge"')
-    guard = "\n".join([
-        f"r=$({beat})",
-        # A slow step can outlast the lease; only Stop is final.
-        f"case \"$r\" in *'data=\"none\"'*) r=$({start});; esac",
-        "echo \"$r\"",
-        "case \"$r\" in *'data=\"active\"'*) ;; *) exit 0;; esac",
-        LOCKED,
-        # A layer needs a moment to appear when the banner comes back or moves.
-        VISIBLE,
-        "seen=$(pa_vis); for n in 1 2 3 4 5 6 7 8; do [ -n \"$seen\" ] && break; sleep 0.25; seen=$(pa_vis); done",
-        "[ -n \"$seen\" ] || { echo PA_HIDDEN; exit 0; }",
-    ])
+    guard = banner_guard(start, beat)
     steps = [place, guard, (front if check_front else "") + action]
     if then:
         steps += ["echo PA_ACTED", guard, front + then]
@@ -468,25 +508,9 @@ def act(task_id: str, action: str, y: int | None = None, check_front: bool = Tru
     if "PA_NO_SIZE" in out:
         fail("the phone did not report its screen size")
     # The last answer counts: Stop may land between the action and the read.
-    status = banner_state(out, last=True)
-    if status == "stopped":
-        close(config, state, "stopped")
-        fail("stopped: the operator pressed Stop. The session is closed; do not continue.", 3)
-    if "PA_ACTED" in out and "PA_DONE" not in out:
+    if "PA_ACTED" in out and "PA_DONE" not in out and banner_state(out, last=True) != "stopped":
         return out  # the action happened; only the read was refused
-    if status == "not-moved":
-        fail("the banner did not move out of the way, so nothing was touched; try again")
-    if status != "active":
-        fail(f"the banner is not up ({status}), so nothing was touched")
-    if "PA_LOCKED" in out:
-        fail("the phone is locked; ask the operator to unlock it")
-    if "PA_HIDDEN" in out:
-        fail("this screen hides the banner, so nothing was touched. Run end; if the dictation "
-             "service is off in the phone's accessibility settings, protected screens stay out of reach", 5)
-    if "PA_NO_APP" in out:
-        fail("that app is not on the phone, or has no icon to open it with")
-    if "PA_NO_FRONT" in out:
-        fail("the phone did not say which app is in front, so nothing was touched; try again")
+    guard_ok(config, state, out)
     if "PA_DONE" not in out:
         fail("the phone did not finish that step")
     return out
@@ -709,6 +733,85 @@ def cmd_begin(args: argparse.Namespace) -> None:
     width, height = screen_size(out)
     emit({"session": "open", "purpose": state["purpose"], "seconds": SESSION_SECONDS,
           "width": width, "height": height, "next": JEV_FIRST})
+
+
+def live_answer(answer: str) -> str:
+    """What a live-mode answer means when it is not its own value."""
+    if answer == "bad-op":
+        fail("the installed phone app is too old for live mode over the app link; use do instead")
+    if answer == "none":
+        fail("the banner is not up (none), so nothing was touched")
+    return answer
+
+
+def live_op(config: dict, state: dict, op: str, **extras: str) -> str:
+    """One live-mode step; over the app's link the Stop and lock rules come from remote_step."""
+    if via_app(state):
+        return live_answer(remote_step(state, op, **extras))
+    start = banner_call("start", state["sid"], state["purpose"])
+    beat = banner_call("beat", state["sid"])
+    script = "\n".join([banner_guard(start, beat),
+                        job_call(op, state["sid"], **extras), "echo PA_DONE"])
+    out = phone_sh(config, state["serial"], script)
+    guard_ok(config, state, out)
+    if "PA_DONE" not in out:
+        fail("the phone did not finish that step")
+    return live_answer(job_answer(out))
+
+
+def live_words(answer: str) -> tuple[str, str]:
+    """The live-status answer as (state word, last words shown)."""
+    word, _, said = answer.partition(" | ")
+    return word.strip(), said.strip()
+
+
+def cmd_live(args: argparse.Namespace) -> None:
+    """The phone app's own live mode does the request (operator, 24 Dec 2026)."""
+    state = live_session(args.task)
+    if args.say is not None and not args.say.strip():
+        fail("--say needs the operator's words")
+    config = load_config()
+    began = time.time()
+    if args.say is not None:
+        word, _ = live_words(live_op(config, state, "live-status"))
+        if word == "off":
+            if live_op(config, state, "live-start") != "ok":
+                fail("the phone app did not start live mode")
+            # "ok" can come back before the service is up: wait for the status to leave "off",
+            # or a word sent now is lost.
+            deadline = time.time() + 5
+            while word == "off" and time.time() < deadline:
+                time.sleep(0.2)
+                word, _ = live_words(live_op(config, state, "live-status"))
+            if word == "off":
+                fail("the phone app did not start live mode")
+        state["live"] = True
+        save_state(state)
+        if live_op(config, state, "live-say", text=args.say) != "ok":
+            fail("the phone app did not take that for live mode")
+    wait = min(max(args.wait, 0), 240)
+    listening, settled = 0, False
+    state_word, said = "unknown", ""
+    while True:
+        answer = live_op(config, state, "live-status")
+        state_word, said = live_words(answer)
+        listening = listening + 1 if state_word == "listening" else 0
+        elapsed = time.time() - began
+        if state_word in ("asking", "off") or (listening >= 2 and elapsed >= 4):
+            settled = True
+            break
+        if elapsed >= wait:
+            break
+        time.sleep(min(2, max(0, wait - elapsed)))
+    if state_word == "asking":
+        note = ("it is asking a question on the screen; answer with --say only if the operator's "
+                "yes covers it, otherwise let the operator answer. Always look with `screen` to verify.")
+    elif not settled:
+        note = (f"the wait ran out while it was {state_word or 'busy'}; look with `screen` and "
+                "send --say again if it needs more.")
+    else:
+        note = "always look with `screen` to verify."
+    emit({"state": state_word, "said": said, "note": note})
 
 
 def seen_screen(out: str, what: str) -> dict:
@@ -1191,6 +1294,10 @@ def main(argv: list[str] | None = None) -> None:
         ask.add_argument(flag, help="passed on to the question")
     begin = command("begin", cmd_begin, "check the yes and raise the banner")
     begin.add_argument("--request", required=True, help="the answered question (ir-...)")
+    live = command("live", cmd_live, "first choice: the phone app's own live mode does the request")
+    live.add_argument("--say", help="the operator's words for live mode (UTF-8); starts live mode when off")
+    live.add_argument("--wait", type=int, default=90,
+                      help="seconds to wait for asking or listening (default 90, max 240)")
     screen = command("screen", cmd_screen, "screenshot and readable items with their positions")
     screen.add_argument("--only", choices=sorted(READS), default="auto",
                         help="auto (default): text, and a picture only where there is no usable text")

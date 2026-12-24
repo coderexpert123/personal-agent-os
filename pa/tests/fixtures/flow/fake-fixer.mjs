@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Stand-in for the release-fix skill (WP-10): `node fake-fixer.mjs --world <W> --worktree <wt> --failure <f> --base R --head M`.
-// Mode comes from <W>/fixer-mode.txt: repair (default) | protected | ineffective.
+// Mode comes from <W>/fixer-mode.txt: repair (default) | protected | protected-then-repair | ineffective.
 // Edits only inside the worktree, never runs git, writes <wt>/.release-fix/REPORT.md ending FIX DONE.
 // Every call is logged to <W>/fixer-calls.log (the file stays absent when the fixer never runs).
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -13,7 +13,9 @@ const wt = opt('--worktree');
 if (!world || !wt) { process.stdout.write('FIX GAVE-UP missing --world or --worktree\n'); process.exit(0); }
 appendFileSync(join(world, 'fixer-calls.log'), `${new Date().toISOString()} ${wt}\n`);
 const modeFile = join(world, 'fixer-mode.txt');
-const mode = existsSync(modeFile) ? readFileSync(modeFile, 'utf8').trim() : 'repair';
+const asked = existsSync(modeFile) ? readFileSync(modeFile, 'utf8').trim() : 'repair';
+const calls = readFileSync(join(world, 'fixer-calls.log'), 'utf8').split('\n').filter(Boolean).length;
+const mode = asked === 'protected-then-repair' ? (calls === 1 ? 'protected' : 'repair') : asked;
 const sumPath = join(wt, 'lib', 'sum.mjs');
 if (mode === 'repair') {
   writeFileSync(sumPath, readFileSync(sumPath, 'utf8').replace('return a - b;', 'return a + b;'));
