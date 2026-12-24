@@ -143,7 +143,7 @@ Directory brains auto-load on reads inside each directory — read the named one
 - Relay `.mjs` suite gotchas (scoped-run basenames, top-level `after()` close, behavioral-probe imports, `relay_smoke.mjs` gating): `relay/CLAUDE.md` § Relay tests.
 - **The resumed prompt skeleton is pinned in `pwa-continuation.test.ts` V3** — edit prompt text only with that pin.
 - **A benched worker's captured session is never resumed (WP2c, 2026-12-07)**: vi's dispatch-time attach gate (`lane-executor.ts` validSessions) and restart-adoption's composition fork move with pa's arms. Contract: `lane-resume-cooling` header.
-- **A pathspec commit is file-scoped, not diff-scoped (2026-11-13, DRAFTCOPY landing 3692935)**: `git commit -- <paths>` commits the CURRENT bytes of those paths, not the diff you audited — mid-gate, another session's whole in-flight `public/app.js`/`styles.css` feature (the To-do section) rode into the wave's commit under a message that never mentions it. Before ANY commit in this shared tree, re-run `git diff --stat -- <owned paths>` and compare against the diff you verified; a mismatch is a STOP-and-report, never a commit. A contaminated commit is repaired only by the orchestrator — never by a follow-up edit that strips the foreign hunks (that deletes a live session's uncommitted work from the tree).
+- **A pathspec commit is file-scoped, not diff-scoped (2026-11-13, commit 3692935)**: re-run `git diff --stat -- <owned paths>` before any commit; a mismatch is STOP-and-report; only the orchestrator repairs a contaminated commit, never by stripping hunks.
 
 ## Park rule
 

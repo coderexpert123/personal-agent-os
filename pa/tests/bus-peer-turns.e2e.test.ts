@@ -735,7 +735,7 @@ describe('cross-profile turns, black-box over local transport', { skip: SKIP }, 
     const mint = asCard(calls(B)[0]);
     assert.equal(mint.homeTopic, '0_0');
     assert.equal(mint.originTask, undefined);
-    assert.equal(mint.title, 'Message from pc/conv:vi-c00000000001 on pc (member2)');
+    assert.equal(mint.title, "Message from Member2's assistant");
     assert.deepEqual(turnsOf(B), []);
     assert.equal(pairsOf(B), null);
 
