@@ -31,7 +31,7 @@
 
 import { exec, spawn } from 'child_process';
 import { closeSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
-import { mkdir, rename, writeFile } from 'fs/promises';
+import { mkdir, rename, unlink, writeFile } from 'fs/promises';
 import { createConnection, type Socket } from 'net';
 import { homedir, tmpdir } from 'os';
 import { join } from 'path';
@@ -51,6 +51,7 @@ import {
   type BusRegistry,
   type BusRegistryEntry,
 } from './bus-queue.js';
+import { WITHHELD_TITLE, upkeepCard } from './bus-upkeep.js';
 import { addressFromQueueFilename } from './maintenance/jobs/bus-drain.js';
 import type { MaintenanceJobContext, MaintenanceJobResult } from './maintenance/types.js';
 import { isProcessAlive } from '../worker-pids.js';
@@ -341,7 +342,11 @@ async function deliverCardsForAddress(
     const body = peer || memberMail
       ? `${shown}\n\n(Ref ${header.id})`
       : `${shown}\n\n(Message ${header.id} from ${fromLabel}. Full text: pa bus inbox ${address})`;
-    const subject = memberMail
+    // A family install's upkeep notice has its own fixed card.
+    const upkeep = memberMail && env.class === 'upkeep'
+      ? upkeepCard(header.origin!.profile, header.id, full, env.ts)
+      : null;
+    const subject = upkeep ? upkeep.subject : memberMail
       ? `Message from ${header.origin!.profile.charAt(0).toUpperCase()}${header.origin!.profile.slice(1)}'s assistant`
       : peer
         ? peerTurnTitle(env.origin!.profile) + (peer.about ? `: ${peer.about}` : '')
@@ -349,7 +354,7 @@ async function deliverCardsForAddress(
     const root = address.slice('conv:'.length);
     const result = await deliverOutput({
       subject,
-      body,
+      body: upkeep ? upkeep.body : body,
       destination: kind === 'lane' ? { conversation: address.slice('lane:'.length) } : undefined,
       opts: {
         // A turn-opening lane card is the conversation the turn runs in, so it must
@@ -363,13 +368,20 @@ async function deliverCardsForAddress(
         ...(kind === 'conversation' ? { originTask: root } : {}),
       },
     });
+    // An upkeep repeat was already shown: it must not hold back the queue.
+    if (!result.delivered && upkeep && result.reason === 'card-dedup-suppressed') {
+      await markRead(address, env.id, BUS_CARD_READER);
+      continue;
+    }
     if (!result.delivered && memberMail && result.reason !== 'card-dedup-suppressed') {
       // The card may be refused for its content; a fixed notice without the
       // message keeps that refusal from blocking the mail behind it. A suppressed
       // repeat was already shown, so it gets no notice.
+      // The sender chose the words of an upkeep title, so the notice drops them too.
+      const heldUpkeep = upkeep ? upkeepCard(header.origin!.profile, header.id, WITHHELD_TITLE, env.ts) : null;
       const held = await deliverOutput({
-        subject,
-        body: `This message could not be shown here. It may contain a saved password, or text the inbox does not accept. Ask your assistant to read it for you.\n\n(Ref ${env.id})`,
+        subject: heldUpkeep ? heldUpkeep.subject : subject,
+        body: heldUpkeep ? heldUpkeep.body : `This message could not be shown here. It may contain a saved password, or text the inbox does not accept. Ask your assistant to read it for you.\n\n(Ref ${env.id})`,
         destination: kind === 'lane' ? { conversation: address.slice('lane:'.length) } : undefined,
         opts: {
           skillName: 'pa-bus-member',
@@ -1236,7 +1248,10 @@ export async function deliverToLocalSpool(
   const tmpPath = join(dir, `.${msgId}.tmp`);
   try {
     await mkdir(dir, { recursive: true });
-    await writeFile(tmpPath, message, 'utf8');
+    // The peer's account can write here too: a link it left under this name (a
+    // retry keeps its id) must never be written through.
+    await unlink(tmpPath).catch(() => {});
+    await writeFile(tmpPath, message, { encoding: 'utf8', flag: 'wx' });
     await rename(tmpPath, join(dir, msgId));
   } catch (err: unknown) {
     return { ok: false, msgId, dir, reason: err instanceof Error ? err.message : String(err) };

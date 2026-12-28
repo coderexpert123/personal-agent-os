@@ -234,6 +234,11 @@ async function checkFileDrift(
   return null;
 }
 
+/** The spelling under which a caller's path is compared with a finding's. */
+export function normalizeComparePath(p: string): string {
+  return p.split('\\').join('/').replace(/^\.\//, '');
+}
+
 export async function detectDrift(repoRoot: string, opts: DetectDriftOptions = {}): Promise<DriftFinding[]> {
   const gitRunner = opts.gitRunner ?? defaultGitRunner;
   const maxCommits = opts.maxCommits ?? DRIFT_DEFAULT_MAX_COMMITS;

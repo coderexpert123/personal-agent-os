@@ -98,6 +98,12 @@ export interface BusMachineEntry {
   transport?: 'local';
   /** The peer install's PA_HOME, `~` expanded. Required iff transport is local. */
   paHome?: string;
+  /** What is accepted FROM this peer. Absent: coordination and upkeep;
+   *  `"upkeep"`: only that class; `"receipts"`: no message at all. Either value
+   *  also stops coordination TO it. */
+  accepts?: 'upkeep' | 'receipts';
+  /** `"send"`: this install's upkeep notices go to this peer. */
+  upkeep?: 'send';
 }
 
 // eslint-disable-next-line no-control-regex
@@ -140,7 +146,11 @@ function parseEntry(name: string, raw: unknown): BusMachineEntry | null {
   if (e.transport !== undefined && e.transport !== 'local') return null;
   // A route and a local transport are exclusive: an entry with both is invalid.
   if (e.transport === 'local' && e.route !== undefined) return null;
+  if (e.accepts !== undefined && e.accepts !== 'upkeep' && e.accepts !== 'receipts') return null;
+  if (e.upkeep !== undefined && e.upkeep !== 'send') return null;
   const entry: BusMachineEntry = { name, profile: e.profile, self: e.self === true };
+  if (e.accepts !== undefined) entry.accepts = e.accepts;
+  if (e.upkeep !== undefined) entry.upkeep = e.upkeep;
   if (e.transport === 'local') {
     if (!isPathToken(e.paHome)) return null;
     entry.transport = 'local';

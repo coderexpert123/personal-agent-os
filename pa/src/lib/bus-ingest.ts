@@ -26,8 +26,8 @@
  */
 import { createHash, randomBytes } from 'crypto';
 import { execFileSync } from 'child_process';
-import { existsSync } from 'fs';
-import { chmod, mkdir, readFile, readdir, stat, unlink, writeFile } from 'fs/promises';
+import { constants as fsConstants, existsSync } from 'fs';
+import { chmod, lstat, mkdir, open, readFile, readdir, stat, unlink, writeFile } from 'fs/promises';
 import { join, win32 } from 'path';
 import lockfile from 'proper-lockfile';
 import { paHome } from '../paths.js';
@@ -60,6 +60,7 @@ import {
   senderProfile as defaultSenderProfile,
   type BusMachineEntry,
 } from './bus-machines.js';
+import { BUS_UPKEEP_PER_DAY, flushUpkeep } from './bus-upkeep.js';
 import {
   BUS_ADDRESS_RE,
   BUS_CARD_READER,
@@ -108,6 +109,9 @@ const PAGE_LINK_DEDUP_MS = 6 * HOUR_MS;
  *  is still ledgered, answered and paged, but its envelope is not kept: an
  *  authenticated peer flooding refusable mail cannot fill the disk. */
 const QUARANTINE_PER_PEER_PER_HOUR = BUS_XM_INTAKE_PER_HOUR;
+/** Files taken from one peer's mailbox in one pass; the rest wait for the next,
+ *  so a flood from one peer does not hold up the others. */
+const SPOOL_FILES_PER_PASS = 500;
 
 export type BusSendFailure =
   | 'bad-address'
@@ -433,13 +437,35 @@ async function spoolFiles(peer: string): Promise<Array<{ name: string; path: str
     // read, never unlinked, so the gate cannot race a half-written file.
     if (!BUS_ID_RE.test(name)) continue;
     try {
-      const st = await stat(join(dir, name));
+      // lstat: a link planted in the mailbox is never followed.
+      const st = await lstat(join(dir, name));
       if (st.isFile()) out.push({ name, path: join(dir, name), mtimeMs: st.mtimeMs, size: st.size });
     } catch {
       /* vanished */
     }
   }
   return out.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.name < b.name ? -1 : 1));
+}
+
+/** Read one mailbox file. The peer's account can swap it after `spoolFiles` saw
+ *  it, so a link is not followed, a pipe does not block and the size is bounded.
+ *  Exported for its test. */
+export async function readSpoolFile(path: string): Promise<string> {
+  const fh = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+  try {
+    if (!(await fh.stat()).isFile()) throw new Error('not a regular file');
+    const buf = Buffer.alloc(BUS_XM_MAX_BYTES + 1);
+    let n = 0;
+    while (n < buf.length) {
+      const { bytesRead } = await fh.read(buf, n, buf.length - n, null);
+      if (bytesRead === 0) break;
+      n += bytesRead;
+    }
+    if (n > BUS_XM_MAX_BYTES) throw new Error('spool file too large');
+    return buf.toString('utf8', 0, n);
+  } finally {
+    await fh.close();
+  }
 }
 
 async function receiptPass(peers: BusMachineEntry[], selfName: string | undefined, deps: BusIngestDeps | undefined, nowMs: number): Promise<number> {
@@ -450,7 +476,7 @@ async function receiptPass(peers: BusMachineEntry[], selfName: string | undefine
       if (f.size > BUS_XM_MAX_BYTES) continue;
       let parsed: unknown;
       try {
-        parsed = JSON.parse(await readFile(f.path, 'utf8'));
+        parsed = JSON.parse(await readSpoolFile(f.path));
       } catch {
         continue; // the gate quarantines unparsable files
       }
@@ -583,7 +609,14 @@ export async function sendCrossMachine(
   const profile = (deps?.senderProfileFn ?? defaultSenderProfile)();
   if (!profile) return fail('missing-profile', 'this install has no profile in pa-profile.json');
   const cls: BusMessageClass = input.class ?? 'coordination';
-  if (!(BUS_MESSAGE_CLASSES as readonly string[]).includes(cls) || cls !== 'coordination') {
+  // Upkeep leaves only from the bus itself, to the one peer named for it. A peer
+  // with an `accepts` limit takes no coordination, in either direction: the
+  // mailbox and the refusal's quarantine copy are readable in its account.
+  const crosses =
+    (BUS_MESSAGE_CLASSES as readonly string[]).includes(cls) &&
+    ((cls === 'coordination' && peer.accepts === undefined) ||
+      (cls === 'upkeep' && input.from === BUS_SYSTEM_ADDRESS && peer.upkeep === 'send'));
+  if (!crosses) {
     return fail('class-denied', 'only the coordination class crosses machines');
   }
   const reply = normaliseReplyTo(input.replyTo);
@@ -660,10 +693,15 @@ export async function sendCrossMachine(
 async function writeQuarantine(id: string, envelope: unknown, peer: string, code: string, reason: string, nowMs: number): Promise<void> {
   const dir = busQuarantineDir();
   await mkdir(dir, { recursive: true });
-  await writeFileAtomic(
-    join(dir, `${id}.json`),
-    JSON.stringify({ envelope, peer, code, reason, ts: iso(nowMs) }, null, 2) + '\n',
-  );
+  // No indentation: on deeply nested input it multiplies the size a thousandfold.
+  const record = (kept: unknown): string => JSON.stringify({ envelope: kept, peer, code, reason, ts: iso(nowMs) });
+  let text: string;
+  try {
+    text = record(envelope);
+  } catch {
+    text = record(null); // nested too deeply to write: the refusal still goes through
+  }
+  await writeFileAtomic(join(dir, `${id}.json`), text + '\n');
 }
 
 async function refusalPage(
@@ -699,6 +737,15 @@ async function refuseInbound(args: {
   deps?: BusIngestDeps;
 }): Promise<void> {
   const { self, peer, id, envelope, code, reason, nowMs, outbox, quota, deps } = args;
+  if (quota.refused >= QUARANTINE_PER_PEER_PER_HOUR && !isTurnProfile(peer.profile)) {
+    // A family account flooding its mailbox must not grow this ledger and outbox.
+    // Unanswered, a real upkeep notice comes again within the hour.
+    if (quota.refused === QUARANTINE_PER_PEER_PER_HOUR) {
+      log('error', MODULE, `bus-ingest: more than ${QUARANTINE_PER_PEER_PER_HOUR} refused messages from ${peer.name} in an hour; the rest are dropped unanswered`);
+    }
+    quota.refused++;
+    return;
+  }
   if (quota.refused < QUARANTINE_PER_PEER_PER_HOUR) {
     await writeQuarantine(id, envelope, peer.name, code, reason, nowMs);
   }
@@ -715,6 +762,16 @@ const STORABLE_TS_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,3})?Z$/;
 function defaultDoorLane(): string | undefined {
   const key = readVoiceInboxRoutingFileConfig().inboxTopic?.trim();
   return key && TOPIC_KEY_RE.test(key) ? `lane:${key}` : undefined;
+}
+
+/** Upkeep never stops the gate: a failure here is logged and retried. */
+async function flushUpkeepStep(topo: Topology, nowMs: number, deps: BusIngestDeps | undefined): Promise<number | undefined> {
+  try {
+    return await flushUpkeep({ self: topo.self, peers: topo.peers, nowMs, deps, send: sendCrossMachine });
+  } catch (err) {
+    log('error', MODULE, `bus-ingest: upkeep flush failed: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
 }
 
 const PAIRING_REFUSALS = {
@@ -737,7 +794,10 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
   try {
     const topo = await topology(deps);
     const self = topo.self;
-    if (!self || self.profile === undefined) return { touched: 0, detail: { skipped: 1 } };
+    if (!self || self.profile === undefined) {
+      await flushUpkeepStep(topo, nowMs, deps);
+      return { touched: 0, detail: { skipped: 1 } };
+    }
     const peers = topo.peers.filter((p) => p.profile !== undefined);
     const outbox = await readOutbox();
     const exists = deps?.addresseeExistsFn ?? defaultAddresseeExists;
@@ -745,7 +805,7 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
 
     // 1. The spool of each peer, oldest first.
     for (const peer of peers) {
-      const files = await spoolFiles(peer.name);
+      const files = (await spoolFiles(peer.name)).slice(0, SPOOL_FILES_PER_PASS);
       if (files.length === 0) continue;
       let ledger = foldLedger(await readLedger());
       const hourAgo = nowMs - HOUR_MS;
@@ -763,7 +823,7 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
           }
           let parsed: unknown;
           try {
-            parsed = JSON.parse(await readFile(f.path, 'utf8'));
+            parsed = JSON.parse(await readSpoolFile(f.path));
           } catch {
             await refuseInbound({ self, peer, id, envelope: null, code: 'bad-shape', reason: 'spool file is not JSON', nowMs, outbox, quota, deps });
             detail.refused++;
@@ -778,6 +838,16 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
           }
           // A repeat id: resend the original receipt, queue nothing.
           const known = ledger.get(`in:${id}`);
+          if (known && known.peer !== peer.name) {
+            // The ledger and the queue key on the id alone: queued under another
+            // peer's id, this message would vanish as a repeat. Answer, never
+            // record it, so neither peer can change the other's record.
+            log('error', MODULE, `bus-ingest: refused ${id} from ${peer.name}: the id already came from ${known.peer}`);
+            queueReceipt(outbox, peer.name, makeReceipt(self, id, 'refused', 'bad-shape', null, nowMs), nowMs);
+            detail.refused++;
+            await unlink(f.path).catch(() => {});
+            continue;
+          }
           if (known && known.peer === peer.name && ['accepted', 'refused', 'consumed', 'expired'].includes(known.state)) {
             queueReceipt(outbox, peer.name, makeReceipt(self, id, known.state as ReceiptState, 'duplicate', known.reader ?? null, nowMs), nowMs);
             detail.duplicates++;
@@ -787,6 +857,7 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
           const verdict = await checkBusFence(parsed, {
             peer: peer.name,
             peerProfile: peer.profile,
+            accepts: peer.accepts,
             selfMachine: self.name,
             addresseeExists: async (local, kind) => exists(local, kind),
             doorLane,
@@ -819,6 +890,17 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
             detail.refused++;
             await unlink(f.path).catch(() => {});
             continue;
+          }
+          if (env.class === 'upkeep') {
+            const dayAgo = nowMs - 24 * HOUR_MS;
+            const today = (await readLedger()).filter((l) => l.dir === 'in' && l.peer === peer.name && l.state === 'accepted'
+              && l.from === `${peer.name}/${BUS_SYSTEM_ADDRESS}` && Date.parse(l.ts) > dayAgo);
+            if (today.length >= BUS_UPKEEP_PER_DAY) {
+              await refuseInbound({ self, peer, id, envelope: parsed, code: 'rate-limited', reason: `more than ${BUS_UPKEEP_PER_DAY} upkeep notices from this peer in a day`, nowMs, outbox, quota, deps });
+              detail.refused++;
+              await unlink(f.path).catch(() => {});
+              continue;
+            }
           }
           // The fence allowed it, so this is a bus id or a null form.
           const reply = normaliseReplyTo(env.reply_to);
@@ -891,6 +973,10 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
         }
       }
     }
+
+    // This install's own upkeep notices, after their receipts were read above.
+    const upkeep = await flushUpkeepStep(topo, nowMs, deps);
+    if (upkeep !== undefined) detail.upkeep = upkeep;
 
     // 2. Reconcile consumed. Steps 2 and 3 never stop the outbox flush: a
     // throw here would drop the receipts step 1 queued after their spool
@@ -1010,7 +1096,7 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
         log('warn', MODULE, `bus-ingest: link page failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    const touched = detail.accepted + detail.refused + detail.duplicates + detail.receipts + detail.consumed + detail.sent;
+    const touched = detail.accepted + detail.refused + detail.duplicates + detail.receipts + detail.consumed + detail.sent + (detail.upkeep ?? 0);
     return { touched, detail };
   } finally {
     await release().catch(() => {});

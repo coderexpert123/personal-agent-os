@@ -23,7 +23,7 @@ import { blackboard, startLockRenewal } from '../blackboard.js';
 import { openWindow, closeWindow } from '../lib/worker-edit-audit.js';
 import { resolveWorkerTreeRoot } from '../lib/git-root.js';
 import { profileRoot } from '../lib/roots.js';
-import { detectDrift } from '../lib/tree-drift.js';
+import { detectDrift, normalizeComparePath } from '../lib/tree-drift.js';
 import type { DriftFinding } from '../lib/tree-drift.js';
 import { checkGitWorkflowAllowed } from '../lib/git-guard.js';
 import type { GitGuardResult } from '../lib/git-guard.js';
@@ -690,10 +690,6 @@ function defaultRunGit(cwd: string, args: string[]): Promise<{ code: number | nu
       });
     });
   });
-}
-
-function normalizeComparePath(p: string): string {
-  return p.split('\\').join('/').replace(/^\.\//, '');
 }
 
 /** A Windows drive-letter absolute spelling — absolute on every OS, so it

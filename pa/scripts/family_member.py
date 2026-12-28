@@ -4,6 +4,12 @@
     sudo family_member.py {check|apply} --account <macuser> --name <FirstName>
         --operator-name <Name> --operator-number <+E.164> [--operator-alias X]...
         --phone {android|iphone} --email <their google address>
+    sudo family_member.py {check|apply} --account <macuser> --name <FirstName> --only upkeep
+
+"upkeep" sends the upkeep alerts of the family instance to the operator: the
+root parent makes the mailboxes under LINK_ROOT and adds the account to the
+operator's machine list, and the account part links its side and, last, makes
+<PA_HOME>/bus/upkeep/, the folder that switches it on.
 
 Idempotent. The root parent reads the two shared Google files from the
 operator's PA home and edits the local-port firewall list; everything else runs
@@ -21,6 +27,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -32,6 +39,11 @@ FRAMEWORK = Path(__file__).resolve().parents[2]
 ANCHOR = Path("/etc/pf.anchors/com.pa.local-ports")
 ANCHOR_NAME = "com.apple/pa-local"
 ADB_PORT = 5037  # the operator's adb server, which holds the operator's phone
+LINK_ROOT = Path("/Users/Shared/pa-link")  # the only place two accounts both reach (macOS folder) pii-scan:ignore-line
+NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")  # pa's machine names
+SLUG_RE = re.compile(r"[a-z][a-z0-9-]{0,30}")  # pa's profile names
+MAILBOX_RIGHTS = ("list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,readextattr,"
+                  "writeextattr,readsecurity,file_inherit,directory_inherit")
 SHARED_FILES = ("google-credentials.json", "google_auth.py")
 REDIRECT_KEY = "GOOGLE_AUTH_REDIRECT_URI"
 
@@ -579,6 +591,111 @@ class Account:
             self.rewrite(path, data, mode_of(path))
             self.restart_needed = True
 
+    # 9. upkeep alerts go to the operator
+    def upkeep_folder(self):
+        return self.pa / "bus" / "upkeep"
+
+    def upkeep_blocker(self):
+        """Why a notice stored now would not be sent, or None."""
+        config = yaml.safe_load((self.pa / "config.yaml").read_text(encoding="utf-8"))
+        job = (config.get("maintenance") or {}).get("bus-ingest") or {}
+        if job.get("enabled") is False:
+            return "the bus-ingest job is switched off in config.yaml"
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        def age(value):
+            return now - datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+        try:
+            state = json.loads((self.pa / "maintenance-state.json").read_text(encoding="utf-8"))
+            recent = age(state["jobs"]["bus-ingest"]["lastRunAt"]) <= datetime.timedelta(minutes=10)
+        except Exception:
+            recent = False
+        if not recent:
+            return "the bus-ingest job has not run in the last 10 minutes"
+        for notice in self.upkeep_folder().glob("bus-*.json"):
+            try:
+                waited = age(json.loads(notice.read_text(encoding="utf-8"))["ts"])
+            except FileNotFoundError:
+                continue  # the job just moved it to done/
+            except Exception:
+                waited = datetime.timedelta(seconds=time.time() - notice.stat().st_mtime)
+            if waited > datetime.timedelta(hours=1):
+                return "a notice has been waiting for over an hour"
+        return None
+
+    def machine_lists(self, link):
+        """(path, the machine list as it is, the list as it has to be)."""
+        path = self.pa / "bus" / "machines.json"
+        raw = read_bytes(path)
+        old = json.loads(raw) if raw else {"version": 2, "machines": {}}
+        if not (isinstance(old, dict) and old.get("version") == 2 and isinstance(old.get("machines"), dict)):
+            raise ValueError("machines.json is not a version 2 machine list; left untouched")
+        machines = dict(old["machines"])
+        me, operator = link["machine"], link["operatorMachine"]
+        for name, entry in machines.items():
+            if not isinstance(entry, dict):
+                continue
+            if name != me and entry.get("self") is True:
+                raise ValueError(f"machines.json names this computer {name}, not {me}; left untouched")
+            if name != operator and entry.get("upkeep") == "send":
+                raise ValueError(f"machines.json already sends upkeep to {name}; left untouched")
+        machines[me] = {**(machines.get(me) or {}), "profile": link["profile"], "self": True}
+        entry = {**(machines.get(operator) or {}), "profile": link["operatorProfile"], "transport": "local",
+                 "paHome": link["operatorPaHome"], "upkeep": "send"}
+        entry.pop("route", None)
+        # A parent's install takes receipts only; a full peer keeps what it has.
+        if link["accepts"] == "upkeep":
+            entry["accepts"] = "receipts"
+        machines[operator] = entry
+        return path, old, {**old, "machines": machines}
+
+    def operator_mailbox_link(self, link):
+        """(the link in this account, the mailbox it has to point at)."""
+        path = self.pa / "bus" / "spool" / link["operatorMachine"]
+        if os.path.lexists(path) and not path.is_symlink():
+            raise ValueError(f"bus/spool/{link['operatorMachine']} is not a link; left untouched")
+        return path, str(Path(link["paHome"]) / "bus" / "spool" / link["operatorMachine"])
+
+    def check_upkeep(self):
+        link = self.shared.get("link")
+        if not link:
+            return MISSING, "no link to the operator; see the link line above"
+        blocker = self.upkeep_blocker()
+        if blocker:
+            return FAILED, blocker
+        _, old, new = self.machine_lists(link)
+        path, target = self.operator_mailbox_link(link)
+        folder = self.upkeep_folder()
+        problems = []
+        if new != old:
+            problems.append("machines.json is not set up")
+        if not (path.is_symlink() and os.readlink(path) == target):
+            problems.append("the mailbox link is absent or wrong")
+        if not (folder.is_dir() and mode_of(folder) == 0o700):
+            problems.append("bus/upkeep is not there")
+        return (MISSING, "; ".join(problems)) if problems else (OK, "upkeep alerts go to the operator")
+
+    def fix_upkeep(self):
+        link = self.shared.get("link")
+        if not link:
+            raise RuntimeError("no link to the operator; see the link line above")
+        (self.pa / "bus" / "spool").mkdir(parents=True, exist_ok=True, mode=0o700)
+        listed, old, new = self.machine_lists(link)
+        if new != old:
+            self.rewrite(listed, (json.dumps(new, indent=2) + "\n").encode("utf-8"), 0o600)
+        path, target = self.operator_mailbox_link(link)
+        if not (path.is_symlink() and os.readlink(path) == target):
+            path.unlink(missing_ok=True)
+            path.symlink_to(target)
+        # Prove this account can post to the operator before anything is held back for it.
+        probe = Path(link["operatorPaHome"]) / "bus" / "spool" / link["machine"] / f".family-probe-{os.getpid()}"
+        os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        probe.unlink()
+        folder = self.upkeep_folder()
+        folder.mkdir(mode=0o700, exist_ok=True)  # last: this switches it on
+        folder.chmod(0o700)
+
     def run(self, apply):
         # The whatsapp install starts an assistant worker in this account. The
         # operator's phone must be out of its reach by then, and it records
@@ -594,7 +711,10 @@ class Account:
             ("features", self.check_features, self.fix_features),
             ("whatsapp", self.check_whatsapp, self.fix_whatsapp),
             ("operator-contact", self.check_contact, self.fix_contact),
+            ("upkeep", self.check_upkeep, self.fix_upkeep),
         ]
+        if self.args.only == "upkeep":
+            items = [item for item in items if item[0] in ("instance", "upkeep")]
         all_ok = True
         for item, check, fix in items:
             try:
@@ -639,20 +759,144 @@ def firewall_item(uid, apply):
     return OK, "added the account to the local-port rules"
 
 
+@contextlib.contextmanager
+def acting_as_owner(source):
+    """As root, take the rights of the account owning `source`. Every account can
+    write beside LINK_ROOT and the operator's files are its own, so a link swapped
+    in under a path must never be followed with root's rights."""
+    if os.getuid() != 0:  # the tests
+        yield
+        return
+    import pwd
+    uid, group, groups = os.stat(source).st_uid, os.getegid(), os.getgroups()
+    own = pwd.getpwuid(uid).pw_gid
+    os.setgroups([own])
+    os.setegid(own)
+    os.seteuid(uid)
+    try:
+        yield
+    finally:
+        os.seteuid(0)
+        os.setegid(group)
+        os.setgroups(groups[:16])  # the most macOS takes
+
+
+def own_folder(folder, owner):
+    """Whether `folder` itself, not what a link points at, is a folder of `owner`."""
+    found = os.lstat(folder)
+    return stat.S_ISDIR(found.st_mode) and found.st_uid == owner
+
+
+def others_with_rights(folder, accounts):
+    """Names other than `accounts` in the folder's permission rules."""
+    listed = subprocess.run(["/bin/ls", "-lde", str(folder)], capture_output=True, text=True, check=True).stdout
+    return sorted(set(re.findall(r"^\s*\d+: (?:user|group):(.+?) (?:inherited )?(?:allow|deny) ", listed, re.M)) - set(accounts))
+
+
+def link_item(source, args, apply):
+    """(state, detail, link): the mailboxes between the operator and the account
+    and the operator's side of them. link, for the account part, only when OK.
+    Runs with the operator's rights (acting_as_owner)."""
+    import pwd
+    source = Path(source)
+    listed = source / "bus" / "machines.json"
+    raw = listed.read_bytes()
+    doc = json.loads(raw)
+    if not (isinstance(doc, dict) and doc.get("version") == 2 and isinstance(doc.get("machines"), dict)):
+        return FAILED, "the operator's machines.json is not a version 2 machine list", None
+    machines = doc["machines"]
+    entries = {name: entry for name, entry in machines.items() if isinstance(entry, dict)}
+    selves = [name for name, entry in entries.items() if entry.get("self") is True]
+    if len(selves) != 1 or entries[selves[0]].get("profile") not in ("personal", "work"):
+        return FAILED, "the operator's machines.json does not say which computer this is", None
+    operator, own = selves[0], entries[selves[0]]["profile"]
+    slug = re.sub(r"[^a-z0-9-]", "-", args.name.lower())
+    if not SLUG_RE.fullmatch(slug) or slug in ("personal", "work", operator.lower()):
+        return FAILED, f"the name gives '{slug}', which is reserved or cannot be a profile name", None
+    theirs, ours = LINK_ROOT / slug, LINK_ROOT / own
+    peers = [name for name, entry in entries.items() if entry.get("profile") == slug]
+    if len(peers) > 1 or (not peers and slug in machines):
+        return FAILED, f"the operator's machines.json has clashing entries for {slug}; left untouched", None
+    peer = peers[0] if peers else slug
+    entry = entries.get(peer) or {"profile": slug, "transport": "local", "paHome": str(theirs), "accepts": "upkeep"}
+    if entry.get("transport") != "local" or entry.get("paHome") != str(theirs):
+        return FAILED, f"the entry {peer} does not point at {theirs}; left untouched", None
+    if not (NAME_RE.fullmatch(peer) and NAME_RE.fullmatch(operator)):
+        return FAILED, "the operator's machines.json has a machine name pa would refuse", None
+
+    boxes = [ours / "bus" / "spool" / peer, theirs / "bus" / "spool" / operator]
+    above = [LINK_ROOT, *(folder for home in (ours, theirs)
+                          for folder in (home, home / "bus", home / "bus" / "spool"))]
+    # The shared folder is writable by every account: never act through a planted
+    # link, nor in a folder whose maker could still change it or its rules.
+    owner = os.stat(source).st_uid
+    accounts = (pwd.getpwuid(owner).pw_name, args.account)
+    for folder in above + boxes:
+        if os.path.lexists(folder) and not own_folder(folder, owner):
+            return FAILED, f"{folder} is not a real folder of the operator's account; left untouched", None
+    # Two members with one first name, or a mistyped name: a mailbox is one account's.
+    for box in boxes:
+        others = others_with_rights(box, accounts) if box.exists() else []
+        if others:
+            return FAILED, f"the mailbox {box} already belongs to {', '.join(others)}; use another --name", None
+    local = source / "bus" / "spool" / peer
+    if os.path.lexists(local) and not local.is_symlink():
+        return FAILED, f"bus/spool/{peer} of the operator is a real folder, not a link; left untouched", None
+
+    link = {"machine": peer, "profile": slug, "accepts": entry.get("accepts"), "operatorMachine": operator,
+            "operatorProfile": own, "paHome": str(theirs), "operatorPaHome": str(ours)}
+    linked = local.is_symlink() and os.readlink(local) == str(boxes[0])
+    if not apply:
+        ready = all(f.is_dir() and mode_of(f) == 0o700 and f.stat().st_uid == owner for f in above + boxes)
+        if ready and linked and peers:
+            return OK, "the mailboxes and the operator's entry are in place", link
+        return MISSING, "the mailboxes or the operator's entry are not set up", None
+
+    for folder in above + boxes:
+        with contextlib.suppress(FileExistsError):
+            folder.mkdir(mode=0o700)
+        if not own_folder(folder, owner):  # planted since the check above
+            return FAILED, f"{folder} is not a real folder of the operator's account; left untouched", None
+        folder.chmod(0o700)
+    # Adding a rule twice does not double it, so every run does every one.
+    rules = [(f"user:{args.account} allow search", folder) for folder in above]
+    rules += [(f"user:{user} allow {MAILBOX_RIGHTS}", box)
+              for box in boxes for user in accounts]
+    for rule, folder in rules:
+        if subprocess.run(["/bin/chmod", "+a", rule, str(folder)], capture_output=True).returncode != 0:
+            return FAILED, f"chmod could not add a permission to {folder}", None
+
+    (source / "bus" / "spool").mkdir(mode=0o700, exist_ok=True)
+    if not linked:
+        local.unlink(missing_ok=True)
+        local.symlink_to(boxes[0])
+    if not peers:
+        (source / "backups").mkdir(mode=0o700, exist_ok=True)
+        atomic_write(source / "backups" / f"machines.json.{timestamp()}", raw, 0o600)
+        machines[peer] = entry
+        atomic_write(listed, (json.dumps(doc, indent=2) + "\n").encode("utf-8"), 0o600)
+    return OK, "the mailboxes and the operator's entry are in place", link
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description="Set up a family member's account for a family instance")
     parser.add_argument("mode", choices=["check", "apply"])
     parser.add_argument("--account", required=True)
     parser.add_argument("--name", required=True)
-    parser.add_argument("--operator-name", required=True)
-    parser.add_argument("--operator-number", required=True)
+    parser.add_argument("--only", choices=["upkeep"], help="do just this part")
+    parser.add_argument("--operator-name")
+    parser.add_argument("--operator-number")
     parser.add_argument("--operator-alias", action="append", default=[])
-    parser.add_argument("--phone", required=True, choices=sorted(PHONE_RULES))
-    parser.add_argument("--email", required=True)
+    parser.add_argument("--phone", choices=sorted(PHONE_RULES))
+    parser.add_argument("--email")
     parser.add_argument("--from", dest="source", help="the operator's PA home (default ~$SUDO_USER/.pa)")
     parser.add_argument("--in-account", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if not re.fullmatch(r"\+\d{8,15}", args.operator_number):
+    absent = [flag for flag, value in (("--operator-name", args.operator_name), ("--operator-number", args.operator_number),
+                                       ("--phone", args.phone), ("--email", args.email)) if value is None]
+    if absent and not args.only:
+        parser.error("the following arguments are required: " + ", ".join(absent))
+    if args.operator_number is not None and not re.fullmatch(r"\+\d{8,15}", args.operator_number):
         parser.error("--operator-number must be + followed by 8 to 15 digits")
     return args
 
@@ -683,19 +927,27 @@ def main(argv=None):
         return 1
     # First: the in-account part starts an assistant worker, and until this rule
     # is loaded that worker could reach the operator's adb server and browser.
+    state = OK
+    if not args.only:
+        try:
+            state, detail = firewall_item(account.pw_uid, args.mode == "apply")
+        except Exception as error:
+            state, detail = FAILED, str(error)
+        print(f"{state}  firewall: {detail}", flush=True)
+        if args.mode == "apply" and state != OK:
+            return 1
     try:
-        state, detail = firewall_item(account.pw_uid, args.mode == "apply")
+        with acting_as_owner(source):
+            linked, detail, link = link_item(source, args, args.mode == "apply")
     except Exception as error:
-        state, detail = FAILED, str(error)
-    print(f"{state}  firewall: {detail}", flush=True)
-    if args.mode == "apply" and state != OK:
-        return 1
+        linked, detail, link = FAILED, str(error), None
+    print(f"{linked}  link: {detail}", flush=True)
     child = subprocess.run(
         ["sudo", "-u", args.account, "-H", sys.executable, str(Path(__file__).resolve()), *argv, "--in-account"],
-        input=json.dumps(shared), text=True, cwd="/")
+        input=json.dumps({**shared, "link": link}), text=True, cwd="/")
     if child.returncode not in (0, 1):
         print(f"FAILED  account: the part that runs as {args.account} did not finish (exit {child.returncode})")
-    return 0 if child.returncode == 0 and state == OK else 1
+    return 0 if child.returncode == 0 and state == OK and linked == OK else 1
 
 
 if __name__ == "__main__":

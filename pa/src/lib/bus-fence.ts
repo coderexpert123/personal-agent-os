@@ -3,8 +3,9 @@
  * This is the security boundary between the Personal and Work machines: the
  * ingest gate calls it on every envelope found in a peer's spool BEFORE the
  * envelope can reach a queue, and the RECEIVER decides. Default-deny: only
- * `coordination` crosses, only to an addressee that exists here, only with a
- * clean body, and only when the claimed origin matches the authenticated peer.
+ * `coordination` crosses (and a family peer's `upkeep` notice), only to an
+ * addressee that exists here, only with a clean body, and only when the claimed
+ * origin matches the authenticated peer.
  *
  * The checks run in the SPEC §3.8 order and the first failure wins:
  *   1 bad-shape (not an object; `kind` present and not `message`)
@@ -30,11 +31,13 @@ import { BUS_DOOR_ADDRESS } from './bus-pairs.js';
 import {
   BUS_ID_RE,
   BUS_MAX_HOPS,
+  BUS_SYSTEM_ADDRESS,
   isValidBusSenderProfile,
   isValidFromAddress,
   validateAddress,
   type BusSenderProfile,
 } from './bus-queue.js';
+import { BUS_UPKEEP_MAX_BODY_CHARS } from './bus-upkeep.js';
 import { containsCredential } from './redact.js';
 
 /** Cross-machine body cap (the local cap stays 16384). */
@@ -73,6 +76,8 @@ export interface BusFenceContext {
   peer: string;
   /** The profile the machine list records for the peer. */
   peerProfile: BusSenderProfile | undefined;
+  /** The machine list's `accepts` for the peer. */
+  accepts?: 'upkeep' | 'receipts';
   /** This machine's name. */
   selfMachine: string;
   /** Does this local address exist here? Called only for a kind in
@@ -153,9 +158,22 @@ export async function checkBusFence(envelope: unknown, ctx: BusFenceContext): Pr
     return refuse('oversize', `fence: body exceeds ${BUS_XM_MAX_BODY_CHARS} characters`);
   }
 
-  // 7. class-denied: only coordination crosses; memory, secret, member-data
-  // and anything unknown never do.
-  if (e.class !== 'coordination') {
+  if (e.class === 'upkeep' && e.body.length > BUS_UPKEEP_MAX_BODY_CHARS) {
+    return refuse('oversize', `fence: an upkeep body exceeds ${BUS_UPKEEP_MAX_BODY_CHARS} characters`);
+  }
+
+  // 7. class-denied: only coordination crosses, from a peer with no `accepts`
+  // limit; upkeep only as a family peer's notice to the lane door. memory,
+  // secret, member-data and anything unknown never do.
+  if (e.class === 'upkeep') {
+    const familyNotice =
+      ctx.accepts !== 'receipts' &&
+      ctx.peerProfile !== 'personal' &&
+      ctx.peerProfile !== 'work' &&
+      from === `${ctx.peer}/${BUS_SYSTEM_ADDRESS}` &&
+      e.to === `${ctx.selfMachine}/${BUS_DOOR_ADDRESS}`;
+    if (!familyNotice) return refuse('class-denied', 'fence: this upkeep notice is not accepted here');
+  } else if (e.class !== 'coordination' || ctx.accepts !== undefined) {
     return refuse('class-denied', 'fence: only the coordination class crosses machines');
   }
 

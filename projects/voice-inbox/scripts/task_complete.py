@@ -136,6 +136,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _member_tenant_guard  # noqa: E402  (member-tenant fence, C32)
 import topic_ownership  # noqa: E402  (account-isolation §3.9.6: ONE python twin of the ownership rule)
 import machine_noise  # noqa: E402  (operator directive 2026-12-06: ONE noise table for the gate and the purge)
+import upkeep_handover  # noqa: E402  (family installs: upkeep alerts go to the operator)
 from _live_runs import held_by_other_live_run, pid_alive  # noqa: E402  (who works on a request)
 
 # ---------------------------------------------------------------------------
@@ -2431,10 +2432,41 @@ def ask_filing_placement(title: str, short: str, skill: str, dry_run: bool = Fal
     return {"kind": kind, "rung": rung}
 
 
+def read_long_file(path: str) -> str:
+    """The --long-file body: fail() when unreadable or empty (authoring mistake)."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as exc:
+        fail(f"--long-file: cannot read {path}: {exc}")
+    if not text.strip():
+        fail(f"--long-file: {path} is empty")
+    return text
+
+
 def run_create(args: argparse.Namespace) -> None:
     """Execute the --create path (post-parse legality is all checked by the
     caller): mint + write a born-done/failed skill deliverable in one
     transaction, page (unless --quiet / always on failure), emit the JSON ack."""
+    # Family upkeep hand-over, before the noise gate: where the folder
+    # <PA_HOME>/bus/upkeep/ exists, an upkeep alert is stored for the operator
+    # and no card is made (no ledger, no page). A reply (--origin-task) stays.
+    upkeep_row = machine_noise.upkeep(args.skill, args.title)
+    if upkeep_row is not None and args.origin_task is None and upkeep_handover.enabled(pa_home()):
+        body = args.long or (read_long_file(args.long_file) if args.long_file else args.reason)
+        withhold = check_secret_leak(args)
+        try:
+            handed = upkeep_handover.hand_over(
+                pa_home(), skill=args.skill, title=args.title, text=(body or "").strip(),
+                row=upkeep_row, withhold=withhold)
+        except OSError as exc:  # the caller's retry file keeps the alert
+            fail(f"upkeep hand-over: the notice could not be stored ({exc.__class__.__name__})")
+        print(f"[INFO] --create: handed over as upkeep ({handed['id']})", file=sys.stderr)
+        ack = {"suppressed": "upkeep-handover", "handover": handed["id"]}
+        if handed["repeat"]:
+            ack["repeat"] = True
+        emit(ack)
+        return
     # Machine-noise gate (operator directive 2026-12-06): a card the shared
     # classifier names is NEVER minted — no row, no filing ask, no page. The
     # caller gets a success ack carrying `suppressed`, so every producer reads
@@ -2450,15 +2482,7 @@ def run_create(args: argparse.Namespace) -> None:
         return
     # 1. --long-file reads before anything else can fail (fail() on OSError,
     #    non-empty after strip — an empty file is an authoring mistake).
-    file_text: str | None = None
-    if args.long_file:
-        try:
-            with open(args.long_file, "r", encoding="utf-8") as fh:
-                file_text = fh.read()
-        except OSError as exc:
-            fail(f"--long-file: cannot read {args.long_file}: {exc}")
-        if not file_text.strip():
-            fail(f"--long-file: {args.long_file} is empty")
+    file_text = read_long_file(args.long_file) if args.long_file else None
     result_text = (args.long or file_text or "").strip()
     # The same presentation gate the completion mode applies to --summary: a
     # skill deliverable's card renders markdown the same way (2026-09-23).

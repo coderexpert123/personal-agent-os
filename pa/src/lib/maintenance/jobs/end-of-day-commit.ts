@@ -273,7 +273,7 @@ export async function runEndOfDayCommit(
             `chore(auto): end-of-day commit ${istDate} — ${label}`,
           // Two-root only: the sweep must act on THIS repo, never its default (F),
           // and know which one it is: the size limit covers the framework repo alone.
-          ...(multi ? { repoSetFn: async () => [repo] } : {}),
+          ...(multi ? { repoSetFn: async () => [repo], oneRepoOfTwo: true } : {}),
         });
       } finally {
         await releaseLockDep(lockKey, LOCK_AGENT).catch(() => {});

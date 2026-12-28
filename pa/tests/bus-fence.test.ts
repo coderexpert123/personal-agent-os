@@ -75,6 +75,44 @@ describe('P6 fence: constants', () => {
   });
 });
 
+describe('upkeep class and the accepts field', () => {
+  const parent = (over?: Record<string, unknown>) => ctx({ peer: 'member2', peerProfile: 'member2', selfMachine: 'win', ...over });
+  const note = (over?: Record<string, unknown>) => wire({
+    from: 'member2/pa:bus', to: 'win/lane:inbox', sender_profile: 'member2', class: 'upkeep', ...over,
+  });
+  const door = { doorLane: 'lane:0_5' };
+
+  it('allows upkeep from a family peer, with accepts absent or "upkeep"', async () => {
+    for (const accepts of [undefined, 'upkeep']) {
+      const v = await verdict(note(), parent({ ...door, accepts }));
+      assert.equal(v.allowed, true, JSON.stringify(v));
+      assert.equal(v.local, 'lane:0_5');
+    }
+  });
+
+  it('denies upkeep: receipts peer, personal or work peer, other sender, other target', async () => {
+    await refuses(note(), 'class-denied', parent({ ...door, accepts: 'receipts' }));
+    for (const p of ['personal', 'work']) {
+      await refuses(note({ sender_profile: p }), 'class-denied', parent({ ...door, peerProfile: p }));
+    }
+    await refuses(note({ from: 'member2/claude@r#1' }), 'class-denied', parent(door));
+    for (const to of ['win/conv:vi-0123456789ab', 'win/lane:0_5', 'win/claude@r#1']) {
+      await refuses(note({ to }), 'class-denied', parent(door));
+    }
+  });
+
+  it('coordination needs accepts absent', async () => {
+    await refuses(wire(), 'class-denied', ctx({ accepts: 'upkeep' }));
+    await refuses(wire(), 'class-denied', ctx({ accepts: 'receipts' }));
+    assert.equal((await verdict(wire())).allowed, true);
+  });
+
+  it('an upkeep body over 1200 is oversize', async () => {
+    assert.equal((await verdict(note({ body: 'x'.repeat(1200) }), parent(door))).allowed, true);
+    await refuses(note({ body: 'x'.repeat(1201) }), 'oversize', parent(door));
+  });
+});
+
 describe('P6 fence: allow path', () => {
   it('a valid envelope to a session returns local and kind', async () => {
     const calls: Calls[] = [];

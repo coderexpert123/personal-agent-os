@@ -33,6 +33,14 @@ Never blocked: 'attention-card' (taps, approvals and pages the operator must
 act on) and every skill not named here — mail briefs, reading guides, fitness,
 invoices, travel, doctor, decision cards, the operator's own answers.
 
+Family upkeep (2026-12-28): on a family install that has the folder
+<PA_HOME>/bus/upkeep/, an alert about the upkeep of that install is handed to
+the operator instead of becoming a card (upkeep_handover.py). upkeep(skill,
+title) reads UPKEEP_CARDS. A personal card wins: a title matching a
+PERSONAL_KEEP entry is never upkeep, even when an upkeep row matches it too,
+and a title in neither list stays with the person. A new keep row is classified
+in UPKEEP_CARDS or PERSONAL_KEEP in the same change.
+
 Related, not a duplicate: ledger.ts HOUSEKEEPING_CARD_SKILLS is the app's
 READ-side hide of stored housekeeping rows ('pa-delivery', 'lane-progress-watch',
 'pa-lane-adoption'); this module decides whether a card is created at all.
@@ -150,6 +158,42 @@ OPERATOR_KEEP_CONTAINS = (
     (None, "Your background check finished"),  # the result of a watch the operator armed
 )
 
+# Upkeep alerts: (skill, "start" | "any", needle, what crosses: "title" | "text").
+UPKEEP_CARDS = (
+    ("pa-notify", "start", "Upkeep hand-over test", "text"),  # noise unless handed over
+    ("pa-notify", "start", "The inbox app may lose answers", "text"),
+    ("pa-notify", "start", "Human-gated blocker alerts", "title"),
+    ("pa-notify", "start", "Release flow ", "title"),
+    ("pa-notify", "start", "Nightly release stopped", "title"),
+    ("pa-notify", "start", "Nightly release skipped", "title"),
+    ("pa-notify", "start", "Publication waiting over 24 hours", "title"),
+    ("pa-notify", "start", "Public branch moved outside the flow", "title"),
+    ("pa-notify", "start", "Public repo rules changed", "title"),
+    # The bus link's own pages (pa bus-ingest.ts PAGE_LINK_SUBJECT, PAGE_REFUSED_SUBJECT).
+    (DELIVERY_SKILL, "start", "Messages to the other computer are not being confirmed", "title"),
+    (DELIVERY_SKILL, "start", "A message from the other computer was refused", "title"),
+    (DELIVERY_SKILL, "start", "Claude needs you to sign in soon", "text"),
+    (DELIVERY_SKILL, "start", "Worker auth expired:", "title"),
+    (DELIVERY_SKILL, "any", "benched — authentication failure", "title"),
+)
+
+# Title-only rows whose text differs each time (the bus link's pages name a
+# message): their id leaves the text out, so one notice per title and day.
+ID_BY_TITLE_ONLY = frozenset({
+    "Messages to the other computer are not being confirmed",
+    "A message from the other computer was refused",
+})
+
+# Keep rows that are the person's own: (skill or None, "start" | "any", needle).
+PERSONAL_KEEP = (
+    ("pa-notify", "start", "Reminder"),
+    ("pa-notify", "start", "daily-mail-brief:"),
+    ("pa-notify", "start", "Answer from the app conversation"),
+    ("pa-notify", "any", " Follow-up:"),
+    ("pa-notify", "any", "assistant is down"),  # people write these words themselves
+    (None, "any", "Your background check finished"),
+)
+
 # Retired internal skills — purge only (see classify_purge).
 LEGACY_SKILLS = (
     "infra", "orchestration", "pa", "routing", "routing-brain", "ai-409",
@@ -179,6 +223,23 @@ def classify(skill: str | None, title: str | None) -> str | None:
     for noise_skill, prefix in NOISE_TITLE_FAMILIES:
         if skill == noise_skill and title.startswith(prefix):
             return RULE_SKILL
+    return None
+
+
+def _matches(title: str, how: str, needle: str) -> bool:
+    return title.startswith(needle) if how == "start" else needle in title
+
+
+def upkeep(skill: str | None, title: str | None) -> tuple[str, str, str, str] | None:
+    """The UPKEEP_CARDS row for a card that is upkeep of the install, or None."""
+    skill = (skill or "").strip()
+    title = (title or "").strip()
+    for keep_skill, how, needle in PERSONAL_KEEP:
+        if keep_skill in (None, skill) and _matches(title, how, needle):
+            return None
+    for row in UPKEEP_CARDS:
+        if skill == row[0] and _matches(title, row[1], row[2]):
+            return row
     return None
 
 

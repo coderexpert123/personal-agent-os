@@ -3,7 +3,12 @@ real account), plus the firewall-list edit as a pure function.
 
 Run: python -m pytest pa/scripts/tests/test_family_member.py -q
 """
+import contextlib
+import datetime
+import getpass
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import shutil
@@ -22,6 +27,8 @@ ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "pa" / "scripts" / "family_member.py"
 START = ROOT / "pa" / "scripts" / "start_google_reauth.py"
 RULES_JS = ROOT / "pa" / "dist" / "src" / "lib" / "feedback-rules.js"
+MACHINES_JS = ROOT / "pa" / "dist" / "src" / "lib" / "bus-machines.js"
+WRITER = ROOT / "projects" / "voice-inbox" / "scripts" / "upkeep_handover.py"
 PYTHON = os.environ.get("PA_PYTHON") or sys.executable
 
 NUMBER = "+99900000000"
@@ -80,6 +87,39 @@ sys.exit(3 if unhealthy else 0)
 """ % CONTACTS_PY
 
 
+def stamp(minutes_ago=0):
+    then = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes_ago)
+    return then.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def link_for(root):
+    """The "link" object the root part hands on, over two temp homes with their mailboxes."""
+    for box in ("personal/bus/spool/asha", "asha/bus/spool/win"):
+        (root / "pa-link" / box).mkdir(parents=True, exist_ok=True)
+    return {"machine": "asha", "profile": "asha", "accepts": "upkeep", "operatorMachine": "win",
+            "operatorProfile": "personal", "paHome": str(root / "pa-link" / "asha"),
+            "operatorPaHome": str(root / "pa-link" / "personal")}
+
+
+def entries(link):
+    """Section 3: a parent's machine list."""
+    return {"asha": {"profile": "asha", "self": True},
+            "win": {"profile": "personal", "transport": "local", "paHome": link["operatorPaHome"],
+                    "accepts": "receipts", "upkeep": "send"}}
+
+
+def real_machine_list(test, pa_home):
+    """(names, self) as pa's own reader sees this home's list; None without node or pa/dist."""
+    if not (shutil.which("node") and MACHINES_JS.exists()):
+        return None
+    js = ("const m = await import(process.argv[1]); const list = await m.readMachineList(); "
+          "console.log(JSON.stringify([list.map((e) => e.name).sort(), (await m.selfMachine())?.name]))")
+    proc = subprocess.run(["node", "--input-type=module", "-e", js, MACHINES_JS.as_uri()],
+                          env={**os.environ, "PA_HOME": str(pa_home)}, capture_output=True, text=True, timeout=60)
+    test.assertEqual(proc.returncode, 0, proc.stderr)
+    return json.loads(proc.stdout)
+
+
 class InAccountTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -90,20 +130,28 @@ class InAccountTest(unittest.TestCase):
         self.pa.mkdir(parents=True)
         self.fake = root / "fake_pa.py"
         self.fake.write_text(FAKE_PA)
+        self.root = root
+        self.link = link_for(root)
+
+    def job_loop_ran(self, minutes_ago=0):
+        (self.pa / "maintenance-state.json").write_text(
+            json.dumps({"version": 1, "jobs": {"bus-ingest": {"lastRunAt": stamp(minutes_ago)}}}))
 
     def make_instance(self):
+        self.job_loop_ran()
         (self.pa / "config.yaml").write_text(
             "voice_inbox:\n  gateway:\n    url: https://gw.example/\n    instance_id: asha-mac\n")
 
-    def run_script(self, mode, phone="android", extra_env=None):
+    def run_script(self, mode, phone="android", extra_env=None, only=False):
         env = {k: v for k, v in os.environ.items() if k != "CONTACTS_FILE"}
         env.update(HOME=str(self.home), FAMILY_MEMBER_PA_CMD=f'"{sys.executable}" "{self.fake}"',
                    FAMILY_FEATURES_TEST="1", **(extra_env or {}))
+        rest = ["--only", "upkeep"] if only else [
+            "--operator-name", "Vikram", "--operator-number", NUMBER, "--operator-alias", "Anna",
+            "--phone", phone, "--email", "asha@example.com"]
         proc = subprocess.run(
-            [sys.executable, str(SCRIPT), mode, "--account", "asha", "--name", "Asha",
-             "--operator-name", "Vikram", "--operator-number", NUMBER, "--operator-alias", "Anna",
-             "--phone", phone, "--email", "asha@example.com", "--in-account"],
-            input=json.dumps(SHARED), env=env, capture_output=True, text=True, timeout=120)
+            [sys.executable, str(SCRIPT), mode, "--account", "asha", "--name", "Asha", *rest, "--in-account"],
+            input=json.dumps({**SHARED, "link": self.link}), env=env, capture_output=True, text=True, timeout=120)
         states = {line.split()[1].rstrip(":"): line.split()[0]
                   for line in proc.stdout.splitlines() if line.split()[:1] in (["OK"], ["MISSING"], ["FAILED"])}
         return proc.returncode, states, proc.stdout + proc.stderr
@@ -128,7 +176,7 @@ class InAccountTest(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertEqual(states.pop("instance"), "OK")
         self.assertEqual(set(states.values()), {"MISSING"}, out)
-        self.assertEqual(len(states), 9, out)
+        self.assertEqual(len(states), 10, out)
         self.assertEqual(self.snapshot(), before)
 
     def test_an_empty_tools_file_gets_the_browser_and_other_tools_stay(self):
@@ -173,7 +221,7 @@ class InAccountTest(unittest.TestCase):
         self.assertNotIn(NUMBER, out)
         self.assertNotIn("client_secret", out)
         code, states, out = self.run_script("check")
-        self.assertEqual((code, len(states), set(states.values())), (0, 10, {"OK"}), out)
+        self.assertEqual((code, len(states), set(states.values())), (0, 11, {"OK"}), out)
         before = self.snapshot()
         code, _, out = self.run_script("apply")
         self.assertEqual(code, 0, out)
@@ -203,6 +251,96 @@ class InAccountTest(unittest.TestCase):
         self.assertEqual(sourced.stdout.strip(), f"{port} tcp:127.0.0.1:{port}")
 
         self.check_real_consumers()
+
+    # -- upkeep -----------------------------------------------------------
+
+    def machines(self):
+        return json.loads((self.pa / "bus" / "machines.json").read_text())["machines"]
+
+    def folder(self):
+        return self.pa / "bus" / "upkeep"
+
+    def test_a_new_account_is_linked_and_switched_on_and_a_second_apply_changes_nothing(self):
+        self.make_instance()
+        code, states, out = self.run_script("check", only=True)
+        self.assertEqual((code, states), (1, {"instance": "OK", "upkeep": "MISSING"}), out)
+        self.assertFalse((self.pa / "bus").exists())
+
+        code, states, out = self.run_script("apply", only=True)
+        self.assertEqual((code, states), (0, {"instance": "OK", "upkeep": "OK"}), out)
+        self.assertEqual(self.machines(), entries(self.link))
+        self.assertEqual((self.pa / "bus" / "machines.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(os.readlink(self.pa / "bus" / "spool" / "win"), self.link["paHome"] + "/bus/spool/win")
+        self.assertEqual(self.folder().stat().st_mode & 0o777, 0o700)
+        self.assertEqual(list((self.root / "pa-link/personal/bus/spool/asha").iterdir()), [])
+
+        before = self.snapshot()
+        code, _, out = self.run_script("apply", only=True)
+        self.assertEqual((code, self.snapshot()), (0, before), out)
+        self.assertIn(real_machine_list(self, self.pa), (None, [["asha", "win"], "asha"]))
+
+    def test_an_existing_full_peer_keeps_its_fields(self):
+        self.make_instance()
+        self.link["accepts"] = None
+        old = {"version": 2, "note": "mine", "machines": {
+            "asha": {"profile": "asha", "self": True, "colour": "red"},
+            "win": {"profile": "personal", "transport": "local", "paHome": self.link["operatorPaHome"], "extra": 1},
+            "other": {"profile": "member2"}}}
+        (self.pa / "bus").mkdir()
+        (self.pa / "bus" / "machines.json").write_text(json.dumps(old))
+        _, states, out = self.run_script("apply", only=True)
+        self.assertEqual(states["upkeep"], "OK", out)
+        old["machines"]["win"]["upkeep"] = "send"
+        self.assertEqual(json.loads((self.pa / "bus" / "machines.json").read_text()), old)
+        self.assertEqual(len(list((self.pa / "backups").glob("machines.json.*"))), 1)
+
+    def test_nothing_is_written_while_the_job_loop_cannot_send(self):
+        self.make_instance()
+        for spoil in (lambda: self.job_loop_ran(11),
+                      lambda: (self.pa / "maintenance-state.json").unlink(),
+                      lambda: (self.pa / "config.yaml").write_text(
+                          (self.pa / "config.yaml").read_text() + "maintenance:\n  bus-ingest:\n    enabled: false\n")):
+            self.make_instance()
+            spoil()
+            before = self.snapshot()
+            code, states, out = self.run_script("apply", only=True)
+            self.assertEqual((code, states["upkeep"]), (1, "FAILED"), out)
+            self.assertEqual(self.snapshot(), before)
+            self.assertFalse((self.pa / "bus").exists())
+
+    def test_a_notice_waiting_over_an_hour_fails_the_check(self):
+        self.make_instance()
+        self.assertEqual(self.run_script("apply", only=True)[0], 0)
+        spec = importlib.util.spec_from_file_location("upkeep_handover", WRITER)
+        upkeep_handover = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(upkeep_handover)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for minutes, wanted in ((30, "OK"), (61, "FAILED")):
+            shutil.rmtree(self.folder())
+            self.folder().mkdir(mode=0o700)
+            # Written by the real writer, so its timestamp is the one that is read.
+            upkeep_handover.hand_over(
+                str(self.pa), skill="pa-notify", title="Upkeep hand-over test", text="t",
+                row=("pa-notify", "start", "Upkeep hand-over test", "text"),
+                now=now - datetime.timedelta(minutes=minutes))
+            self.assertEqual(self.run_script("check", only=True)[1]["upkeep"], wanted, minutes)
+
+    def test_without_write_access_to_the_mailbox_the_folder_is_not_made(self):
+        self.make_instance()
+        box = self.root / "pa-link/personal/bus/spool/asha"
+        box.chmod(0o500)
+        self.addCleanup(box.chmod, 0o700)
+        code, states, out = self.run_script("apply", only=True)
+        self.assertEqual((code, states["upkeep"]), (1, "FAILED"), out)
+        self.assertFalse(self.folder().exists())
+
+    def test_no_link_from_the_root_part_is_missing_and_apply_fails(self):
+        self.make_instance()
+        self.link = None
+        self.assertEqual(self.run_script("check", only=True)[1]["upkeep"], "MISSING")
+        code, states, out = self.run_script("apply", only=True)
+        self.assertEqual((code, states["upkeep"]), (1, "FAILED"), out)
+        self.assertFalse((self.pa / "bus").exists())
 
     def check_real_consumers(self):
         """What apply wrote, read by the programs that will use it."""
@@ -518,7 +656,7 @@ class FirewallListTest(unittest.TestCase):
 class RootParentTest(unittest.TestCase):
     """main() as root, with every system call it would make recorded instead."""
 
-    def run_main(self, uid, firewall_ok=True, mode="apply"):
+    def run_main(self, uid, firewall_ok=True, mode="apply", only=False):
         import pwd
         calls = []
 
@@ -532,23 +670,76 @@ class RootParentTest(unittest.TestCase):
                 (Path(tmp) / name).write_text(content)
             anchor = Path(tmp) / "anchor"
             anchor.write_text(ANCHOR)
+            (Path(tmp) / "bus").mkdir()
+            (Path(tmp) / "bus" / "machines.json").write_text(json.dumps(
+                {"version": 2, "machines": {"win": {"profile": "personal", "self": True}}}))
+            self.link_root = Path(tmp).resolve() / "pa-link"
+            rest = ["--only", "upkeep"] if only else [
+                "--operator-name", "Vikram", "--operator-number", NUMBER, "--phone", "android",
+                "--email", "asha@example.com"]
             entry = pwd.struct_passwd(("asha", "x", uid, 20, "", "/nowhere", "/bin/zsh"))
+            real = family_member.link_item
+
+            def linked(*given):
+                self.assertTrue(self.as_owner, "the link part ran with root's rights")
+                return real(*given)
+
+            @contextlib.contextmanager
+            def as_owner(source):
+                self.assertEqual(str(source), tmp)
+                self.as_owner = True
+                yield
+                self.as_owner = False
+
+            self.as_owner = False
             with mock.patch.object(family_member.os, "geteuid", return_value=0), \
+                    mock.patch.object(family_member, "acting_as_owner", as_owner), \
+                    mock.patch.object(family_member, "link_item", linked), \
                     mock.patch.object(pwd, "getpwnam", return_value=entry), \
                     mock.patch.object(family_member, "ANCHOR", anchor), \
+                    mock.patch.object(family_member, "LINK_ROOT", self.link_root), \
                     mock.patch.object(family_member.subprocess, "run", side_effect=run):
-                code = family_member.main([
-                    mode, "--account", "asha", "--name", "Asha", "--operator-name", "Vikram", "--operator-number",
-                    NUMBER, "--phone", "android", "--email", "asha@example.com", "--from", tmp])
+                code = family_member.main([mode, "--account", "asha", "--name", "Asha", *rest, "--from", tmp])
             return code, calls, anchor.read_text()
 
     def test_the_firewall_is_loaded_before_anything_runs_in_the_account(self):
+        import pwd
         code, calls, anchor = self.run_main(64000)
         self.assertEqual(code, 0)
-        self.assertEqual([argv[0] for argv, _ in calls], ["/sbin/pfctl", "/sbin/pfctl", "sudo"])
+        names = [argv[0] for argv, _ in calls]
+        self.assertEqual(names[:2] + names[-1:], ["/sbin/pfctl", "/sbin/pfctl", "sudo"])
+        operator = pwd.getpwuid(os.getuid()).pw_name
+        root, rights = self.link_root, family_member.MAILBOX_RIGHTS
+        above = [root] + [root / home / tail for home in ("personal", "asha") for tail in ("", "bus", "bus/spool")]
+        boxes = [root / "personal/bus/spool/asha", root / "asha/bus/spool/win"]
+        self.assertEqual(
+            [argv for argv, _ in calls[2:-1]],
+            [["/bin/chmod", "+a", "user:asha allow search", str(folder)] for folder in above]
+            + [["/bin/chmod", "+a", f"user:{user} allow {rights}", str(box)]
+               for box in boxes for user in (operator, "asha")])
         self.assertEqual(anchor.count("64000"), 2)
-        self.assertEqual(json.loads(calls[-1][1]), SHARED)
+        sent = json.loads(calls[-1][1])
+        link = sent.pop("link")
+        self.assertEqual(sent, SHARED)
+        self.assertEqual(link, {"machine": "asha", "profile": "asha", "accepts": "upkeep", "operatorMachine": "win",
+                                "operatorProfile": "personal", "paHome": str(self.link_root / "asha"),
+                                "operatorPaHome": str(self.link_root / "personal")})
         self.assertNotIn("client_secret", " ".join(calls[-1][0]))
+
+    def test_only_upkeep_skips_the_firewall_and_needs_no_phone_or_email(self):
+        code, calls, anchor = self.run_main(64000, only=True)
+        self.assertEqual((code, anchor), (0, ANCHOR))
+        self.assertNotIn("/sbin/pfctl", [argv[0] for argv, _ in calls])
+        self.assertEqual(calls[-1][0][0], "sudo")
+        self.assertIn("--only", calls[-1][0])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            family_member.parse_args(["apply", "--account", "asha", "--name", "Asha"])
+
+    def test_a_check_sends_no_link_and_writes_nothing(self):
+        code, calls, _ = self.run_main(64000, mode="check", only=True)
+        self.assertEqual(code, 1)
+        self.assertEqual([argv[0] for argv, _ in calls], ["sudo"])
+        self.assertIsNone(json.loads(calls[-1][1])["link"])
 
     def test_a_refused_firewall_change_stops_before_the_account(self):
         code, calls, anchor = self.run_main(64000, firewall_ok=False)
@@ -559,6 +750,160 @@ class RootParentTest(unittest.TestCase):
     def test_the_operators_own_account_is_refused(self):
         code, calls, anchor = self.run_main(os.getuid())
         self.assertEqual((code, calls, anchor), (1, [], ANCHOR))
+
+
+class LinkTest(unittest.TestCase):
+    """link_item for real (real /bin/chmod), with this user as both accounts."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.source = self.root / "operator" / ".pa"
+        (self.source / "bus").mkdir(parents=True)
+        self.list = self.source / "bus" / "machines.json"
+        self.write({"win": {"profile": "personal", "self": True}})
+        self.links = self.root / "pa-link"
+        patch = mock.patch.object(family_member, "LINK_ROOT", self.links)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def write(self, machines):
+        self.list.write_text(json.dumps({"version": 2, "machines": machines}))
+        self.list.chmod(0o600)
+
+    def link(self, apply=True, name="Asha"):
+        args = family_member.argparse.Namespace(account=getpass.getuser(), name=name)
+        return family_member.link_item(str(self.source), args, apply)
+
+    def tree(self):
+        out = {}
+        for base, dirs, files in os.walk(self.root):
+            for name in dirs + files:
+                p = Path(base) / name
+                out[str(p.relative_to(self.root))] = (
+                    os.readlink(p) if p.is_symlink() else
+                    (p.stat().st_mode, p.read_bytes() if p.is_file() else None))
+        return out
+
+    def test_apply_makes_the_mailboxes_and_the_account_part_can_use_them(self):
+        before = self.tree()
+        self.assertEqual(self.link(apply=False)[::2], ("MISSING", None))
+        self.assertEqual(self.tree(), before)
+
+        state, detail, link = self.link()
+        self.assertEqual(state, "OK", detail)
+        for box in ("personal/bus/spool/asha", "asha/bus/spool/win"):
+            self.assertEqual((self.links / box).stat().st_mode & 0o777, 0o700)
+            acl = subprocess.run(["/bin/ls", "-lde", str(self.links / box)], capture_output=True, text=True).stdout
+            self.assertIn(f"user:{getpass.getuser()} allow list,add_file,search,delete", acl)
+        self.assertEqual(os.readlink(self.source / "bus/spool/asha"), str(self.links / "personal/bus/spool/asha"))
+        self.assertEqual(json.loads(self.list.read_text())["machines"]["asha"], {
+            "profile": "asha", "transport": "local", "paHome": str(self.links / "asha"), "accepts": "upkeep"})
+        self.assertEqual(self.list.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(list((self.source / "backups").glob("machines.json.*"))), 1)
+
+        def acls():
+            listed = subprocess.run(["/bin/ls", "-leRd", *map(str, sorted(self.links.rglob("*")))],
+                                    capture_output=True, text=True).stdout
+            return [line for line in listed.splitlines() if " allow " in line]
+
+        self.assertIn(real_machine_list(self, self.source), (None, [["asha", "win"], "win"]))
+
+        done = self.tree(), acls()
+        self.assertEqual(self.link()[0], "OK")
+        self.assertEqual((self.tree(), acls()), done)
+        self.assertEqual(self.link(apply=False), ("OK", mock.ANY, link))
+
+        home = self.root / "home"
+        (home / ".pa").mkdir(parents=True)
+        (home / ".pa" / "config.yaml").write_text(
+            "voice_inbox:\n  gateway:\n    url: https://gw.example/\n    instance_id: asha-mac\n")
+        (home / ".pa" / "maintenance-state.json").write_text(
+            json.dumps({"jobs": {"bus-ingest": {"lastRunAt": stamp()}}}))
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "apply", "--account", "asha", "--name", "Asha", "--only", "upkeep",
+             "--in-account"], input=json.dumps({**SHARED, "link": link}), env={**os.environ, "HOME": str(home)},
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue((home / ".pa/bus/upkeep").is_dir())
+
+    def test_an_existing_full_peer_keeps_its_name_and_entry(self):
+        peer = {"profile": "asha", "transport": "local", "paHome": str(self.links / "asha")}
+        self.write({"win": {"profile": "personal", "self": True}, "windows-pc": peer})
+        before = self.list.read_bytes()
+        state, detail, link = self.link()
+        self.assertEqual(state, "OK", detail)
+        self.assertEqual((link["machine"], link["accepts"]), ("windows-pc", None))
+        self.assertEqual(self.list.read_bytes(), before)
+        self.assertTrue((self.links / "personal/bus/spool/windows-pc").is_dir())
+
+    def test_reserved_and_unusable_names_are_refused(self):
+        self.write({"box": {"profile": "personal", "self": True}})
+        before = self.tree()
+        for name in ("Personal", "work", "Box", "9lives", "A" * 32):
+            state, detail, link = self.link(name=name)
+            self.assertEqual((state, link), ("FAILED", None), (name, detail))
+        self.assertEqual(self.tree(), before)
+
+    def test_a_folder_of_another_account_is_refused(self):
+        # /var/empty is root's: whoever made the folder could still change it.
+        with mock.patch.object(family_member, "LINK_ROOT", Path("/private/var/empty")):
+            state, detail, link = self.link()
+        self.assertEqual((state, link), ("FAILED", None))
+        self.assertIn("not a real folder of the operator's account", detail)
+
+    def test_a_folder_planted_after_the_check_is_refused(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(mode=0o755)
+        mkdir = Path.mkdir
+
+        def racing(path, *args, **kwargs):
+            if path == self.links and not path.is_symlink():
+                path.symlink_to(elsewhere)
+            return mkdir(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "mkdir", racing):
+            self.assertEqual(self.link()[0], "FAILED")
+        self.assertEqual((elsewhere.stat().st_mode & 0o777, list(elsewhere.iterdir())), (0o755, []))
+
+    def test_a_mailbox_of_another_member_is_never_shared(self):
+        self.assertEqual(self.link()[0], "OK")
+        box = self.links / "personal/bus/spool/asha"
+        subprocess.run(["/bin/chmod", "+a", "user:nobody allow search", str(box)], check=True)
+        before = self.tree()
+        for apply in (True, False):
+            state, detail, link = self.link(apply=apply)
+            self.assertEqual((state, link), ("FAILED", None))
+            self.assertIn("already belongs to nobody", detail)
+        self.assertEqual(self.tree(), before)
+
+    def test_the_root_part_works_with_the_operators_rights(self):
+        import pwd
+        done = []
+        with mock.patch.object(family_member.os, "getuid", return_value=0), \
+                mock.patch.object(family_member.os, "getegid", return_value=0), \
+                mock.patch.object(family_member.os, "getgroups", return_value=[0, 80]), \
+                mock.patch.object(family_member.os, "setgroups", side_effect=lambda g: done.append(("groups", g))), \
+                mock.patch.object(family_member.os, "setegid", side_effect=lambda g: done.append(("group", g))), \
+                mock.patch.object(family_member.os, "seteuid", side_effect=lambda u: done.append(("user", u))):
+            with self.assertRaises(ValueError), family_member.acting_as_owner(self.source):
+                done.append("link")
+                raise ValueError
+        owner = self.source.stat().st_uid
+        own = pwd.getpwuid(owner).pw_gid
+        self.assertEqual(done, [("groups", [own]), ("group", own), ("user", owner), "link",
+                                ("user", 0), ("group", 0), ("groups", [0, 80])])
+
+    def test_a_real_folder_or_a_planted_link_is_left_alone(self):
+        (self.source / "bus/spool/asha").mkdir(parents=True)
+        self.assertEqual(self.link()[0], "FAILED")
+        self.assertFalse((self.source / "bus/spool/asha").is_symlink())
+        shutil.rmtree(self.links, ignore_errors=True)
+        (self.root / "elsewhere").mkdir()
+        self.links.symlink_to(self.root / "elsewhere")
+        self.assertEqual(self.link()[0], "FAILED")
+        self.assertEqual(list((self.root / "elsewhere").iterdir()), [])
 
 
 if __name__ == "__main__":

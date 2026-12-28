@@ -140,6 +140,17 @@ describe('owner message rules: the file', () => {
   });
 });
 
+describe('envelope header: the upkeep class', () => {
+  it('survives both the TypeScript and the Python header filter', () => {
+    const env = { id: 'bus-0123456789ab', from: 'member2/pa:bus', to: 'lane:0_5', ts: ORIGIN.acceptedAt, class: 'upkeep' };
+    assert.equal(shownEnvelope(env as any).class, 'upkeep');
+    const script = 'import sys, json; sys.path.insert(0, sys.argv[1]); import _bus_common as bc; '
+      + 'print(bc.shown_envelope(json.loads(sys.argv[2]))["class"])';
+    const out = spawnSync(PYTHON, ['-B', '-c', script, HOOKS, JSON.stringify(env)], { encoding: 'utf8' });
+    assert.equal(out.stdout.trim(), 'upkeep', out.stderr);
+  });
+});
+
 describe('owner message rules: every surface', () => {
   for (const [name, flags] of [['default', ['--as', 'me@r#9']], ['--peek', ['--peek']], ['--consume', ['--consume']]] as const) {
     it(`pa bus inbox ${name} shows the rules before the body`, async () => {

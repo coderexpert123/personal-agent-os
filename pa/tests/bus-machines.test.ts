@@ -125,6 +125,30 @@ const MAC_V2 = {
   },
 };
 
+describe('machine list: accepts and upkeep', () => {
+  const peer = (over: Record<string, unknown>) => ({ profile: 'member2', transport: 'local', paHome: '/tmp/example-home', ...over });
+
+  it('keeps the valid values', async () => {
+    const m = await mods();
+    await writeList({ version: 2, machines: { a: peer({ accepts: 'upkeep' }), b: peer({ accepts: 'receipts', upkeep: 'send' }), c: peer({}) } });
+    const byName = Object.fromEntries((await m.readMachineList()).map((e: any) => [e.name, e]));
+    assert.equal(byName.a.accepts, 'upkeep');
+    assert.equal(byName.a.upkeep, undefined);
+    assert.equal(byName.b.accepts, 'receipts');
+    assert.equal(byName.b.upkeep, 'send');
+    assert.equal('accepts' in byName.c, false);
+    assert.equal('upkeep' in byName.c, false);
+  });
+
+  it('any other value drops the entry', async () => {
+    const m = await mods();
+    await writeList({ version: 2, machines: {
+      a: peer({ accepts: 'all' }), b: peer({ accepts: null }), c: peer({ upkeep: true }), d: peer({ upkeep: 'receive' }), e: peer({}),
+    } });
+    assert.deepEqual(await m.readKnownMachines(), ['e']);
+  });
+});
+
 describe('P6 machine list v2', () => {
   it('parses the §3.4 Mac file: names, profiles, self flag, route with ~ expanded', async () => {
     const m = await mods();

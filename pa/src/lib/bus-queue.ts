@@ -87,9 +87,10 @@ export function isValidBusSenderProfile(v: unknown): v is BusSenderProfile {
 export type BusSenderProfile = string;
 
 /** The message's content class (U-B3 PP1 pin). The receiver fence allows ONLY
- *  'coordination' (addressed to the receiving conversation); every other
- *  class — and a missing tag — denies at ingest (default-deny). */
-export const BUS_MESSAGE_CLASSES = ['coordination', 'memory', 'secret', 'member-data'] as const;
+ *  'coordination' (addressed to the receiving conversation) and 'upkeep' (a
+ *  family install's notice to the operator); every other class — and a missing
+ *  tag — denies at ingest (default-deny). */
+export const BUS_MESSAGE_CLASSES = ['coordination', 'memory', 'secret', 'member-data', 'upkeep'] as const;
 export type BusMessageClass = (typeof BUS_MESSAGE_CLASSES)[number];
 
 export interface BusEnvelope {

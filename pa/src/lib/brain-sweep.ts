@@ -30,8 +30,8 @@
 import { createHash, randomBytes } from 'crypto';
 import { readFile } from 'fs/promises';
 import { join } from 'path';
-import { defaultGitRunner, type GitRunner } from './tree-drift.js';
-import { qualifyPath, resolveRepos, type RepoEntry } from './git-repo-set.js';
+import { defaultGitRunner, detectDrift, normalizeComparePath, type DriftFinding, type GitRunner } from './tree-drift.js';
+import { qualifyPath, resolveRepos, splitQualifiedPath, type RepoEntry, type RepoId } from './git-repo-set.js';
 import { pathsOverlap, readActive } from './reservations.js';
 import { blackboard } from '../blackboard.js';
 import { readOrphanLedger, type OrphanLedgerRecord, type ReadOrphanLedgerOptions } from './orphan-ledger.js';
@@ -65,11 +65,15 @@ export function isManagedBrainPath(p: string): boolean {
 
 export interface DeferredPath {
   path: string;
-  reason: string; // 'unattributed' | 'untracked' | 'reservation-held:<session>' | 'recently-edited' | 'live-owner:<label>' | 'over-size-budget' | 'lock-held'
+  reason: string; // 'unattributed' | 'untracked' | 'reservation-held:<session>' | 'recently-edited' | 'live-owner:<label>' | 'over-size-budget' | 'reverted' | 'drift-check-failed' | 'lock-held'
 }
 
 /** Deferral reason of a budgeted doc that is past its size limit. */
 const OVER_SIZE = 'over-size-budget';
+/** Deferral reason of a file back at an older committed version. */
+const REVERTED = 'reverted';
+/** Deferral reason when the scan for those files did not run. */
+const DRIFT_UNCHECKED = 'drift-check-failed';
 
 export interface CommittedGroup {
   label: string;
@@ -92,6 +96,10 @@ export interface BrainSweepDeps {
   /** WP-A SET completion: replaces the whole repo set (two-root tests). Wins
    *  over `repoRootFn` — same precedence as end-of-day-commit's seams. */
   repoSetFn?: () => Promise<RepoEntry[]>;
+  /** The run covers ONE repository of a two-repository install (the set from
+   *  `repoSetFn` holds just that one). Profile paths are qualified as in a
+   *  two-repo run, and the other repository's deferral counts are kept. */
+  oneRepoOfTwo?: boolean;
   notifyFn?: OrphanNotifyFn;
   readLedgerFn?: (opts?: ReadOrphanLedgerOptions) => Promise<OrphanLedgerRecord[]>;
   loadRegistryFn?: () => Promise<TopicOwnershipRegistry>;
@@ -129,6 +137,8 @@ export interface BrainSweepDeps {
   /** Injected readLiveOwners (lib/observations.js) — test seam for the
    *  live-owner deferral reason. */
   readLiveOwnersFn?: typeof readLiveOwners;
+  /** Scan for files back at an older committed version. Default: detectDrift. */
+  detectDriftFn?: (repoRoot: string) => Promise<DriftFinding[]>;
 }
 
 function refId(): string {
@@ -199,9 +209,9 @@ async function readSweepDeferrals(): Promise<SweepDeferralsStore> {
 }
 
 /** Pure: computes the next sweep-deferrals.json content from the prior store
- *  and this run's final deferral list. A path absent from `deferred` (clean,
- *  committed, or no longer managed) is dropped — the counter measures
- *  CONSECUTIVE deferrals only. */
+ *  and this run's final deferral list. A path this run evaluated but did not
+ *  defer (clean, committed, or no longer managed) is dropped — the counter
+ *  measures CONSECUTIVE deferrals only. */
 export function nextSweepDeferrals(
   prior: SweepDeferralsStore,
   deferred: DeferredPath[],
@@ -213,6 +223,9 @@ export function nextSweepDeferrals(
    *  CONSECUTIVE deferrals; a same-scope path that went clean drops, as it
    *  does today). Default 'brain' keeps every landed caller byte-identical. */
   scope: 'brain' | 'tracked' = 'brain',
+  /** The repositories this run evaluated, when it did not cover them all:
+   *  another repository's entries are preserved verbatim. */
+  evaluated?: ReadonlySet<RepoId>,
 ): SweepDeferralsStore {
   const nowIso = new Date(now).toISOString();
   const nowIstDate = istDateOf(now);
@@ -220,6 +233,11 @@ export function nextSweepDeferrals(
   for (const d of deferred) {
     const cls = reasonClass(d.reason);
     const existing = prior[d.path];
+    // A night the check did not run says nothing about the path: its count stays.
+    if (existing && cls === DRIFT_UNCHECKED) {
+      next[d.path] = existing;
+      continue;
+    }
     if (!existing || existing.reason !== cls) {
       next[d.path] = { count: 1, firstAt: nowIso, lastAt: nowIso, reason: cls, scope };
       continue;
@@ -228,12 +246,13 @@ export function nextSweepDeferrals(
     const count = existingIstDate === nowIstDate ? existing.count : existing.count + 1;
     next[d.path] = { count, firstAt: existing.firstAt, lastAt: nowIso, reason: cls, scope };
   }
-  // C4 — cross-scope entries were never evaluated by THIS run's committer:
-  // preserve them verbatim (a same-scope clean/committed path drops, as it
-  // does today).
+  // C4 — entries of another scope, or of a repository outside this run, were
+  // never evaluated: preserve them verbatim (an evaluated clean/committed path
+  // drops).
   for (const path of Object.keys(prior)) {
     if (path in next) continue;
-    if ((prior[path].scope ?? 'brain') !== scope) next[path] = prior[path];
+    const unseenRepo = evaluated !== undefined && !evaluated.has(splitQualifiedPath(path).id);
+    if (unseenRepo || (prior[path].scope ?? 'brain') !== scope) next[path] = prior[path];
   }
   return next;
 }
@@ -241,10 +260,10 @@ export function nextSweepDeferrals(
 async function applySweepDeferrals(
   deferred: DeferredPath[],
   now: number,
-  opts?: { prior?: SweepDeferralsStore; scope?: 'brain' | 'tracked' },
+  opts?: { prior?: SweepDeferralsStore; scope?: 'brain' | 'tracked'; evaluated?: ReadonlySet<RepoId> },
 ): Promise<SweepDeferralsStore> {
   const prior = opts?.prior ?? (await readSweepDeferrals());
-  const next = nextSweepDeferrals(prior, deferred, now, opts?.scope ?? 'brain');
+  const next = nextSweepDeferrals(prior, deferred, now, opts?.scope ?? 'brain', opts?.evaluated);
   if (JSON.stringify(next) !== JSON.stringify(prior)) {
     // Best-effort, like the alert below: the counter only grades the alert's
     // severity, so a failed write (locked/unwritable file) must never abort
@@ -263,6 +282,13 @@ async function applySweepDeferrals(
 
 export function buildBrainSweepAlertBody(deferred: DeferredPath[], ref: string): string {
   const lines = deferred.map((d) => `${d.path} — ${d.reason}`);
+  const reverted = deferred.filter((d) => d.reason === REVERTED).map((d) => d.path);
+  if (reverted.length > 0) {
+    lines.push(
+      '',
+      `Went back to an older version, so not saved: ${reverted.join(', ')}. "pa reconcile --restore <path>" (leave off any profile:: prefix) or a deliberate commit settles it.`,
+    );
+  }
   lines.push(
     '',
     'Unattributed paths are never auto-committed; the nightly orphan-edit watch alerts on paths still unresolved after ~48h; it no longer dispatches a completion agent.',
@@ -286,6 +312,7 @@ export async function runBrainSweep(deps: BrainSweepDeps = {}): Promise<BrainSwe
   const loadRegistryDep = deps.loadRegistryFn ?? loadTopicOwnershipRegistry;
   const snapshotDep = deps.snapshotFn ?? snapshotTree;
   const readLiveOwnersDep = deps.readLiveOwnersFn ?? readLiveOwners;
+  const detectDriftDep = deps.detectDriftFn ?? ((root: string) => detectDrift(root, { gitRunner: gitRunnerDep }));
 
   // WP-A SET completion: iterate the repo set — framework first, profile
   // second in two-root mode — one snapshot/classification/commit pass per
@@ -295,6 +322,8 @@ export async function runBrainSweep(deps: BrainSweepDeps = {}): Promise<BrainSwe
   // pass with today's exact calls, ordering and result shape.
   const repos = await resolveRepos(__filename, { repoSetFn: deps.repoSetFn, repoRootFn: deps.repoRootFn });
   const multi = repos.length > 1;
+  const qualified = multi || deps.oneRepoOfTwo === true;
+  const evaluated = deps.oneRepoOfTwo ? new Set(repos.map((r) => r.id)) : undefined;
   const ref = refId();
   const scope = deps.scope ?? 'brain';
   const selfSession = deps.selfSession ?? 'update-brain';
@@ -326,6 +355,7 @@ export async function runBrainSweep(deps: BrainSweepDeps = {}): Promise<BrainSwe
   const committed: CommittedGroup[] = [];
   const deferred: DeferredPath[] = [];
   let sawManaged = false;
+  const refused: string[] = []; // thrown after the store write, so the run still fails loudly
 
   for (const repo of repos) {
     const repoRoot = repo.root;
@@ -334,7 +364,7 @@ export async function runBrainSweep(deps: BrainSweepDeps = {}): Promise<BrainSwe
     // collide (lib/git-repo-set.ts). F paths stay bare, so single mode is
     // byte-identical to today; the git operations themselves always use the
     // repo-relative bare paths.
-    const keyOf = (p: string): string => (multi && repo.id === 'profile' ? qualifyPath('profile', p) : p);
+    const keyOf = (p: string): string => (qualified && repo.id === 'profile' ? qualifyPath('profile', p) : p);
 
     const snap = await snapshotDep(repoRoot, { gitRunner: gitRunnerDep });
 
@@ -402,6 +432,26 @@ export async function runBrainSweep(deps: BrainSweepDeps = {}): Promise<BrainSwe
       for (const p of committable.splice(0)) {
         if (over.has(p)) deferred.push({ path: keyOf(p), reason: OVER_SIZE });
         else committable.push(p);
+      }
+    }
+
+    // The commit fast path refuses a file back at an older committed version;
+    // this route must too, whatever its owner label or night count. A scan that
+    // fails leaves the tree unverified, so nothing in this repo is committed.
+    if (committable.length > 0 && !(await getLockGateActive())) {
+      try {
+        const reverted = new Set((await detectDriftDep(repoRoot)).map((f) => normalizeComparePath(f.path)));
+        for (const p of committable.splice(0)) {
+          if (reverted.has(normalizeComparePath(p))) deferred.push({ path: keyOf(p), reason: REVERTED });
+          else committable.push(p);
+        }
+      } catch (err) {
+        log('warn', 'brain-sweep', 'drift scan failed; committing nothing in this repository', {
+          refId: ref,
+          repoRoot,
+          error: String(err),
+        });
+        for (const p of committable.splice(0)) deferred.push({ path: keyOf(p), reason: DRIFT_UNCHECKED });
       }
     }
 
@@ -483,18 +533,29 @@ export async function runBrainSweep(deps: BrainSweepDeps = {}): Promise<BrainSwe
       }
       if (status.stdout.toString('utf8').trim() === '') continue;
 
-      const add = await gitRunnerDep(repoRoot, ['add', '--', ...paths]);
-      if (add.code !== 0) {
-        throw new Error(`git add failed (exit ${add.code}): ${add.stderr.toString('utf8').trim()}`);
-      }
       const message =
         deps.commitMessageFn?.({ istDate: istDateOf(now), label }) ??
         `update-brain: pre-update snapshot ${istDateOf(now)} — ${label}`;
-      const commit = await gitRunnerDep(repoRoot, ['commit', '-m', message, '--', ...paths]);
-      if (commit.code !== 0) {
-        throw new Error(`git commit failed (exit ${commit.code}): ${commit.stderr.toString('utf8').trim()}`);
+      const take = async (ps: string[]): Promise<string> => {
+        const adds = ps.filter((p) => snap.entries[p]?.xy !== 'D '); // `git add` rejects an already staged deletion
+        const add = adds.length > 0 ? await gitRunnerDep(repoRoot, ['add', '--', ...adds]) : undefined;
+        if (add && add.code !== 0) return `git add failed (exit ${add.code}): ${add.stderr.toString('utf8').trim()}`;
+        const c = await gitRunnerDep(repoRoot, ['commit', '-m', message, '--', ...ps]);
+        return c.code === 0 ? '' : `git commit failed (exit ${c.code}): ${c.stderr.toString('utf8').trim()}`;
+      };
+      let done = paths;
+      if (await take(paths)) {
+        done = []; // refused as a batch: one bad path must not hold back the others
+        for (const p of paths) {
+          const err = await take([p]);
+          if (!err) { done.push(p); continue; }
+          refused.push(`${keyOf(p)}: ${err}`);
+          // Same class as before, so a passing failure (a held index.lock) does not restart the night count.
+          deferred.push({ path: keyOf(p), reason: snap.entries[p]?.xy === '??' ? 'untracked' : 'unattributed' });
+          if (/^[ ?]/.test(snap.entries[p]?.xy ?? '')) await gitRunnerDep(repoRoot, ['reset', '-q', '--', p]);
+        }
       }
-      committed.push({ label, paths: paths.map(keyOf) });
+      if (done.length > 0) committed.push({ label, paths: done.map(keyOf) });
     }
   }
 
@@ -503,7 +564,7 @@ export async function runBrainSweep(deps: BrainSweepDeps = {}): Promise<BrainSwe
     // unmanaged) — the counter must not survive a clean night (C15). The
     // write is scope-stamped: a tracked clean night resets tracked counters
     // while preserving brain ones (C4).
-    await applySweepDeferrals([], now, { scope });
+    await applySweepDeferrals([], now, { scope, evaluated });
     return { committed, deferred, alertSent: false, refId: ref };
   }
 
@@ -511,8 +572,9 @@ export async function runBrainSweep(deps: BrainSweepDeps = {}): Promise<BrainSwe
   // (C15) — even when nothing deferred, so a path that stops deferring drops
   // out of the counter immediately. ONE write per run for the whole set (the
   // per-repo passes above only append to `deferred`), so F and P counters
-  // never overwrite each other mid-run.
-  const deferralsStore = await applySweepDeferrals(deferred, now, { prior: runStartStore, scope });
+  // never overwrite each other mid-run; a one-repo run keeps the other's
+  // entries (`evaluated`).
+  const deferralsStore = await applySweepDeferrals(deferred, now, { prior: runStartStore, scope, evaluated });
 
   let alertSent = false;
   const overSize = deferred.filter((d) => d.reason === OVER_SIZE).map((d) => d.path);
@@ -528,7 +590,22 @@ export async function runBrainSweep(deps: BrainSweepDeps = {}): Promise<BrainSwe
       log('warn', 'brain-sweep', 'over-size alert failed; sweep result still returned', { refId: ref, error: String(err) });
     }
   }
-  const routine = deferred.filter((d) => d.reason !== OVER_SIZE);
+  // The quiet report must not hide this either: a check that keeps failing
+  // would otherwise stop every save with only a log line to show for it.
+  const unchecked = deferred.filter((d) => d.reason === DRIFT_UNCHECKED).map((d) => d.path);
+  if (unchecked.length > 0) {
+    try {
+      await notifyDep(
+        'The nightly save could not check for older versions, so it saved nothing there',
+        `${unchecked.join(', ')}: not saved. The log names the failure.\n\n_Ref: ${ref}_`,
+        { dedupKey: 'brain-sweep-drift-check-failed', severity: 'warn' },
+      );
+      alertSent = true;
+    } catch (err) {
+      log('warn', 'brain-sweep', 'drift-check alert failed; sweep result still returned', { refId: ref, error: String(err) });
+    }
+  }
+  const routine = deferred.filter((d) => d.reason !== OVER_SIZE && d.reason !== DRIFT_UNCHECKED);
   if (routine.length > 0 && deps.alert !== false) {
     const severity = routine.some((d) => (deferralsStore[d.path]?.count ?? 0) >= 3) ? 'warn' : 'info';
     try {
@@ -547,5 +624,6 @@ export async function runBrainSweep(deps: BrainSweepDeps = {}): Promise<BrainSwe
     }
   }
 
+  if (refused.length > 0) throw new Error(refused.join('; '));
   return { committed, deferred, alertSent, refId: ref };
 }

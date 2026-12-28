@@ -19,6 +19,7 @@ import {
   buildAreaProposalDetail,
   conversationCandidateViews,
   conversationCandidatesFromLedger,
+  peerAreaCandidates,
   resolveBrainPlacement,
 } from '../src/lib/model-router/brain-placement.js';
 import type { ConversationCandidate, ResolveBrainPlacementCtx } from '../src/lib/model-router/brain-placement.js';
@@ -200,5 +201,21 @@ describe('brain placement realization (WP-B4)', () => {
       { id: 'vi-0123456789ab', goal: 'fix', status: 'running', inflight: true },
       { id: 'vi-00000000000c', goal: 'old', status: 'done', inflight: false },
     ]);
+  });
+});
+
+describe('peer area: only personal and work installs have an other assistant', () => {
+  const list = (own: string) => [
+    { name: 'a', profile: own, self: true },
+    { name: 'win', profile: 'personal', self: false, transport: 'local' as const, paHome: '/tmp/example-home' },
+    { name: 'mac', profile: 'work', self: false, transport: 'local' as const, paHome: '/tmp/example-home' },
+  ];
+
+  it('a member2 install gets no peer area', () => {
+    assert.deepEqual(peerAreaCandidates(list('member2')), []);
+  });
+
+  it('a personal install still gets the work assistant', () => {
+    assert.deepEqual(peerAreaCandidates(list('personal')).map((c) => c.id), ['peer:work']);
   });
 });

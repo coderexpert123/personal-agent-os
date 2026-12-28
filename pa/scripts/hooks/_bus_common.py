@@ -213,7 +213,7 @@ _MACHINE = r'[a-z][a-z0-9-]{0,31}'
 # Used with fullmatch: "$" would let a trailing newline through.
 _ENVELOPE_SHAPES = {
     'id': _BUS_ID, 'from': f'(?:{_MACHINE}/)?{_ADDRESS}', 'to': _ADDRESS, 'ts': _ISO,
-    'class': r'coordination|memory|secret|member-data', 'sender_profile': _PROFILE, 'reply_to': _BUS_ID,
+    'class': r'coordination|memory|secret|member-data|upkeep', 'sender_profile': _PROFILE, 'reply_to': _BUS_ID,
 }
 _ORIGIN_SHAPES = {'machine': _MACHINE, 'profile': _PROFILE, 'acceptedAt': _ISO}
 

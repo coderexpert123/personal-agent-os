@@ -140,6 +140,10 @@ describe('bus-deliver card arm', () => {
     assert.equal(readBy.includes('pa:turn'), false);
   });
 
+  it('the card writer keeps an upkeep card', () => {
+    assert.equal(noiseVerdict('pa-bus-member', "Member2's assistant: Upkeep hand-over test"), 'None');
+  });
+
   it('member conversation mail: same card shape, originTask kept', async () => {
     const m = await mod();
     const env = await appendBusMessage({

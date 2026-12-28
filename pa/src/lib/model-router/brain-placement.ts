@@ -96,6 +96,9 @@ const PEER_AREA_DESCRIPTION: Record<string, string> = {
 export function peerAreaCandidates(machines: readonly BusMachineEntry[]): AreaCandidateView[] {
   const own = machines.filter((m) => m.self);
   if (own.length !== 1 || own[0].profile === undefined) return [];
+  // Only a personal or work install has an "other assistant": a family member's
+  // request is never offered to the operator's.
+  if (PEER_AREA_DESCRIPTION[own[0].profile] === undefined) return [];
   const others = new Set(machines
     .filter((m) => !m.self && m.profile !== undefined && m.profile !== own[0].profile && (m.route !== undefined || m.transport === 'local'))
     .map((m) => m.profile as string));

@@ -94,7 +94,7 @@ The sender is excluded by identity from its own fan-out. `pa bus whoami` refresh
 | `hash` | First 16 hex of sha256 over `to`, the JSON of `body` and `reply_to`. The content dedup key |
 | `readBy` | Addresses that soft-read the envelope (at most 32, oldest receipts drop). A read never deletes, so a foreign `bus inbox` leaves the message unread for the owner |
 | `sender_profile` | `work` or `personal`, read from the install's `pa-profile.json`. No command flag sets it |
-| `class` | `coordination`, `memory`, `secret` or `member-data`. Only `coordination` may cross machines |
+| `class` | `coordination`, `memory`, `secret`, `member-data` or `upkeep`. Only `coordination` and `upkeep` may cross machines |
 | `kind` | `message` or absent. A queue never holds receipts |
 | `origin` | `{machine, profile, acceptedAt}`. Written only by the receiving ingest gate; it names the authenticated peer and the accept time. `turn: true` is added to conversation and lane mail from a turn peer |
 | `fresh` | `true` or absent. The sender asks for a new conversation (see Messaging the other profile) |
@@ -434,6 +434,10 @@ The list lives at `<PA_HOME>/bus/machines.json`. Each machine name maps to an en
 | `route.port` | Optional, 1 to 65535 |
 | `route.keyPath` | Required, `~` expanded: the private key for this link |
 | `route.knownHosts` | Optional, `~` expanded |
+| `accepts` | Optional. `upkeep`: only that class is accepted from this peer. `receipts`: no message is accepted from it. With either value no coordination is sent to it, because its account can read the mailbox. Absent: coordination, plus upkeep from a family profile |
+| `upkeep` | Optional, `send`: this peer receives this install's upkeep notices. Exactly one entry must carry it |
+
+An `accepts` or `upkeep` with any other value drops the entry.
 
 ```json
 {
@@ -450,6 +454,16 @@ The list lives at `<PA_HOME>/bus/machines.json`. Each machine name maps to an en
 
 Zero or several `self: true` entries mean no self machine, and every cross-machine send then fails with `no-self`. The older array form `["mac","win"]` still reads as names only, with no profile or route. An entry without a route is known but refused loudly.
 
+### Upkeep from a family install
+
+A family install's upkeep alerts belong to the operator, not to the family member. The folder `<PA_HOME>/bus/upkeep/` switches this on. The card writer stores each notice there as `<id>.json` and makes no card.
+
+The id hashes the install, the day, the skill, the title and a random part kept in `upkeep/.salt`. For a row that sends its title only, it also hashes the text with each digit run as `#`, except for the two bus-link pages. The same alert is a repeat while its notice waits or once it was delivered; after a refused or expired one it gets a new id. The stored `full` holds the original title and text, except for an alert with a saved password or a secret pattern, where only a fixed title and line are kept. A damaged `.salt` is replaced.
+
+The `bus-ingest` job sends it to `<operator>/lane:inbox` as class `upkeep`: a title, a short text and the time it was seen. Without a receipt it goes again after 30 minutes with the same id. A failed send, or no single `upkeep: "send"` peer, logs an error and retries after 60 s, doubling to 1 h, without end. The unconfirmed-link page and the refused-message page of a family install are upkeep too, at most one notice a day each. A resend renews the notice's `spooled` time, so the link page fires for upkeep only when a resend fails after an earlier one reached the mailbox. A text that matches a secret pattern or is too long is withheld, and only a fixed title goes.
+
+The operator's gate accepts it when `accepts` is not `receipts`, the peer's profile is neither `personal` nor `work`, and the sender is `<peer>/pa:bus`. The card arm posts one quiet card, "Member2's assistant: <title>", and starts no turn. After the final receipt the file moves to `done/` for 7 days.
+
 ### Sending
 
 `pa bus send` runs these checks in order and exits 1 on the first failure. The first stderr line is `pa bus send: <code>: <detail>`, followed by a `  target: <to>` line.
@@ -462,7 +476,7 @@ Zero or several `self: true` entries mean no self machine, and every cross-machi
 | `no-route` | The target entry has no route |
 | `member-context` | The caller runs as a member (`PA_WORKER_TENANT_ROLE=member`) |
 | `missing-profile` | No profile in `pa-profile.json` |
-| `class-denied` | The class is not `coordination` |
+| `class-denied` | The class may not go to this peer: `coordination` to a peer with an `accepts` limit, or anything else but `upkeep` from `pa:bus` to the `upkeep: "send"` peer |
 | `oversize` | Body over 8192 characters, or wire JSON over 65536 bytes |
 | `secret-pattern` | The body matches a secret pattern |
 | `transport-failed` | The ssh call failed. Nothing was written locally |
@@ -488,7 +502,7 @@ The receiver `pa/scripts/bus-receiver.sh` is the forced command on the peer's au
 
 The ingest gate runs the `bus-ingest` maintenance job every 30 s when the maintenance service is running. For each spooled file it applies these checks in order. The first failure refuses the envelope, quarantines it under `<PA_HOME>/bus/quarantine/` and queues a refused receipt. Quarantined files are never shown to a session.
 
-Quarantine writes are capped at 60 files per peer per rolling hour. Past the cap a refusal is still recorded in the ledger, answered with a receipt and paged, and only the stored copy is dropped.
+Quarantine writes are capped at 60 files per peer per rolling hour. Past the cap a refusal is still recorded in the ledger, answered with a receipt and paged, and only the stored copy is dropped. From a family profile the refusal itself is then dropped too, unrecorded and unanswered, with one error in the log. One pass takes at most 500 files from a peer. An id that another peer already used is refused as `bad-shape`.
 
 | Order | Code | Refused when |
 |-------|------|--------------|
@@ -498,10 +512,10 @@ Quarantine writes are capped at 60 files per peer per rolling hour. Past the cap
 | 4 | `missing-tags` | `sender_profile` or `class` is absent |
 | 5 | `bad-shape` | A field has an invalid value: id, `to`, `ts`, `hops`, `body` or `reply_to` |
 | 6 | `oversize` | `body` is longer than 8192 characters (`BUS_XM_MAX_BODY_CHARS`) |
-| 7 | `class-denied` | The class is not `coordination` |
+| 7 | `class-denied` | Not `coordination` from a peer without `accepts`, and not an allowed upkeep notice (see Upkeep from a family install, which also caps its body at 1200) |
 | 8 | `unknown-addressee` | See the table below |
 | 9 | `secret-pattern` | Secret redaction would change the body |
-| 10 | `rate-limited` | More than 60 envelopes from this peer in one rolling hour |
+| 10 | `rate-limited` | More than 60 envelopes from this peer in one rolling hour, or more than 10 upkeep notices in 24 hours |
 | 11 | `unpaired` | Conversation mail from a turn peer with no pairing to that sender (see Messaging the other profile) |
 | 12 | `reply-mismatch` | Conversation mail from a turn peer whose `reply_to` names a message another local conversation sent |
 
