@@ -17,7 +17,8 @@
  */
 
 import { open, stat } from 'fs/promises';
-import { readFileSync } from 'fs';
+import { createReadStream, readFileSync } from 'fs';
+import { createInterface } from 'readline';
 import { basename, join } from 'path';
 import { homedir } from 'os';
 import { sqliteQuery } from '../db.js';
@@ -253,6 +254,31 @@ export async function isLaneSessionValid(session: ThreadSessionInfo, cwd?: strin
   // reads this fact. Non-claude-family sessions record nothing.
   if (isClaudeTranscriptWorker(session.worker)) await rememberCodeMode(session, cwd);
   return true;
+}
+
+/** Whether a claude-family session ever answered: one assistant record from a
+ *  real model. A session that died before its first turn has a transcript and
+ *  nothing to resume. Other CLIs, and a transcript that cannot be read, count as
+ *  answered; a missing one does not. */
+export async function laneSessionHasAnswer(session: ThreadSessionInfo, cwd?: string): Promise<boolean> {
+  if (!isClaudeTranscriptWorker(session.worker)) return true;
+  const stream = createReadStream(claudeSessionPath(session.session_id, cwd), 'utf8');
+  try {
+    for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
+      if (!line.includes('"assistant"')) continue;
+      try {
+        const record = JSON.parse(line) as { type?: string; message?: { model?: string } };
+        if (record.type === 'assistant' && record.message?.model !== '<synthetic>') return true;
+      } catch {
+        // an unparsable line says nothing
+      }
+    }
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ENOENT';
+  } finally {
+    stream.destroy();
+  }
 }
 
 // --- Code Mode guard (2026-12-02, operator vi-bc1b0fd53563) ---

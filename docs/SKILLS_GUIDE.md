@@ -63,6 +63,7 @@ timeout: 1800                 # seconds; missing = 3600; 0 = no limit (cmd skill
 idle_timeout: 120             # seconds without stdout before kill; default 300
 inject_triggers: false        # inject other skills' trigger_descriptions (the pa run catalog switch — no shipped skill sets it)
 trigger_description: "Run when X..."  # used by other skills for chaining; also the roster text on run_skill-bearing lanes
+may_trigger: [other-skill]    # the only skills this one's output may start with a [pa run X] line; absent = none
 requires: [integration:whatsapp]   # run only while this integration is installed and healthy (pa integration add <name>)
 operator_output: true         # optional — deliver the run's output as an app card to the operator's default pwa conversation
 ---
@@ -203,7 +204,7 @@ secrets:
   - OBSIDIAN_BRIEFS_DIR
 ```
 
-Each named secret is read from `~/.pa/secrets.env` and exported as an env var into the worker's process. Skill body and `cmd` can reference them via `$VAR` (shell) or `process.env.VAR` (Node) or `os.environ['VAR']` (Python).
+Each named secret is read from `~/.pa/secrets.env` and exported as an env var into the worker's process. Skill body and `cmd` can reference them via `$VAR` (shell) or `process.env.VAR` (Node) or `os.environ['VAR']` (Python). An AI worker receives it only if its `secret_allowlist` names it; a worker without it is skipped, and with none left the run fails naming the secret.
 
 ### Idempotent state
 
@@ -286,7 +287,7 @@ A skill can declare `requires: [integration:<name>]` in its frontmatter, and `pa
 
 Two mechanisms:
 
-1. **`[pa run X]` text pattern** — if the worker's output contains a line matching `[pa run <skill-name>]`, the framework runs that skill after the current one finishes. Use for soft chaining.
+1. **`[pa run X]` text pattern** — if a whole line of the output is exactly `[pa run <skill-name>]`, and the emitting skill lists that name in `may_trigger`, the framework runs it after the current one finishes. Use for soft chaining. A trigger takes no arguments, and text before or after it on the line makes it plain text. Output can quote third-party text (a mail subject, a file), so a skill with no `may_trigger` field starts nothing; `inject_triggers` offers only the listed skills.
 
 2. **`run_skill` PA_META action** — declarative. Use for guaranteed chaining.
 

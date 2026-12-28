@@ -13,6 +13,7 @@
  *   | GET /system/failure?id=        | canned empty (404) — see the branch-reachability finding in that test |
  *   | GET /topics                    | empty list                                |
  *   | GET /settings/models           | 403 (mirrors the PATCH gate)              |
+ *   | GET/PATCH /settings/extras     | 403 (pinned in settings-extras.test.ts)   |
  *   | POST /doctor/run, GET /doctor/status | 403 both                            |
  *   | POST /push/unsubscribe         | ownership-scoped (tenant match)           |
  *   | POST /push/test                | 403                                       |

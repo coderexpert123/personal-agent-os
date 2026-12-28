@@ -778,6 +778,26 @@ describe('voiceInboxInputRequestAuthUrl (auth broker, deep-recheck 2026-09-10)',
 });
 
 describe('voiceInboxProgressLog (D4, 2026-12-09)', () => {
+  it('P5: maxLines and maxChars widen or narrow the default bounds (AI-617)', async () => {
+    await mkdir(ledgerDir(), { recursive: true });
+    const db = new Database(voiceInboxLedgerPath());
+    const task = 'vi-0000000000c1';
+    try {
+      db.exec('CREATE TABLE tasks (task_id TEXT PRIMARY KEY, tenant_id TEXT, state TEXT, conversation_id TEXT)');
+      db.exec('CREATE TABLE events (event_id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, tenant_id TEXT, kind TEXT, payload_json TEXT)');
+      db.prepare('INSERT INTO tasks VALUES (?, ?, ?, ?)').run(task, 't1', 'running', task);
+      const add = db.prepare('INSERT INTO events (task_id, tenant_id, kind, payload_json) VALUES (?, ?, ?, ?)');
+      for (let n = 1; n <= 25; n++) add.run(task, 't1', 'task.progress', JSON.stringify({ step: `step ${n}` }));
+    } finally {
+      db.close();
+    }
+    const scope = { anchorTaskId: task, taskIds: [task] };
+    const expected = (from: number) => Array.from({ length: 26 - from }, (_, i) => `step ${from + i}`);
+    assert.deepEqual(viLedger.voiceInboxProgressLog(scope), expected(18));
+    assert.deepEqual(viLedger.voiceInboxProgressLog({ ...scope, maxLines: 20 }), expected(6));
+    assert.deepEqual(viLedger.voiceInboxProgressLog({ ...scope, maxChars: 14 }), expected(24));
+  });
+
   it('P4: the progress reader fails open (no fall-through from a bad taskIds list)', () => {
     assert.deepEqual(viLedger.voiceInboxProgressLog({ anchorTaskId: 'vi-000000000001', taskIds: ['vi-000000000001'] }, '/nonexistent/ledger.sqlite'), []);
     assert.deepEqual(viLedger.voiceInboxProgressLog({ anchorTaskId: 'bad', conversationId: 'vi-000000000001' }, '/nonexistent/ledger.sqlite'), []);

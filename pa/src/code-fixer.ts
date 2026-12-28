@@ -285,6 +285,7 @@ const PROTECTED_CODE_EXACT = new Set([
   'pa/src/analyzer.ts',
   'pa/src/failure-analyzer.ts',
   'pa/src/feedback-analyzer.ts',
+  'pa/src/lib/operator-turns.ts',
   'pa/src/lib/feedback-rules.ts',
   'pa/src/commands/rules.ts',
   'pa/src/drafts.ts',

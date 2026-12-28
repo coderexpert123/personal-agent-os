@@ -214,13 +214,15 @@ export function log(
   message: string,
   context?: Record<string, unknown>
 ): void {
-  // Redact secrets from context values before logging
+  // Redact once, for both sinks: the console is saved to plain log files too.
+  // An Error passed as the message keeps its text instead of walking to {}.
+  const redactedMessage = redactSecrets((message as unknown) instanceof Error ? String(message) : message) as string;
   const redactedContext = context ? redactSecrets(context) as Record<string, unknown> : context;
   const entry: LogEntry = {
     timestamp: new Date().toISOString(),
     level,
     module,
-    message,
+    message: redactedMessage,
     ...redactedContext,
   };
 
@@ -228,8 +230,8 @@ export function log(
 
   // Human-readable terminal output
   const prefix = LEVEL_PREFIX[level];
-  const contextStr = context ? ' ' + JSON.stringify(context) : '';
-  const line = `${prefix} [${module}] ${message}${contextStr}`;
+  const contextStr = redactedContext ? ' ' + JSON.stringify(redactedContext) : '';
+  const line = `${prefix} [${module}] ${redactedMessage}${contextStr}`;
 
   if (level === 'error' || level === 'warn') {
     console.error(line);

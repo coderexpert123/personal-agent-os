@@ -148,6 +148,14 @@ public class DictationService extends Service {
       return;
     }
 
+    // Asked before recording: words spoken first would be lost.
+    int signIn = client.signInMessage();
+    if (signIn != 0) {
+      toast(getString(signIn));
+      scheduleStopSelf(1000);
+      return;
+    }
+
     // Target app context: the a11y bubble tap stamps the field's package;
     // the old accessibility foreground tracking and the IME stamping are
     // both gone.
@@ -245,7 +253,8 @@ public class DictationService extends Service {
       main.post(new Runnable() {
         @Override
         public void run() {
-          toast(getString(R.string.dictation_need_signin));
+          int signIn = client.signInMessage();
+          toast(getString(signIn != 0 ? signIn : R.string.dictation_need_signin));
         }
       });
       onUploadFailed();
@@ -284,7 +293,7 @@ public class DictationService extends Service {
         text = null;
       }
       if (text != null) {
-        deliverText(text);
+        deliverCalledOut(record, text);
         return;
       }
       if ("failed".equals(DictationApiClient.recordState(record))) {
@@ -304,6 +313,21 @@ public class DictationService extends Service {
   }
 
   // --- Completion paths -----------------------------------------------------
+
+  /** "Work, ..." goes to that profile's cleanup first (DictationCallout); everything else is delivered as it is. */
+  private void deliverCalledOut(String record, String text) {
+    final DictationCallout.Result result = DictationCallout.route(text, DictationApiClient.rawText(record),
+        client.otherLabels(), new DictationCallout.Cleaner() {
+          @Override
+          public String clean(String label, String words) throws Exception {
+            return client.cleanAt(label, words, capturedTargetApp);
+          }
+        });
+    deliverText(result.text);
+    if (result.missed != null) toast(getString(R.string.dictation_callout_missed, result.missed));
+    // Said each time, so that a call-out nobody meant is noticed at once.
+    if (result.cleanedBy != null) toast(getString(R.string.dictation_callout_done, result.cleanedBy));
+  }
 
   /**
    * Transcription done: hand the text to the accessibility bridge (main

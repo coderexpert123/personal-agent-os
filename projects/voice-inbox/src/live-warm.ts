@@ -159,6 +159,8 @@ export class WarmModel {
     readonly provider?: LiveProviderId,
     /** Only an error that says quota or sign-in rests it: the drawing shares its providers with the planner. */
     private readonly restsOnRefusalOnly = false,
+    /** How many processes wait; each takes about 135 MB. */
+    private readonly waits = READY,
   ) {}
 
   private isDown(now = Date.now()): boolean {
@@ -250,7 +252,7 @@ export class WarmModel {
     for (const one of this.ready) if (!usable(one)) one.child.kill();
     this.ready = this.ready.filter(usable);
     // Both at once: one that answers a first turn first takes seconds to be ready.
-    const ones = await Promise.all(Array.from({ length: READY - this.ready.length }, () => this.begin(true, generation)));
+    const ones = await Promise.all(Array.from({ length: this.waits - this.ready.length }, () => this.begin(true, generation)));
     for (const one of ones) {
       if (one === undefined || one.over) continue;
       if (generation !== this.generation || this.isDown()) one.child.kill();
@@ -365,8 +367,9 @@ export interface WarmChainEntry {
 export class WarmChain {
   constructor(private readonly entries: WarmChainEntry[]) {}
 
-  start(): Promise<void> {
-    return Promise.all(this.entries.map(({ provider, model }) => (liveProviderReady(provider) ? model.start().catch(() => undefined) : undefined)))
+  /** most: how many of those that can answer have processes waiting; the others start when they are asked. */
+  start(most = this.entries.length): Promise<void> {
+    return Promise.all(this.entries.filter(({ provider }) => liveProviderReady(provider)).slice(0, most).map(({ model }) => model.start().catch(() => undefined)))
       .then(() => undefined);
   }
 

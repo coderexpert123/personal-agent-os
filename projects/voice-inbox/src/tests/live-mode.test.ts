@@ -11,19 +11,21 @@ import { join } from 'node:path';
 import {
   handleStep, handleUtterance, handOver, news, receive, giveBack, soFar, parsePlan, parseThought, sortQuestions, cleanApps, cleanMission, aboutPaying, hideSecrets, madeUp, misheard, spelled, takeSecrets, ungreeted,
   LIVE_ENGAGED_MS, LIVE_MISSION_TURNS, LIVE_PIN_QUIET, LIVE_QUIET, LIVE_SECRET_MS, LIVE_LOOK_ANYWAY, LIVE_TRAIL_MOST, LIVE_WAITS_LONG, TALK_STABLE, remembered, type LiveAnswers, type LiveDeps, type LiveMission, type LiveOutcome, type LivePending, type LiveReply,
-  mediaMove, spokenApp, spokenNames, masterEvent, screenNames, relativeVolume,
-  talkOf, LIVE_TALK_HOLD_MS, webOf, webPlace, isWeakBackup, withBackupNotice, WEAK_BACKUP_PREFIX,
+  mediaMove, spokenApp, spokenNames, masterEvent, screenNames, relativeVolume, penUnfinished,
+  talkOf, LIVE_TALK_HOLD_MS, webOf, webPlace, isWeakBackup, withBackupNotice, WEAK_BACKUP_PREFIX, CHECKS_LINE, DOUBLE_TAP_LINE,
 } from '../live-mode.js';
+import { fingerCommand } from '../live-finger.js';
 import { findTalk, keepTalk, localDay, LIVE_FOUND_CHARS, type TalkAsk, type TalkLine } from '../live-talk.js';
 import { LiveMaster, MASTER_LIMIT, parseDecision, type MasterDecision, type MasterProvider } from '../live-master.js';
 import {
   AGY_DEFAULT_MODEL, DEVIN_DEFAULT_MODEL, ZAI_BASE_URL, ZCLAUDE_FALLBACK_MODEL,
   agyModel, agySwitch, brainNotes, defaultLiveDeps, devinAnswered, devinModel, devinSwitch,
-  groqAnswered, groqReady, handleVoiceLiveRoute, holdRestart, liveProviderCommand, liveWarmProviderOrder, liveConfigFingerprint,
+  groqAnswered, groqReady, handleVoiceLiveRoute, holdRestart, LISTENER_FILE, liveProviderCommand, liveWarmProviderOrder, liveConfigFingerprint,
   LIVE_UNHEARD_BYTES, nameGroups, withNames, zclaudeKey, zclaudeModel, zclaudeSwitch,
   tavilyKey, formatTavilyResults, tavilySearch, tavilyNextAsk, searchWeb, parseNewsRss, newsDigest, formatForecast, weatherDigest, masterFallback,
   formatExaMcpResponse, exaSearch, exaNextAsk,
 } from '../live-mode-route.js';
+import { openLedger, upsertTenant } from '../ledger.js';
 import { DOWN_ERROR_RE, WarmChain, WarmModel, downMsFor, formatWarmInput, liveProviderReady, liveProviderRestUntil, markLiveProviderDown, parseWarmLine, resetLiveProviderHealth, type LiveProviderId } from '../live-warm.js';
 
 const APPS = [{ label: 'WhatsApp', package: 'com.whatsapp' }, { label: 'YouTube', package: 'com.google.android.youtube' }];
@@ -120,6 +122,13 @@ describe('live voice control: while something plays', () => {
 });
 
 describe('live voice control: what the recordings of 19 Dec 2026 showed', () => {
+  it('splits two placed moves when one of them is a double tap', () => {
+    const steps = (line: string) => parsePlan(act({ steps: [line] }), 'x', APPS)?.job?.steps;
+    assert.deepEqual(steps('Touch 1,2: a, then double-tap 3,4: the map'), ['Touch 1,2: a', 'double-tap 3,4: the map']);
+    assert.deepEqual(steps('Double tap 3,4: the map, then touch 5,6: b'), ['Double tap 3,4: the map', 'touch 5,6: b']);
+    assert.deepEqual(steps('Double-click 3,4: the map and then doubletouch 5,6: the photo'), ['Double-click 3,4: the map', 'doubletouch 5,6: the photo']);
+  });
+
   it('makes two touches of one step that names both', () => {
     const steps = (line: string) => parsePlan(act({ steps: [line] }), 'x', APPS)?.job?.steps;
     assert.deepEqual(steps('Touch 90,110: the video, to show its controls, then touch 180,145: the pause button'), ['Touch 90,110: the video, to show its controls', 'touch 180,145: the pause button']);
@@ -275,8 +284,8 @@ describe('live voice control: sorting', () => {
   it('hears the names of people as well as the apps', async () => {
     const w = world({ answers: who('open_app', 0.95) });
     const given: string[][] = [];
-    await handleUtterance(said('', { audio: Buffer.alloc(100) }), { ...w.deps, names: () => ['Hemir'], transcribe: async (_, __, names = []) => { given.push(names); return 'open WhatsApp'; } });
-    assert.equal(given[0][0], 'Hemir');
+    await handleUtterance(said('', { audio: Buffer.alloc(100) }), { ...w.deps, names: () => ['Meera'], transcribe: async (_, __, names = []) => { given.push(names); return 'open WhatsApp'; } });
+    assert.equal(given[0][0], 'Meera');
     assert.ok(given[0].includes(APPS[0].label));
   });
 });
@@ -1036,10 +1045,10 @@ describe('live voice control: what is said while it works', () => {
   });
 
   it('knows a misheard name by its sound, and one that was spelled out', async () => {
-    const names = ['Kavita', 'Kavita Example', 'Praveen', 'Rajeev', 'Groq', 'Turing', 'Sonnet'];
+    const names = ['Kavita', 'Kavita Example', 'Naveen', 'Rajeev', 'Groq', 'Turing', 'Sonnet'];
     assert.equal(misheard('Can you message Kaveeta on WhatsApp?', names), 'Can you message Kavita on WhatsApp?');
     assert.equal(misheard('call Rajiv', names), 'call Rajeev');
-    for (const fine of ['Can you message Praveen on WhatsApp?', 'Can you message Kavita', 'Open YouTube and play a video around architecture', 'Turning it on', 'message Sunita']) assert.equal(misheard(fine, names), fine);
+    for (const fine of ['Can you message Naveen on WhatsApp?', 'Can you message Kavita', 'Open YouTube and play a video around architecture', 'Turning it on', 'message Sunita']) assert.equal(misheard(fine, names), fine);
     assert.equal(spelled('Not Meet. K a b I r.'), 'Not Meet. Kabir.');
     assert.equal(spelled('open the U P I app, I said'), 'open the UPI app, I said');
     const w = world({ answers: who('planner', 0.9), thoughts: act({ app: 'WhatsApp' }) });
@@ -1541,6 +1550,7 @@ describe('live voice control: the real world behind it', () => {
       assert.equal(plan.args.includes('--bare'), false, 'coding-plan Claude needs keychain sign-in, so no --bare');
       assert.ok(plan.args.includes('--system-prompt-file'));
       assert.equal(plan.primer, undefined);
+      assert.equal((await liveProviderCommand('plan', rules, LISTENER_FILE))?.name, 'sonnet', 'the listener\'s verdict is one line, and Sonnet is twice as quick');
       // zclaude: plain claude --bare pointed at z.ai, pictures allowed, unrelated secrets stripped.
       writeFileSync(zclaudeSwitch(), '');
       const zc = await liveProviderCommand('zclaude', rules, 'live-master.md');
@@ -1718,6 +1728,21 @@ describe('live voice control: operator-ordered provider chain (21 Dec 2026)', ()
         assert.equal(masterCreditStarts, 0, 'master skips a provider rested by the planner');
       } finally { master.endAll(); }
     } finally { chain2?.end(); chain.end(); resetLiveProviderHealth(); }
+  });
+
+  it('has only as many processes waiting as it is told to, of the first providers that can answer', async () => {
+    resetLiveProviderHealth();
+    const starts: string[] = [];
+    const chain = new WarmChain((['credit', 'plan', 'zclaude', 'agy'] as LiveProviderId[]).map((provider) => ({
+      provider,
+      model: new WarmModel(async () => { starts.push(provider); return { command: process.execPath, args: ['-e', chainScript], env: { ...process.env, LABEL: provider, MODE: 'ok' }, cwd: tmpdir(), name: provider }; }, undefined, provider, true, 1),
+    })));
+    try {
+      markLiveProviderDown('credit', 60_000);
+      await chain.start(2);
+      assert.deepEqual(starts, ['plan', 'zclaude']);
+      assert.equal((await chain.ask('hello', { quiet: 5_000, most: 5_000 }))?.name, 'plan');
+    } finally { chain.end(); resetLiveProviderHealth(); }
   });
 
   it('planner quota error rests the provider and a screenshot is kept for image-capable, omitted for text-only', async () => {
@@ -2309,6 +2334,8 @@ describe('live voice control: the route', () => {
     assert.deepEqual([r.status, (r.body as { made: string }).made, made.length], [200, 'done', 1]);
     assert.doesNotMatch(JSON.stringify(w.logged), /a secret/);
     assert.equal(((await post('finger', { session, full: true, ...tap }, w.deps)).body as { made: string }).made, 'no-link', 'no phone is set up');
+    await post('finger', { session, full: true, kind: 'double', x1: 180, y1: 420 }, deps);
+    assert.equal(fingerCommand(made[1] as Parameters<typeof fingerCommand>[0]), 'input tap 180 420 & sleep 0.1; input tap 180 420; wait');
   });
 
   it('takes a job result and a pending press back in the shape it gave them', async () => {
@@ -2397,9 +2424,9 @@ describe('live voice control: the abilities and checks of 19 Dec 2026 evening', 
 
   it('takes a yes with more after it as the yes and the more', async () => {
     const session = fresh();
-    const pending = { kind: 'press' as const, x: 1, y: 2, label: 'Send', say: 'Send in WhatsApp: Prerana?', mission: { goal: 'message Prerana', turns: 2, trail: ['typed it'] } };
+    const pending = { kind: 'press' as const, x: 1, y: 2, label: 'Send', say: 'Send in WhatsApp: Meera?', mission: { goal: 'message Meera', turns: 2, trail: ['typed it'] } };
     const w = world({ answers: { confirm: { choice: 'other', probabilities: { other: 0.8 } } }, thoughts: '{"press": true, "request": "after sending, pause the song"}' });
-    const r = await handleUtterance(said('Go ahead and send it, and then pause the song', { session, pending, doing: 'message Prerana' }), w.deps);
+    const r = await handleUtterance(said('Go ahead and send it, and then pause the song', { session, pending, doing: 'message Meera' }), w.deps);
     assert.deepEqual([r.route, r.press?.label, r.mission?.goal], ['press', 'Send', 'after sending, pause the song']);
   });
 
@@ -2484,6 +2511,14 @@ describe('live voice control: the session master (19 Dec 2026)', () => {
     assert.equal(r.route, 'job');
     assert.match(r.show, /Next: /);
     assert.match(w.thought[1].turn, /move to Gmail/);
+    assert.equal(w.thought[1].turn.includes(CHECKS_LINE), false);
+    // The saved request is planned for a checking phone too.
+    const on = world({ answers: who('planner', 0.9), thoughts: [act({ app: 'WhatsApp', steps: ['Close it'], finished: true }), act({ app: 'WhatsApp', steps: ['Open Gmail'] })] });
+    const again = { ...on.deps, master: boss({ do: 'plan', then: ['move to Gmail'] }).master };
+    const other = fresh();
+    await handleUtterance(said('close this and move to Gmail', { session: other, checks: true }), again);
+    await handleStep(ended({ session: other, checks: true, job: { ...NO_JOB, goal: 'close this', steps: [] } }), again);
+    assert.ok(on.thought[1].turn.includes(CHECKS_LINE));
     assert.ok(b.told.some((line) => /^Job .close this. ended: done/.test(line)), 'the master hears how the job ended');
   });
 
@@ -2534,7 +2569,452 @@ describe('live voice control: the session master (19 Dec 2026)', () => {
     assert.equal(parseDecision('{"do": "answer"}'), null, 'an answer needs words');
     assert.deepEqual(parseDecision('ok {"do": "next", "then": ["a", 3, ""]}'), { do: 'next', text: '', brief: '', then: ['a'], why: '' });
     assert.equal(parseDecision('{"do": "stop", "why": " said to the phone mid-job "}')?.why, 'said to the phone mid-job', 'it keeps its reason');
+    const long = "It's there. It's already there. Hello? Yeah. Now can you do this? What I told you before? Can you open the camera and, draw whatever is there in the Back camera.";
+    assert.ok(masterEvent({ busy: false, frontApp: '' }, long, '', 'explore', 0.9).includes(long), 'the master reads the whole request, not its first 80 characters');
     assert.match(masterEvent({ busy: false, frontApp: '', media: true }, 'hi', '', 'ignore', 0.2), /State: nothing runs; app in front: unknown; the phone plays sound.*meant for the phone 20%/);
+  });
+
+  // Room talk joined to a request (27 Dec 2026): the master says the newest part was not for the phone.
+  const ASKED = 'open my chat with Priya';
+  const ROOM = 'the cricket channel, Meera';
+  const APART = { do: 'plan' as const, apart: true as const };
+  const FIRST = act({ app: 'WhatsApp', steps: ['Tap Priya'] });
+  const OTHER_PLAN = act({ app: 'YouTube', steps: ['Search the cricket channel'] });
+  type Made = Omit<Partial<MasterDecision>, 'apart'> & { apart?: boolean };
+  /** One decision for each call, in order; the last one holds. */
+  const turns = (...made: Made[]) => {
+    const events: string[] = [];
+    const master = {
+      tell: () => {},
+      decide: async (_s: string, event: string): Promise<MasterDecision> => { events.push(event); return { do: 'plan' as const, text: '', brief: '', then: [], why: '', by: 'master', ms: 1, ...(made.length > 1 ? made.shift() : made[0]) } as MasterDecision; },
+    };
+    return { events, master };
+  };
+  /** The quick sort lets it through, or it is borderline: not plainly for the phone, over sound, so the master is asked before any planner. */
+  const PASSED = who('planner', 0.9);
+  const BORDER = who('ignore', 0.6, meant(0.2));
+  /** Piece 1 is planned, then the room talks. */
+  const two = async (o: { second?: Made; thoughts?: string[]; sort?: LiveAnswers } = {}) => {
+    const w = world({ answers: PASSED, thoughts: o.thoughts ?? [FIRST, OTHER_PLAN] });
+    const b = turns({ do: 'plan' }, o.second ?? APART);
+    const deps = { ...w.deps, master: b.master };
+    const session = fresh();
+    const one = await handleUtterance(said(ASKED, { session, seq: 1, since: 1 }), deps);
+    if (o.sort) w.deps.ask = async () => o.sort!;
+    const second = await handleUtterance(said(ROOM, { session, seq: 2, since: 1, media: o.sort === BORDER }), { ...deps, ask: w.deps.ask });
+    return { w, b, deps, session, one, second };
+  };
+  /** A planner that answers only when told to. */
+  const held = (w: World) => {
+    let free: (text: string) => void = () => undefined;
+    const deps: LiveDeps = { ...w.deps, think: (parts) => { w.thought.push(parts); return new Promise((resolve) => { free = (text) => resolve({ text, by: 'model' }); }); } };
+    return { deps, free: (text: string) => free(text) };
+  };
+  const until = async (done: () => boolean) => { while (!done()) await new Promise((resolve) => setTimeout(resolve, 1)); await new Promise((resolve) => setTimeout(resolve, 5)); };
+
+  it('keeps the reply to the request when the master says the newest part was not for the phone', async () => {
+    for (const sort of [PASSED, BORDER]) {
+      const { w, b, one, second } = await two({ sort });
+      assert.deepEqual({ ...second, quiet: one.quiet }, one);
+      assert.deepEqual([second.route, second.heard], ['job', ASKED]);
+      assert.equal(w.thought.length, sort === BORDER ? 1 : 2, 'a borderline piece calls no planner of its own');
+      assert.ok(b.events[1].includes('; the newest part of it, heard after the rest: “' + ROOM + '”'), b.events[1]);
+      assert.ok(w.logged.some((entry) => entry.kind === 'aside' && entry.by === 'master' && entry.seq === 2 && entry.heard === ROOM && entry.again === undefined));
+    }
+  });
+
+  it('leaves the session as the request left it, with the room talk as overheard', async () => {
+    // A finished plan is one that writes what ended last; what joins it starts from what was there before.
+    const { w, deps, session, one } = await two({ thoughts: [act({ app: 'WhatsApp', steps: ['Tap Priya'], finished: true }), OTHER_PLAN, say('Done.')] });
+    w.deps.ask = async () => who('adjust', 0.9);
+    await handleUtterance(said('the newest message there', { session, seq: 3, since: 3, doing: one.doing }), { ...deps, ask: w.deps.ask });
+    const turn = w.thought[2].turn;
+    const at = ['Person: ' + ASKED, 'Phone: ' + one.show, 'Overheard: ' + ROOM].map((line) => turn.indexOf(line));
+    assert.ok(at[0] >= 0 && at[1] > at[0] && at[2] > at[1], turn);
+    assert.ok(turn.includes('Request in hand: ' + JSON.stringify(one.doing)), turn);
+    assert.ok(turn.includes('So far:\n- On it -> opened WhatsApp, then Tap Priya'), turn);
+    assert.equal(turn.includes('Person: ' + ASKED + ' ' + ROOM), false);
+  });
+
+  it('keeps the trail of the request before, not one made of the room talk', async () => {
+    const run = async (room: boolean): Promise<string> => {
+      const w = world({ answers: PASSED, thoughts: [say('There are two family chats.'), FIRST, ...(room ? [OTHER_PLAN] : []), say('Done.')] });
+      const deps = { ...w.deps, master: turns({ do: 'plan' }, { do: 'plan' }, room ? APART : { do: 'plan' }, { do: 'plan' }).master };
+      const adjust = { ...deps, ask: async () => who('adjust', 0.9) };
+      const session = fresh();
+      const zero = await handleUtterance(said('open my family chat', { session, seq: 1, since: 1 }), deps);
+      const one = await handleUtterance(said('no, the other one', { session, seq: 2, since: 2, doing: zero.doing }), adjust);
+      if (room) await handleUtterance(said(ROOM, { session, seq: 3, since: 2, doing: zero.doing }), adjust);
+      await handleUtterance(said('and the latest message', { session, seq: 4, since: 4, doing: one.doing }), adjust);
+      return w.thought[w.thought.length - 1].turn;
+    };
+    const [plain, after] = [await run(false), await run(true)];
+    assert.ok(plain.includes('So far:\n- Told the person: There are two family chats.'), plain);
+    assert.equal(after.replace('Overheard: ' + ROOM + '\n', ''), plain);
+  });
+
+  it('joins a real addition after the room talk to the request only', async () => {
+    const w = world({ answers: PASSED, thoughts: [FIRST, OTHER_PLAN, FIRST] });
+    const deps = { ...w.deps, master: turns({ do: 'plan' }, APART, { do: 'plan' }).master };
+    const session = fresh();
+    await handleUtterance(said(ASKED, { session, seq: 1, since: 1 }), deps);
+    await handleUtterance(said(ROOM, { session, seq: 2, since: 1 }), deps);
+    const r = await handleUtterance(said('and say I am late', { session, seq: 3, since: 1 }), deps);
+    assert.equal(r.heard, ASKED + ' and say I am late');
+  });
+
+  it('joins and plans as before without apart, and with apart on an ignore', async () => {
+    for (const second of [{ do: 'plan' as const }, { do: 'plan' as const, apart: false }, { do: 'ignore' as const, apart: true }]) {
+      const { second: r } = await two({ second });
+      assert.deepEqual([r.heard, r.launch], [ASKED + ' ' + ROOM, 'com.google.android.youtube'], JSON.stringify(second));
+    }
+  });
+
+  it('plans from the earlier words alone when the request was overtaken before its plan was made', async () => {
+    for (const sort of [PASSED, BORDER]) {
+      const w = world({ answers: PASSED, thoughts: sort === PASSED ? [OTHER_PLAN, FIRST] : [FIRST] });
+      const b = turns({ do: 'plan' }, { ...APART, brief: 'Their chat with Priya.' });
+      const slow = held(w);
+      const session = fresh();
+      const first = handleUtterance(said(ASKED, { session, seq: 1, since: 1 }), { ...slow.deps, master: b.master });
+      await until(() => w.thought.length === 1);
+      const second = await handleUtterance(said(ROOM, { session, seq: 2, since: 1, media: sort === BORDER }), { ...w.deps, ask: async () => sort, master: b.master });
+      slow.free(OTHER_PLAN);
+      assert.equal((await first).route, 'ignore');
+      assert.deepEqual([second.route, second.heard, second.launch], ['job', ASKED, 'com.whatsapp']);
+      const turn = w.thought[w.thought.length - 1].turn;
+      assert.ok(turn.includes('The person just said: ' + JSON.stringify(ASKED)), turn);
+      assert.equal(turn.includes('The person just said: ' + JSON.stringify(ASKED + ' ' + ROOM)), false);
+      assert.match(turn, /From earlier in this session: Their chat with Priya\./);
+      assert.equal(w.thought.length, sort === PASSED ? 3 : 2);
+      assert.ok(w.logged.some((entry) => entry.kind === 'aside' && entry.by === 'master' && entry.again === true && entry.heard === ROOM));
+    }
+  });
+
+  it('keeps the first reply through two room pieces, also when the second overtook the first', async () => {
+    for (const overtaken of [false, true]) {
+      const w = world({ answers: PASSED, thoughts: [FIRST, OTHER_PLAN, OTHER_PLAN] });
+      const b = turns({ do: 'plan' }, APART);
+      const deps = { ...w.deps, master: b.master };
+      const session = fresh();
+      const one = await handleUtterance(said(ASKED, { session, seq: 1, since: 1 }), deps);
+      const slow = held(w);
+      const second = handleUtterance(said(ROOM, { session, seq: 2, since: 1 }), overtaken ? { ...slow.deps, master: b.master } : deps);
+      if (overtaken) await until(() => w.thought.length === 2);
+      else await second;
+      const third = await handleUtterance(said('goal, what a goal', { session, seq: 3, since: 1 }), deps);
+      slow.free(OTHER_PLAN);
+      assert.deepEqual({ ...third, quiet: one.quiet }, one, String(overtaken));
+      assert.equal(b.events[2].includes(ROOM), false, 'the first room piece is not joined again');
+      if (overtaken) assert.equal((await second).route, 'ignore');
+    }
+  });
+
+  it('changes nothing over a running job, or on the word of a weak backup', async () => {
+    const running = { busy: true, doing: 'Open my chat with Priya' };
+    const w = world({ answers: who('adjust', 0.5, meant(0.5)) });
+    const b = turns({ do: 'note' }, { do: 'note', apart: true });
+    const session = fresh();
+    await handleUtterance(said('the newest one', { session, seq: 1, since: 1, ...running }), { ...w.deps, master: b.master });
+    const r = await handleUtterance(said(ROOM, { session, seq: 2, since: 1, ...running }), { ...w.deps, master: b.master });
+    assert.deepEqual([r.route, r.heard], ['adjust', 'the newest one ' + ROOM]);
+    assert.equal(b.events[1].includes('newest part'), false, b.events[1]);
+    for (const by of ['Devin', 'Groq']) {
+      const { second } = await two({ second: { ...APART, by } });
+      assert.deepEqual([second.heard, second.launch], [ASKED + ' ' + ROOM, 'com.google.android.youtube'], by);
+    }
+  });
+
+  it('names the newest part to the master only as words that can be told apart, never half a PIN', async () => {
+    const idle = { busy: false, frontApp: '' };
+    const plain = masterEvent(idle, 'a b', '', 'planner', 0.9, true);
+    assert.equal((masterEvent as (...a: unknown[]) => string)(idle, 'a b', '', 'planner', 0.9, true, ''), plain);
+    assert.equal((masterEvent as (...a: unknown[]) => string)(idle, 'a b', '', 'planner', 0.9, true, 'b'), plain + '; the newest part of it, heard after the rest: “b”');
+    assert.equal((masterEvent as (...a: unknown[]) => string)(idle, 'a b', '', 'planner', 0.9, false, 'b'), masterEvent(idle, 'a b', '', 'planner', 0.9));
+    for (const [first, rest] of [['open the bank page for me and the PIN is 12', '34 and then show me the balance'], ['open the bank page for me and the PIN is twelve', 'thirty four and then show me the balance']]) {
+      const w = world({ answers: PASSED, thoughts: [FIRST, FIRST] });
+      const b = turns({ do: 'plan' });
+      const session = fresh();
+      await handleUtterance(said(first, { session, seq: 1, since: 1 }), { ...w.deps, master: b.master });
+      await handleUtterance(said(rest, { session, seq: 2, since: 1 }), { ...w.deps, master: b.master });
+      assert.equal(b.events.length, 2);
+      assert.doesNotMatch(b.events[1], /34|thirty four|newest part/);
+    }
+  });
+
+  it('takes apart only as a plain true', () => {
+    assert.equal((parseDecision('{"do": "plan", "apart": true}') as { apart?: unknown }).apart, true);
+    for (const apart of ['false', '"true"', '1']) assert.equal('apart' in parseDecision('{"do": "plan", "apart": ' + apart + '}')!, false, apart);
+    assert.equal('apart' in parseDecision('{"do": "plan"}')!, false);
+  });
+
+  it('keeps what was saved to do next through an apart piece', async () => {
+    const w = world({ answers: PASSED, thoughts: [act({ app: 'WhatsApp', steps: ['Close it'], finished: true }), OTHER_PLAN, act({ app: 'WhatsApp', steps: ['Open Gmail'] })] });
+    const deps = { ...w.deps, master: turns({ do: 'plan', then: ['move to Gmail'] }, APART, { do: 'plan' }).master };
+    const session = fresh();
+    const one = await handleUtterance(said('close this and move to Gmail', { session, seq: 1, since: 1 }), deps);
+    await handleUtterance(said(ROOM, { session, seq: 2, since: 1 }), deps);
+    const r = await handleStep(ended({ session, job: { ...NO_JOB, goal: one.doing!, steps: [] } }), deps);
+    assert.match(r.show, /Next: /);
+  });
+
+  it('hands over to the assistant under the number of the apart piece', async () => {
+    const w = world({ answers: PASSED, thoughts: [COMPUTER, OTHER_PLAN] });
+    const deps = { ...w.deps, master: turns({ do: 'plan' }, APART).master };
+    const session = fresh();
+    const asked = 'have my assistant summarise the long report';
+    const one = await handleUtterance(said(asked, { session, seq: 1, since: 1 }), deps);
+    assert.equal(one.hand, true);
+    const r = await handleUtterance(said(ROOM, { session, seq: 2, since: 1 }), deps);
+    assert.equal(r.hand, true);
+    await handOver(session, 2, deps);
+    assert.equal(w.sent.length, 1);
+    assert.equal(w.sent[0].includes(ROOM), false, w.sent[0]);
+  });
+
+  it('a real master carries apart from its reply to the request, its log and its own memory; a backup\'s is not acted on', async () => {
+    const script = 'const nl = String.fromCharCode(10); process.stdin.setEncoding("utf8"); let rest = "";'
+      + 'process.stdin.on("data", (d) => { rest += d; for (let at = rest.indexOf(nl); at >= 0; at = rest.indexOf(nl)) { const line = rest.slice(0, at); rest = rest.slice(at + 1); if (!line) continue;'
+      + ' const c = JSON.parse(line).message.content; const made = { do: "plan", brief: "Their chat.", apart: c.includes("the newest part of it"), why: "room" };'
+      + ' process.stdout.write(JSON.stringify({ type: "result", result: JSON.stringify(made) }) + nl); } });'
+      + 'setInterval(() => {}, 1000);';
+    for (const backup of [false, true]) {
+      const logged: Array<Record<string, unknown>> = [];
+      const histories: string[][] = [];
+      const master = new LiveMaster(
+        async () => (backup ? undefined : { name: 'primary', command: process.execPath, args: ['-e', script], cwd: tmpdir(), env: process.env }),
+        (entry) => logged.push(entry), Date.now,
+        async (event, history) => { histories.push([...history]); return { text: JSON.stringify({ do: 'plan', apart: event.includes('the newest part of it') }), by: 'Groq' }; },
+      );
+      const w = world({ answers: PASSED, thoughts: [FIRST, OTHER_PLAN, FIRST] });
+      const session = fresh();
+      try {
+        const deps = { ...w.deps, master };
+        await handleUtterance(said(ASKED, { session, seq: 1, since: 1 }), deps);
+        const r = await handleUtterance(said(ROOM, { session, seq: 2, since: 1 }), deps);
+        assert.equal(r.launch, backup ? 'com.google.android.youtube' : 'com.whatsapp');
+        assert.deepEqual(logged.filter((entry) => entry.kind === 'master').map((entry) => entry.apart), [undefined, true]);
+        const events = (master as unknown as { sessions: Map<string, { events: string[] }> }).sessions.get(session)!.events;
+        assert.equal(events.filter((line) => /(you|backup Groq) decided plan.* \(the newest part left out\)$/.test(line)).length, 1, events.join('\n'));
+      } finally { master.endAll(); }
+    }
+  });
+
+  const DRAWN_CAT = JSON.stringify({ parts: [{ name: 'head', lines: [[500, 100, 800, 400, 650, 900, 500, 1000, 350, 900, 200, 400, 500, 100]] }, { name: 'nose', lines: [[500, 450, 520, 620, 480, 650]] }] });
+  /** Piece 1 is planned from one reply, the room talk joined to it from another; then the app posts the step of piece 1's job. */
+  const drawn = async (first: Record<string, unknown>, joined: Record<string, unknown>, next: Record<string, unknown> = { steps: ['Tap Brush'] }) => {
+    const w = world({ answers: PASSED, thoughts: [act(first), act(joined), act(next)] });
+    const made: string[] = [];
+    const waited: number[] = [];
+    const deps: LiveDeps = { ...w.deps, draw: async (parts) => { made.push(parts.what); return DRAWN_CAT; }, pause: async (ms) => { waited.push(ms); }, master: turns({ do: 'plan' }, APART, { do: 'plan' }).master };
+    const session = fresh();
+    const one = await handleUtterance(said('draw a cat in my notes', { session, seq: 1, since: 1, full: true }), deps);
+    await handleUtterance(said(ROOM, { session, seq: 2, since: 1, full: true }), deps);
+    const step = () => handleStep(ended({ session, job: { ...one.job!, goal: one.doing! }, done: ['Tap New'], mission: one.mission, full: true }), deps);
+    return { w, made, waited, session, deps, one, step };
+  };
+
+  it('puts the drawing, the sketch and the pace back after room talk', async () => {
+    const AREA = '12,150 to 348,690';
+    const on = await drawn({ draw: AREA, sketch: { what: 'a cat' } }, { steps: ['Tap x'], sketch: { what: 'a dog' } });
+    assert.equal(penUnfinished(on.session, on.deps.now()), true, 'the drawing on the phone is still the cat');
+    const slow = await drawn({ app: 'WhatsApp', steps: ['Tap New'], sketch: { what: 'a cat' }, dwell: 3 }, { steps: ['Tap x'], sketch: { what: 'a dog' }, dwell: 9 });
+    await slow.step();
+    assert.match(slow.w.thought[2].turn, /The lines of "a cat"/);
+    assert.equal(slow.waited.reduce((sum, ms) => sum + ms, 0), 3_000, 'the pace they asked for, not the one made of the room talk');
+  });
+
+  it('does not count room talk as something said about the sketch', async () => {
+    // Said of since it was made, a sketch named a little differently on a later screen replaces the one in hand.
+    const run = await drawn({ app: 'WhatsApp', steps: ['Tap New'], sketch: { what: 'a cat' } }, { steps: ['Tap x'] }, { steps: ['Tap Brush'], sketch: { what: 'the cat' } });
+    await run.step();
+    assert.deepEqual(run.made, ['a cat']);
+  });
+
+  it('puts nothing back when more was said while it waited for the reply that stands', async () => {
+    const RADIO = 'some radio jingle playing';
+    const w = world({ answers: (purpose) => (purpose === 'live-more' ? null : PASSED) });
+    const events: string[] = [];
+    const master = {
+      tell: () => {},
+      decide: async (_s: string, event: string): Promise<MasterDecision> => {
+        events.push(event);
+        return { text: '', brief: '', why: '', by: 'master', ms: 1, do: 'plan', then: event.includes('move to Gmail') ? ['move to Gmail'] : [], ...(event.includes('heard after the rest: “' + RADIO) ? { apart: true as const } : {}) };
+      },
+    };
+    let asked = 0;
+    let free: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => { free = resolve; });
+    const deps: LiveDeps = {
+      ...w.deps, master,
+      ask: async (request, purpose) => (purpose === 'live-sort' && (request.state as { heard: string }).heard.endsWith(ROOM) ? who('ignore', 0.95, meant(0.05)) : w.deps.ask(request, purpose)),
+      think: async (parts) => {
+        w.thought.push(parts);
+        // The request is planned once on its own, and again when the room talk after it was dropped: that one is slow.
+        if (parts.turn.includes('The person just said: ' + JSON.stringify(ASKED)) && ++asked === 2) { await held; return { text: FIRST, by: 'model' }; }
+        // A finished plan is the one that goes on with what was saved to do next.
+        return { text: act({ app: 'WhatsApp', steps: ['Tap Priya'], finished: true }), by: 'model' };
+      },
+    };
+    const session = fresh();
+    await handleUtterance(said(ASKED, { session, seq: 1, since: 1 }), deps);
+    const room = handleUtterance(said(ROOM, { session, seq: 2, since: 1 }), deps);
+    await until(() => asked === 2);
+    const radio = handleUtterance(said(RADIO, { session, seq: 3, since: 1 }), deps);
+    await until(() => events.some((event) => event.includes(RADIO)));
+    const fourth = await handleUtterance(said('and then move to Gmail', { session, seq: 4, since: 1 }), deps);
+    free();
+    await room;
+    assert.equal((await radio).route, 'ignore', 'overtaken');
+    const after = await handleStep(ended({ session, job: { ...NO_JOB, goal: fourth.doing!, steps: [] } }), deps);
+    assert.match(after.show, /Next: /, 'what was saved to do next is still there');
+  });
+
+  it('names no newest part when nothing with words came before, whatever the answer says', async () => {
+    for (const coughed of [false, true]) {
+      const w = world({ answers: PASSED, thoughts: [FIRST] });
+      const deps = { ...w.deps, master: turns(APART).master };
+      const session = fresh();
+      if (coughed) await handleUtterance(said('.', { session, seq: 1, since: 1 }), deps);
+      const r = await handleUtterance(said(ASKED, { session, seq: 2, since: coughed ? 1 : 2 }), deps);
+      assert.deepEqual([r.route, r.heard], ['job', ASKED], String(coughed));
+      assert.ok(w.thought[0].turn.includes('The person just said: ' + JSON.stringify(ASKED)), w.thought[0].turn);
+      assert.equal(w.logged.some((entry) => entry.kind === 'aside'), false);
+    }
+  });
+
+  it('stops or asks as without apart', async () => {
+    const stopped = await two({ second: { ...APART, do: 'stop' } });
+    assert.equal(stopped.second.route, 'stop_job');
+    const asking = await two({ second: { ...APART, do: 'ask', text: 'Did you mean me?' } });
+    assert.deepEqual([asking.second.heard, asking.second.launch], [ASKED + ' ' + ROOM, 'com.google.android.youtube']);
+  });
+
+  it('leaves no words out of later pieces over a running job, whatever the answer says', async () => {
+    const running = { busy: true, doing: 'Open my chat with Priya' };
+    const w = world({ answers: who('adjust', 0.5, meant(0.5)) });
+    const deps = { ...w.deps, master: turns({ do: 'note' }, { do: 'note', apart: true }, { do: 'note' }).master };
+    const session = fresh();
+    await handleUtterance(said('the newest one', { session, seq: 1, since: 1, ...running }), deps);
+    await handleUtterance(said(ROOM, { session, seq: 2, since: 1, ...running }), deps);
+    const r = await handleUtterance(said('and pin it', { session, seq: 3, since: 1, ...running }), deps);
+    assert.equal(r.heard, 'the newest one ' + ROOM + ' and pin it');
+  });
+
+  it('does not lose an addition that was still being planned when the room talked', async () => {
+    const w = world({ answers: PASSED, thoughts: [FIRST, FIRST] });
+    const deps = { ...w.deps, master: turns({ do: 'plan' }, { do: 'plan' }, APART).master };
+    const session = fresh();
+    await handleUtterance(said(ASKED, { session, seq: 1, since: 1 }), deps);
+    const slow = held(w);
+    const addition = handleUtterance(said('and say I am late', { session, seq: 2, since: 1 }), { ...slow.deps, master: deps.master });
+    await until(() => w.thought.length === 2);
+    const r = await handleUtterance(said(ROOM, { session, seq: 3, since: 1 }), deps);
+    slow.free(FIRST);
+    await addition;
+    assert.equal(r.heard, ASKED + ' and say I am late');
+  });
+
+  it('plans the earlier words when the reply made for them was an ignore or a failure', async () => {
+    for (const how of ['ignore', 'failed']) {
+      const w = world({ answers: PASSED, thoughts: [FIRST, FIRST] });
+      let sorted = 0;
+      const deps: LiveDeps = {
+        ...w.deps, master: turns(APART).master,
+        ask: async (request, purpose) => {
+          if (purpose !== 'live-sort' || ++sorted > 1) return w.deps.ask(request, purpose);
+          if (how === 'failed') throw new Error('down');
+          return who('ignore', 0.95, meant(0.05));
+        },
+      };
+      const session = fresh();
+      assert.equal((await handleUtterance(said(ASKED, { session, seq: 1, since: 1 }), deps)).route, how);
+      const r = await handleUtterance(said(ROOM, { session, seq: 2, since: 1 }), deps);
+      assert.deepEqual([r.route, r.heard], ['job', ASKED], how);
+    }
+  });
+
+  it('says nothing from a second planning that more talk has overtaken', async () => {
+    const w = world({ answers: PASSED });
+    const deps = { ...w.deps, master: turns({ do: 'plan' }, APART, { do: 'plan' }).master };
+    const gates: Array<(text: string) => void> = [];
+    const slow: LiveDeps = { ...deps, think: (parts) => { w.thought.push(parts); return new Promise((resolve) => { gates.push((text) => resolve({ text, by: 'model' })); }); } };
+    const session = fresh();
+    const first = handleUtterance(said(ASKED, { session, seq: 1, since: 1 }), slow);
+    await until(() => gates.length === 1);
+    const room = handleUtterance(said(ROOM, { session, seq: 2, since: 1 }), slow);
+    await until(() => gates.length === 2);
+    gates[1](OTHER_PLAN);
+    await until(() => gates.length === 3);
+    const third = handleUtterance(said('and say I am late', { session, seq: 3, since: 1 }), slow);
+    await until(() => gates.length === 4);
+    gates[0](OTHER_PLAN);
+    gates[2](FIRST);
+    assert.equal((await room).route, 'ignore');
+    gates[3](FIRST);
+    assert.equal((await third).heard, ASKED + ' and say I am late');
+    await first;
+  });
+
+  it('puts no half of a PIN back together in what is planned again', async () => {
+    const w = world({ answers: PASSED });
+    const deps = { ...w.deps, master: turns({ do: 'plan' }, { do: 'plan' }, APART).master };
+    const gates: Array<(text: string) => void> = [];
+    const slow: LiveDeps = { ...deps, think: (parts) => { w.thought.push(parts); return new Promise((resolve) => { gates.push((text) => resolve({ text, by: 'model' })); }); } };
+    const session = fresh();
+    const first = handleUtterance(said('open the bank page for me and the PIN is 12', { session, seq: 1, since: 1 }), slow);
+    await until(() => gates.length === 1);
+    const rest = handleUtterance(said('34 and then show me the balance', { session, seq: 2, since: 1 }), slow);
+    await until(() => gates.length === 2);
+    const third = handleUtterance(said(ROOM, { session, seq: 3, since: 1 }), slow);
+    await until(() => gates.length === 3);
+    gates[2](FIRST);
+    await until(() => gates.length === 4);
+    gates.forEach((free) => free(FIRST));
+    const r = await third;
+    await Promise.all([first, rest]);
+    assert.doesNotMatch(r.heard + w.thought[3].turn, /34/);
+  });
+
+  it('keeps the talk in the order it was said after two room pieces', async () => {
+    const w = world({ answers: PASSED, thoughts: [FIRST, OTHER_PLAN, OTHER_PLAN, FIRST] });
+    const deps = { ...w.deps, master: turns({ do: 'plan' }, APART, APART, { do: 'plan' }).master };
+    const session = fresh();
+    const one = await handleUtterance(said(ASKED, { session, seq: 1, since: 1 }), deps);
+    await handleUtterance(said(ROOM, { session, seq: 2, since: 1 }), deps);
+    await handleUtterance(said('goal, what a goal', { session, seq: 3, since: 1 }), deps);
+    await handleUtterance(said('the newest message there', { session, seq: 4, since: 4, doing: one.doing }), deps);
+    const lines = w.thought[3].turn.split('\n').filter((line) => /^(Person|Phone|Overheard): /.test(line));
+    assert.deepEqual(lines, ['Person: ' + ASKED, 'Phone: ' + one.show, 'Overheard: ' + ROOM, 'Overheard: goal, what a goal']);
+  });
+
+  it('keeps what the request left when it was planned again after dropped talk, and more room talk followed', async () => {
+    const run = async (third: boolean) => {
+      const w = world({ answers: PASSED });
+      const deps: LiveDeps = {
+        ...w.deps,
+        master: {
+          tell: () => {},
+          decide: async (_s: string, event: string): Promise<MasterDecision> => ({
+            text: '', brief: '', why: '', by: 'master', ms: 1, do: 'plan', then: event.includes('newest part') ? [] : ['move to Gmail'],
+            ...(event.includes('newest part') ? { apart: true as const } : {}),
+          }),
+        },
+        ask: async (request, purpose) => (purpose === 'live-sort' && (request.state as { heard: string }).heard.endsWith(ROOM) ? who('ignore', 0.95, meant(0.05)) : w.deps.ask(request, purpose)),
+        think: async (parts) => { w.thought.push(parts); return { text: act({ app: 'WhatsApp', steps: ['Tap Priya'], finished: true }), by: 'model' }; },
+      };
+      const session = fresh();
+      await handleUtterance(said(ASKED, { session, seq: 1, since: 1 }), deps);
+      let last = await handleUtterance(said(ROOM, { session, seq: 2, since: 1 }), deps);
+      if (third) last = await handleUtterance(said('goal, what a goal', { session, seq: 3, since: 1 }), deps);
+      assert.equal(last.route, 'job');
+      // The job of the finished plan did not go well: the planner looks, with what was done so far.
+      await handleStep(ended({ session, job: { ...NO_JOB, goal: last.doing!, steps: ['Tap Priya'] }, status: 'failed', why: 'no such button' }), deps);
+      return /So far:\n(?:- .*\n)+/.exec(w.thought[w.thought.length - 1].turn)?.[0] ?? '';
+    };
+    const [without, withIt] = [await run(false), await run(true)];
+    assert.match(without, /opened WhatsApp/);
+    assert.equal(withIt, without);
   });
 });
 
@@ -2594,11 +3074,12 @@ describe('live voice control: shared web search, master backup and weak-backup n
     assert.match(down.thought[1].turn, /The web search did not answer just now\./);
     assert.ok(down.logged.some((entry) => entry.kind === 'web' && entry.found === 'failed'));
 
-    const twice = world({ answers: who('planner', 0.95), thoughts: ['{"web":"first"}', '{"web":"second"}'] });
+    const twice = world({ answers: who('planner', 0.95), thoughts: ['{"web":"first"}', '{"web":"second"}', '{"web":"third"}', '{"web":"fourth"}'] });
     const queries: string[] = [];
     twice.deps.webSearch = async (query) => { queries.push(query); return 'a fact'; };
     const r3 = await handleUtterance(said('search something'), twice.deps);
-    assert.deepEqual([r3.route, r3.show, twice.thought.length, queries], ['done', 'I could not find that on the web just now.', 2, ['first']]);
+    // A second look with other words is made; one that never ends in an answer is offered to the assistant, not given up (28 Dec 2026).
+    assert.deepEqual([r3.route, r3.pending?.kind, twice.thought.length, queries, twice.sent.length], ['ask', 'hand', 4, ['first', 'second'], 0]);
   });
 
   it('reads the Tavily key from env or an isolated secrets.env', () => {
@@ -2867,13 +3348,35 @@ describe('live voice control: shared web search, master backup and weak-backup n
     const urls: string[] = [];
     const fake = (async (url: string) => {
       urls.push(String(url));
-      return new Response(JSON.stringify(String(url).includes('geocoding') ? { results: [{ name: 'Pune', country: 'India', latitude: 18.52, longitude: 73.86 }] } : { daily: { time: ['2026-12-21'], weather_code: [0], temperature_2m_max: [31], temperature_2m_min: [18] } }));
+      return new Response(JSON.stringify(String(url).includes('geocoding') ? { results: [{ name: 'Pune', country: 'India', country_code: 'IN', population: 3124458, latitude: 18.52, longitude: 73.86 }] } : { daily: { time: ['2026-12-21'], weather_code: [0], temperature_2m_max: [31], temperature_2m_min: [18] } }));
     }) as unknown as typeof fetch;
     assert.equal(await weatherDigest('Pune', fake, Date.parse('2026-12-21T11:00:00Z')), 'Pune, India: Today 18–31°C, clear.');
     assert.match(urls[0], /geocoding-api\.open-meteo\.com\/v1\/search\?/);
     assert.match(decodeURIComponent(urls[1]), /latitude=18\.52&longitude=73\.86/);
     assert.equal(await weatherDigest('Atlantis', (async () => new Response(JSON.stringify({ results: [] }))) as unknown as typeof fetch), null);
     assert.equal(await weatherDigest('Pune', (async () => new Response('x', { status: 429 })) as unknown as typeof fetch), null);
+  });
+
+  it('maps old city name Bengaluru for weather lookup', async () => {
+    const urls: string[] = [];
+    const fake = (async (url: string) => {
+      urls.push(String(url));
+      const hasGeocoding = String(url).includes('geocoding');
+      const hasBengaluru = String(url).includes('name=Bengaluru');
+      if (hasGeocoding && hasBengaluru) {
+        return new Response(JSON.stringify({ results: [{ name: 'Bengaluru', country: 'India', country_code: 'IN', population: 8443502, latitude: 12.97, longitude: 77.59 }] }));
+      }
+      if (hasGeocoding) {
+        return new Response(JSON.stringify({ results: [] }));
+      }
+      return new Response(JSON.stringify({ daily: { time: ['2026-12-21'], weather_code: [0], temperature_2m_max: [31], temperature_2m_min: [18] } }));
+    }) as unknown as typeof fetch;
+    // Bangalore should be mapped to Bengaluru, so the geocoder must see name=Bengaluru
+    const result = await weatherDigest('Bangalore', fake, Date.parse('2026-12-21T11:00:00Z'));
+    assert.equal(result, 'Bengaluru, India: Today 18–31°C, clear.');
+    assert.match(urls[0], /name=Bengaluru/);
+    // Old name without mapping should fail
+    assert.equal(await weatherDigest('Bombay', fake), null);
   });
 
   it('one lookup: weather for a place, else Tavily, else Exa, else the news feed; Tavily and Exa rest when maxed', async () => {
@@ -2890,7 +3393,7 @@ describe('live voice control: shared web search, master backup and weak-backup n
           if (o.exa !== undefined && o.exa !== 200) return new Response('{"error":"rate"}', { status: o.exa });
           return new Response('event: message\ndata: ' + JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: o.exaAnswer ?? exaText }] } }));
         }
-        if (at.includes('open-meteo')) return new Response(JSON.stringify(at.includes('geocoding') ? { results: at.includes('Atlantis') ? [] : [{ name: 'Pune', country: 'India', latitude: 1, longitude: 1 }] } : { daily: { time: ['2026-12-21'], weather_code: [1], temperature_2m_max: [30], temperature_2m_min: [20] } }));
+        if (at.includes('open-meteo')) return new Response(JSON.stringify(at.includes('geocoding') ? { results: at.includes('Atlantis') ? [] : [{ name: 'Pune', country: 'India', country_code: 'IN', latitude: 1, longitude: 1 }] } : { daily: { time: ['2026-12-21'], weather_code: [1], temperature_2m_max: [30], temperature_2m_min: [20] } }));
         return o.feed === null ? new Response('no', { status: 503 }) : new Response('<rss><channel><item><title>Top story</title><pubDate>Mon, 21 Dec 2026 09:30:00 GMT</pubDate><source>NDTV</source></item></channel></rss>');
       }) as unknown as typeof fetch;
     const now = Date.parse('2026-12-21T11:00:00Z');
@@ -3289,5 +3792,350 @@ describe('live voice control: room talk and the record of the day (24 Dec 2026)'
     twice.deps.findTalk = () => '';
     assert.equal((await handleUtterance(said('what did I say'), twice.deps)).show, 'I could not find that in what was said.');
     assert.equal(twice.thought.length, 2);
+  });
+});
+
+describe('live voice control: step lists with checkpoints (27 Dec 2026)', () => {
+  const req = (body: unknown) => ({ body: Buffer.from(JSON.stringify(body)) }) as unknown as Parameters<typeof handleVoiceLiveRoute>[0];
+  const post = async (path: string, body: unknown, deps: LiveDeps, role = 'operator') => handleVoiceLiveRoute(req(body), 'POST', ['voice-live', path], role, deps);
+  const steps = ['Tap Display => the display settings', 'Tap Theme'];
+  const route = act({ app: 'WhatsApp', steps });
+  /** What the app does with a reply: it sends the job back as JSON. */
+  const sent = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+  /** A home of its own for the switch file; the real one is never touched. */
+  async function atHome<T>(run: (home: string) => Promise<T>): Promise<T> {
+    const home = mkdtempSync(join(tmpdir(), 'live-checks-'));
+    const had = process.env.PA_HOME;
+    process.env.PA_HOME = home;
+    try {
+      return await run(home);
+    } finally {
+      if (had === undefined) delete process.env.PA_HOME; else process.env.PA_HOME = had;
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  it('reads what a step brings up, and strips it from the step even when nobody can check', () => {
+    const on = parsePlan(route, 'g', APPS, true)?.job;
+    assert.deepEqual([on?.steps, on?.expect], [['Tap Display', 'Tap Theme'], ['the display settings', '']]);
+    const off = parsePlan(route, 'g', APPS)?.job;
+    assert.deepEqual([off?.steps, off && 'expect' in off], [['Tap Display', 'Tap Theme'], false]);
+    assert.equal('expect' in parsePlan(act({ steps: ['Tap Theme'] }), 'g', APPS, true)!.job!, false);
+    assert.equal(parsePlan(act({ steps: ['Tap A => ' + 'x'.repeat(200)] }), 'g', APPS, true)?.job?.expect?.[0].length, 100);
+    assert.deepEqual(parsePlan(act({ steps: ['Type => in the box => the list'] }), 'g', APPS, true)?.job?.expect, ['the list']);
+    assert.doesNotMatch(parsePlan(act({ steps: ['Type => in the box => the list'] }), 'g', APPS, true)!.job!.steps[0], /=>/);
+    const dropped = parsePlan(act({ app: 'WhatsApp', steps: ['Open WhatsApp => the chats', 'Tap Kavita => the chat', 'Tap the box'] }), 'g', APPS, true)?.job;
+    assert.deepEqual([dropped?.steps, dropped?.expect], [['Tap Kavita', 'Tap the box'], ['the chat', '']]);
+    const two = parsePlan(act({ steps: ['Touch 90,110: the video, then touch 180,145: the pause button => paused'] }), 'g', APPS, true)?.job;
+    assert.deepEqual([two?.steps, two?.expect], [['Touch 90,110: the video', 'touch 180,145: the pause button'], ['', 'paused']]);
+    const thought = parseThought(route, 'g', APPS, true);
+    assert.deepEqual(thought?.do === 'act' && thought.plan.job?.expect, ['the display settings', '']);
+  });
+
+  it('asks for the whole route only from a phone that checks', async () => {
+    assert.match(CHECKS_LINE, /^This phone checks the screen by itself after a step, so do not stop at 3: /);
+    assert.match(CHECKS_LINE, /"Tap Display => the display settings"/);
+    for (const checks of [true, false]) {
+      const w = world({ answers: who('planner', 0.98), thoughts: route });
+      const r = await handleUtterance(said('show me the theme', checks ? { checks } : {}), w.deps);
+      assert.equal(w.thought[0].turn.includes(CHECKS_LINE + '\nThe person just said: '), checks);
+      assert.deepEqual([r.job?.steps, r.job?.expect], [['Tap Display', 'Tap Theme'], checks ? ['the display settings', ''] : undefined]);
+      const after = world({ thoughts: route });
+      const next = await handleStep(ended({ ...(checks ? { checks } : {}), mission: { goal: 'show the theme', turns: 1, trail: [] } }), after.deps);
+      assert.equal(after.thought[0].turn.includes('This phone checks'), checks);
+      assert.equal(next.job?.expect !== undefined, checks);
+    }
+  });
+
+  it('tells of the double tap only a phone that has it, at the start and in the middle of a job', async () => {
+    assert.match(DOUBLE_TAP_LINE, /"Double-tap 180,420: the map", in pixels of the picture\.$/);
+    for (const doubleTap of [true, false]) {
+      const more = doubleTap ? { doubleTap } : {};
+      const w = world({ answers: who('planner', 0.98), thoughts: route });
+      await handleUtterance(said('zoom into the map', more), w.deps);
+      assert.equal(w.thought[0].turn.includes(DOUBLE_TAP_LINE), doubleTap);
+      const after = world({ thoughts: route });
+      await handleStep(ended({ ...more, mission: { goal: 'zoom into the map', turns: 1, trail: [] } }), after.deps);
+      assert.equal(after.thought[0].turn.includes(DOUBLE_TAP_LINE), doubleTap);
+    }
+  });
+
+  it('takes "double_tap" from the body of an utterance and of a step, only when it is true and with full access', async () => {
+    for (const [double_tap, full] of [[true, true], [undefined, true], ['yes', true], [true, undefined], [true, 'yes']]) {
+      const more = { ...(double_tap === undefined ? {} : { double_tap }), ...(full === undefined ? {} : { full }) };
+      const told = double_tap === true && full === true;
+      const w = world({ answers: who('planner', 0.98), thoughts: route });
+      await post('utterance', { session: fresh(), text: 'zoom into the map', apps: APPS, ...more }, w.deps);
+      assert.equal(w.thought[0].turn.includes(DOUBLE_TAP_LINE), told, 'utterance ' + JSON.stringify(more));
+      const after = world({ thoughts: route });
+      await post('step', { session: fresh(), heard: 'x', job: NO_JOB, status: 'done', done: [], mission: { goal: 'zoom into the map', turns: 1, trail: [] }, front_app: 'Maps', screen: 'Map', apps: APPS, ...more }, after.deps);
+      assert.equal(after.thought[0].turn.includes(DOUBLE_TAP_LINE), told, 'step ' + JSON.stringify(more));
+    }
+  });
+
+  it('tells every phone that there is no pinch and to give no cause the screen does not show', () => {
+    assert.match(TALK_STABLE, /There is no two-finger pinch: never write one as a step and never promise it\./);
+    assert.match(TALK_STABLE, /never give a cause the screen does not show\./);
+  });
+
+  it('says how to zoom without a pinch: a zoom button, another way it is told of, or that it cannot', () => {
+    const how = 'There is no two-finger pinch: never write one as a step and never promise it. To zoom, use a zoom button the screen shows, unless told of another way; with neither, say you cannot zoom here.';
+    assert.ok(TALK_STABLE.includes(how));
+    // Never in the shared words: only a phone that has the double tap is told of it, beside them.
+    assert.doesNotMatch(TALK_STABLE, /double[- ]?tap|tap twice/i);
+  });
+
+  it('keeps each check beside its step when a job is cut short', async () => {
+    const made = world({ answers: who('planner', 0.98), thoughts: act({
+      app: 'whatsapp', steps: ['Tap the chat Priya => the chat', 'Type the message => the text in the box', 'Tap Send'],
+      values: { message: { what: 'the message', text: 'see you at the usual place tonight' } },
+    }) });
+    const typed = await handleUtterance(said('message Priya', { checks: true }), made.deps);
+    assert.deepEqual([typed.job?.steps, typed.job?.expect], [['Tap the chat Priya'], ['the chat']]);
+    const job = { goal: 'message Priya', steps: ['Type the message', 'Tap Send', 'Go back'], expect: ['', '', 'the chat list'], values: { message: 'hi' }, notes: {}, plain: ['message'] };
+    const asked = await handleStep(ended({ heard: 'message Priya', job, status: 'needs_you', done: ['Type the message'], button: 'Send', x: 1, y: 2 }), world().deps);
+    const rest = (asked.pending as Press).rest;
+    assert.deepEqual([rest?.steps, rest?.expect], [['Go back'], ['the chat list']]);
+    const yes = await handleStep(ended({ full: true, frontApp: 'Gemini', job: { ...NO_JOB, steps: ['Tap Send', 'Go back'], expect: ['', 'the list'] }, status: 'needs_you', button: 'Send', x: 1, y: 2 }),
+      world({ answers: { reaches: { type: 'noul', noul: 0.01 } } }).deps);
+    assert.deepEqual([yes.route, yes.job?.steps, yes.job?.expect], ['press', ['Go back'], ['the list']]);
+  });
+
+  it('takes checks only while the switch file is absent, and keeps a job\'s checks only when they line up', () => atHome(async (home) => {
+    const turn = async (checks: unknown): Promise<[string, LiveReply]> => {
+      const w = world({ answers: who('planner', 0.98), thoughts: route });
+      const r = (await post('utterance', { session: fresh(), text: 'show me the theme', apps: APPS, ...(checks === undefined ? {} : { checks }) }, w.deps)).body as LiveReply;
+      return [w.thought[0].turn, r];
+    };
+    assert.deepEqual((await turn(true))[1].job?.expect, ['the display settings', '']);
+    for (const not of [undefined, 'yes']) assert.equal((await turn(not))[1].job?.expect, undefined);
+    mkdirSync(join(home, 'live-mode'), { recursive: true });
+    writeFileSync(join(home, 'live-mode', 'checks.off'), '');
+    const [line, off] = await turn(true);
+    assert.deepEqual([line.includes('This phone checks'), off.job?.expect, off.job?.steps], [false, undefined, ['Tap Display', 'Tap Theme']]);
+    rmSync(join(home, 'live-mode', 'checks.off'));
+    assert.ok((await turn(true))[1].job?.expect, 'read each time');
+
+    // The job a real reply carried goes back up through the route, with a press Jev calls final in it.
+    const job = sent((await turn(true))[1].job!);
+    const press = async (with_: unknown) => ((await post('step', { session: fresh(), heard: 'x', job: with_, status: 'needs_you', done: [], button: 'Send', x: 1, y: 2, front_app: 'YouTube', screen: 'x', apps: APPS }, world().deps)).body as LiveReply).pending as Press;
+    const first = await press({ ...job, steps: ['Tap Send', ...job.steps], expect: ['', ...job.expect!] });
+    assert.deepEqual([first.rest?.steps, first.rest?.expect], [job.steps, job.expect]);
+    for (const bad of [{ expect: ['a'] }, { expect: ['a', 'b', 'c', 'd'] }, { expect: 'a' }, { expect: ['a', 2, 'c'] }, { steps: ['Tap Send', '', ...job.steps], expect: ['a', 'b', 'c', 'd'] }]) {
+      const made = await press(Object.assign({}, job, { steps: ['Tap Send', ...job.steps], expect: ['', 'x', ''] }, bad));
+      assert.equal(made.rest?.expect, undefined, JSON.stringify(bad));
+    }
+    // cleanPending: the rest survives the trip back with the yes.
+    const yes = (await post('utterance', { session: fresh(), text: 'yes', apps: APPS, pending: sent(first) }, world({ answers: confirm('yes', 0.99) }).deps)).body as LiveReply;
+    assert.deepEqual([yes.route, yes.job?.steps, yes.job?.expect], ['press', job.steps, job.expect]);
+    const long = await press({ ...job, steps: ['Tap Send', 'Tap A'], expect: ['', 'y'.repeat(300)] });
+    assert.equal(long.rest?.expect?.[0].length, 100);
+  }));
+
+  it('logs where the phone\'s time went, how long the job was out and how many checks went with it', () => atHome(async () => {
+    const w = world({ answers: who('planner', 0.98), thoughts: [route, route] });
+    const session = fresh();
+    const r = (await post('utterance', { session, text: 'show me the theme', apps: APPS, checks: true }, w.deps)).body as LiveReply;
+    w.later(4200);
+    const times = {
+      spent: { jev: 300.4, screen: 900, press: 20, sleep: 5, pause: -1 }, phone_ms: 2000, open_ms: 1500, look_ms: 'long', jev_calls: 3, checks_made: 1,
+      checks_failed: 0, load_waits: null, other: 7,
+    };
+    await post('step', { session, heard: 'x', job: sent(r.job), status: 'done', done: r.job!.steps, mission: r.mission, front_app: 'WhatsApp', screen: 'Theme', apps: APPS, checks: true, ...times }, w.deps);
+    const line = w.logged.find((entry) => entry.kind === 'step')!;
+    const phone = { jev: 300, screen: 900, press: 20, phone_ms: 2000, open_ms: 1500, jev_calls: 3, checks: 1, checks_failed: 0 };
+    assert.deepEqual([line.phone, line.expects], [phone, 1]);
+    assert.equal(w.logged.find((entry) => entry.kind === 'utterance')!.expects, 1, 'the reply to what was said logs its checks too');
+    assert.ok((line.since as number) >= 4200, String(line.since));
+    w.later(1000);
+    const asked = w.thought.length;
+    const answer = await post('timing', { session, steps: 2, status: 'done', ...times }, w.deps);
+    assert.deepEqual([answer.status, answer.body, w.thought.length], [200, { ok: true }, asked]);
+    const timing = w.logged.find((entry) => entry.kind === 'timing')!;
+    await post('utterance', { session: fresh(), text: 'go back', apps: APPS, checks: true }, w.deps);
+    assert.equal(w.logged.at(-1)!.expects, undefined, 'no job, no count');
+    assert.deepEqual([timing.session, timing.status, timing.steps, timing.phone], [session, 'done', 2, phone]);
+    assert.ok((timing.since as number) >= 1000, String(timing.since));
+    await post('timing', { session: fresh(), steps: 'x', status: 'opened' }, w.deps);
+    const unknown = w.logged.filter((entry) => entry.kind === 'timing')[1];
+    assert.deepEqual([unknown.since, unknown.phone, unknown.steps], [undefined, undefined, undefined]);
+    assert.equal((await post('timing', { session }, w.deps, 'member')).status, 403);
+  }));
+
+  it('sends a final press that has a check without the rest of the job, and the planner looks after it', async () => {
+    const job = { goal: 'message Priya', steps: ['Type the message', 'Tap Send', 'Go back'], expect: ['', 'the message is sent', 'the chat list'], values: { message: 'hi' }, notes: {}, plain: ['message'] };
+    const kept = { goal: 'message Priya', turns: 2, trail: ['opened WhatsApp -> Tap the chat Priya'] };
+    const planned = 'Planned: Type the message, then Tap Send, then Go back';
+    const press = { status: 'needs_you', why: 'this press may be final', button: 'Send', x: 1, y: 2, job, done: ['Type the message'] };
+    const free = { answers: { reaches: { type: 'noul', noul: 0.01 } } } as const;
+    /** The step the phone posts once it has made the press: the reply's own mission goes back with it. */
+    const after = async (session: string, mission: LiveReply['mission']) => {
+      const w = world({ thoughts: act({ steps: ['Tap Theme'] }) });
+      const next = await handleStep(ended({ session, status: 'done', mission: sent(mission), frontApp: 'WhatsApp', screen: 'Chat' }), w.deps);
+      assert.equal(w.thought.length, 1, 'the planner is asked');
+      assert.notEqual(next.route, 'done');
+      // The mark for what worked sits behind the press, never behind what was only expected.
+      assert.match(w.thought[0].turn, /not checked yet: the message is sent\. (?:Pressed Send|Press Send after a yes) \[done\]/);
+      return w.thought[0].turn;
+    };
+    for (const mission of [undefined, kept]) {
+      const session = fresh();
+      const r = await handleStep(ended({ ...press, session, full: true, frontApp: 'Gemini', ...(mission ? { mission } : {}) }), world(free).deps);
+      const line = 'Expected next, not checked yet: the message is sent. Pressed Send';
+      assert.deepEqual([r.route, r.job, r.mission], ['press', undefined, { goal: r.mission!.goal, turns: mission?.turns ?? 0, trail: [...(mission?.trail ?? [planned]), line] }]);
+      assert.ok((await after(session, r.mission)).includes(line));
+    }
+    for (const mission of [undefined, kept]) {
+      const session = fresh();
+      const asked = await handleStep(ended({ ...press, session, ...(mission ? { mission } : {}) }), world().deps);
+      const pending = asked.pending as Press;
+      const line = 'Expected next, not checked yet: the message is sent. Press Send after a yes';
+      assert.deepEqual([pending.rest, pending.mission?.turns, pending.mission?.trail], [undefined, mission?.turns ?? 0, [...(mission?.trail ?? [planned]), line]]);
+      const yes = (await post('utterance', { session, text: 'yes', apps: APPS, pending: sent(pending) }, world({ answers: confirm('yes', 0.99) }).deps)).body as LiveReply;
+      assert.deepEqual([yes.route, yes.job, yes.mission?.trail], ['press', undefined, pending.mission?.trail]);
+      assert.ok((await after(session, yes.mission)).includes(line));
+    }
+    // The last step of a list: nothing is left to drop, and the planner still looks.
+    const last = await handleStep(ended({ ...press, job: { ...job, steps: ['Type the message', 'Tap Send'], expect: ['', 'the message is sent'] }, full: true, frontApp: 'Gemini' }), world(free).deps);
+    assert.deepEqual([last.route, last.job, last.mission?.trail.length], ['press', undefined, 2]);
+    // No check on the pressed step: as before.
+    const plain = await handleStep(ended({ ...press, job: { ...job, expect: ['', '', 'the chat list'] }, full: true, frontApp: 'Gemini' }), world(free).deps);
+    assert.deepEqual([plain.job?.steps, plain.job?.expect, plain.mission], [['Go back'], ['the chat list'], undefined]);
+  });
+
+  it('goes on with the planner when the last check failed', async () => {
+    const job = { goal: 'show the theme', steps: ['Tap Display', 'Tap Theme'], expect: ['', 'the theme list'], values: {}, notes: {}, plain: [] };
+    const w = world({ thoughts: act({ steps: ['Tap Theme'] }) });
+    const why = 'after "Tap Theme" the screen does not show: the theme list';
+    const r = await handleStep(ended({ job, status: 'handed_back', why, done: job.steps }), w.deps);
+    assert.deepEqual([r.route, r.job?.steps], ['job', ['Tap Theme']]);
+    assert.ok(w.thought[0].turn.includes('Jev stopped after 2 of 2 steps: ' + why));
+  });
+
+  /** One talk of a phone with full access that checks; every job and mission goes back as the server sent it. */
+  function talk(finishedSteps: string[], more: (purpose: string) => LiveAnswers = () => ({})) {
+    const session = fresh();
+    let sorter = 'planner';
+    const w = world({
+      answers: (purpose) => ({ ...who(sorter, 0.98), reaches: { type: 'noul', noul: 0.01 }, confirm: { choice: 'yes', probabilities: { yes: 0.99 } }, ...more(purpose) }),
+      thoughts: act({ steps: finishedSteps, finished: true }),
+    });
+    const on = { session, checks: true, full: true, frontApp: 'Gemini' };
+    return {
+      w,
+      sortAs: (choice: string) => { sorter = choice; },
+      say: (text: string, pending?: LivePending) => handleUtterance(said(text, { ...on, ...(pending ? { pending: sent(pending) } : {}) }), w.deps),
+      back: (reply: LiveReply, step: Partial<Parameters<typeof handleStep>[0]>) => handleStep(ended({
+        ...on, ...(reply.job ? { job: sent(reply.job) } : {}), ...(reply.mission ? { mission: sent(reply.mission) } : {}), ...step,
+      }), w.deps),
+    };
+  }
+  const NEXT = { status: 'needs_you', why: 'this press may be final', button: 'Next', x: 1, y: 2 };
+
+  /** The phone makes every press it is told to, until something else comes. */
+  async function pressing(t: ReturnType<typeof talk>, first: LiveReply) {
+    let reply = first;
+    const presses: LiveReply[] = [];
+    for (let round = 0; round < 100 && (reply.route === 'job' || reply.route === 'press'); round++) {
+      if (reply.route === 'press') presses.push(reply);
+      reply = await t.back(reply, reply.route === 'press' ? { status: 'done' } : NEXT);
+    }
+    return { reply, presses };
+  }
+
+  it('presses the same checked press at most twice on a finished list planned again, then asks', async () => {
+    const t = talk(['Tap Next => the next page']);
+    const { reply, presses } = await pressing(t, await t.say('go to the next page'));
+    assert.deepEqual([presses.length, reply.route, reply.pending?.kind], [2, 'ask', 'press']);
+    // The count and the trail go on from the finished plan.
+    assert.deepEqual(presses.map((r) => r.mission?.turns), [1, 2]);
+    assert.equal(presses[0].mission?.trail.some((line) => line.startsWith('Planned: ')), false);
+    // A yes presses once, and the same press is asked about again, not made by itself.
+    const yes = await t.say('yes', reply.pending);
+    assert.equal(yes.route, 'press');
+    const again = await pressing(t, yes);
+    assert.deepEqual([again.presses.length, again.reply.route], [1, 'ask']);
+  });
+
+  it('ends a finished list whose last check keeps failing, by the stuck and turn limits', async () => {
+    const rounds = async (step: (n: number, reply: LiveReply) => Partial<Parameters<typeof handleStep>[0]>, met = 0.95) => {
+      const t = talk(['Tap Display', 'Tap Theme => the theme list'], (purpose): LiveAnswers => (purpose === 'live-met' ? { met: { type: 'noul', noul: met } } : {}));
+      let reply = await t.say('show the theme');
+      let n = 0;
+      while (reply.route === 'job' && n < 100) reply = await t.back(reply, step(++n, reply));
+      assert.deepEqual([reply.route, reply.pending?.kind], ['ask', 'hand'], reply.show);
+      return n;
+    };
+    const failed = (why: string) => (_n: number, reply: LiveReply) => ({ status: 'handed_back', why, done: reply.job!.steps });
+    assert.equal(await rounds(failed('after "Tap Theme" the screen does not show: the theme list')), 3, 'the same trouble');
+    assert.equal(await rounds((n, reply) => ({ status: 'handed_back', why: 'trouble ' + n, done: reply.job!.steps })), LIVE_MISSION_TURNS, 'another each time');
+    assert.equal(await rounds((_n, reply) => ({ status: 'done', done: reply.job!.steps }), 0.1), LIVE_MISSION_TURNS, 'never met');
+  });
+
+  it('says Done for a finished list that went well, with no model asked again', async () => {
+    const t = talk(['Tap Display', 'Tap Theme => the theme list']);
+    const first = await t.say('show the theme');
+    assert.deepEqual([first.route, first.mission], ['job', undefined]);
+    const last = await t.back(first, { status: 'done', done: first.job!.steps });
+    assert.deepEqual([last.route, last.mission, t.w.thought.length], ['done', undefined, 1]);
+    assert.match(last.show, /^Done: /);
+  });
+
+  it('starts a later request with the same words from the beginning', async () => {
+    let met = 0.95;
+    const t = talk(['Tap Next => the next page'], (purpose): LiveAnswers => (purpose === 'live-met' ? { met: { type: 'noul', noul: met } } : {}));
+    await pressing(t, await t.say('Tap Next'));
+    // Planned anew: pressed again without a question, and counted from the start.
+    const anew = await t.back(await t.say('Tap Next'), NEXT);
+    assert.deepEqual([anew.route, anew.mission?.turns, anew.mission?.trail.length], ['press', 1, 2]);
+    // Taken at once by Jev, with no model: nothing of the finished plan before it is counted.
+    t.sortAs('jev');
+    const quick = await t.say('Tap Next');
+    assert.deepEqual([quick.route, quick.job?.steps], ['job', ['Tap Next']]);
+    met = 0.1;
+    const looked = await t.back(quick, { status: 'done', done: ['Tap Next'] });
+    assert.equal(looked.route, 'job');
+    const turn = t.w.thought[t.w.thought.length - 1].turn;
+    assert.match(turn, /Planned: Tap Next/);
+    assert.equal(turn.includes('On it -> '), false, 'the trail of the plan before is not carried');
+  });
+
+  it('holds back a finished list\'s last press once, not again each time it is planned the same', async () => {
+    const t = talk(['Tap Pay => the payment is done'], (purpose): LiveAnswers => (purpose === 'live-ready' ? { met: { type: 'noul', noul: 0.1 } } : {}));
+    let reply = await t.say('pay the bill');
+    let n = 0;
+    while (reply.route === 'job' && n < 100) {
+      n++;
+      reply = await t.back(reply, { ...NEXT, button: 'Pay' });
+    }
+    // Held the first time, planned the same, and then it goes to the yes or no that paying always gets.
+    assert.deepEqual([n, reply.route, t.w.thought.length], [2, 'ask', 2]);
+  });
+});
+
+describe('live voice control: the saved note card', () => {
+  it('stores the whole note as the card\'s answer, and the same key finds the same card', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'vi-live-card-'));
+    const hadNotify = process.env.PA_NOTIFY_DISABLED;
+    process.env.PA_NOTIFY_DISABLED = '1';
+    const db = openLedger(join(home, 'voice-inbox', 'ledger.sqlite'));
+    try {
+      upsertTenant(db, { telegramUserId: 1, telegramChatId: 0 });
+      const deps = defaultLiveDeps(join(home, 'voice-inbox', 'live-mode'), { toAssistant: async () => true });
+      const note = {
+        title: 'Shopping note',
+        short: 'Saved the shopping note.',
+        body: 'Buy rice and lentils. The shop closes at eight, so go before dinner.',
+        key: 'live-note-test-1',
+      };
+      const first = await deps.card!(note);
+      assert.ok(first, 'the card was written');
+      assert.equal((db.prepare('SELECT result_summary FROM tasks WHERE task_id = ?').get(first.task) as { result_summary: string }).result_summary, note.body);
+      assert.equal((await deps.card!(note))?.task, first.task);
+    } finally {
+      db.close();
+      rmSync(home, { recursive: true, force: true });
+      if (hadNotify === undefined) delete process.env.PA_NOTIFY_DISABLED; else process.env.PA_NOTIFY_DISABLED = hadNotify;
+    }
   });
 });

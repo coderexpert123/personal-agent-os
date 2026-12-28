@@ -507,4 +507,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # A Windows pipe defaults to cp1252, which cannot print a rupee sign.
+    for _stream in (sys.stdout, sys.stderr):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main())

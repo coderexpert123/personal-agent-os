@@ -80,10 +80,10 @@ describe('unknown state word (app.js, WP-T3)', () => {
   it('U3: the nine known states keep their words and log nothing', () => {
     const { stateWord, warns } = makeSandbox();
     const cases: Array<[string, string | null, { text: string; accent: boolean }]> = [
-      ['received', null, { text: 'Recorded', accent: false }],
-      ['transcribing', null, { text: 'Transcribing', accent: false }],
-      ['routed', null, { text: 'Routed', accent: false }],
-      ['running', null, { text: 'Running', accent: false }],
+      ['received', null, { text: 'Received', accent: false }],
+      ['transcribing', null, { text: 'Received', accent: false }],
+      ['routed', null, { text: 'Starting', accent: false }],
+      ['running', null, { text: 'Working', accent: false }],
       ['awaiting_input', null, { text: 'Needs You', accent: true }],
       ['transcribe_failed', null, { text: 'Couldn’t hear that', accent: false }],
       ['done', null, { text: 'Done', accent: false }],

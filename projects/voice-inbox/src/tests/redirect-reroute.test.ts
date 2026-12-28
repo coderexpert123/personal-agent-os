@@ -279,7 +279,7 @@ function writeSession(workdir: string): { session_id: string; worker: string; st
   const sessionId = '11111111-2222-3333-4444-555555555555';
   const path = sessionResume.claudeSessionPath(sessionId, workdir);
   mkdirSync(join(path, '..'), { recursive: true });
-  writeFileSync(path, '{}\n', 'utf8');
+  writeFileSync(path, '{"type":"assistant","message":{"model":"claude-x","content":[]}}\n', 'utf8');
   return { session_id: sessionId, worker: 'claude', started_at: new Date().toISOString() };
 }
 

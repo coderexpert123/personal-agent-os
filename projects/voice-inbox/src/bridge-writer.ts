@@ -534,7 +534,7 @@ export const MEMBER_NEXT_PARENTHETICAL =
  *  route_task.py OPERATOR_SELF_REROUTE_CLAUSE, expanded by _InjectionTemplate). */
 export const OPERATOR_SELF_REROUTE_CLAUSE = `Choose the topic autonomously — never ask which (torn: the closest match; state the reason); if it proves wrong mid-task, move it silently: python "{repo}/projects/voice-inbox/scripts/route_task.py" --task {task_id} --topic <chatId>_<threadId> --reason "<one short plain line — where it was sent and why, in words; no internal ids or codes (AI-230, vi-, tt-, cr-, WP 1), no file paths, no tool names>" --self-reroute — never ask in chat; further turns land in the new topic. `;
 export const MEMBER_SELF_REROUTE_CLAUSE = `Answer the request where it is; this account's requests stay in its own inbox. `;
-export const OPERATOR_AUTH_CLAUSE = `If a tool needs authorization (URL, code, key, password, or an unanswerable yes/no): pa auth request with the shape, pa auth wait, then re-run non-interactively — never stall or ask in chat. `;
+export const OPERATOR_AUTH_CLAUSE = `If a tool needs authorization (URL, code, key, password, or an unanswerable yes/no): pa auth request with the shape, pa auth wait, then re-run non-interactively — never stall or ask in chat. Look for a saved login first: pa/scripts/credential_vault.py list; codes: totp_code.py. `;
 export const MEMBER_AUTH_CLAUSE = `If something needs a sign-in, password or code you don't have, ask the person with the task input question action; never stall. `;
 
 /** PINNED COPY (spec §3.2 A1): the member requester frame, {tenant_id}
@@ -590,7 +590,15 @@ export function injectionSlotsForRole(
   };
 }
 
+/** Turns the system writes itself (follow-ups, resumes, background-finished
+ *  notices) are never operator feedback. Same pattern in scripts/route_task.py
+ *  and pa/src/lib/model-router/glance.ts, pinned by sync-twins.test.ts. */
+const MACHINE_TEXT_RE = /^(?:(?:Automatic follow-up|Condition-gated resume)(?: \[cr-|:)|The background work you started has finished|Your earlier reply on this task was a holding note)/;
+
 export function isFeedbackShapedText(text: string): boolean {
+  if (MACHINE_TEXT_RE.test(text.trim())) {
+    return false;
+  }
   const lower = text.toLowerCase();
   if (!/\bfeedback\b/.test(lower)) {
     return false;
@@ -661,6 +669,9 @@ export function buildTargetInjectionText(input: {
    *  so parity needs the pre-clamp verdict. Absent ⇒ detected on
    *  `input.requestText` (the stored-text shape every caller passes). */
   feedbackShaped?: boolean;
+  /** The system wrote this turn's text. A fork or an explicit feedback link
+   *  still frames it their own way. */
+  systemTurn?: boolean;
   device?: DeviceMetaInput;
   /** WP-7 (member-tenant leak fence): the caller-passed tenant role. Absent
    *  or 'operator' renders byte-identical to HEAD (every operator slot value
@@ -675,7 +686,9 @@ export function buildTargetInjectionText(input: {
   const dir = joinPath(input.repoRoot, 'projects', 'voice-inbox', 'scripts');
   const briefing = input.conversationBriefing ?? '';
   const notesDigest = input.notesDigest ?? '';
-  const isFeedback = input.fork === undefined
+  const machine = input.systemTurn === true
+    && input.fork === undefined && input.feedback === undefined;
+  const isFeedback = input.fork === undefined && !machine
     && (input.feedback !== undefined
       || (input.feedbackShaped ?? isFeedbackShapedText(input.requestText)));
   // Feedback turn (2026-10-25, vi-c98d2401f334): framing carries the contract —
@@ -688,6 +701,7 @@ export function buildTargetInjectionText(input: {
     ? buildForkFraming(input.fork) + ' ' + FORK_TURN_CONTRACT
     : input.feedback !== undefined
     ? buildFeedbackFraming(input.feedback) + ' ' + FEEDBACK_TURN_CONTRACT
+    : machine ? MACHINE_TURN_FRAMING
     : (isFeedback ? FEEDBACK_TURN_CONTRACT : '');
   const attachments = input.attachments === undefined
     ? '' : buildAttachmentsSegment(input.attachments, input.role ?? 'operator');
@@ -695,7 +709,8 @@ export function buildTargetInjectionText(input: {
     ? '' : buildDeviceSegment(input.device, input.role ?? 'operator');
   const workContract = isFeedback
     ? FEEDBACK_TURN_CONTRACT
-    : (input.role === 'member' ? MEMBER_WORK_CONTRACT : WORK_CONTRACT);
+    : input.role === 'member' ? MEMBER_WORK_CONTRACT
+    : machine ? MACHINE_WORK_CONTRACT : WORK_CONTRACT;
   const roleSlots = injectionSlotsForRole(input.role ?? 'operator', input.tenantId ?? '');
   const { requesterFrame, summaryAudience, pagingClause, nextParenthetical, authClause } = roleSlots;
   // Function replacers, never string replacements: a `$&` / `$'` / `` $` ``
@@ -847,6 +862,14 @@ export const ANSWER_NOT_GOOD_FRAMING =
 
 export const ACT_NOT_ANSWER_FRAMING =
   'The operator already got a quick answer to this message and it was not what they wanted: they want it acted on. Work out what it asks to be done or fixed and do it; do not reply with only another explanation. ';
+
+// A turn the system wrote (origin "system"): the worker must not read it as
+// the operator's words or approval. Byte-twins of the route_task.py constants
+// (sync-twins.test.ts pins both pairs equal).
+export const MACHINE_TURN_FRAMING =
+  'This message was written by the assistant system itself (an automatic follow-up or resume); nobody typed it. Do what it asks, but do not treat its wording as the words, a decision or an approval of the person you work for. ';
+export const MACHINE_WORK_CONTRACT =
+  'Execute exactly the request text — it is the task. The lane briefing and conversation history are context only: never substitute them for the ask, and when the ask references earlier work, investigate that work first instead of redoing it. ';
 
 /**
  * The clean, non-bloated prompt payload for resumed turns (WP-1,

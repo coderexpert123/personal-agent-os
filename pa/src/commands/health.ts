@@ -91,21 +91,6 @@ export async function checkBlackboard(): Promise<CheckResult> {
   }
 }
 
-export async function checkConversationLog(): Promise<CheckResult> {
-  // The W5 D13 mode arms (exit → OK 'no traffic expected'; control-only →
-  // scaled absent WARN) died with the bot at WP-12 — there is no mode any
-  // more, and the archive is the permanent conversation history.
-  const logPath = join(paHome(), 'conversation-history.jsonl');
-  const size = await fileSize(logPath);
-  if (size === null) {
-    return { name: 'conversation-log', status: 'WARN', detail: 'missing — normal on a fresh install; it is created on the first conversation turn' };
-  }
-  const label = fmtSize(size);
-  if (size > 5 * 1024 * 1024) return { name: 'conversation-log', status: 'FAIL', detail: `${label} (>5MB). Fix: move to ~/.pa/archive/ and recreate an empty file. See docs/TROUBLESHOOTING.md §"conversation-log FAIL".` };
-  if (size > 1024 * 1024) return { name: 'conversation-log', status: 'WARN', detail: `${label} (1–5MB) — consider archiving soon` };
-  return { name: 'conversation-log', status: 'OK', detail: label };
-}
-
 export async function checkAppLog(): Promise<CheckResult> {
   const logPath = join(paHome(), 'app.log.jsonl');
   const size = await fileSize(logPath);
@@ -447,7 +432,6 @@ export async function healthCommand(args: string[] = []): Promise<void> {
   const useColor = !args.includes('--no-color') && !process.env.NO_COLOR;
   const checks = await Promise.all([
     checkBlackboard(),
-    checkConversationLog(),
     checkAppLog(),
     checkWorkers(),
     checkRouting(),

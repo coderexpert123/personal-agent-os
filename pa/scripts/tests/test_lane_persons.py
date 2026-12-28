@@ -237,6 +237,16 @@ class TestLanePersons(LanePersonsTestBase):
         self.assertEqual(payload["persons"], [])
         self.assertEqual(payload["reason"], "no-person-ids")
 
+    def test_lp_name_prints_on_a_cp1252_pipe(self):
+        self.write_lane("0_7", {"t-1": {"updatedAt": "2026-11-14T10:00:00Z",
+                                        "voiceTaskIds": ["vi-aaaaaaaaaaaa"]}})
+        self.make_ledger(tasks={"vi-aaaaaaaaaaaa": "t-m"},
+                         tenants={"t-m": ("Asha \u20b9", "member", None)})
+        proc = subprocess.run([sys.executable, SCRIPT_PATH, "--key", "0_7", "--pa-home", self.pa_home],
+                              capture_output=True, env={**os.environ, "PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        self.assertIn("Asha \u20b9", proc.stdout.decode("utf-8"))
+
     def test_lp_p5_non_lane_key(self):
         """LP-P5: a telegram-shaped key yields 'not-a-lane-key' (the value's
         leading dash must survive argparse — topic_brains has the same

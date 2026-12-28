@@ -275,6 +275,19 @@ Gotchas learned while building WP-01 of the lane-learning wave (2026-11-13):
 
 - **Red-green proof with NEW exports: compile the inert scaffolding FIRST** (linger-defer WP1, 2026-11-23): a spec-mandated red run whose tests import a new seam/classifier can only fail "for the right reason" if the inert exports (consts, test seams, pure classifier) are already built — otherwise the suite dies at import (TS2305 shape) and no verdict is red. Stage it: scaffolding build → red run (behavior tests fail on verdicts, unit tests green) → behavioral change → green. Complements the TS2305 can-fail note above by giving the countermeasure instead of accepting build-level failure as the proof.
 - **One OS probe can outlast a ~1.2s stub hold under combined-gate load** (linger-defer WP1, 2026-11-23): under the 5-suite combined run, the stub's own `setTimeout(1250)` fired ~1.7x late (~2080ms exit) and the linger probe's fresh WMI snapshot + cmdline read ran past the stub's death — the run settled clean-exit (correct behavior) but the asserted log row never existed. A stub timer the ASSERTION depends on needs ≥2x headroom over the loaded-machine delay factor; assert on rows written DURING the run only when the fixture guarantees the triggering state outlives the probe.
-- **`MCP_WRAPPER_SHAPE_RE` matches the literal `pa mcp serve`** (linger-defer WP1, 2026-11-23): a cmdline like `node pa/dist/bin/pa.js mcp serve` (path-shaped) does NOT match it — `pa.js mcp serve` breaks the literal. Spec examples citing path-shaped cmdlines against this RE are unsatisfiable as written; fixtures must use the shim shape (`cmd /c pa mcp serve`) or another RE alternative (`jev-browser-wingman with-chrome`, `@playwright/mcp` forward-slash paths). Check any new fixture cmdline against the actual RE before trusting a spec example.
+- **`MCP_WRAPPER_SHAPE_RE` matches both `pa mcp serve` and the built-script form `pa.js mcp serve`**: a fixture that must count as real work needs another script name.
 
 - **The flow E2E world must stay runner-portable (public CI repair, 2026-12-08):** `pa/tests/helpers/flow-world.ts` runs on Linux, macOS and Windows. Resolve Python by executing a real `python3`/`python` and taking `sys.executable` (never a private `~/.local/pa-runtime` layout), build child PATH from the outer PATH with `path.delimiter` (never POSIX fragments), write `gh`/`strict-engine`/`power` launchers as `.cmd` on Windows and shell scripts elsewhere, and kill process trees with `taskkill /T` on Windows. A Mac-only helper passes locally and reds every flow E2E on the public runners.
+
+Small traps that cost a run:
+
+- A stub that makes code unreachable must replace the function's whole body, or TypeScript narrowing fails the build.
+- `assert.equal` compares two lists by identity, so two separate empty lists fail; use `assert.deepEqual`.
+- A piped build (`npm run build | tail`) hides a compile failure, and nothing is emitted: check the build's own exit code.
+- `timer-inventory.test.ts` pins exact per-file counts of timer and due-check patterns. For a bounded wait, compare elapsed time (`Date.now() - start >= ms`).
+- A suite that drains voice recordings into tasks needs a built voice-inbox `dist` in the same checkout.
+- `test-env-setup.ts` makes every child node process exit once its test process is gone; a test that needs a child to outlive the test must drop `PA_TEST_OWNER_PID` and the preload from that child's environment.
+- `blackboard` T7 (Windows only) can fail when several checkouts run tests at once: rerun that file alone once before escalating.
+- A change to who may write on a request (`task_complete.py`, `task_telemetry.py`) also moves voice-inbox TypeScript tests that drive those scripts: run those too, not only the Python ones.
+- A test that offers a session for resume must write a transcript with one real assistant answer, or stub `laneSessionHasAnswer`.
+- A detector that matches another module's text needs a test that runs the real producer into it.

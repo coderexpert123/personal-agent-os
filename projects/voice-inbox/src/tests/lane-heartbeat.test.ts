@@ -233,16 +233,18 @@ describe('run heartbeat — liveness stamps for in-flight lane dispatches', () =
     }
   });
 
-  it('circuit breaker: 5 consecutive failing ticks stop the timer', async () => {
+  it('circuit breaker: 5 consecutive failing ticks slow the timer to every 10th interval', async () => {
     const h = startDispatch(['vi-0000000000aa'], { intervalMs: 20 }, 1);
-    const stopped = (): boolean =>
-      h.logs.some((l) => l.msg.includes('run heartbeat stopped after 5 consecutive failed ticks'));
+    const slowed = (): boolean =>
+      h.logs.some((l) => l.level === 'error' && l.msg.includes('run heartbeat failing: 5 ticks in a row failed'));
     try {
-      await until(stopped, 3000);
-      assert.ok(stopped());
+      await until(slowed, 3000);
       const total = h.spawns.length;
-      await sleep(100);
-      assert.equal(h.spawns.length, total, 'no beat after the breaker');
+      await until(() => h.spawns.length > total, 3000);
+      assert.equal(h.logs.filter((l) => l.msg.includes('run heartbeat failing:')).length, 1);
+      const next = h.spawns.length;
+      await sleep(60);
+      assert.equal(h.spawns.length, next, 'no beat on the very next intervals');
     } finally {
       h.release();
       await h.done;

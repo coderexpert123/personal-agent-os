@@ -33,6 +33,7 @@ import {
 import { createThread, getThread, queueThreadInput, updateThread } from '../src/lib/lane-engine/thread-store.js';
 import { durableRunPaths, startDurableOnWindows } from '../src/lib/durable-run.js';
 import { stopWorkerByResource } from '../src/lib/worker-stop-core.js';
+import { spawnSleeper, killPids } from './helpers.js';
 
 /**
  * A worker keeps working through a restart of its host (operator, 2026-12-18,
@@ -76,6 +77,7 @@ describe('a run outlives its host', () => {
     await writeFile(stub, [
       "const fs = require('fs'); const home = process.env.PA_HOME;",
       "const prompt = fs.readFileSync(0, 'utf8');",
+      "if (fs.existsSync(home + '/stubborn')) process.on('SIGTERM', () => {});",
       "fs.appendFileSync(home + '/starts.log', process.pid + '\\n');",
       "const say = (o) => fs.writeSync(1, JSON.stringify(o) + '\\n');",
       "say({ type: 'system', subtype: 'init', session_id: 'sess-durable-1' });",
@@ -239,9 +241,11 @@ describe('a run outlives its host', () => {
   });
 
   it('a run nobody wants is stopped with everything it left', async () => {
+    await writeFile(join(home, 'stubborn'), '');
     const { run } = await leftRun();
     await stopReattachableRun(run);
-    await until('the worker to die', () => !isProcessAlive(Number(starts()[0])));
+    // Gone when the stop returns, even though it ignores the polite signal.
+    assert.equal(isProcessAlive(Number(starts()[0])), false);
     assert.deepEqual(await listWorkerPids(), []);
     assert.deepEqual(readdirSync(join(home, 'worker-runs')), []);
   });
@@ -363,5 +367,38 @@ describe('a run between two hosts is left alone for a bounded time', () => {
     assert.equal(pickReattachableRun([a, b], RESOURCE, { since: at(-1_000) }), b);
     assert.equal(pickReattachableRun([a], RESOURCE, { dispatchId: 'zz', since: at(-1_000) }), undefined);
     assert.equal(pickReattachableRun([b], 'pwa-0_9-th2', { dispatchId: 'b', since: at(0) }), undefined);
+  });
+});
+
+describe('a left run whose pid was reused (production call shape, real processes)', () => {
+  let home: string;
+  const spawned: number[] = [];
+  beforeEach(async () => { home = await createTempPaHome(); });
+  afterEach(async () => { killPids(spawned); await cleanup(home); });
+
+  async function left(startedMs: number): Promise<ReattachableRun> {
+    const pid = spawnSleeper();
+    spawned.push(pid);
+    const paths = { stdoutPath: join(home, `${pid}.out`), stdoutOffset: 0, stderrPath: join(home, `${pid}.err`), exitPath: join(home, `${pid}.exit`), promptPath: join(home, `${pid}.prompt`), spawnedAtMs: startedMs };
+    const run: ReattachableRun = { pid, spawnedBy: 999_999, worker: 'claude', skill: RESOURCE, startedAt: new Date(startedMs).toISOString(), durable: paths };
+    await addWorkerPid(run);
+    return run;
+  }
+
+  it('the orphan sweep drops the recycled entry past 10 minutes and keeps the genuine one', async () => {
+    const recycled = await left(Date.now() - 30 * 60_000);
+    const genuine = await left(Date.now());
+    await cleanupOrphanedWorkers(undefined, { now: Date.now() + DURABLE_FINISHED_WAIT_MS + 60_000 });
+    assert.deepEqual((await listWorkerPids()).map((e) => e.pid), [genuine.pid]);
+    assert.equal(isProcessAlive(recycled.pid), true, 'the new owner of the number is left alone');
+    assert.equal(isProcessAlive(genuine.pid), true);
+  });
+
+  it('stopping a left run never kills the process that took its pid', async () => {
+    const recycled = await left(Date.now() - 30 * 60_000);
+    await stopReattachableRun(recycled);
+    await new Promise((r) => setTimeout(r, 1_500));
+    assert.equal(isProcessAlive(recycled.pid), true);
+    assert.deepEqual(await listWorkerPids(), []);
   });
 });

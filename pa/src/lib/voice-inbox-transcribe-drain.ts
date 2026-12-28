@@ -201,6 +201,8 @@ interface MintLedgerModule {
       initialState?: 'transcribing';
       conversationId?: string;
       retryOf?: string;
+      /** The predecessor's "Give feedback" target; createTask stamps the mark from retryOf. */
+      feedbackAbout?: string;
       surface?: 'phone' | 'desktop';
     }
   ): { task_id: string };
@@ -283,13 +285,13 @@ export async function mintTranscribeSuccessorTask(
   }
 
   let row:
-    | { state: string; conversation_id: string; retried_by: string | null; surface: string | null }
+    | { state: string; conversation_id: string; retried_by: string | null; surface: string | null; feedback_about: string | null }
     | undefined;
   let db: Database.Database | undefined;
   try {
     db = openReadonly(io.ledgerPath);
     row = db
-      .prepare('SELECT state, conversation_id, retried_by, surface FROM tasks WHERE tenant_id = ? AND task_id = ?')
+      .prepare('SELECT state, conversation_id, retried_by, surface, feedback_about FROM tasks WHERE tenant_id = ? AND task_id = ?')
       .get(predecessor.tenant_id, predecessor.task_id) as typeof row;
   } catch (err) {
     log('warn', MODULE, 'transcribe-successor-predecessor-read-failed', {
@@ -339,6 +341,7 @@ export async function mintTranscribeSuccessorTask(
       requestText: trimmed,
       conversationId: row.conversation_id,
       retryOf: predecessor.task_id,
+      ...(row.feedback_about ? { feedbackAbout: row.feedback_about } : {}),
       ...(row.surface === 'phone' || row.surface === 'desktop' ? { surface: row.surface } : {}),
     });
     successorId = created.task_id;
@@ -467,14 +470,14 @@ export async function mintRetranscribeTask(
   repoRoot: string
 ): Promise<MintTranscribeSuccessorResult> {
   let row:
-    | { state: string; request_text: string; conversation_id: string; retried_by: string | null; surface: string | null }
+    | { state: string; request_text: string; conversation_id: string; retried_by: string | null; surface: string | null; feedback_about: string | null }
     | undefined;
   let db: Database.Database | undefined;
   try {
     db = openReadonly(io.ledgerPath);
     row = db
       .prepare(
-        'SELECT state, request_text, conversation_id, retried_by, surface FROM tasks WHERE tenant_id = ? AND task_id = ?'
+        'SELECT state, request_text, conversation_id, retried_by, surface, feedback_about FROM tasks WHERE tenant_id = ? AND task_id = ?'
       )
       .get(predecessor.tenant_id, predecessor.task_id) as typeof row;
   } catch (err) {
@@ -531,6 +534,7 @@ export async function mintRetranscribeTask(
       initialState: 'transcribing',
       conversationId: row.conversation_id,
       retryOf: predecessor.task_id,
+      ...(row.feedback_about ? { feedbackAbout: row.feedback_about } : {}),
       ...(row.surface === 'phone' || row.surface === 'desktop' ? { surface: row.surface } : {}),
     });
     successorId = created.task_id;

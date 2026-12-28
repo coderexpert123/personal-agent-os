@@ -43,9 +43,9 @@ export function fullRead(ctx: FlowContext, repo: string, commit: string, message
     const dirty = /^SCAN RESULT DIRTY locations=(\d+)$/m.exec(r.stdout ?? '');
     if (r.status === 1 && dirty) return { kind: 'hit', locations: dirty[1] };
     if (r.status === 0 && /^SCAN RESULT CLEAN /m.test(r.stdout ?? '')) return { kind: 'clean' };
-    // Why the read stopped (scan_verdict composes it from counts and a class name, never from judged text), so the
-    // nightly alert says more than "incomplete".
-    const why = /^SCAN RESULT INCOMPLETE reason=([\w ,./=-]+)$/m.exec(r.stdout ?? '');
+    // Why the read stopped or could not start (scan_verdict composes it from counts and class names, never from
+    // judged text), so the nightly alert says more than "incomplete".
+    const why = /^SCAN (?:RESULT INCOMPLETE reason=|SETUP-ERROR )([\w ,./=-]+)$/m.exec(r.stdout ?? '');
     return { kind: 'failed', reason: `scan-incomplete${why ? ` detail=${why[1].slice(0, 120)}` : ''}` };
   } finally {
     rmSync(dir, { recursive: true, force: true });

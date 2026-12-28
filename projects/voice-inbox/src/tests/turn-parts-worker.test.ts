@@ -151,6 +151,12 @@ describe('turn parts — worker writer', () => {
     const f = join(HOME, 'plan.md');
     writeFileSync(f, '## Plan\n\n- invoices first\n- then payments\n');
     const mine = { PA_WORKER_DISPATCH_ID: 'dsp-tw' };
+    // Another run is refused only while the holder is alive and started later.
+    const registry = join(HOME, 'worker-pids');
+    mkdirSync(registry, { recursive: true });
+    for (const [id, startedAt] of [['dsp-tw', '2026-11-30T10:05:00Z'], ['dsp-other', '2026-11-30T10:00:00Z']]) {
+      writeFileSync(join(registry, `${id}.json`), JSON.stringify({ pid: process.pid, dispatchId: id, startedAt, skill: 'pwa-0_5-th1' }));
+    }
 
     const first = py(['--task', R, '--part', 'plan', '--title', 'Plan', '--long-file', f], mine);
     assert.equal(first.status, 0, `${first.stdout}${first.stderr}`);

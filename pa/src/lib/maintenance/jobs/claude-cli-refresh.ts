@@ -43,6 +43,7 @@ import type { ClaudeModelCatalog } from './cli-model-catalog.js';
 import { modelArrivalAutopilotJob } from './model-arrival-autopilot.js';
 import { IN_FLIGHT } from '../in-flight.js';
 import type { MaintenanceJob, MaintenanceJobContext, MaintenanceJobResult } from '../types.js';
+import { vendorCommandEnv } from '../../vendor-env.js';
 
 const HOUR_MS = 3_600_000;
 const RUN_EVERY_MS = 15 * 60_000;
@@ -173,6 +174,7 @@ export async function spawnClaude(
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
         cwd: paHome(),
+        env: vendorCommandEnv('claude'),
       });
       child.stdout?.on('data', (chunk: Buffer) => {
         stdout += chunk.toString('utf8');

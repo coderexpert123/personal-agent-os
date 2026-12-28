@@ -5,12 +5,17 @@
  *   POST /api/v1/voice-live/send       the person is done talking: what is for the assistant goes to it now
  *   POST /api/v1/voice-live/ready      live mode was just switched on
  *   POST /api/v1/voice-live/step       a job on the phone ended and something is left to decide
+ *   POST /api/v1/voice-live/timing     a list finished with nothing left to decide: its times, only logged
  *   POST /api/v1/voice-live/finger     the app needs a real touch: an app ignored its press, or only the picture shows the place
  *   POST /api/v1/voice-live/give       from live mode with the other profile: a request for this one's assistant
  *   POST /api/v1/voice-live/back       the same: the person wants that one back
  *   POST /api/v1/voice-live/news       while the assistant has something of live mode's: is it done, or does it ask something
+ *   POST /api/v1/voice-live/lookup     from live mode with the other profile: one question to this one's notes
+ *   POST /api/v1/voice-live/known      the answer to such a question of this one's, relayed by the phone
+ *   POST /api/v1/voice-live/keep       a floating note was saved: it becomes a card in the inbox
  *   POST /api/v1/voice-live/noise      live mode ended: how loud it was there, and its last 30 s of sound when it heard nothing
  * Operator only, below the session gate. The answer tells the app what to do next.
+ * With "controlled_by" set (phone-home.ts) the phone's own live mode is answered "elsewhere".
  *
  * defaultLiveDeps wires the real world: Deepgram for the words (Groq behind it), quick-ask's ladder
  * for the one sorting ask (Jev first), the ordered live model chain that decides everything else
@@ -23,10 +28,15 @@ import { delimiter, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
-import { paHome } from './config.js';
+import { randomUUID } from 'node:crypto';
+import { PANEL_ID, PANEL_MARK, cleanPanels, keepPanel, panelText, panelTitle, type LiveCard } from './live-panels.js';
+import { LIVE_SVG_MOST, cleanSvg } from './live-visual.js';
+import { loadConfig as loadVoiceInboxConfig, paHome } from './config.js';
+import { phoneControlledBy } from './phone-home.js';
 import { PhoneFinger, type Finger, type FingerLine } from './live-finger.js';
 import { DRAW_STABLE } from './live-draw.js';
 import { findTalk, keepTalk } from './live-talk.js';
+import { LISTEN_LOOK_MS, LISTEN_STABLE, onTimesOf, type HeardWord, type Reading } from './live-listen.js';
 import { WarmChain, WarmModel, type LiveProviderId, type WarmCommand } from './live-warm.js';
 import { MAC_MASTER_STABLE, MAC_TALK_STABLE, macDeps, macReply } from './live-mac.js';
 import { LiveMaster, MASTER_STABLE, type MasterFallback, type MasterProvider } from './live-master.js';
@@ -34,7 +44,7 @@ import { resolvePythonCommand } from './python-command.js';
 import type Database from 'better-sqlite3';
 import type { ApiRequest, ApiResponse } from './routes.js';
 import {
-  handleStep, handleUtterance, handOver, inTalk, news, receive, giveBack, cleanApps, ASSISTANT_LINE, cleanMission, LIVE_HEARD_CHARS, LIVE_MAX_STEPS, LIVE_SCREEN_CHARS, LIVE_WANTED, NAMES_LINE, TALK_STABLE, penLine, penMade, penUnfinished,
+  jobSince, clip, hideSecrets, LIVE_EXPECT_CHARS, handleStep, handleUtterance, listenTo, handOver, inTalk, news, receive, giveBack, cleanApps, ASSISTANT_LINE, cleanMission, LIVE_HEARD_CHARS, LIVE_MAX_STEPS, LIVE_SCREEN_CHARS, LIVE_WANTED, NAMES_LINE, TALK_STABLE, penLine, penMade, penUnfinished, stripWake,
   type LiveAnswers, type LiveAssistants, type LiveDeps, type LiveHidden, type LiveJob, type LivePending, type LivePinKind, type LiveReply,
 } from './live-mode.js';
 
@@ -69,10 +79,14 @@ const EARS_LANGUAGE = 'en-IN';const WORDS_MODEL = 'whisper-large-v3-turbo';
 const WORDS_MODEL_CAREFUL = 'whisper-large-v3';
 const WORDS_TIMEOUT_MS = 8_000;
 const SORT_BUDGET_MS = 12_000;
+/** The app waits 15 s for the listener, which has a second judge to turn to: no slow stand-in for its quick one. */
+const LISTEN_BUDGET_MS = 5_000;
 /** warm: 8 s without a sign of life, then a second one is asked beside it; one that writes may go on (live-warm.ts). */
 const THINK_BUDGET_MS = { warm: { quiet: 8_000, most: 600_000 }, groq: 8_000, cold: 60_000 };
 /** An answer that is still being worked on: the app hears of it at least this often, and asks again. */
 export const LIVE_HOLD_MS = 20_000;
+/** So long the other profile's notes are waited for, asked through the phone (operator, 27 Dec 2026). */
+export const LIVE_RELAY_MS = 15_000;
 /**
  * Behind the Claude model, when it gives no answer: free, but each held to 100 requests a day and
  * 8,000 tokens a minute (read from their answers, 18 Dec 2026), which one busy hour of live mode used
@@ -83,6 +97,10 @@ const GROQ_PLANNERS = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b'] as const;
 const GROQ_TURN_MS = 6_000;
 /** Their thinking counts too: at 500 the answer was cut off half way and useless. */
 const GROQ_MAX_TOKENS = 1_000;
+/** With floating notes a reply holds up to 4,000 characters, or a drawing: cut off it is no JSON at all. */
+const GROQ_NOTE_TOKENS = 2_500;
+const DEVIN_NOTE_TOKENS = 6_000;
+const longAnswer = (turn: string): boolean => turn.includes('\n' + PANEL_MARK);
 const GROQ_REST_MS = 60_000;
 const GROQ_REST_MOST_MS = 3_600_000;
 /** A drawing takes about half a minute to write. */
@@ -90,6 +108,20 @@ const DRAW_LIMIT = { quiet: 25_000, most: 180_000 };
 
 export function liveDir(db: Database.Database): string {
   return join(dirname(db.name.replace(/\\/g, '/')), 'live-mode');
+}
+
+/** What the phone says about its time and its checks: these keys only, as whole numbers. */
+function phoneTimes(body: Record<string, unknown>): Record<string, number> | undefined {
+  const spent = body.spent && typeof body.spent === 'object' ? body.spent as Record<string, unknown> : {};
+  const said: Array<[string, unknown]> = [
+    ...['jev', 'screen', 'picture', 'pause', 'finger', 'press'].map((key): [string, unknown] => [key, spent[key]]),
+    ...['phone_ms', 'open_ms', 'look_ms', 'jev_calls', 'checks_failed', 'load_waits'].map((key): [string, unknown] => [key, body[key]]),
+    // "checks" in the body says the app can check, so their count comes under another name.
+    ['checks', body.checks_made],
+  ];
+  const out: Record<string, number> = {};
+  for (const [key, value] of said) if (typeof value === 'number' && Number.isFinite(value) && value >= 0) out[key] = Math.round(value);
+  return Object.keys(out).length ? out : undefined;
 }
 
 function cleanJob(raw: unknown): LiveJob | null {
@@ -106,7 +138,11 @@ function cleanJob(raw: unknown): LiveJob | null {
     return out;
   };
   const values = texts(job.values);
+  // Dropped whole when it does not line up: a check beside the wrong step is worse than none.
+  const expect = Array.isArray(job.expect) && job.expect.length === job.steps.length && steps.length === job.steps.length && job.expect.every((one) => typeof one === 'string')
+    ? job.expect.map((one) => one.slice(0, LIVE_EXPECT_CHARS)) : [];
   return {
+    ...(expect.some((one) => one !== '') ? { expect } : {}),
     goal: job.goal.slice(0, LIVE_HEARD_CHARS), steps, values, notes: texts(job.notes),
     plain: Array.isArray(job.plain) ? job.plain.map(String).filter((n) => n in values) : [],
     ...(typeof job.about === 'string' && job.about !== '' ? { about: job.about.slice(0, LIVE_HEARD_CHARS) } : {}),
@@ -129,10 +165,48 @@ function cleanPending(raw: unknown): LivePending | undefined {
 }
 
 /** An answer a model is still at work on. line: what it is writing, for the person who waits. */
-interface Coming { at: number; reply: Promise<LiveReply>; line: string; moved?: () => void }
+interface Coming { at: number; reply: Promise<LiveReply>; line: string; moved?: () => void; lookup?: Lookup }
+/** A question for the other profile's notes, which the app carries over and brings back. sent: the app has it. */
+interface Lookup { id: string; asked: string; sent?: true; done: (known: string | null) => void }
 /** By session and piece, or by session and ticket for the end of a job. The app was told 'thinking' and fetches them. */
 const coming = new Map<string, Coming>();
 let tickets = 0;
+let lookups = 0;
+
+/** The requests of one session whose answers are still on their way. */
+const ofSession = (session: string): Coming[] => [...coming].filter(([at]) => at.startsWith(session + ' ')).map(([, one]) => one);
+
+/**
+ * A question the app does not have yet. The app stops asking about a piece once a newer one is heard, and that one can
+ * wait for the older one's answer: so any request of the session carries it (27 Dec 2026).
+ */
+function unsent(one: Coming, session: string): Lookup | undefined {
+  return [one, ...ofSession(session)].map((of) => of.lookup).find((open) => open !== undefined && !open.sent);
+}
+
+/** askOther for one request. One question at a time; null when the app brings nothing in time. */
+function relayFor(one: Coming, session: string): (asked: string) => Promise<string | null> {
+  return (asked) => one.lookup ? Promise.resolve(null) : new Promise((resolve) => {
+    const done = (known: string | null): void => {
+      clearTimeout(timer);
+      one.lookup = undefined;
+      resolve(known);
+    };
+    const timer = setTimeout(() => done(null), LIVE_RELAY_MS);
+    // What hideSecrets knows as a PIN or password does not go to the other computer; a bare one after "password" still would.
+    one.lookup = { id: 'l' + ++lookups, asked: hideSecrets(asked), done };
+    // A newer piece that waits for this answer is woken by the "Checking with your ..." line said just before (tells in live-mode.ts).
+    one.moved?.();
+  });
+}
+
+/** What goes along with a 'thinking' reply: a question the app does not have yet, once. */
+function toAsk(one: Coming, session: string): { lookup?: { id: string; asked: string } } {
+  const open = unsent(one, session);
+  if (!open) return {};
+  open.sent = true;
+  return { lookup: { id: open.id, asked: open.asked } };
+}
 
 function startComing(): { one: Coming; tell: (line: string) => void } {
   const one: Coming = { at: Date.now(), reply: Promise.resolve({ ok: true, heard: '', route: 'ignore', show: '' }), line: '' };
@@ -144,11 +218,11 @@ function startComing(): { one: Coming; tell: (line: string) => void } {
 }
 
 /** The answer, or after a while, and whenever there is something new to show, that it is still on its way. had: the line the app has shown. */
-async function soon(one: Coming, had: string): Promise<LiveReply | null> {
+async function soon(one: Coming, had: string, session: string): Promise<LiveReply | null> {
   let timer: NodeJS.Timeout | undefined;
   const news = new Promise<null>((resolve) => {
     one.moved = () => resolve(null);
-    if (one.line !== had) resolve(null);
+    if (one.line !== had || unsent(one, session)) resolve(null);
     else timer = setTimeout(() => resolve(null), LIVE_HOLD_MS);
   });
   try { return await Promise.race([one.reply, news]); } finally { clearTimeout(timer); }
@@ -183,7 +257,7 @@ async function voiceLive(
 ): Promise<ApiResponse> {
   const err = (status: number, error: string): ApiResponse => ({ status, body: { ok: false, error } });
   if (role !== 'operator') return err(403, 'forbidden');
-  if (rest.length !== 2 || !['utterance', 'answer', 'send', 'step', 'ready', 'finger', 'news', 'give', 'back', 'noise'].includes(rest[1])) return err(404, 'not found');
+  if (rest.length !== 2 || !['listen', 'utterance', 'answer', 'send', 'step', 'ready', 'finger', 'news', 'give', 'back', 'lookup', 'known', 'noise', 'timing', 'keep'].includes(rest[1])) return err(404, 'not found');
   if (method !== 'POST') return err(405, 'method not allowed');
   let body: Record<string, unknown>;
   try { body = JSON.parse(req.body.toString('utf8')) as Record<string, unknown>; } catch { return err(400, 'invalid json'); }
@@ -197,7 +271,42 @@ async function voiceLive(
     return { status: 200, body: await receive(body.session, { goal: body.goal, text: body.text, more: body.more === true }, deps, mine) };
   }
   if (rest[1] === 'back') return { status: 200, body: { ok: true, stopped: await giveBack(body.session, deps) } };
-  if (rest[1] === 'news' && mine) return { status: 200, body: await news(body.session, deps, false, mine) };
+  // One question from the other profile's live mode, carried over by the phone: no session is started, no model warmed.
+  if (rest[1] === 'lookup') {
+    if (!mine) return err(400, 'not from the other profile');
+    const sent = typeof body.asked === 'string' ? body.asked.trim() : '';
+    if (sent === '' || sent.length > 160) return err(400, 'nothing asked');
+    const asked = hideSecrets(sent);
+    const began = deps.now();
+    const known = await deps.brain?.(asked).catch(() => null) ?? null;
+    deps.log({ kind: 'brain', session: body.session, asked, by: 'other', found: known === null ? 'failed' : known !== '', ms: deps.now() - began });
+    return { status: 200, body: { ok: true, ...(known === null ? {} : { known: hideSecrets(clip(known, 240)) }) } };
+  }
+  // What the phone brought back from there. Too late or unknown is all the same.
+  if (rest[1] === 'known') {
+    for (const one of ofSession(body.session)) {
+      if (one.lookup && one.lookup.id === body.id) one.lookup.done(typeof body.known === 'string' ? hideSecrets(clip(body.known, 240)) : null);
+    }
+    return { status: 200, body: { ok: true } };
+  }
+  // The notes on the app's screen; undefined from an app that has none to show, which then gets what it always got.
+  // A hands-free session is heard, not seen: in a car or on a locked phone it has no notes.
+  const hands = { ...(body.hands_free === true ? { handsFree: true } : {}), ...(body.locked === true ? { locked: true } : {}), ...(body.car === true ? { car: true } : {}) };
+  const woke = body.woke === true ? { woke: true } : {};
+  const panels = body.panels === true && !(hands.handsFree && (hands.car || hands.locked)) ? cleanPanels(body.panels_open, hideSecrets) : undefined;
+  // Saving a note is no use of live mode, and it works also after the other profile took the phone.
+  if (rest[1] === 'keep') {
+    const id = typeof body.id === 'string' && PANEL_ID.test(body.id) ? body.id : '';
+    const title = panelTitle(body.title, hideSecrets) || 'Note';
+    const text = panelText(body.text, hideSecrets);
+    // Cleaned again: what arrives is whatever the phone sends.
+    const picture = typeof body.svg === 'string' ? cleanSvg(body.svg, LIVE_SVG_MOST, hideSecrets) : null;
+    if (!id || (!text && !picture)) return err(400, 'nothing to keep');
+    const kept = deps.card ? await keepPanel(body.session, { id, title, text, ...(picture ? { picture } : {}) }, deps.card, deps.now()) : { ok: false as const };
+    deps.log({ kind: 'keep', session: body.session, id, length: text.length + (picture?.svg.length ?? 0), ...(kept.ok ? { conversation: kept.conversation } : { failed: true }) });
+    return { status: 200, body: kept };
+  }
+  if (rest[1] === 'news' && mine) return { status: 200, body: await news(body.session, deps, false, mine, panels, hands.handsFree) };
   // After the session, so it does not count as live mode in use.
   if (rest[1] === 'noise') {
     const whole = (value: unknown): number | undefined => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined);
@@ -210,6 +319,27 @@ async function voiceLive(
     });
     return { status: 200, body: { ok: true } };
   }
+  // A finished list's times; no model is asked and it is no use of live mode.
+  if (rest[1] === 'timing') {
+    deps.log({
+      kind: 'timing', session: body.session, status: typeof body.status === 'string' ? body.status.slice(0, 40) : '',
+      steps: typeof body.steps === 'number' && Number.isInteger(body.steps) && body.steps >= 0 ? body.steps : undefined,
+      phone: phoneTimes(body), since: jobSince(body.session, deps.now()),
+    });
+    return { status: 200, body: { ok: true } };
+  }
+  // Another profile has the phone (operator, 27 Dec 2026): the app moves there. Before any model, speech or finger.
+  const away = mac ? undefined : deps.elsewhere?.();
+  if (away !== undefined) {
+    if (rest[1] === 'ready' || rest[1] === 'utterance') deps.log({ kind: 'elsewhere', session: body.session, what: rest[1] });
+    const made = rest[1] === 'ready' ? { left: 0 }
+      : rest[1] === 'news' ? { heard: '', route: 'ignore', show: '', left: 0 }
+      : rest[1] === 'finger' ? { made: 'no-link' }
+      // An old app then sends the words as an utterance and gets the line below.
+      : rest[1] === 'listen' ? { heard: '', mine: true, lost: true }
+      : { heard: '', route: 'done', off: true, show: 'Live mode works with your ' + (assistantsOf(body.assistants).assistants?.other.toLowerCase() ?? away) + ' assistant now. Open that one in this app and start live mode again.' };
+    return { status: 200, body: { ok: true, ...made, elsewhere: true } };
+  }
   deps.inUse?.(full);
   if (rest[1] === 'ready') {
     deps.master?.start?.(body.session);
@@ -217,7 +347,7 @@ async function voiceLive(
     // left: the assistant still has something, so the app asks for news.
     return { status: 200, body: { ok: true, left: last.left } };
   }
-  if (rest[1] === 'news') return { status: 200, body: await news(body.session, deps) };
+  if (rest[1] === 'news') return { status: 200, body: await news(body.session, deps, false, '', panels, hands.handsFree) };
   if (rest[1] === 'finger') {
     if (!full || !inTalk(body.session, deps.now())) return err(403, 'live mode with full access only');
     const { kind, x1, y1, x2, y2, ms, text } = body as unknown as Finger;
@@ -246,8 +376,8 @@ async function voiceLive(
     const at = typeof body.ticket === 'string' ? body.session + ' ' + body.ticket : key;
     const one = coming.get(at);
     // An app from before 19 Dec 2026 sends no "had" and takes one answer only.
-    const reply = one && typeof body.had === 'string' ? await soon(one, body.had) : await one?.reply;
-    if (reply === null) return { status: 200, body: { ok: true, heard: '', route: 'thinking', show: one!.line } };
+    const reply = one && typeof body.had === 'string' ? await soon(one, body.had, body.session) : await one?.reply;
+    if (reply === null) return { status: 200, body: { ok: true, heard: '', route: 'thinking', show: one!.line, ...toAsk(one!, body.session) } };
     coming.delete(at);
     return { status: 200, body: reply ?? { ok: true, heard: '', route: 'failed', show: 'I lost that one. Please say it again.' } };
   }
@@ -257,39 +387,70 @@ async function voiceLive(
   const apps = cleanApps(body.apps);
   // A Mac window's text leaves more out than a phone's, and its app sends no picture of a page with a password box.
   const seen = (full || mac) && typeof body.picture === 'string' && body.picture.length <= LIVE_MAX_PICTURE && /^[A-Za-z0-9+/]+=*$/.test(body.picture);
+  // checks.off beside the other switch files turns the checks off; read each time.
+  const checks = body.checks === true && !existsSync(join(paHome(), 'live-mode', 'checks.off'));
   const access = {
+    ...(checks ? { checks } : {}),
+    ...(body.double_tap === true && full ? { doubleTap: true } : {}),
     ...(body.hidden === 'password' || body.hidden === 'private' ? { hidden: body.hidden as LiveHidden } : {}), ...(full ? { full } : {}),
     ...(seen ? { picture: body.picture as string, ...(/^\d{2,4}x\d{2,4}$/.test(String(body.picture_size)) ? { pictureSize: String(body.picture_size) } : {}) } : {}),
   };
+  const phone = phoneTimes(body);
   const { one, tell } = startComing();
   for (const [old, was] of coming) if (Date.now() - was.at > 900_000) coming.delete(old);
+  // "relays": the app can carry a question to the other profile and bring the answer (operator, 27 Dec 2026).
+  const relay = (fetches: boolean): { askOther?: (asked: string) => Promise<string | null> } =>
+    body.relays === true && fetches && assistantsOf(body.assistants).assistants ? { askOther: relayFor(one, body.session as string) } : {};
   const asksPin = Object.keys(LIVE_WANTED).includes(String(body.asks_pin)) ? { asksPin: body.asks_pin as LivePinKind } : {};
+  if (rest[1] === 'listen') {
+    if (typeof body.audio !== 'string' || body.audio === '') return err(400, 'nothing heard');
+    if (body.audio.length > LIVE_MAX_AUDIO_BYTES * 4 / 3 + 8) return err(413, 'audio too large');
+    const audio = Buffer.from(body.audio, 'base64');
+    if (audio.length < 44) return err(400, 'bad audio');
+    const session = body.session;
+    const keep = (): void => { try { deps.keepHeard?.(session, audio); } catch { /* a full disk never stops live mode */ } };
+    // With woke the words decide first: the sound of a false alarm is never kept.
+    if (body.woke !== true) keep();
+    const pending = cleanPending(body.pending);
+    const got = await listenTo({
+      session: body.session, audio, goesOn: body.goes_on === true, frontApp, screen, apps, busy: body.busy === true, media: body.media === true,
+      ...(typeof body.doing === 'string' && body.doing !== '' ? { doing: body.doing } : {}), ...(pending ? { pending } : {}), ...woke,
+    }, deps);
+    if (body.woke === true && (got.heard === '' || stripWake(got.heard).found)) keep();
+    return { status: 200, body: got };
+  }
   if (rest[1] === 'utterance') {
     let audio: Buffer | undefined;
     if (typeof body.audio === 'string' && body.audio !== '') {
       if (body.audio.length > LIVE_MAX_AUDIO_BYTES * 4 / 3 + 8) return err(413, 'audio too large');
       audio = Buffer.from(body.audio, 'base64');
       if (audio.length < 44) return err(400, 'bad audio');
-      try { deps.keepHeard?.(body.session, audio); } catch { /* a full disk never stops live mode */ }
     }
+    const session = body.session;
+    const keep = (): void => { if (audio) try { deps.keepHeard?.(session, audio); } catch { /* a full disk never stops live mode */ } };
+    // With woke the words decide first: the sound of a false alarm is never kept.
+    if (body.woke !== true) keep();
     const text = typeof body.text === 'string' ? body.text : undefined;
-    if (audio === undefined && (text === undefined || text.trim() === '')) return err(400, 'nothing heard');
+    // After the phrase an empty text is an answer too: they only called.
+    if (audio === undefined && (text === undefined || (text.trim() === '' && body.woke !== true))) return err(400, 'nothing heard');
     const pending = cleanPending(body.pending);
     const since = number(body.since);
     let known: (reply: LiveReply) => void = () => undefined;
     const thinking = new Promise<LiveReply>((resolve) => { known = resolve; });
     const answer = handleUtterance({
-      session: body.session, frontApp, screen, apps, busy: body.busy === true, media: body.media === true, ...(body.player === 'playing' || body.player === 'paused' ? { player: body.player } : {}),
+      session: body.session, frontApp, screen, apps, ...(panels ? { panels } : {}), busy: body.busy === true, media: body.media === true, ...(body.player === 'playing' || body.player === 'paused' ? { player: body.player } : {}),
       ...(seq !== undefined ? { seq, since: since !== undefined && since <= seq ? since : seq, onWords: known, onProgress: tell } : {}),
-      ...(typeof body.doing === 'string' && body.doing !== '' ? { doing: body.doing } : {}), ...(body.agreed === true ? { agreed: true } : {}), ...access,
-      ...asksPin, ...assistantsOf(body.assistants), ...(Array.isArray(body.told) ? { told: body.told.map(String).slice(0, 5) } : {}), ...(body.undelivered === true ? { undelivered: true } : {}),
+      ...(typeof body.doing === 'string' && body.doing !== '' ? { doing: body.doing } : {}), ...(body.agreed === true ? { agreed: true } : {}), ...(body.listened === true ? { listened: true } : {}), ...access,
+      ...asksPin, ...assistantsOf(body.assistants), ...relay(seq !== undefined), ...(Array.isArray(body.told) ? { told: body.told.map(String).slice(0, 5) } : {}), ...(body.undelivered === true ? { undelivered: true } : {}),
       ...(typeof body.mic === 'string' && /^[a-z0-9 +=]{1,80}$/.test(body.mic) ? { mic: body.mic } : {}),
-      ...(text !== undefined ? { text } : {}), ...(audio ? { audio } : {}), ...(pending ? { pending } : {}),
+      ...(text !== undefined ? { text } : {}), ...(audio ? { audio } : {}), ...(pending ? { pending } : {}), ...hands, ...woke,
     }, deps);
     const reply = seq === undefined ? await answer : await Promise.race([answer, thinking]);
+    if (body.woke === true && !reply.asleep) keep();
     if (reply.route === 'thinking') {
       one.reply = answer;
       coming.set(key, one);
+      return { status: 200, body: { ...reply, ...toAsk(one, body.session) } };
     }
     return { status: 200, body: reply };
   }
@@ -303,15 +464,16 @@ async function voiceLive(
     ...(Array.isArray(body.steer) ? { steer: body.steer.map(String).slice(0, 5) } : {}),
     ...(typeof body.button === 'string' ? { button: body.button } : {}),
     ...(typeof body.x === 'number' ? { x: body.x } : {}), ...(typeof body.y === 'number' ? { y: body.y } : {}), ...(body.key === 'enter' ? { key: 'enter' as const } : {}), ...(body.touch === true ? { touch: true } : {}),
-    frontApp, screen, apps, ...access, ...asksPin, ...assistantsOf(body.assistants), onProgress: tell, ...(mission ? { mission } : {}),
+    ...(phone ? { phone } : {}),
+    frontApp, screen, apps, ...(panels ? { panels } : {}), ...access, ...asksPin, ...assistantsOf(body.assistants), ...relay(body.waits === true), onProgress: tell, ...(mission ? { mission } : {}), ...hands,
   }, deps);
   if (body.waits !== true) return { status: 200, body: await working };
   one.reply = working;
-  const reply = await soon(one, '');
+  const reply = await soon(one, '', body.session);
   if (reply !== null) return { status: 200, body: reply };
   const ticket = 't' + ++tickets;
   coming.set(body.session + ' ' + ticket, one);
-  return { status: 200, body: { ok: true, heard: '', route: 'thinking', show: one.line, ticket } };
+  return { status: 200, body: { ok: true, heard: '', route: 'thinking', show: one.line, ticket, ...toAsk(one, body.session) } };
 }
 
 // --- The real world --------------------------------------------------------------
@@ -367,16 +529,18 @@ async function secret(name: 'GROQ_API_KEY' | 'DEEPGRAM_API_KEY' | 'TAVILY_API_KE
 }
 
 /**
- * Deepgram's line stays open while live mode hears something: a new one takes 1.3 of the 1.9 s a
+ * Deepgram's lines stay open while live mode hears something: a new one takes 1.3 of the 1.9 s a
  * sentence took (18 Dec 2026), and it hangs up after about 5 idle seconds, so a small request goes
- * over it every 3.5 s until nothing was heard for a while.
+ * over each every 3.5 s until nothing was heard for a while. A sentence is asked about up to five
+ * times at once (ears): with one line kept, a reading with names took it, and the first words after
+ * every pause came 1.4 s late (25 Dec 2026).
  */
 const EARS_HOST = 'api.deepgram.com';
 const EARS_NUDGE_MS = 3_500;
 const EARS_OPEN_MS = 180_000;
 const earsLine = new Agent({ keepAlive: true, maxSockets: 8 });
 let earsUsedAt = 0;
-/** Nudges that found the line open, and that did not, since the last sentence: two were slow on 18 Dec 2026 and nothing said why. */
+/** Nudges that found their line open, and that did not, since the last sentence: two were slow on 18 Dec 2026 and nothing said why. */
 let earsHeld = 0;
 let earsLost = 0;
 let earsNudge: NodeJS.Timeout | undefined;
@@ -394,10 +558,14 @@ function earsAsk(path: string, method: string, headers: Record<string, string>, 
   });
 }
 
-const nudgeEars = (key: string): Promise<void> => earsAsk('/v1/projects', 'GET', { Authorization: 'Token ' + key }, undefined, AbortSignal.timeout(3_000))
-  .then((nudge) => { if (nudge.kept) earsHeld++; else earsLost++; }, () => { earsLost++; });
+/** Nudges that are out: a sentence waits for them (0.3 s) rather than open new lines beside them, and none go out beside a sentence. */
+let earsNudging: Promise<unknown> | undefined;
+let earsHearing = 0;
+/** opens: with something to carry, so that the first sentence finds the new lines up to speed (0.7 instead of 1.2 s). */
+const nudgeEars = (opens = false): Promise<unknown> => (earsNudging = Promise.all(Array.from({ length: 1 + EARS_NAME_GROUPS }, () => earsAsk('/v1/listen', 'OPTIONS', {}, opens ? new Uint8Array(100_000) : undefined, AbortSignal.timeout(3_000))
+  .then((nudge) => { if (nudge.kept) earsHeld++; else earsLost++; }, () => { earsLost++; }))).finally(() => { earsNudging = undefined; }));
 
-function keepEarsOpen(key: string): void {
+function keepEarsOpen(): void {
   earsUsedAt = Date.now();
   if (earsNudge) return;
   earsNudge = setInterval(() => {
@@ -406,7 +574,7 @@ function keepEarsOpen(key: string): void {
       earsNudge = undefined;
       return;
     }
-    void nudgeEars(key);
+    if (earsHearing === 0) void nudgeEars();
   }, EARS_NUDGE_MS);
   earsNudge.unref();
 }
@@ -415,19 +583,21 @@ function keepEarsOpen(key: string): void {
  * One call to Deepgram; null on any failure. asWords leaves numbers in words: its number format made "20 468" of
  * "twenty four sixty eight", and something wrong of every fifth PIN said in pairs (18 Dec 2026).
  */
-async function ears(wav: Buffer, key: string, fetchFn: typeof fetch, log: (entry: Record<string, unknown>) => void, asWords: boolean, names: string[] = []): Promise<string | null> {
+async function ears(wav: Buffer, key: string, fetchFn: typeof fetch, log: (entry: Record<string, unknown>) => void, asWords: boolean, names: string[] = []): Promise<Reading | null> {
+  await earsNudging;
+  earsHearing++;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), WORDS_TIMEOUT_MS);
   const headers = { Authorization: 'Token ' + key, 'Content-Type': 'audio/wav' };
   const body = new Uint8Array(wav);
-  const listen = async (path: string, first: boolean): Promise<string | null> => {
+  const listen = async (path: string, first: boolean): Promise<Reading | null> => {
     let answer: { ok: boolean; text: string; kept?: boolean };
     const began = Date.now();
     if (fetchFn === fetch) {
       // A line Deepgram hung up on this very moment fails at once; the second try opens a new one.
       answer = await earsAsk(path, 'POST', headers, body, controller.signal).catch(() => earsAsk(path, 'POST', headers, body, controller.signal));
       if (first) {
-        keepEarsOpen(key);
+        keepEarsOpen();
         log({ kind: 'ears', ms: Date.now() - began, seconds: Math.round(wav.length / 3200) / 10, kept: answer.kept, held: earsHeld, lost: earsLost });
         earsHeld = 0;
         earsLost = 0;
@@ -437,9 +607,10 @@ async function ears(wav: Buffer, key: string, fetchFn: typeof fetch, log: (entry
       answer = { ok: res.ok, text: await res.text() };
     }
     if (!answer.ok) return null;
-    const data = JSON.parse(answer.text) as { results?: { channels?: Array<{ alternatives?: Array<{ transcript?: unknown }> }> } };
-    const said = data.results?.channels?.[0]?.alternatives?.[0]?.transcript;
-    return typeof said === 'string' ? said.trim() : null;
+    const data = JSON.parse(answer.text) as { results?: { channels?: Array<{ alternatives?: Array<{ transcript?: unknown; words?: Array<{ word?: unknown; punctuated_word?: unknown; start?: unknown; end?: unknown }> }> }> } };
+    const best = data.results?.channels?.[0]?.alternatives?.[0];
+    const times: HeardWord[] = (best?.words ?? []).map((one) => ({ text: String(one.punctuated_word ?? one.word ?? ''), start: Number(one.start), end: Number(one.end) }));
+    return typeof best?.transcript === 'string' ? { text: best.transcript.trim(), words: times.every((one) => one.text !== '' && one.end >= one.start) ? times : [] } : null;
   };
   try {
     const path = '/v1/listen?model=' + EARS_MODEL + '&language=' + EARS_LANGUAGE + (asWords ? '&punctuate=true' : '&smart_format=true');
@@ -452,10 +623,10 @@ async function ears(wav: Buffer, key: string, fetchFn: typeof fetch, log: (entry
     const late = new Promise<null>((resolve) => { setTimeout(() => resolve(null), EARS_NAMES_GRACE_MS).unref(); });
     const readings = await Promise.all(named.map((one) => Promise.race([one, late])));
     for (const [i, reading] of readings.entries()) {
-      const better = reading === null ? null : withNames(plain, reading, groups[i]);
+      const better = reading === null ? null : withNames(plain.text, reading.text, groups[i]);
       if (better !== null) {
-        log({ kind: 'ears-names', plain, heard: better });
-        return better;
+        log({ kind: 'ears-names', plain: plain.text, heard: better });
+        return { text: better, words: onTimesOf(plain.words, better) };
       }
     }
     return plain;
@@ -463,6 +634,7 @@ async function ears(wav: Buffer, key: string, fetchFn: typeof fetch, log: (entry
     return null;
   } finally {
     clearTimeout(timer);
+    earsHearing--;
   }
 }
 
@@ -590,7 +762,7 @@ async function groqPlan(
         method: 'POST',
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model, temperature: 0.2, max_tokens: GROQ_MAX_TOKENS, response_format: { type: 'json_object' },
+          model, temperature: 0.2, max_tokens: longAnswer(parts.turn) ? GROQ_NOTE_TOKENS : GROQ_MAX_TOKENS, response_format: { type: 'json_object' },
           ...(model.startsWith('openai/') ? { reasoning_effort: 'low' } : { reasoning_effort: 'none' }),
           messages: [{ role: 'system', content: parts.stable }, { role: 'user', content: parts.turn }],
         }),
@@ -651,7 +823,7 @@ async function devinPlan(parts: { stable: string; turn: string; stale?: () => bo
     const res = await fetchFn('http://localhost:' + (process.env.CCP_PORT ?? '8765') + '/v1/messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-api-key': 'local', 'anthropic-version': '2023-06-01' },
-      body: JSON.stringify({ model, max_tokens: DEVIN_MAX_TOKENS, messages: [{ role: 'user', content: parts.stable + '\n\n---\n\n' + parts.turn }] }),
+      body: JSON.stringify({ model, max_tokens: longAnswer(parts.turn) ? DEVIN_NOTE_TOKENS : DEVIN_MAX_TOKENS, messages: [{ role: 'user', content: parts.stable + '\n\n---\n\n' + parts.turn }] }),
       signal: controller.signal,
     });
     const data = await res.json().catch(() => null) as { content?: Array<{ type?: string; text?: unknown }>; error?: { message?: string } } | null;
@@ -755,7 +927,10 @@ async function claudePlanCommand(
   ]);
   const command = kind === 'credit' ? apiCreditCommand(path, home) : plainClaudePath(path, home);
   if (command === undefined || /\.(cmd|bat)$/i.test(command)) return undefined;
-  const model = models.resolveHopModel('claude', { tier: 'standard', score: 3 }, models.loadModelResolutionDeps()).model ?? 'opus';
+  const found = models.resolveHopModel('claude', { tier: 'standard', score: 3 }, models.loadModelResolutionDeps());
+  // The listener's one-line verdict: the newest Sonnet was as good as Opus at it and twice as quick, Haiku let a third of the room talk through (240 pieces, 25 Dec 2026).
+  const listens = file === LISTENER_FILE;
+  const model = (listens ? found.candidates.find((one) => one.includes('sonnet')) : undefined) ?? found.model ?? (listens ? 'sonnet' : 'opus');
   const cwd = join(paHome(), 'quick-ask');
   mkdirSync(cwd, { recursive: true });
   const rules = join(cwd, file);
@@ -806,7 +981,7 @@ function agyCommand(stable: string, file: string, writer: { neutraliseMentions: 
   const command = agyCommandPath(path, home);
   if (command === undefined) return undefined;
   const model = agyModel();
-  const agent = file === 'live-master.md' ? 'live-master' : file === 'live-draw.md' ? 'live-draw' : 'live-planner';
+  const agent = file === 'live-master.md' ? 'live-master' : file === 'live-draw.md' ? 'live-draw' : file === LISTENER_FILE ? 'live-listener' : 'live-planner';
   const cwd = join(paHome(), 'quick-ask', 'live-agy');
   const folder = join(cwd, '.agents', 'agents');
   mkdirSync(folder, { recursive: true });
@@ -1156,16 +1331,46 @@ export function formatForecast(data: unknown, place: string, now = Date.now()): 
   return place + ': ' + nowText + parts.join('. ') + '.';
 }
 
+/** The person's country by the computer's time zone; '' when it is not one known here. */
+function homeCountry(zone = Intl.DateTimeFormat().resolvedOptions().timeZone): string {
+  return zone === 'Asia/Calcutta' || zone === 'Asia/Kolkata' ? 'IN' : '';
+}
+
+interface GeoHit { name?: unknown; country?: unknown; country_code?: unknown; population?: unknown; latitude?: unknown; longitude?: unknown }
+// Old-to-present city name mapping (case-insensitive, whole name only).
+const OLD_TO_PRESENT: Record<string, string> = {
+  bangalore: 'Bengaluru', bombay: 'Mumbai', calcutta: 'Kolkata', madras: 'Chennai', trivandrum: 'Thiruvananthapuram',
+  cochin: 'Kochi', mysore: 'Mysuru', pondicherry: 'Puducherry', mangalore: 'Mangaluru', belgaum: 'Belagavi',
+  poona: 'Pune', vizag: 'Visakhapatnam', allahabad: 'Prayagraj', benares: 'Varanasi', ooty: 'Udhagamandalam',
+  ootacamund: 'Udhagamandalam',
+};
+
+/** Strip diacritics and lower-case for matching. */
+const plainName = (name: string): string => name.normalize('NFD').replace(/\p{M}/gu, '').trim().toLowerCase();
+
+/**
+ * The hit that is the place asked for (the phone, 27 Dec 2026: "weather in Goa" gave Genoa, in Italy). The name must be the
+ * same; then a town at home, then the most people. A small town abroad answers for nothing: the web search does better.
+ */
+function placeMeant(place: string, hits: GeoHit[], home: string): GeoHit | undefined {
+  const mappedPlace = OLD_TO_PRESENT[plainName(place)] || place;
+  const people = (hit: GeoHit): number => (typeof hit.population === 'number' ? hit.population : 0);
+  const here = (hit: GeoHit): number => (home && hit.country_code === home ? 1 : 0);
+  return hits.filter((hit) => typeof hit.name === 'string' && plainName(hit.name) === plainName(mappedPlace) && (!home || here(hit) === 1 || people(hit) >= 100_000))
+    .sort((a, b) => here(b) - here(a) || people(b) - people(a))[0];
+}
+
 /** Tomorrow's sky for a town or city through Open-Meteo, which needs no key; null when it cannot be had. */
-export async function weatherDigest(place: string, fetchFn: typeof fetch = fetch, now = Date.now()): Promise<string | null> {
+export async function weatherDigest(place: string, fetchFn: typeof fetch = fetch, now = Date.now(), home = homeCountry()): Promise<string | null> {
   const ask = async (url: string): Promise<unknown> => {
     const res = await fetchFn(url, { signal: AbortSignal.timeout(6_000) });
     if (!res.ok) throw new Error(String(res.status));
     return res.json();
   };
   try {
-    const found = await ask('https://geocoding-api.open-meteo.com/v1/search?' + new URLSearchParams({ name: place, count: '1', language: 'en', format: 'json' })) as { results?: Array<{ name?: unknown; country?: unknown; latitude?: unknown; longitude?: unknown }> };
-    const first = found?.results?.[0];
+    const mapped = OLD_TO_PRESENT[plainName(place)] || place;
+    const found = await ask('https://geocoding-api.open-meteo.com/v1/search?' + new URLSearchParams({ name: mapped, count: '10', language: 'en', format: 'json' })) as { results?: GeoHit[] };
+    const first = placeMeant(place, found?.results ?? [], home);
     if (!first || typeof first.latitude !== 'number' || typeof first.longitude !== 'number') return null;
     const forecast = await ask('https://api.open-meteo.com/v1/forecast?' + new URLSearchParams({ latitude: String(first.latitude), longitude: String(first.longitude), current: 'temperature_2m,weather_code', daily: 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max', timezone: 'auto', forecast_days: '3' }));
     return formatForecast(forecast, [first.name, first.country].filter((part) => typeof part === 'string').join(', '), now);
@@ -1229,6 +1434,13 @@ function masterProviders(stable = MASTER_STABLE, file = 'live-master.md'): Maste
     command: () => liveProviderCommand(provider, stable, file),
   }));
 }
+/** The listener's second judge, asked for one line every few seconds at most: one process waits for each of its first two providers. */
+export const LISTENER_FILE = 'live-listener.md';
+const LISTENER_WARM = 2;
+const listenerChain = (): WarmChain => new WarmChain(liveWarmProviderOrder().map((provider) => ({
+  provider, model: new WarmModel(() => liveProviderCommand(provider, LISTEN_STABLE, LISTENER_FILE), undefined, provider, true, 1),
+})));
+let listener: WarmChain | undefined;
 let warmChain = plannerChain();
 let warmFingerprint = liveConfigFingerprint();
 let liveMaster: LiveMaster | undefined;
@@ -1279,6 +1491,40 @@ export interface WarmRunner {
   end?: () => void;
 }
 
+/**
+ * The inbox card of a saved note, by the one card writer (task_complete.py --create). --quiet: they just pressed Save, so no
+ * page. --home-topic the inbox: a card with no home has the routing brain asked where it belongs, and no model is called here.
+ * --occurrence-key: the same note asked again, also after a restart, finds its card. The text goes by file, never on the command line.
+ */
+async function writeCard(dir: string, card: Parameters<LiveCard>[0], log: (entry: Record<string, unknown>) => void): ReturnType<LiveCard> {
+  const home = dirname(dirname(dir));
+  const file = join(dir, 'keep-' + randomUUID() + '.md');
+  let inbox = '0_0';
+  try { inbox = loadVoiceInboxConfig(join(home, 'config.yaml')).inboxTopic || inbox; } catch { /* none configured: the writer's own default */ }
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, card.body, { encoding: 'utf8', mode: 0o600 });
+    const args = [fileURLToPath(new URL('../scripts/task_complete.py', import.meta.url)), '--create', '--skill', 'live-notes', '--title', card.title, '--short', card.short,
+      '--long-file', file, '--occurrence-key', card.key, '--home-topic', inbox, '--quiet', ...(card.origin ? ['--origin-task', card.origin] : [])];
+    const said = await new Promise<string>((resolve) => {
+      execFile(resolvePythonCommand(), args, { env: { ...process.env, PA_HOME: home }, timeout: 60_000, windowsHide: true }, (error, out) => resolve(String(out) || String(error?.message ?? '')));
+    });
+    const last = said.trim().split('\n').pop() ?? '';
+    let ack: { ok?: boolean; task_id?: string; conversation_id?: string; error?: string } = {};
+    try { ack = JSON.parse(last) as typeof ack; } catch { /* not an answer: a failure */ }
+    // Kept before a restart forgot it.
+    const task = ack.ok ? ack.task_id : /^duplicate skill deliverable for occurrence \S+: (vi-[0-9a-f]{12})/.exec(ack.error ?? '')?.[1];
+    if (task) return { task, conversation: ack.conversation_id ?? task };
+    log({ kind: 'keep-failed', why: clip(ack.error ?? last, 200) });
+    return null;
+  } catch (error) {
+    log({ kind: 'keep-failed', why: clip(String((error as Error)?.message ?? error), 200) });
+    return null;
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+
 export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssistant' | 'cancel' | 'outcome'>, fetchFn: typeof fetch = fetch, warm?: WarmRunner, device: 'phone' | 'mac' = 'phone'): LiveDeps {
   const log = (entry: Record<string, unknown>): void => {
     try {
@@ -1293,6 +1539,8 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       warmFingerprint = now;
       warmChain.end();
       warmChain = plannerChain();
+      listener?.end();
+      listener = undefined;
       liveMaster?.endAll();
       macChain?.end();
       macChain = undefined;
@@ -1300,25 +1548,40 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
     }
     return device === 'mac' ? (macChain ??= plannerChain(MAC_TALK_STABLE, 'live-mode-mac.md')) : warmChain;
   };
-  return {
-    transcribe: async (wav, asWords = false, names = []) => {
+  /** After runner(), which ends it when the providers changed. Not in tests, which bring their own model, and the Mac's live mode has no listener. */
+  const looker = (): WarmChain | undefined => {
+    runner();
+    return warm === undefined && device === 'phone' ? (listener ??= listenerChain()) : undefined;
+  };
+  const hearWords = async (wav: Buffer, asWords: boolean, names: string[]): Promise<Reading | null> => {
       const earsKey = await secret('DEEPGRAM_API_KEY');
       const said = earsKey ? await ears(wav, earsKey, fetchFn, log, asWords, names) : null;
       if (said !== null) return said;
+      const plain = (text: string | null): Reading | null => (text === null ? null : { text, words: [] });
       const key = await secret('GROQ_API_KEY');
       if (!key) return null;
       const first = await words(wav, WORDS_MODEL, key, fetchFn);
       // On a clip of a second or two the fast model sometimes answers in another script; the careful one does not.
       if (first !== null && /[^\x00-\x7f]/.test(first.replace(/[‘’“”–—…]/g, ''))) {
-        return (await words(wav, WORDS_MODEL_CAREFUL, key, fetchFn)) ?? first;
+        return plain((await words(wav, WORDS_MODEL_CAREFUL, key, fetchFn)) ?? first);
       }
-      return first;
-    },
+      return plain(first);
+  };
+  return {
+    hearWords: (wav, names) => hearWords(wav, false, names),
+    transcribe: async (wav, asWords = false, names = []) => (await hearWords(wav, asWords, names))?.text ?? null,
     ask: async (request, purpose) => {
       const mod = await loadQuickAsk();
       if (!mod) return null;
-      const made = await mod.quickChoice(request as Parameters<QuickAsk['quickChoice']>[0], { purpose, budgetMs: SORT_BUDGET_MS });
+      const made = await mod.quickChoice(request as Parameters<QuickAsk['quickChoice']>[0], { purpose, budgetMs: purpose === 'live-listen' ? LISTEN_BUDGET_MS : SORT_BUDGET_MS });
       return made.ok ? made.answers as LiveAnswers : null;
+    },
+    look: async (turn) => {
+      const clean = await loadRedact();
+      const began = Date.now();
+      // The talk goes on meanwhile: once the time is over, no further provider is tried.
+      const made = clean && await looker()?.ask(clean(turn).replace(/@/g, '(at)'), LISTEN_LOOK_MS, undefined, undefined, () => Date.now() - began >= LISTEN_LOOK_MS.most).catch(() => null);
+      return made ? { text: made.text, by: made.name ?? 'model' } : null;
     },
     think: async (parts) => {
       const clean = await loadRedact();
@@ -1356,7 +1619,13 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       if (!mod || !where) return null;
       const notes = brainNotes(paHome(), (lane) => join(where.claudeProjectDir(lane), 'memory'));
       if (notes === '') return '';
-      const made = await mod.quickText({ stable: BRAIN_STABLE + '\n\nThe notes:\n' + notes, turn: 'Look up: ' + question }, { purpose: 'live-brain', budgetMs: BRAIN_BUDGET_MS, steps: ['model'] });
+      // The cheapest model of all was GLM: not their own account, and it could not start on the Personal Mac, so every
+      // look-up there came back empty (27 Dec 2026).
+      const own = async (prompt: Parameters<typeof mod.toolLessModelCall>[1], ms: number): ReturnType<typeof mod.toolLessModelCall> => {
+        const claude = await mod.resolveCheapestToolLessModel(new Set(['claude']));
+        return claude ? mod.toolLessModelCall(claude, prompt, ms) : { ok: false };
+      };
+      const made = await mod.quickText({ stable: BRAIN_STABLE + '\n\nThe notes:\n' + notes, turn: 'Look up: ' + question }, { purpose: 'live-brain', budgetMs: BRAIN_BUDGET_MS, steps: ['model'] }, { modelFn: own });
       if (!made.ok) return null;
       try {
         const known = (JSON.parse(made.text.slice(made.text.indexOf('{'), made.text.lastIndexOf('}') + 1)) as { known?: unknown }).known;
@@ -1369,6 +1638,7 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       return searchWeb(safe(query), safe(place), tavilyKey() ?? await secret('TAVILY_API_KEY'), fetchFn);
     },
     ...assistant,
+    card: (card) => writeCard(dir, card, log),
     // The session's master: the same ordered provider chain as the planner's warm models. Not in tests, which bring their own model.
     ...(warm === undefined ? { master: device === 'mac'
       ? (macMaster ??= new LiveMaster(masterProviders(MAC_MASTER_STABLE, 'live-master-mac.md'), log, Date.now, masterFallback(fetchFn, log, MAC_MASTER_STABLE)))
@@ -1382,8 +1652,8 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
     ready: async (full) => {
       if (full && device === 'phone') void phoneFinger.start();
       const key = await secret('DEEPGRAM_API_KEY');
-      if (key) keepEarsOpen(key);
-      await Promise.all([key ? nudgeEars(key) : undefined, loadQuickAsk(), loadRedact(), runner().start().catch(() => undefined)]);
+      if (key) keepEarsOpen();
+      await Promise.all([key ? nudgeEars(true) : undefined, loadQuickAsk(), loadRedact(), runner().start().catch(() => undefined), looker()?.start(LISTENER_WARM)]);
     },
     // Its own chain: a warm process has its rules fixed at the start. A model that takes no pictures never answers
     // for a drawing with a picture: it would make up a face. No Devin and no Groq.
@@ -1404,10 +1674,12 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
         chain.end();
       }
     },
+    ...(device === 'phone' ? { elsewhere: () => phoneControlledBy() } : {}),
     finger: (finger) => phoneFinger.make(finger),
     inUse: (full) => {
       if (full && device === 'phone') void phoneFinger.start();
       void runner().start().catch(() => undefined);
+      void looker()?.start(LISTENER_WARM);
       if (earsNudge) earsUsedAt = Date.now(); // a long job keeps the line open too
       holdRestart(join(dir, '..', 'watchdog-pause'));
     },

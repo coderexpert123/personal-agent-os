@@ -1823,8 +1823,8 @@ export function parseConfigText(raw: string, sourcePath: string): PaConfig {
     // Validate secret_allowlist if present
     if (w.secret_allowlist !== undefined && w.secret_allowlist !== null) {
       if (!Array.isArray(w.secret_allowlist)) {
-        console.warn(`[config] worker '${w.name}': 'secret_allowlist' must be an array of secret name strings; ignoring`);
-        w.secret_allowlist = undefined;
+        console.warn(`[config] worker '${w.name}': 'secret_allowlist' must be an array of secret name strings; this worker receives no secrets`);
+        w.secret_allowlist = [];
       } else {
         const validNames: string[] = [];
         for (const entry of w.secret_allowlist) {
@@ -1838,11 +1838,9 @@ export function parseConfigText(raw: string, sourcePath: string): PaConfig {
           if (!validNames.includes(name)) validNames.push(name);
         }
         if (validNames.length === 0) {
-          console.warn(`[config] worker '${w.name}': 'secret_allowlist' has no valid entries; treating as absent`);
-          w.secret_allowlist = undefined;
-        } else {
-          w.secret_allowlist = validNames;
+          console.warn(`[config] worker '${w.name}': 'secret_allowlist' has no valid entries; this worker receives no secrets`);
         }
+        w.secret_allowlist = validNames;
       }
     }
 

@@ -91,6 +91,19 @@ export interface ProcessRecord {
    *  callers/tests that build synthetic records — consumers must tolerate
    *  undefined (a missing timestamp proves nothing, never excludes). */
   createdMs?: number;
+  /** CPU time used so far, in ms, when the platform query gives it (Windows:
+   *  kernel + user time; POSIX: the ps time column, whole seconds on Linux).
+   *  Absent = unknown, never zero. */
+  cpuMs?: number;
+}
+
+/** False only on positive evidence that `rec` was created outside the window
+ *  around `referenceMs`. Missing creation evidence or an invalid reference
+ *  proves nothing and never excludes. The one creation-time identity rule for
+ *  a pid recorded at a process start. */
+export function processCreationWithin(rec: ProcessRecord | undefined, referenceMs: number, slackMs: number): boolean {
+  if (rec?.createdMs === undefined || !Number.isFinite(referenceMs)) return true;
+  return Math.abs(rec.createdMs - referenceMs) <= slackMs;
 }
 let _cachedSnapshot: Map<number, ProcessRecord> | null = null;
 let _snapshotExpiresAt = 0;
@@ -167,9 +180,9 @@ export async function getProcessSnapshot(execFn?: ExecFn, fresh = false): Promis
  */
 export function psSnapshotCommand(p: NodeJS.Platform): string {
   if (p === 'darwin') {
-    return 'ps -eo pid=,ppid=,etime= 2>/dev/null || ps -eo pid,ppid';
+    return 'ps -eo pid=,ppid=,etime=,time= 2>/dev/null || ps -eo pid,ppid';
   }
-  return 'ps -eo pid=,ppid=,etimes= --no-headers 2>/dev/null || ps -eo pid,ppid';
+  return 'ps -eo pid=,ppid=,etimes=,time= --no-headers 2>/dev/null || ps -eo pid,ppid';
 }
 
 /**
@@ -185,43 +198,60 @@ export function parseElapsedSeconds(s: string): number {
   return ((Number(days) * 24 + Number(hours)) * 60 + Number(minutes)) * 60 + Number(seconds);
 }
 
+/** Pure. CPU time in ms from the ps time column: [[dd-]hh:]mm:ss, on macOS
+ *  with hundredths (90:49.17). NaN for anything else. */
+export function parseCpuMs(s: string): number {
+  const m = /^(\d[\d:-]*:\d+)(?:[.,](\d{1,3}))?$/.exec(s);
+  if (!m) return NaN;
+  return parseElapsedSeconds(m[1]) * 1000 + Number((m[2] ?? '').padEnd(3, '0'));
+}
+
+export const WINDOWS_SNAPSHOT_COMMAND =
+  `powershell -NoProfile -Command "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine,KernelModeTime,UserModeTime,@{n='CreatedMs';e={if ($_.CreationDate) {([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()} else {$null}}} | ConvertTo-Json -Compress"`;
+
+/** Pure. The Windows snapshot payload. CIM gives CPU times in 100 ns units. */
+export function parseWindowsSnapshot(raw: string): Map<number, ProcessRecord> {
+  const data = parseProcessJson(raw);
+  const records = new Map<number, ProcessRecord>();
+  for (const p of (Array.isArray(data) ? data : [data]) as Array<Record<string, unknown>>) {
+    if (typeof p.ProcessId !== 'number') continue;
+    records.set(p.ProcessId, {
+      parentPid: p.ParentProcessId as number,
+      cmdline: (p.CommandLine as string | null) ?? '',
+      ...(typeof p.CreatedMs === 'number' ? { createdMs: p.CreatedMs } : {}),
+      ...(typeof p.KernelModeTime === 'number' && typeof p.UserModeTime === 'number'
+        ? { cpuMs: (p.KernelModeTime + p.UserModeTime) / 10_000 } : {}),
+    });
+  }
+  return records;
+}
+
 async function buildSnapshotFromQuery(execFn: ExecFn): Promise<Map<number, ProcessRecord>> {
   try {
     let records: Map<number, ProcessRecord>;
 
     if (platform() === 'win32') {
-      const { stdout } = await execFn(
-        `powershell -NoProfile -Command "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine,@{n='CreatedMs';e={if ($_.CreationDate) {([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()} else {$null}}} | ConvertTo-Json -Compress"`
-      );
+      const { stdout } = await execFn(WINDOWS_SNAPSHOT_COMMAND);
       const raw = stdout.trim();
       if (!raw) return new Map();
-      const data = parseProcessJson(raw);
-      const arr = Array.isArray(data) ? data : [data];
-      records = new Map();
-      for (const p of arr) {
-        if (typeof p.ProcessId === 'number') {
-          records.set(p.ProcessId, {
-            parentPid: p.ParentProcessId as number,
-            cmdline: p.CommandLine ?? '',
-            ...(typeof p.CreatedMs === 'number' ? { createdMs: p.CreatedMs } : {}),
-          });
-        }
-      }
+      records = parseWindowsSnapshot(raw);
     } else {
       const { stdout } = await execFn(psSnapshotCommand(platform()));
       const nowMs = Date.now();
       records = new Map();
       for (const line of stdout.trim().split('\n')) {
         if (!line.trim()) continue;
-        const [pidStr, ppidStr, elapsedStr = ''] = line.trim().split(/\s+/);
+        const [pidStr, ppidStr, elapsedStr = '', cpuStr = ''] = line.trim().split(/\s+/);
         const pid = parseInt(pidStr, 10);
         const ppid = parseInt(ppidStr, 10);
         if (!isNaN(pid) && !isNaN(ppid)) {
           const elapsed = parseElapsedSeconds(elapsedStr);
+          const cpu = parseCpuMs(cpuStr);
           records.set(pid, {
             parentPid: ppid,
             cmdline: '',
             ...(isNaN(elapsed) ? {} : { createdMs: nowMs - elapsed * 1000 }),
+            ...(isNaN(cpu) ? {} : { cpuMs: cpu }),
           });
         }
       }
@@ -253,7 +283,7 @@ function warnSnapshotUnparseable(err: SyntaxError): void {
  * Build parent→children adjacency map from the snapshot cache.
  * Used by getDescendantPids, getChildPids, hasChildProcesses.
  */
-function buildAdjacencyMap(snapshot: Map<number, ProcessRecord>): Map<number, number[]> {
+function buildAdjacencyMap(snapshot: ReadonlyMap<number, ProcessRecord>): Map<number, number[]> {
   const childMap = new Map<number, number[]>();
   for (const [pid, record] of snapshot) {
     if (!childMap.has(record.parentPid)) childMap.set(record.parentPid, []);
@@ -365,6 +395,9 @@ export async function getAncestorPids(
   return result;
 }
 
+/** How much later than its child a parent's recorded creation time may read. */
+const PARENT_YOUNGER_SLACK_MS = 2_000;
+
 /**
  * Verify that a pid genuinely belongs to a tracked process family before
  * killing or alerting on it. Two stale-PPID failure modes this defends
@@ -400,6 +433,7 @@ export function isVerifiedTreeMember(
     return false;
   }
   const seen = new Set<number>([pid]);
+  let child = rec;
   let cur = rec.parentPid ?? 0;
   while (cur > 0 && !seen.has(cur)) {
     if (cur === rootPid) return true;          // chain reached the family root
@@ -407,6 +441,11 @@ export function isVerifiedTreeMember(
     seen.add(cur);
     const parentRec = snapshot.get(cur);
     if (!parentRec) return true;               // in-family ancestor is dead → chain ends inside the family
+    // A parent is never younger than its child: this holder took the number
+    // after the true parent died, so the chain ends inside the family.
+    if (child.createdMs !== undefined && parentRec.createdMs !== undefined
+      && parentRec.createdMs > child.createdMs + PARENT_YOUNGER_SLACK_MS) return true;
+    child = parentRec;
     cur = parentRec.parentPid ?? 0;
   }
   return true;
@@ -460,6 +499,34 @@ export async function getCommandLines(
 
   // POSIX: use ps (no CommandLine in snapshot)
   return getCommandLinesDirect(pids, execFn);
+}
+
+/**
+ * The snapshot with command lines filled in for `pids`. POSIX snapshots carry
+ * none (cmdline ''), so a rule that judges a process by its image would reject
+ * every one. Returns the same object when there is nothing to fill in (always
+ * on win32) or the read fails.
+ */
+export async function withCommandLines(
+  snapshot: ReadonlyMap<number, ProcessRecord>,
+  pids: readonly number[],
+  plat: NodeJS.Platform = process.platform,
+  read: (pids: number[]) => Promise<Map<number, string>> = getCommandLines,
+): Promise<ReadonlyMap<number, ProcessRecord>> {
+  if (plat === 'win32' || !pids.some((pid) => snapshot.get(pid)?.cmdline === '')) return snapshot;
+  const listed = pids.filter((pid) => snapshot.has(pid));
+  let cmdlines: Map<number, string>;
+  try {
+    cmdlines = await read(listed);
+  } catch {
+    return snapshot;
+  }
+  const filled = new Map(snapshot);
+  for (const pid of listed) {
+    const cmdline = cmdlines.get(pid);
+    if (cmdline) filled.set(pid, { ...filled.get(pid)!, cmdline });
+  }
+  return filled;
 }
 
 /**
@@ -604,7 +671,8 @@ async function areProcessesAliveDirect(
   return result;
 }
 
-/** Kill a process and its entire child tree. */
+/** Kill a process and its entire child tree. Fire-and-forget and polite: nothing
+ *  checks that anything died (killProcessTreeAndConfirm does). */
 export function killProcessTree(pid: number): void {
   if (platform() === 'win32') {
     // taskkill /T kills the tree, /F forces it
@@ -635,4 +703,143 @@ export function killProcessTree(pid: number): void {
     warnProcessTreeUnavailable('process group kill', 'killProcessTree');
     try { process.kill(pid, 'SIGTERM'); } catch {} // best-effort single-PID kill
   }
+}
+
+/** How long a kill decision waits for the process snapshot. Without one the
+ *  children of a worker outside its own process group cannot be found. */
+const KILL_SNAPSHOT_WAIT_MS = 3_000;
+/** How far apart two readings of one process's creation time may be (POSIX
+ *  derives it from whole elapsed seconds). */
+const SAME_PROCESS_SLACK_MS = 5_000;
+const KILL_POLL_MS = 50;
+
+/** A snapshot, or an empty one when it fails or takes longer than `ms`. */
+export async function snapshotWithin(
+  get: () => Promise<ReadonlyMap<number, ProcessRecord>>,
+  ms = KILL_SNAPSHOT_WAIT_MS,
+): Promise<ReadonlyMap<number, ProcessRecord>> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      get(),
+      new Promise<ReadonlyMap<number, ProcessRecord>>((r) => { timer = setTimeout(() => r(new Map()), ms); }),
+    ]);
+  } catch {
+    return new Map();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** `roots` and everything below them in the snapshot, this process excepted. */
+function withDescendants(roots: readonly number[], snapshot: ReadonlyMap<number, ProcessRecord>): number[] {
+  const children = buildAdjacencyMap(snapshot);
+  const found = new Set(roots.filter((pid) => pid > 1 && pid !== process.pid));
+  // A Set hands out members added while it is walked.
+  for (const pid of found) {
+    for (const child of children.get(pid) ?? []) if (child > 1 && child !== process.pid) found.add(child);
+  }
+  return [...found];
+}
+
+function canSignal(target: number): boolean {
+  try { process.kill(target, 0); return true; } catch (err) {
+    // A group answers EPERM when only zombies are left in it (macOS).
+    return target > 0 && (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+export interface KillSurvivor { pid: number; createdMs?: number }
+
+export interface ConfirmedKillOptions {
+  /** Further pids known to belong to the tree. */
+  tracked?: readonly number[];
+  /** A process created before this is not a member (partitionVerifiedTreeMembers). */
+  notBeforeMs?: number;
+  /** A snapshot the caller has just taken; otherwise one is fetched. */
+  snapshot?: ReadonlyMap<number, ProcessRecord>;
+  getSnapshot?: () => Promise<ReadonlyMap<number, ProcessRecord>>;
+  /** What the caller already spent getting `snapshot`. */
+  waitedMs?: number;
+  /** Wait after the polite signal, and after SIGKILL. */
+  graceMs?: number;
+  killWaitMs?: number;
+  /** Test seam: replaces the real signal. */
+  kill?: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void;
+}
+
+/**
+ * Kill a process tree and wait until it is gone. Returns what is still alive.
+ * The members are listed before the first signal: once a parent dies, its
+ * children belong to pid 1 and nothing links them to the tree any more.
+ * POSIX: SIGTERM, then SIGKILL for what is left. Windows: taskkill /T /F.
+ * Bounded at about 6 s: a snapshot slower than 1 s shortens the grace.
+ */
+export async function killProcessTreeAndConfirm(rootPid: number, opts: ConfirmedKillOptions = {}): Promise<KillSurvivor[]> {
+  const { tracked = [], graceMs = 3_000, killWaitMs = 2_000 } = opts;
+  const getSnapshot = opts.getSnapshot ?? (() => getProcessSnapshot(undefined, true));
+  const start = Date.now() - (opts.waitedMs ?? 0);
+  const before = opts.snapshot ?? await snapshotWithin(getSnapshot);
+  let members = withDescendants([rootPid, ...tracked], before);
+  if (before.size > 0) {
+    members = partitionVerifiedTreeMembers(members, rootPid, members, before, opts.notBeforeMs).verified;
+  }
+
+  // A member that leads a process group is signalled and awaited as a group:
+  // that also reaches group members whose own parent died earlier.
+  const isWin = platform() === 'win32';
+  const groups = new Set<number>();
+  const noteGroups = (pids: readonly number[]): void => {
+    if (!isWin) for (const pid of pids) if (canSignal(-pid)) groups.add(pid);
+  };
+  const alive = (pid: number): boolean => canSignal(pid) || (groups.has(pid) && canSignal(-pid));
+  const send = opts.kill ?? ((pid: number, signal: 'SIGTERM' | 'SIGKILL'): void => {
+    if (isWin) { killProcessTree(pid); return; }
+    try { process.kill(groups.has(pid) ? -pid : pid, signal); } catch { /* already gone */ }
+  });
+  const waitGone = async (pids: readonly number[], ms: number): Promise<number[]> => {
+    const end = Date.now() + ms;
+    let left = pids.filter(alive);
+    while (left.length > 0 && Date.now() < end) {
+      await new Promise((r) => setTimeout(r, KILL_POLL_MS));
+      left = left.filter(alive);
+    }
+    return left;
+  };
+  const describe = (pids: readonly number[], snapshot: ReadonlyMap<number, ProcessRecord>): KillSurvivor[] => {
+    // A dead leader stands for its group only when no live member is known.
+    const living = pids.filter(canSignal);
+    return (living.length > 0 ? living : pids).map((pid) => {
+      const createdMs = (snapshot.get(pid) ?? before.get(pid))?.createdMs;
+      return createdMs === undefined ? { pid } : { pid, createdMs };
+    });
+  };
+
+  noteGroups(members);
+  const signalledAt = Date.now();
+  const grace = Math.min(graceMs, Math.max(1_000, graceMs + 1_000 - (signalledAt - start)));
+  // taskkill /T walks the tree itself.
+  for (const pid of isWin ? members.filter((m) => m === rootPid || tracked.includes(m)) : members) send(pid, 'SIGTERM');
+  const left = await waitGone(members, grace);
+  if (left.length === 0 || isWin) return describe(left, before);
+
+  const killEnd = Date.now() + killWaitMs;
+  const now = await snapshotWithin(getSnapshot, killWaitMs);
+  // Without a snapshot nothing proves a pid is still the same process: report
+  // it as alive instead of force-killing what may be a stranger.
+  if (now.size === 0) return describe(left.filter(alive), before);
+  const same = left.filter((pid) => {
+    if (!alive(pid)) return false;
+    const born = before.get(pid)?.createdMs;
+    const bornNow = now.get(pid)?.createdMs;
+    // Not listed before the first signal: its holder must at least be older
+    // than that signal, and not older than the run.
+    if (born === undefined && bornNow !== undefined) return bornNow < signalledAt && bornNow >= (opts.notBeforeMs ?? 0);
+    return processCreationWithin(now.get(pid), born ?? NaN, SAME_PROCESS_SLACK_MS);
+  });
+  // Plus whatever they started since the first signal.
+  const targets = withDescendants(same, now);
+  noteGroups(targets);
+  for (const pid of targets) send(pid, 'SIGKILL');
+  return describe(await waitGone(targets, Math.max(500, killEnd - Date.now())), now);
 }

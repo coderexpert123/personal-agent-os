@@ -106,6 +106,22 @@ describe('D14 — routing quality', () => {
     assert.deepEqual([f?.stats?.correctedPct, f?.stats?.previousPct], [25, 10]);
   });
 
+  it('counts one complaint once when several answers share the same finishing time', async () => {
+    db.exec('ALTER TABLE tasks ADD COLUMN worker_model TEXT');
+    const conv = (tag: string, i: number, agoMs: number, reply: string, answers: number): void => {
+      const id = `vi-${tag}${i}`;
+      for (let n = 0; n < answers; n++) {
+        seedTask(db, { task_id: `${id}-${n}`, conversation_id: id, state: 'done', created_at: isoAgo(NOW, agoMs + H - n * 1000), updated_at: isoAgo(NOW, agoMs) });
+        db.prepare("UPDATE tasks SET worker_model = 'm' WHERE task_id = ?").run(`${id}-${n}`);
+      }
+      seedTask(db, { task_id: `${id}f`, conversation_id: id, state: 'running', created_at: isoAgo(NOW, agoMs - 60_000), updated_at: isoAgo(NOW, agoMs - 60_000), request_text: reply });
+    };
+    for (let i = 0; i < 20; i++) conv('old', i, 10 * DAY + i * H, i < 2 ? 'no, that is wrong' : 'thanks', 1);
+    for (let i = 0; i < 20; i++) conv('new', i, DAY + i * H, i < 5 ? 'no, that is wrong' : 'thanks', i < 5 ? 2 : 1);
+    const f = (await run()).get(SYSTEMIC_FAMILY.routingCorrections);
+    assert.equal(f?.count, 5);
+  });
+
   it('reports a notes run that stopped reading conversations, and is silent once it catches up', async () => {
     root(0);
     const mark = join(ph, 'conversation-history.turn-watermark.json');

@@ -266,7 +266,6 @@ describe('verify-install', () => {
       'PA Health Check',
       '─'.repeat(50),
       '  [OK]   blackboard      no active locks',
-      '  [WARN] conversation-log missing — normal on a fresh install; it is created on the first conversation turn',
       '  [OK]   app-log         no structured log yet',
       '  [OK]   workers         all 0 available',
       '  [OK]   skills          2 skills parsed',

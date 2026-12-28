@@ -2,6 +2,7 @@
 """Read-only diagnostic: did a ROUTED voice-inbox task's work actually happen?
 
     python "<repo>/projects/voice-inbox/scripts/check_routed_work.py" --task vi-x
+    python "<repo>/projects/voice-inbox/scripts/check_routed_work.py" --conversation vi-x
 
 Prints ONE JSON object to stdout and never writes anything — not the ledger,
 not any topic file. Built after incident vi-df5b56f7470a (2026-09-27): a
@@ -14,7 +15,12 @@ checked that file before declaring a redo necessary.
 
 Output shape:
     {"task_id": "...", "state": "...", "routed_to": "..."|null,
-     "ran": "yes"|"no"|"unknown", "evidence": [{"source": "...", "detail": "..."}]}
+     "ran": "yes"|"no"|"unknown", "evidence": [{"source": "...", "detail": "..."}],
+     "live": [{"thread": "t-1", "status": "...", "session_id": "..."|null,
+               "resource": "pwa-0_1-th1", "worker": {"pid", "cli", "started_at"}|null}]}
+
+`live` answers "who is working on it now": one entry per lane record holding the
+task, `worker` set only while the record's run has a running process.
 
 Sources consulted, in order (§ below has the exact rule for each):
   (a) the ledger task row + its events — a destination `task.completed` event
@@ -72,6 +78,7 @@ from typing import Any, NoReturn
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _member_tenant_guard  # noqa: E402  (member-tenant fence, C32)
+from _live_runs import live_entry, registry_entries  # noqa: E402  (who works on a request)
 
 
 def pa_home() -> str:
@@ -335,11 +342,71 @@ def load_topic_task_evidence(routed_to: str, task_id: str) -> tuple[list[dict[st
     return evidence, (queue_exists and running_exists), any_reference, any_running
 
 
+def newest_task_of(conversation_id: str) -> str | None:
+    """The conversation's latest message; a member sees only its own."""
+    path = ledger_path()
+    if not os.path.exists(path):
+        return None
+    own = _member_tenant_guard.member_tenant()
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
+    try:
+        row = conn.execute(
+            "SELECT task_id FROM tasks WHERE conversation_id = ? AND (? IS NULL OR tenant_id = ?)"
+            " ORDER BY created_at DESC LIMIT 1", (conversation_id, own, own)).fetchone()
+    finally:
+        conn.close()
+    return row[0] if row else None
+
+
+def live_records(routed_to: str, task_id: str, tenant_id: str | None) -> list[dict[str, Any]]:
+    """One entry per lane record that carries the task, with the helper running
+    that record now (None when no process does). Empty when unreadable."""
+    path = topic_threads_path(routed_to, tenant_id)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            registry = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(registry, dict):
+        return []
+    store_key = os.path.basename(path)[:-len(".json")]
+    lane = "pwa" if re.match(r"0_\d+", store_key) else "topic"  # twin of pa laneResourceFor
+    entries = registry_entries()
+    live: list[dict[str, Any]] = []
+    for thread_id, record in registry.items():
+        if not isinstance(record, dict):
+            continue
+        ids = record.get("voiceTaskIds")
+        if not (isinstance(ids, list) and task_id in ids):
+            continue
+        session = record.get("session")
+        run_state = record.get("runState")
+        dispatch = run_state.get("dispatchId") if isinstance(run_state, dict) else None
+        worker = live_entry(entries, dispatch) if dispatch else None
+        live.append({
+            "thread": thread_id,
+            "status": record.get("status"),
+            "session_id": session.get("session_id") if isinstance(session, dict) else None,
+            "resource": f"{lane}-{store_key}-th{thread_id.removeprefix('t-')}",
+            "worker": None if worker is None else {
+                "pid": worker.get("pid"), "cli": worker.get("worker"),
+                "started_at": worker.get("startedAt")},
+        })
+    return live
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", required=True, help="voice-inbox task id (vi-<12 hex>)")
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--task", help="voice-inbox task id (vi-<12 hex>)")
+    which.add_argument("--conversation", help="conversation id: its newest message is checked")
     args = parser.parse_args(argv)
     task_id = args.task
+    if task_id is None:
+        task_id = newest_task_of(args.conversation)
+        if task_id is None:
+            _member_tenant_guard.guard_task(args.conversation)
+            fail_unknown(args.conversation, "no message found for this conversation")
     _member_tenant_guard.guard_task(task_id)
 
     task, ledger_evidence, ledger_destination_completion = load_ledger_evidence(task_id)
@@ -353,6 +420,7 @@ def main(argv: list[str] | None = None) -> None:
             "routed_to": None,
             "ran": "unknown",
             "evidence": evidence,
+            "live": [],
         })
         return
 
@@ -381,6 +449,7 @@ def main(argv: list[str] | None = None) -> None:
         "routed_to": routed_to,
         "ran": ran,
         "evidence": evidence,
+        "live": live_records(routed_to, task_id, task.get("tenant_id")),
     })
 
 

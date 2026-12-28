@@ -20,13 +20,28 @@
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join, resolve, sep } from 'node:path';
 import type Database from 'better-sqlite3';
-import { answerInputRequest, TERMINAL_TASK_STATES, type InputRequestRow, type TaskRow } from './ledger.js';
+import { answerInputRequest, getInputRequest, TERMINAL_TASK_STATES, type InputRequestRow, type TaskRow } from './ledger.js';
 import { answerPointerRequestIds, appendRouteEntry, buildAnswerPointerText } from './bridge-writer.js';
 import { INPUT_LIMITS } from './contracts.js';
 import { openSqliteDb } from './sqlite-driver.js';
 import { splitTopicKey, voiceInboxDir } from './config.js';
+
+// pa/dist is required lazily, as in bridge-writer.ts.
+const paRequire = createRequire(import.meta.url);
+
+/** pa's app log, so every caller of the resume is covered and `pa ref` can see it. */
+function logResumeLost(taskId: string, requestId: string, cause: string): void {
+  try {
+    const { log } = paRequire('../../../pa/dist/src/lib/log.js') as typeof import('../../../pa/dist/src/lib/log.js');
+    log('warn', 'auth-broker', 'answer recorded but the waiting task was not resumed',
+      { requestId, taskId, reason: 'append-failed', cause });
+  } catch {
+    console.error(`[answer-resume] answer recorded but the resume was not queued: task ${taskId} request ${requestId} (${cause})`);
+  }
+}
 
 /** Answer turns (operator, 2026-12-09): each answer and each question is
  *  clipped to this many chars before it reaches the routing ask. */
@@ -216,7 +231,7 @@ export interface AnswerResumeResult {
  * there degrades to `steer_skipped_reason: 'append-failed'` because the
  * answer itself must still land even if the resume signal cannot.
  * A lock-busy append is retried once after ANSWER_RESUME_RETRY_DELAY_MS; a
- * failure that remains logs one error line (audit-fix wave AF-06).
+ * failure that remains is written to pa's app log (audit-fix wave AF-06).
  */
 export async function answerAndResume(
   db: Database.Database,
@@ -229,10 +244,14 @@ export async function answerAndResume(
   let answerPointer: string;
   if (answer.kind === 'value') {
     const dir = join(deps.answersDir, taskId);
-    mkdirSync(dir, { recursive: true });
     answerPointer = join(dir, `${requestId}.txt`);
-    // The value lives ONLY here; the ledger stores the pointer (§4).
-    writeFileSync(answerPointer, answer.value, { encoding: 'utf8', mode: 0o600 });
+    // A closed question gets no file (a late code must not stay on disk);
+    // answerInputRequest below refuses it.
+    if (getInputRequest(db, tenantId, taskId, requestId)?.status === 'pending') {
+      mkdirSync(dir, { recursive: true });
+      // The value lives ONLY here; the ledger stores the pointer (§4).
+      writeFileSync(answerPointer, answer.value, { encoding: 'utf8', mode: 0o600 });
+    }
   } else {
     answerPointer = answer.pointer;
   }
@@ -286,6 +305,10 @@ export async function queueAnswerResume(
           `${buildAnswerPointerText({ requestId, answerPointer })} ` +
           (exhaustedNote !== '' ? `${exhaustedNote} ` : '') +
           `Continue the task from where it paused, then finish with task_complete.py.` +
+          // The run that waited in its own turn (`pa auth wait`) has this answer already; a code works once.
+          (request.kind === 'secret'
+            ? ' If a pa auth wait already gave you this answer, it is used: do not enter it again and do not ask for another one.'
+            : '') +
           takeoverNote,
         kind: 'steer' as const,
         // Phase B (B-D13): an answer is its own mode — the drain never folds,
@@ -310,9 +333,7 @@ export async function queueAnswerResume(
         typeof err === 'object' && err !== null && typeof (err as { code?: unknown }).code === 'string'
           ? (err as { code: string }).code
           : err instanceof Error ? err.message : String(err);
-      console.error(
-        `[answer-resume] answer recorded but the resume was not queued: task ${task.task_id} request ${requestId} (${cause})`
-      );
+      logResumeLost(task.task_id, requestId, cause);
     }
   }
 

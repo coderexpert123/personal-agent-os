@@ -358,7 +358,7 @@ describe('turn parts, client (SPEC-A WP-A2)', () => {
     const node = app.workBlock(task, conv(task));
     const lines = logLines(node);
     const all = lines.map(textOf).join(' | ');
-    assert.ok(!all.includes('Result ready'), all);
+    assert.ok(!lines.some((l) => textOf(l).startsWith('Ready')), all);
     const marks = lines.filter((l) => classesOf(l).includes('fu-mark'));
     assert.equal(marks.length, 1, all);
     assert.ok(textOf(marks[0]).includes('📌 Shared: Plan ↓'), textOf(marks[0]));
@@ -377,7 +377,7 @@ describe('turn parts, client (SPEC-A WP-A2)', () => {
     app.state.expanded.add('vi-run0000001');
     const node = app.workBlock(task, conv(task));
     const all = logLines(node).map(textOf).join(' | ');
-    assert.ok(!all.includes('Result ready'), all);
+    assert.ok(!logLines(node).some((l) => textOf(l).startsWith('Ready')), all);
   });
 
   it('TPU6 a grouped turn shows the union of its members\' parts', () => {

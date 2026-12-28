@@ -16,6 +16,8 @@ final class LiveTurn {
   static final long CUT_MS = LiveVad.PAUSE_FRAMES * 20L;
   /** Talk that never stops (a TV in the room) is not waited for any longer than this. */
   static final long MOST_MS = 45_000;
+  /** Speech the listener has not judged yet holds an answer up this much longer than the quiet it asks for, and no more. */
+  static final long UNJUDGED_MS = 5_000;
 
   private int seq = 0;
   /** The first piece nothing was done about yet; 0 when all is settled. */
@@ -23,6 +25,21 @@ final class LiveTurn {
   private long first;
   private long ended;
   private Map<String, Object> reply;
+
+  /**
+   * A talk that goes on in a new session counts on: the server takes a piece numbered below the newest it has had
+   * in that talk as overtaken, and answers it with nothing.
+   */
+  synchronized void after(int last) {
+    seq = last;
+    since = 0;
+    reply = null;
+  }
+
+  /** The number of the last piece. */
+  synchronized int last() {
+    return seq;
+  }
 
   /** A piece of speech ended: its number, and that of the first one it belongs to. */
   synchronized int[] heard(long now) {
@@ -34,6 +51,11 @@ final class LiveTurn {
     ended = now;
     reply = null;
     return new int[]{seq, since};
+  }
+
+  /** What is being said right now sounds like more of it. */
+  synchronized void more(long now) {
+    if (since != 0) ended = now;
   }
 
   /** The answer to this piece came. False when more was said since: the next answer is to all of it. */
@@ -49,7 +71,7 @@ final class LiveTurn {
     Object wait = reply.get("quiet");
     long quiet = wait instanceof Number ? ((Number) wait).longValue() : 0;
     // Without a wait it is plain or stops something: done at once, also over the next words.
-    if (quiet > 0 && ((speaking && now - first < MOST_MS) || now - ended < quiet - CUT_MS)) return null;
+    if (quiet > 0 && ((speaking && now - first < MOST_MS && now - ended < quiet + UNJUDGED_MS) || now - ended < quiet - CUT_MS)) return null;
     Map<String, Object> out = reply;
     reply = null;
     since = 0;

@@ -11,8 +11,7 @@ the conversation went silent forever. The promise lived in worker prose only.
 
 The guard in ``task_complete.py`` (turn-completion rule 4 made deterministic):
 a ``--task`` completion whose ``--summary`` or ``--short`` carries a
-promise-shaped future commitment (the PROMISE_PHRASES vocabulary — the python
-twin of pa/src/lib/promise-critic.ts, the ONE promise phrase list) is REFUSED
+promise-shaped future commitment (the PROMISE_PHRASES list in that script) is REFUSED
 unless an owned follow-up exists for the conversation:
 
   A. refused with the arm recipe named — the worker arms
@@ -33,7 +32,6 @@ producer output, real subprocesses.
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 from pathlib import Path
 
@@ -196,7 +194,7 @@ def test_chat_thread_arm_matching_routed_to_owns_the_promise(tmp_path, monkeypat
 
 # ---------------------------------------------------------------------------
 # C. No false positives: a plain honest answer never touches the guard, and
-#    the phrase list stays the python twin of the ONE TS vocabulary.
+#    the incident phrase stays in the list.
 # ---------------------------------------------------------------------------
 
 
@@ -207,19 +205,6 @@ def test_plain_answer_still_closes_without_any_arm(tmp_path, monkeypatch):
 
     assert ok.returncode == 0, ok.stdout + ok.stderr
     assert _state(db_path)["state"] == "done"
-
-
-def test_phrase_list_is_the_byte_twin_of_the_ts_promise_vocabulary():
-    pa_src = (Path(__file__).resolve().parents[3] / "pa" / "src" / "lib"
-              / "promise-critic.ts")
-    block = pa_src.read_text(encoding="utf-8").split(
-        "PROMISE_PHRASES: readonly string[] = [", 1)[1].split("];", 1)[0]
-    block = re.sub(r"//[^\n]*", "", block)  # the array's own comments are not phrases
-    ts_phrases = [a or b for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", block)]
-    assert ts_phrases, "the TS PROMISE_PHRASES array must be found and non-empty"
-    assert list(tc.PROMISE_PHRASES) == ts_phrases, (
-        "task_complete.py's PROMISE_PHRASES must stay byte-equal to "
-        "pa/src/lib/promise-critic.ts — edit both together, never one")
 
 
 def test_incident_phrase_is_in_the_vocabulary():

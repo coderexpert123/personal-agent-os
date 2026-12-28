@@ -38,6 +38,16 @@ export const STATUS_CHASE_PHRASES: readonly string[] = [
   "hello",
   "how is it going",
   "how's it going",
+  "this still looks stuck",
+  "still looks stuck",
+  "this looks stuck",
+  "looks stuck",
+  "still stuck",
+  "is this stuck",
+  "are you stuck",
+  "show me the status",
+  "give me the status",
+  "what is the status",
 ];
 
 const STATUS_CHASE_PHRASES_NORMALIZED: ReadonlySet<string> = new Set(

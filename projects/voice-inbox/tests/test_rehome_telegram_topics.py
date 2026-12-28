@@ -75,16 +75,16 @@ def incident_registry():
             "112": "Legacy String Name",
             "113": {"name": "Ops Lane", "description": "", "kind": "ops",
                     "channel": "telegram"},
-            "7822": {"name": "Reading list", "description": "Reading list alerts"},
+            "4210": {"name": "Reading list", "description": "Reading list alerts"},
         },
         "0": {
             "0": {"name": "Inbox", "description": "Reserved inbox lane",
                   "kind": "ops", "channel": "pwa"},
             "1": {"name": "Reading list",
                   "description": "Reading list alert cards (re-homed from telegram "
-                                 "thread 7822, telegram-elimination wave "
+                                 "thread 4210, telegram-elimination wave "
                                  "2026-11-14)",
-                  "channel": "pwa", "area_id": f"{CHAT}_7822"},
+                  "channel": "pwa", "area_id": f"{CHAT}_4210"},
         },
     }
 
@@ -167,7 +167,7 @@ def test_t2_apply_full_shape(tmp_path):
                 kind="ops", area_id=f"{CHAT}_113")
     # the Reading list pair: reported already-done, NOT re-minted (chat 0 kept 0,1 + 2..5)
     assert set(chat0) == {"0", "1", "2", "3", "4", "5"}
-    assert chat0["1"]["area_id"] == f"{CHAT}_7822"
+    assert chat0["1"]["area_id"] == f"{CHAT}_4210"
 
     # old rows: hidden + every original field intact (unknown field survives)
     assert old["20670"] == {"name": "Telecom Ops", "description": "Ops chatter",
@@ -179,7 +179,7 @@ def test_t2_apply_full_shape(tmp_path):
                           "hidden": True}
     assert old["113"] == {"name": "Ops Lane", "description": "", "kind": "ops",
                           "channel": "telegram", "hidden": True}
-    assert old["7822"] == {"name": "Reading list", "description": "Reading list alerts",
+    assert old["4210"] == {"name": "Reading list", "description": "Reading list alerts",
                            "hidden": True}
     # chat-'0' pre-existing rows untouched
     assert chat0["0"] == {"name": "Inbox", "description": "Reserved inbox lane",

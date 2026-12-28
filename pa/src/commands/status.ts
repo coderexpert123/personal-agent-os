@@ -1,4 +1,4 @@
-import { checkBlackboard, checkConversationLog, checkAppLog, checkWorkers, checkSkills, checkSecrets, checkLastCatchup, checkDiskLogs, checkRefIdLogging } from './health.js';
+import { checkBlackboard, checkAppLog, checkWorkers, checkSkills, checkSecrets, checkLastCatchup, checkDiskLogs, checkRefIdLogging } from './health.js';
 import { listSkills } from '../skills.js';
 import { getLastRun, getLastSuccessfulRun } from '../logger.js';
 import { getOverdueSkills } from '../scheduler.js';
@@ -46,7 +46,6 @@ export async function statusCommand(deps: StatusDeps = {}): Promise<void> {
   try {
     const checks = await Promise.all([
       checkBlackboard(),
-      checkConversationLog(),
       checkAppLog(),
       checkWorkers(),
       checkSkills(),

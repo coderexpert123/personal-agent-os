@@ -1,11 +1,13 @@
 import './test-env-guard.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   runLaneSilenceWatchdog,
   laneSilenceWatchdogJob,
+  defaultRelaunch,
   LANE_SILENCE_LIMIT_MS,
   WAVE_STALL_LIMIT_MS,
   RUN_LOG_ALIVE_MS,
@@ -320,7 +322,7 @@ describe('lane-silence-watchdog runLaneSilenceWatchdog', () => {
     const alert = laneAlerts()['lane-watchdog:wp2-dispatch:exhausted'];
     assert.ok(alert, 'the exhaustion row is the one watchdog row still written');
     assert.equal(alert.subject, 'Background job could not be restarted: wp2-dispatch');
-    assert.equal(alert.body, 'It stopped three times and was not started again.');
+    assert.equal(alert.body, 'It did not keep running after three restart attempts.');
   });
 
   // ---- Check (b): incomplete wave ----
@@ -975,6 +977,72 @@ describe('lane-silence-watchdog: stale-row sweep + pre-relaunch re-read (2026-12
     assert.equal(h.launchesWritten, null, 'the cancelled record is never overwritten');
     assert.equal(h.launches['wp3-run']!.state, 'cancelled');
     assert.equal(laneAlerts()['lane-watchdog:wp3-run:exhausted'], undefined, 'no exhaustion row for a cancelled lane');
+  });
+});
+
+describe('lane-silence-watchdog: restart after a reboot without PowerShell (AI-548)', () => {
+  it('starts the recorded runner script itself with the launcher environment', { skip: process.platform === 'win32' }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'lane-relaunch-'));
+    try {
+      const scripts = join(root, 'pa', 'scripts', 'free-stack');
+      const logs = join(root, 'logs');
+      mkdirSync(scripts, { recursive: true });
+      writeFileSync(
+        join(scripts, 'lane-v2.sh'),
+        'printf "%s|%s|%s|%s|%s" "$BRIEFS_DIR" "$1" "$LANE_LABEL" "$LANE_RESUME" "$LANE_TASK_ID" > "$LANE_LOG_DIR/seen"\n',
+      );
+      const status = join(logs, 'lane.status');
+      const h = makeHarness({
+        statusFiles: { [status]: statusLines(40) + '\n' },
+        launches: {
+          'wp9-run': makeLaunch({ label: 'wp9-run', pid: 4242, statusFile: status, initialLines: 3, launchedAt: iso(3 * 60 * MINUTE), state: 'healthy', runner: 'lane-v2.sh' }),
+        },
+        pidAlive: { 4242: false },
+      });
+      h.deps.relaunch = (req) => defaultRelaunch(req, root);
+      await runLaneSilenceWatchdog(h.now, h.deps);
+      const seen = join(logs, 'seen');
+      for (let i = 0; i < 100 && !(existsSync(seen) && readFileSync(seen, 'utf8') !== ''); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(readFileSync(seen, 'utf8'), 'launch.briefs|plans/foo/queue.txt|wp9-run|1|');
+      assert.ok(writtenLaunches(h)['wp9-run']!.pid > 0, 'the new runner pid is recorded');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('restarts a run whose process number belongs to a newer process after the reboot', async () => {
+    const status = DEFAULT_STATUS_FILES[0]!;
+    const h = makeHarness({
+      now: Date.now(),
+      statusFiles: { [status]: statusLines(40) + '\n' },
+      launches: {
+        'wp7-run': makeLaunch({ label: 'wp7-run', pid: process.pid, statusFile: status, initialLines: 3, launchedAt: new Date(Date.now() - 180 * MINUTE).toISOString(), state: 'healthy' }),
+      },
+      pidAlive: { [process.pid]: true },
+    });
+    h.deps.pidStartMs = undefined; // the real reading of this test process, which started just now
+    await runLaneSilenceWatchdog(h.now, h.deps);
+    assert.deepEqual(h.relaunches.map((r) => r.label), ['wp7-run']);
+    assert.deepEqual(h.killedPids, [], 'the unrelated process is left alone');
+  });
+
+  it('a restart that keeps failing is counted and ends in one attention row', async () => {
+    const status = DEFAULT_STATUS_FILES[0]!;
+    const h = makeHarness({
+      statusFiles: { [status]: statusLines(40) + '\n' },
+      launches: {
+        'wp8-run': makeLaunch({ label: 'wp8-run', pid: 4242, statusFile: status, initialLines: 3, launchedAt: iso(3 * 60 * MINUTE), state: 'healthy' }),
+      },
+      pidAlive: { 4242: false },
+    });
+    h.deps.relaunch = async () => {
+      throw new Error('spawn powershell.exe ENOENT');
+    };
+    for (let pass = 0; pass <= MAX_RELAUNCH_COUNT; pass++) await runLaneSilenceWatchdog(h.now, h.deps);
+    assert.equal(h.launches['wp8-run']!.state, 'exhausted_retries');
+    assert.ok(laneAlerts()['lane-watchdog:wp8-run:exhausted'], 'the operator sees the job could not be restarted');
   });
 });
 

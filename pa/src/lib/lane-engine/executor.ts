@@ -20,22 +20,23 @@ import {
   cancelOneThread,
   claimThreadStarts,
   getThread,
-  takePendingInput,
   takePendingInputIfActive,
+  takeStartInput,
   touchThread,
   updateThread,
   updateThreadIfActive,
   THREAD_ACTIVITY_THROTTLE_MS,
   type ThreadRecord,
   type ThreadSessionInfo,
+  type PreviousStop,
   hasPendingWork,
   settleTakenItems,
   withLineage,
 } from './thread-store.js';
 import { CAP_BUSY_PARK_REASON, CONTENTION_PARK_REASON, type ParkKind } from './park-reasons.js';
-import { voiceInboxTerminalTaskIds } from '../voice-inbox-ledger.js';
+import { voiceInboxProgressLog, voiceInboxRetriesOf, voiceInboxTaskStates, voiceInboxTerminalTaskIds } from '../voice-inbox-ledger.js';
 import { join } from 'path';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { paHome } from '../../paths.js';
 import { laneResourceFor } from './lane-liveness.js';
 import { runWithFailover, NO_WORKERS_AVAILABLE_ERROR } from '../../workers.js';
@@ -43,6 +44,13 @@ import { envCount } from '../voice-inbox-transcribe.js';
 import { redactSecrets } from '../redact.js';
 import { release as releaseReservations } from '../reservations.js';
 import { logger } from '../log.js';
+import { CLAUDE_SIGNED_OUT_MESSAGE } from '../auth/claude-signin.js';
+import { readStuckHelperStopCached } from '../voice-inbox-routing-config.js';
+import { hopReasonFor, type HopReasonWord } from '../routing-provenance.js';
+import { isStuckStop, STUCK_FAILED_REASON } from '../stall-watch.js';
+import { buildHandoverSection } from './close-resume.js';
+import { ONE_SHOT_GUARD } from '../reboot-note.js';
+import { isMemberLaneStoreKey } from './lane-key.js';
 import type { CommandResult, RunOptions } from '../../types.js';
 
 /** Per-chain chunk bound: an over-cap backlog parks the record as 'queued';
@@ -118,6 +126,57 @@ export function laneRunHeartbeatAgeMs(outputLog: string | undefined, nowMs = Dat
   } catch {
     return undefined;
   }
+}
+
+/** Whether `stop` left work of a request this record still serves. A later
+ *  message on the same record is a new request: told to "continue" finished-off
+ *  or stopped work, its helper would do that work instead. */
+function stopConcerns(stop: PreviousStop, servedIds: readonly string[]): boolean {
+  const ids = stop.taskIds ?? [];
+  if (ids.length === 0 || servedIds.length === 0) return true;
+  const over = voiceInboxTerminalTaskIds(ids);
+  if (ids.some((t) => servedIds.includes(t) && !over.has(t))) return true;
+  const retries = voiceInboxRetriesOf(ids);
+  return servedIds.some((t) => retries.has(t));
+}
+
+/** Whose work a replacing record continues: the old record's lost run, with the attempts before it as earlier output. */
+function lostRunStop(old: ThreadRecord | undefined): PreviousStop | undefined {
+  if (old === undefined) return undefined;
+  const earlier = old.lastStop !== undefined && stopConcerns(old.lastStop, old.voiceTaskIds ?? []) ? old.lastStop : undefined;
+  const run = old.runState;
+  // A picked-up run that ended without an answer has already written itself as lastStop.
+  if (run?.phase !== 'worker-started' || run.worker === undefined || (earlier !== undefined && earlier.outputLog === old.outputLog)) return earlier;
+  const logs = [...(earlier?.earlierLogs ?? []), earlier?.outputLog].filter((p): p is string => p !== undefined).slice(-2);
+  // Its requests ride along, so a later message on the record is not told to continue them.
+  const taskIds = earlier?.taskIds ?? old.voiceTaskIds;
+  return {
+    worker: run.worker, reason: 'stopped',
+    ...(old.outputLog !== undefined ? { outputLog: old.outputLog } : {}),
+    ...(logs.length > 0 ? { earlierLogs: logs } : {}),
+    ...(taskIds !== undefined ? { taskIds } : {}),
+  };
+}
+
+/** The last look before a stuck helper is stopped: why it must stay, or
+ *  undefined. A throw keeps it too (RunOptions.stallStop). */
+export async function stuckStopHold(key: string, id: string): Promise<string | undefined> {
+  if (!readStuckHelperStopCached()) return 'the stop is switched off';
+  const cur = await getThread(key, id);
+  if (cur?.status !== 'running') return `the record is ${cur?.status ?? 'missing'}`;
+  const ids = cur.voiceTaskIds ?? [];
+  if (ids.length === 0) return undefined;
+  const states = voiceInboxTaskStates(ids);
+  for (const taskId of ids) {
+    const state = states.get(taskId)?.state;
+    if (state === undefined) return 'a request could not be read';
+    if (state === 'awaiting_input') return 'it waits for an answer from the operator';
+  }
+  const { readLiveAsyncWork } = await import('../observations.js');
+  const background = (await readLiveAsyncWork()).some((r) => r.live === true
+    && ['started', 'running', 'blocked'].includes(r.state)
+    && [r.taskId, r.boundTaskId].some((t) => typeof t === 'string' && ids.includes(t)));
+  return background ? 'a background run of this request is live' : undefined;
 }
 
 /** WP can-fail neuter flag (vi can-fail neuter technique): a runtime flag the
@@ -228,6 +287,8 @@ export interface PrepareDispatchInput {
   upstream: string;
   resource: string;
   isCancelled: () => boolean;
+  /** The helper whose unfinished work this dispatch continues. */
+  previousStop?: PreviousStop;
 }
 
 export interface LaneDoneInfo {
@@ -379,11 +440,14 @@ async function executeLaneThreadLifecycle(
   let drainedText = '';
   // A picked-up turn took its own input when it started; what waits now is the
   // next turn's.
-  const initial = picked !== undefined ? [] : await takePendingInput(key, id);
+  const initial = picked !== undefined ? [] : await takeStartInput(key, id);
+  if (initial === null) {
+    logger.warn(log, 'stale run discarded', { id, key, stage: 'start-take' });
+    return;
+  }
   if (initial.length > 0) {
     drainedText = initial.join('\n\n');
     mode = 'resumed';
-    await updateThread(key, id, { status: 'running' }).catch(() => {});
   }
 
   // AI-232: a dependency-parked record starts FRESH with the upstream handoff.
@@ -452,11 +516,29 @@ async function executeLaneThreadLifecycle(
     // Persist starting phase for this dispatch (dispatch-durability 2026-10-22, WP-6).
     if (attached === undefined) await updateThread(key, id, { runState: { runSeq: capturedRunSeq, phase: 'starting', since: new Date().toISOString() } }).catch(() => {});
     rec = (await getThread(key, id).catch(() => undefined)) ?? rec;
+    // A stop that landed since the read above wins before anything is prepared.
+    // (A picked-up run is already going: its own dispatch stops it.)
+    if (attached === undefined && rec.status === 'cancelled') {
+      clearThreadInterrupt(resource, capturedRunSeq);
+      logger.warn(log, 'stale run discarded', { id, key, capturedRunSeq, stage: 'start' });
+      return;
+    }
 
     // WP1 (2026-11-24): a throw here aborts the lifecycle before the release
     // line below — release this dispatch's own token on the way out, or it
     // outlives its run with no cleaner (the pre-WP1 loop-start sweep was the
     // only orphan cleaner, and it is gone).
+    // AI-617: whose unfinished work this dispatch continues.
+    const conversationTurn = resource.startsWith('pwa-');
+    let previousStop: PreviousStop | undefined = conversationTurn ? rec.lastStop : undefined;
+    if (conversationTurn && attached === undefined && previousStop === undefined && capturedRunSeq === 1 && rec.redispatchOf !== undefined) {
+      const old = await getThread(key, rec.redispatchOf).catch(() => undefined);
+      previousStop = lostRunStop(old);
+      // On the record, so a wait for a free helper does not lose it.
+      if (previousStop !== undefined) await updateThread(key, id, { lastStop: previousStop }).catch(() => {});
+    }
+    if (previousStop !== undefined && !stopConcerns(previousStop, rec.voiceTaskIds ?? [])) previousStop = undefined;
+
     let prepared: Awaited<ReturnType<typeof adapter.prepareDispatch>>;
     const isCancelled = (): boolean => mirror.status !== 'running' || abandoned || isDispatchInterrupted(resource, capturedRunSeq);
     try {
@@ -469,6 +551,7 @@ async function executeLaneThreadLifecycle(
         upstream,
         resource,
         isCancelled,
+        ...(previousStop !== undefined ? { previousStop } : {}),
       });
     } catch (err) {
       // The dispatch never started — no cascade can poll this token again.
@@ -553,6 +636,34 @@ async function executeLaneThreadLifecycle(
         options.onDispatchPhase?.(ev);
       },
     };
+
+    const switchReasons = new Map<string, HopReasonWord>();
+    if (conversationTurn) {
+      // Only when the caller already listens: runWithFailover probes the next
+      // helper for every listener.
+      const priorSwitch = options.onWorkerSwitch;
+      if (priorSwitch !== undefined) {
+        dispatchOptions.onWorkerSwitch = async (p) => {
+          switchReasons.set(p.from, hopReasonFor(p.kind, p.classification, p.reasonText));
+          await priorSwitch(p);
+        };
+      }
+      dispatchOptions.handoverSection = async (ranBefore) => {
+        const reason = ranBefore !== undefined ? switchReasons.get(ranBefore) ?? 'stopped' : previousStop?.reason;
+        if (reason === undefined) return '';
+        const ids = (await getThread(key, id).catch(() => undefined))?.voiceTaskIds ?? [];
+        return buildHandoverSection({
+          reason,
+          progress: ids.length > 0 ? voiceInboxProgressLog({ anchorTaskId: ids[0], taskIds: ids, maxLines: 20, maxChars: 2_500 }) : [],
+          outputLogs: [...(previousStop?.earlierLogs ?? []), previousStop?.outputLog, outputLog].filter((p): p is string => p !== undefined && existsSync(p)),
+          showPath: !isMemberLaneStoreKey(key),
+          guard: !prompt.includes(ONE_SHOT_GUARD),
+        });
+      };
+      if (readStuckHelperStopCached()) {
+        dispatchOptions.stallStop = { ...(outputLog !== undefined ? { heartbeatFile: outputLog } : {}), hold: () => stuckStopHold(key, id) };
+      }
+    }
 
     // Worker-run ceiling, PWA arm (2026-10-18, open-bugs P2; idle-from-last-
     // heartbeat ruling 2026-11-25, incident vi-7c448f6c0f2b): a per-dispatch
@@ -722,8 +833,21 @@ async function executeLaneThreadLifecycle(
     }
 
     const parsed = adapter.parseOutput(run.result.output);
+    const endedWithoutAnswer = (): { lastStop?: PreviousStop } => {
+      const worker = run.worker === 'unknown' ? after.runState?.worker : run.worker;
+      if (!conversationTurn || worker === undefined) return {};
+      const earlierLogs = [...(previousStop?.earlierLogs ?? []), previousStop?.outputLog].filter((p): p is string => p !== undefined).slice(-2);
+      return { lastStop: {
+        worker,
+        reason: switchReasons.get(worker) ?? hopReasonFor('failure', undefined, run.result.error),
+        ...(outputLog !== undefined ? { outputLog } : {}),
+        ...(earlierLogs.length > 0 ? { earlierLogs } : {}),
+        ...((after.voiceTaskIds ?? []).length > 0 ? { taskIds: after.voiceTaskIds } : {}),
+      } };
+    };
     if (attached !== undefined && (!run.result.success || parsed.premature)) {
       logger.info(log, 'picked-up run ended without an answer; resuming the record', { id, key, worker: run.worker, error: run.result.error?.slice(0, 160) });
+      await updateThread(key, id, endedWithoutAnswer()).catch(() => {});
       await attached.onLost(after);
       await wakeQueue();
       return;
@@ -733,7 +857,8 @@ async function executeLaneThreadLifecycle(
       if (parsed.premature) {
         logger.warn(log, 'premature-async-reply suppressed into retry ladder', { id, key, chars: parsed.cleaned.length, excerpt: parsed.cleaned.slice(0, 120) });
       }
-      const wallUnavailable = !run.result.success && run.result.error === NO_WORKERS_AVAILABLE_ERROR;
+      // `limitWall`: the last helper tried was at its limit, which is the same wait.
+      const wallUnavailable = !run.result.success && (run.result.error === NO_WORKERS_AVAILABLE_ERROR || run.result.limitWall === true);
       // Model-cap hold expiry (2026-11-04 fleet-recovery WP-D): runWithFailover
       // stamped the result when its bounded hold behind a busy per-model slot
       // expired. A busy slot is resource unavailability, never a worker fault —
@@ -759,13 +884,24 @@ async function executeLaneThreadLifecycle(
         if (parksSoFar < THREAD_PARK_VALVE) {
           const delayMin = THREAD_PARK_LADDER_MINUTES[Math.min(parksSoFar, THREAD_PARK_LADDER_MINUTES.length - 1)];
           const parkedUntil = new Date(Date.now() + delayMin * 60_000).toISOString();
-          await withHeartbeat(updateThread(key, id, {
+          // The text this turn took returns with the park, so the revival
+          // delivers it. A stop, or a newer run, that landed meanwhile wins.
+          const parked = await withHeartbeat(updateThreadIfActive(key, id, capturedRunSeq, {
             status: 'queued',
             parkedUntil,
             unavailableParks: parksSoFar + 1,
             parkKind: (contentionHoldExpiry ? 'contention' : capBusyExpiry ? 'cap' : 'wall') as ParkKind,
-            lastError: (redactSecrets(contentionHoldExpiry ? CONTENTION_PARK_REASON : capBusyExpiry ? CAP_BUSY_PARK_REASON : run.result.error as string) as string).slice(0, 300),
-          }).catch(() => {}));
+            // A helper at its limit may have worked before it was refused.
+            ...(run.result.limitWall === true ? endedWithoutAnswer() : {}),
+            lastError: (redactSecrets(contentionHoldExpiry ? CONTENTION_PARK_REASON : capBusyExpiry ? CAP_BUSY_PARK_REASON : NO_WORKERS_AVAILABLE_ERROR) as string).slice(0, 300),
+          }, true).catch((err: unknown) => {
+            logger.warn(log, `park write failed: ${(err as Error).message}`, { id, key });
+            return true;
+          }));
+          if (!parked) {
+            logger.warn(log, 'stale run discarded', { id, key, capturedRunSeq, stage: 'park' });
+            return;
+          }
           await adapter.onParked(after, { parkedUntil, firstPark: parksSoFar === 0 });
           logger.info(log, contentionHoldExpiry
             ? `contention-park: another dispatch still holds the resource past the hold budget; revival no earlier than ${parkedUntil}`
@@ -797,6 +933,9 @@ async function executeLaneThreadLifecycle(
         ? (after.unavailableParks ?? 0) > 0
           ? `${unavailableGiveUpReason} — it will not auto-retry this time (parked ${after.unavailableParks ?? 0} times)`
           : `${unavailableGiveUpReason} — it will not auto-retry this time`
+        : run.result.error === CLAUDE_SIGNED_OUT_MESSAGE
+          ? CLAUDE_SIGNED_OUT_MESSAGE
+        : isStuckStop(run.result.error) ? STUCK_FAILED_REASON
         : run.result.error
           ? `The helper run failed: ${clipDetail(run.result.error)}`
           : (!run.result.success ? 'A helper run stopped unexpectedly'
@@ -806,18 +945,18 @@ async function executeLaneThreadLifecycle(
       if (after.lane === 'chat') {
         // Topic-chat lane: a failed chat turn never retries and never fails —
         // it parks idle with the error; the next operator turn re-drives it.
-        await withHeartbeat(updateThread(key, id, { status: 'queued', lastError: reason }).catch(() => {}));
+        await withHeartbeat(updateThread(key, id, { status: 'queued', lastError: reason, takenInput: undefined }).catch(() => {}));
         logger.warn(log, 'chat lane turn failed; the record parks idle until the next operator turn', { id, key, reason });
         await wakeQueue();
         return;
       }
       const newAttempts = after.attempts + 1;
       if (newAttempts < TOPIC_THREAD_MAX_ATTEMPTS && !resourceUnavailable) {
-        await withHeartbeat(updateThread(key, id, { attempts: newAttempts, lastError: reason, unavailableParks: 0, parkKind: undefined }).catch(() => {}));
+        await withHeartbeat(updateThread(key, id, { attempts: newAttempts, lastError: reason, unavailableParks: 0, parkKind: undefined, ...endedWithoutAnswer() }).catch(() => {}));
         await adapter.onRetry(after);
         continue; // same turn, rebuilt prompt (now attempt 2)
       }
-      await withHeartbeat(updateThread(key, id, { attempts: newAttempts, lastError: reason, status: 'failed', ...(resourceUnavailable ? {} : { unavailableParks: 0, parkKind: undefined }) }).catch(() => {}));
+      await withHeartbeat(updateThread(key, id, { attempts: newAttempts, lastError: reason, status: 'failed', ...(resourceUnavailable ? {} : { unavailableParks: 0, parkKind: undefined }), ...(resourceUnavailable && run.result.limitWall !== true ? {} : endedWithoutAnswer()) }).catch(() => {}));
       // Follow-ups v2: the items this run took were delivered to a turn that
       // failed (their tasks fail with it) — never re-deliver them.
       await withHeartbeat(settleTakenItems(key, id, capturedRunSeq).catch(() => [] as string[]));
@@ -844,6 +983,7 @@ async function executeLaneThreadLifecycle(
       lastResult,
       unavailableParks: 0,
       parkKind: undefined,
+      lastStop: undefined,
       ...(captured
         ? {
             session: captured,
@@ -885,7 +1025,10 @@ async function executeLaneThreadLifecycle(
         return;
       }
       drainedText = taken.join('\n\n');
-      if (!drainedText) return;
+      if (!drainedText) {
+        await wakeQueue();
+        return;
+      }
       mode = 'resumed';
       continue;
     }

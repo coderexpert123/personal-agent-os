@@ -63,6 +63,9 @@ fi
 exit 0
 FAKE
 chmod +x "$BASE/bin/pa" || fail "0a: chmod fake pa"
+# The runners skip a CLI that is not installed (POSIX), so the chain's `opencode` must exist on a
+# machine without it. Never run by the fake `pa hop`.
+printf '#!/usr/bin/env bash\nexit 0\n' > "$BASE/bin/opencode"; chmod +x "$BASE/bin/opencode"
 
 # --- fixture helpers ----------------------------------------------------------------------
 mkcase() { # $1 = case name, $2 = brief name -> echoes the case dir; brief declares an ABSOLUTE REPORT path

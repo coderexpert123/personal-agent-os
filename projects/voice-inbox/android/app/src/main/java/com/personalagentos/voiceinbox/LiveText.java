@@ -26,6 +26,70 @@ final class LiveText {
     return flat.length() <= max ? flat : flat.substring(0, max - 1).trim() + "\u2026";
   }
 
+  /** A reply as it is read aloud: no links, markdown or symbols, which a voice would spell out. */
+  static String spoken(String text) {
+    if (text == null) return "";
+    String s = text.replaceAll("!?\\[([^\\]]*)\\]\\([^)]*\\)", "$1")
+        .replaceAll("(?i)\\b(?:https?://|www\\.)\\S*[^\\s.,;:!?)]", "a link")
+        .replaceAll("(?m)^\\s*(?:[-*+\u2022]|#{1,6})\\s+", "")
+        .replaceAll("[*_#`~|<>^\\\\{}\\[\\]\u2022\u2192\u2190\u2026]+", " ")
+        .replaceAll("[\\x{1F000}-\\x{1FAFF}\\x{2600}-\\x{27BF}\\x{FE0F}]", "");
+    return s.replaceAll("\\s+", " ").replaceAll(" ([.,;:!?])", "$1").trim();
+  }
+
+  /** A sentence this short is said together with its neighbour. */
+  private static final int SHORTEST = 40;
+  /** The server takes 600 characters at most. */
+  private static final int LONGEST = 500;
+  /** Words whose full stop ends no sentence. */
+  private static final java.util.Set<String> SHORT_FORMS = new java.util.HashSet<String>(java.util.Arrays.asList(
+      "rs", "dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs", "approx", "smt", "shri"));
+
+  /** A reply cut into the pieces the voice fetches one by one. */
+  static List<String> sentences(String text) {
+    String s = text.replaceAll("\\s+", " ").trim();
+    List<String> joined = new ArrayList<String>();
+    int start = 0;
+    for (int i = 0; i + 1 < s.length(); i++) {
+      char c = s.charAt(i);
+      if (".!?\u0964\u0965".indexOf(c) < 0 || s.charAt(i + 1) != ' ' || c == '.' && shortForm(s, i)) continue;
+      // A piece that is still short goes on into the next sentence.
+      if (i + 1 - start >= SHORTEST) {
+        joined.add(s.substring(start, i + 1));
+        start = i + 2;
+      }
+    }
+    if (start < s.length()) {
+      String last = s.substring(start);
+      if (last.length() < SHORTEST && !joined.isEmpty()) joined.set(joined.size() - 1, joined.get(joined.size() - 1) + " " + last);
+      else joined.add(last);
+    }
+    List<String> out = new ArrayList<String>();
+    for (String piece : joined) {
+      while (piece.length() > LONGEST) {
+        // What is left after the cut is not too short either.
+        int most = Math.min(LONGEST, piece.length() - SHORTEST);
+        int cut = piece.lastIndexOf(", ", most - 1) + 1;
+        if (cut < SHORTEST) cut = piece.lastIndexOf(' ', most);
+        if (cut < SHORTEST) cut = Character.isHighSurrogate(piece.charAt(most - 1)) ? most - 1 : most;
+        out.add(piece.substring(0, cut).trim());
+        piece = piece.substring(cut).trim();
+      }
+      out.add(piece);
+    }
+    return out;
+  }
+
+  /** "Rs.", "Dr.", "a.m.", an initial, or "No." before a number. */
+  private static boolean shortForm(String s, int dot) {
+    int from = s.lastIndexOf(' ', dot) + 1;
+    while (from < dot && !Character.isLetter(s.charAt(from))) from++;
+    String word = s.substring(from, dot);
+    if (word.matches("[A-Za-z](\\.[A-Za-z])+") || word.matches("[A-HJ-Z]")) return true;
+    String low = word.toLowerCase(java.util.Locale.ROOT);
+    return SHORT_FORMS.contains(low) || low.equals("no") && dot + 2 < s.length() && Character.isDigit(s.charAt(dot + 2));
+  }
+
   static String heard(String words) {
     String w = clip(words, LINE);
     return w.isEmpty() ? "" : "\u201c" + w + "\u201d";
@@ -35,7 +99,7 @@ final class LiveText {
   static String step(List<String> steps, int done) {
     if (steps.size() < 2) return "";
     String step = steps.get(Math.min(done, steps.size() - 1));
-    return clip(narrate(step.replaceAll("\\s*\\[e\\d+\\]", "").replaceFirst("(?i)^(touch|drag|hold) \\(?\\d+\\s*,\\s*\\d+\\)?(?: to \\(?\\d+\\s*,\\s*\\d+\\)?)?:?", "$1")), LINE);
+    return clip(narrate(step.replaceAll("\\s*\\[e\\d+\\]", "").replaceFirst("(?i)^(touch|drag|hold|double-tap) \\(?\\d+\\s*,\\s*\\d+\\)?(?: to \\(?\\d+\\s*,\\s*\\d+\\)?)?:?", "$1")), LINE);
   }
 
   /** Words before the action that say nothing about it ("Then tap", "First, open"). */
@@ -97,8 +161,9 @@ final class LiveText {
   static List<String> onScreen(List<String> steps, float perX, float perY) {
     List<String> out = new ArrayList<String>();
     for (String step : steps) {
-      java.util.regex.Matcher place = PhoneSteps.PLACE.matcher(step), drag = PhoneSteps.DRAG.matcher(step), held = PhoneSteps.HOLD.matcher(step);
-      out.add(held.matches() ? "Hold " + spot(held, 1, perX, perY) + ": " + held.group(3).trim()
+      java.util.regex.Matcher place = PhoneSteps.PLACE.matcher(step), drag = PhoneSteps.DRAG.matcher(step), held = PhoneSteps.HOLD.matcher(step), twice = PhoneSteps.DOUBLE.matcher(step);
+      out.add(twice.matches() ? "Double-tap " + spot(twice, 1, perX, perY) + ": " + twice.group(3).trim()
+          : held.matches() ? "Hold " + spot(held, 1, perX, perY) + ": " + held.group(3).trim()
           : place.matches() ? "Touch " + spot(place, 1, perX, perY) + ": " + place.group(3).trim()
           : drag.matches() ? "Drag " + spot(drag, 1, perX, perY) + " to " + spot(drag, 3, perX, perY) + ": " + drag.group(5).trim() : step);
     }
@@ -139,7 +204,7 @@ final class LiveText {
   static boolean atPlace(Map<String, Object> result) {
     List<String> did = list(result, "did");
     String last = did.isEmpty() ? "" : did.get(did.size() - 1);
-    return last.startsWith("touch ") || last.startsWith("drag ");
+    return last.startsWith("touch ") || last.startsWith("double tap ") || last.startsWith("drag ");
   }
 
   static List<String> list(Map<String, Object> from, String name) {
@@ -187,6 +252,11 @@ final class LiveText {
     Map<String, Object> out = new LinkedHashMap<String, Object>(job);
     List<String> steps = list(job, "steps");
     out.put("steps", new ArrayList<String>(steps.subList(Math.min(done, steps.size()), steps.size())));
+    // What each step should bring up stays beside its step.
+    if (job.containsKey("expect")) {
+      List<String> expect = list(job, "expect");
+      out.put("expect", new ArrayList<String>(expect.subList(Math.min(done, expect.size()), expect.size())));
+    }
     return out;
   }
 

@@ -4,7 +4,7 @@
  * Types, constant strings and one pure config resolver. No IO. Every family key,
  * majorRule and minor-signal name used anywhere is defined HERE, never inline.
  */
-export type DetectorId = 'D1' | 'D2' | 'D3' | 'D4' | 'D5' | 'D6' | 'D7' | 'D8' | 'D9' | 'D10' | 'D11' | 'D12' | 'D13' | 'D14';
+export type DetectorId = 'D1' | 'D2' | 'D3' | 'D4' | 'D5' | 'D6' | 'D7' | 'D8' | 'D9' | 'D10' | 'D11' | 'D12' | 'D13' | 'D14' | 'D15';
 
 export const SUBSYSTEM_OWNERS = [
   'voice-inbox-fallback', 'voice-inbox-transcribe', 'voice-inbox-typed-route', 'model-router',
@@ -34,6 +34,7 @@ export const SYSTEMIC_FAMILY = {
   routingBlind: 'sys-routing-no-allowance',           // D14 new (2026-12-16)
   routingCorrections: 'sys-routing-corrections',      // D14 new (2026-12-16)
   notesUnread: 'sys-notes-unread',                    // D14 new (2026-12-16)
+  resetZoneGuessed: 'sys-reset-time-zone-guessed',    // D15 new (AI-520)
 } as const;
 export type SystemicFamilyKey = (typeof SYSTEMIC_FAMILY)[keyof typeof SYSTEMIC_FAMILY];
 export const SYSTEMIC_FAMILY_KEYS: ReadonlySet<string> = new Set<string>(Object.values(SYSTEMIC_FAMILY));
@@ -63,6 +64,7 @@ export const MAJOR_RULE = {
   routingBlind: 'routing-no-allowance',                // D14: decisions made without knowing the chosen assistant's remaining allowance
   routingCorrections: 'routing-corrections',           // D14: answers corrected by the next message, up on the two weeks before
   notesUnread: 'notes-unread',                         // D14: the nightly notes run stopped reading conversations
+  resetZoneGuessed: 'reset-zone-guessed',              // D15: a limit reset written as a date and time with no zone, read on an assumed one
 } as const;
 
 export const MINOR_SIGNAL = {

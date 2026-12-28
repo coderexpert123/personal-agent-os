@@ -12,6 +12,7 @@ import { resolveRoots, ProfileRootError, type ResolveOpts } from '../lib/roots.j
 import { pathsEqual } from '../lib/profiles.js';
 import { readHomeDataRepo } from './profile.js';
 import { homedir } from 'os';
+import { vendorCommandEnv } from '../lib/vendor-env.js';
 
 /**
  * `pa doctor [--json] [--text]` — detect and emit a machine profile as JSON
@@ -167,9 +168,9 @@ interface ProbeOutput {
 
 /** Shell-routed probe (resolves .cmd shims on Windows). Resolves, never
  *  rejects; `ok` is the child's exit status under the timeout. */
-function shellProbe(command: string, timeoutMs: number): Promise<ProbeOutput> {
+function shellProbe(command: string, timeoutMs: number, env: NodeJS.ProcessEnv): Promise<ProbeOutput> {
   return new Promise((resolve) => {
-    exec(command, { timeout: timeoutMs, windowsHide: true, encoding: 'utf8' }, (error, stdout, stderr) => {
+    exec(command, { timeout: timeoutMs, windowsHide: true, encoding: 'utf8', env }, (error, stdout, stderr) => {
       resolve({
         ok: !error,
         stdout: typeof stdout === 'string' ? stdout : '',
@@ -254,7 +255,7 @@ function detectSchedulerBackend(): SchedulerBackend {
  *  the version there). */
 async function probeWorker(name: string, timeoutMs: number): Promise<WorkerEntry> {
   try {
-    const r = await shellProbe(`${name} --version`, timeoutMs);
+    const r = await shellProbe(`${name} --version`, timeoutMs, vendorCommandEnv(name));
     const raw = r.stdout.trim() || r.stderr.trim();
     const version = raw.split(/\r?\n/)[0]?.trim() ?? '';
     if (r.ok && version.length > 0) return { name, available: true, version };

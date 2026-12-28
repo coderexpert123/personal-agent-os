@@ -66,6 +66,7 @@ import type { RoutingDeclineCause } from './routing-provenance.js';
 import { readLaneDispatchFacts } from './lane-engine/dispatch-facts.js';
 import { paHome } from '../paths.js';
 import type { ResumeAsk } from './model-router/needs-classifier.js';
+import { answerBefore, operatorRevisionPick, wantsNewVersion } from './model-router/revision-classify.js';
 import { runGlancePreCheck, recordGlanceAnswer, type GlanceOutcome } from './model-router/glance.js';
 import { redactSecrets } from './redact.js';
 import { readMachineList } from './bus-machines.js';
@@ -157,6 +158,8 @@ export interface TypedRouteDeps {
   runScript?: RunScriptFn;
   /** Test seam: replaces recordGlanceAnswer (default: glance.ts). */
   recordGlanceAnswerFn?: typeof recordGlanceAnswer;
+  /** Test seam: replaces wantsNewVersion (default: revision-classify.ts). */
+  wantsNewVersionFn?: typeof wantsNewVersion;
   /** Unified routing brain phase B seams (defaults: pa loadConfig, routeWorkItem,
    *  voiceInboxPlacementCandidates, appendTopicEvent). */
   loadPaConfigFn?: () => Promise<PaConfig>;
@@ -214,15 +217,23 @@ export function logTypedRouteAction(
  *  line on STDOUT; argparse errors and tracebacks go to STDERR - the failure
  *  cause needs both. */
 export const SCRIPT_TAIL_CHARS = 600;
-export function scriptFailureTails(result: { stdout?: string; stderr?: string; timedOut?: boolean }): {
+export function scriptFailureTails(result: {
+  stdout?: string; stderr?: string; timedOut?: boolean; signal?: string; spawnFailed?: true;
+}): {
   stdoutTail: string;
   stderrTail: string;
   timedOut: boolean;
+  signal?: string;
+  spawnFailed?: true;
 } {
   // Redact BEFORE cutting: a cut first could split a secret so the pattern no
   // longer matches and half of it leaks.
   const tail = (s: string | undefined): string => String(redactSecrets(s ?? '')).slice(-SCRIPT_TAIL_CHARS);
-  return { stdoutTail: tail(result.stdout), stderrTail: tail(result.stderr), timedOut: result.timedOut === true };
+  return {
+    stdoutTail: tail(result.stdout), stderrTail: tail(result.stderr), timedOut: result.timedOut === true,
+    ...(result.signal ? { signal: result.signal } : {}),
+    ...(result.spawnFailed ? { spawnFailed: true as const } : {}),
+  };
 }
 
 /** The routing columns of one task, read-only. undefined on any failure. */
@@ -295,6 +306,27 @@ export function readConversationTopic(
     return null;
   } catch {
     return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* already closed or never opened */
+    }
+  }
+}
+
+/** What decides whether a reply is a new version of the last answer; empty (a new turn) on any read failure. */
+function readVersionFacts(
+  ledgerPath: string,
+  row: TypedRouteTaskRow
+): { pick?: string | null; last?: ReturnType<typeof answerBefore> } {
+  let db: Database.Database | undefined;
+  try {
+    db = openReadonly(ledgerPath);
+    const pick = operatorRevisionPick(db, row.task_id);
+    return pick !== undefined ? { pick } : { last: answerBefore(db, row) };
+  } catch {
+    return {};
   } finally {
     try {
       db?.close();
@@ -419,6 +451,8 @@ async function routeClaimed(taskId: string, ctx: TypedRouteContext, deps: TypedR
    *  and route_task.py writes it on the line. Otherwise undefined: today's
    *  deterministic table decides. */
   let resumeAnswer: 'resume' | 'fresh' | undefined;
+  /** Answer versions (2026-12-25): the earlier turn whose answer this message changes. */
+  let revises: string | undefined;
   if (row.conversation_id !== row.task_id) {
     // Explicit continuation (created with `continues`): its lineage topic —
     // own prior routed_to, else the ROOT's (readConversationTopic; never a
@@ -464,7 +498,8 @@ async function routeClaimed(taskId: string, ctx: TypedRouteContext, deps: TypedR
     // and never answers a dispatch verdict; any null/`dispatch` outcome falls
     // through to the placement above, unchanged. An empty text cannot be a
     // status question — glance steps aside without a judge call.
-    if (row.conversation_id !== row.task_id && text.trim() !== '') {
+    const version = readVersionFacts(ctx.ledgerPath, row);
+    if (row.conversation_id !== row.task_id && text.trim() !== '' && typeof version.pick !== 'string') {
       const glanceInput = { taskId, conversationId: row.conversation_id, requestText: text };
       const glanceOutcome = await runGlancePreCheck(glanceInput);
       if (glanceOutcome && (glanceOutcome.verdict === 'answer' || glanceOutcome.verdict === 'ack')) {
@@ -506,6 +541,13 @@ async function routeClaimed(taskId: string, ctx: TypedRouteContext, deps: TypedR
       }
       // verdict === 'dispatch' or null, or completion failed → normal placement
     }
+    // Answer versions: with no pick by the operator, read from the words whether
+    // this only asks for the last answer to be different. Runs beside the
+    // brain's ask, so it adds no wait of its own.
+    const last = version.last;
+    const revising = version.pick === undefined && last !== undefined
+      ? (deps.wantsNewVersionFn ?? wantsNewVersion)({ message: text, lastRequest: last.request, lastAnswer: last.answer })
+      : Promise.resolve(false);
     // Phase B (B-D5): placement is decided; under the live brain intake the
     // brain still asks tier/score/chain ONCE so the destination never re-asks.
     if (brainMode === 'live' && text !== '') {
@@ -538,6 +580,7 @@ async function routeClaimed(taskId: string, ctx: TypedRouteContext, deps: TypedR
         resumeAnswer = carried.resumeAnswer;
       }
     }
+    if (await revising) revises = last?.taskId;
   } else if (typeof row.forked_from === 'string' && row.forked_from !== '') {
     // Fork root (schema v30, 2026-12-07): the operator opened a NEW conversation
     // from an existing one (POST /tasks with fork_of). It is never joined into
@@ -638,6 +681,7 @@ async function routeClaimed(taskId: string, ctx: TypedRouteContext, deps: TypedR
   // pair (resolved inside brainCarryWithoutPlacement); route_task.py (WP-D) writes it as the
   // line's `resume` key for the drain's wake/spawn consult.
   if (resumeAnswer !== undefined) args.push('--resume-answer', resumeAnswer);
+  if (revises !== undefined) args.push('--revises', revises);
   const runScript = deps.runScript ?? defaultRunScript;
   const script = join(ctx.repoRoot, 'projects', 'voice-inbox', 'scripts', 'route_task.py');
   // RCA-detectors B4 (2026-10-10): the action lines previously carried only the

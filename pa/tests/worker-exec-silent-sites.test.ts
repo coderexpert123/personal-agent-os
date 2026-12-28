@@ -238,7 +238,7 @@ describe('stripArgs wiring source invariant', () => {
       flat.includes('hostSpawnHoldExecOverride ?? executeWorker'),
       'the exec seam must fall back to the real executeWorker in production (no behavioral override)',
     );
-    assert.ok(flat.includes('exec(worker, prompt, { ...options'),
+    assert.ok(flat.includes('exec(worker, hopPrompt, { ...options'),
       'runWithFailover must keep spreading ...options into the worker exec call so every failover candidate inherits stripArgs');
   });
 });

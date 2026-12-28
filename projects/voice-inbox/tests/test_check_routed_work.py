@@ -14,6 +14,9 @@ incident, with fictional names, amounts and dates.
 from __future__ import annotations
 
 import json
+import sqlite3
+import subprocess
+import sys
 
 import test_worker_scripts as tws
 
@@ -256,3 +259,42 @@ def test_phase_d_pwa_thread_store_path(tmp_path, monkeypatch):
     monkeypatch.setenv("PA_HOME", str(tmp_path))
     assert crw.topic_threads_path("0_5") == os.path.join(str(tmp_path), "voice-inbox", "lane-threads", "0_5.json")
     assert crw.topic_threads_path("-1001234567890_5001") == os.path.join(str(tmp_path), "topic-threads", "-1001234567890_5001.json")
+
+
+# ---------------------------------------------------------------------------
+# AI-495: one command from a message or conversation to the live helper.
+# ---------------------------------------------------------------------------
+
+def test_live_names_the_lane_record_and_the_running_helper(tmp_path, monkeypatch):
+    db_path = tws.make_case(tmp_path, monkeypatch, task_state="running")
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute("UPDATE tasks SET routed_to = '0_1', conversation_id = ? WHERE task_id = ?",
+                     ("vi-" + "cc" * 6, tws.TASK_ID))
+    conn.close()
+    lane = tmp_path / "voice-inbox" / "lane-threads" / "0_1.json"
+    lane.parent.mkdir(parents=True, exist_ok=True)
+    lane.write_text(json.dumps({"t-4": {
+        "id": "t-4", "status": "running", "voiceTaskIds": [tws.TASK_ID],
+        "session": {"session_id": "sess-1", "worker": "claude"},
+        "runState": {"dispatchId": "dsp-live"}}}), encoding="utf-8")
+    helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+    try:
+        pids = tmp_path / "worker-pids"
+        pids.mkdir(exist_ok=True)
+        (pids / f"{helper.pid}.json").write_text(json.dumps({
+            "pid": helper.pid, "worker": "claude", "skill": "pwa-0_1-th4",
+            "dispatchId": "dsp-live", "startedAt": "2026-10-21T09:00:00.000Z"}), encoding="utf-8")
+        proc = tws.run_script("check_routed_work.py", "--conversation", "vi-" + "cc" * 6,
+                              pa_home=tmp_path)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        out = tws.out_json(proc)
+        assert out["task_id"] == tws.TASK_ID
+        assert out["live"] == [{
+            "thread": "t-4", "status": "running", "session_id": "sess-1",
+            "resource": "pwa-0_1-th4",
+            "worker": {"pid": helper.pid, "cli": "claude", "started_at": "2026-10-21T09:00:00.000Z"}}]
+    finally:
+        helper.kill()
+        helper.wait(timeout=30)
+    assert check(tmp_path)[1]["live"][0]["worker"] is None

@@ -135,7 +135,8 @@ function runAttempt(model, args) {
     try { process.stdout.write(JSON.stringify({ type: 'free-model-attempt', model }) + '\n'); } catch {}
     const child = spawn('opencode', [...args, '--model', model], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      shell: true,
+      // Windows needs a shell for the .cmd shim; on POSIX a shell would word-split and execute the prompt text.
+      shell: process.platform === 'win32',
       windowsHide: true,
     });
     let out = '';

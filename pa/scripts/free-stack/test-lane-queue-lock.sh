@@ -24,6 +24,10 @@ ping -n 7 127.0.0.1 >nul
 echo VERDICT: PASS
 EOF
 cp "$SCR/fakebin/kgzclaude.cmd" "$SCR/fakebin/kgqclaude.cmd"
+. "$(dirname "${BASH_SOURCE[0]}")/test-lane-fakes.sh"
+lane_posix_fakes "$SCR/fakebin" 'echo PROBE_OK
+sleep 6
+echo "VERDICT: PASS"'
 printf 'noop lock brief\n' > "$SCR/briefs/zz-lock-noop.md"
 printf 'BUILDERS="kgzclaude:x kgqclaude:x"\nVERIFIERS="kgzclaude:x kgqclaude:x"\n' > "$SCR/chains.sh"
 printf 'zz-lock-noop\n' > "$SCR/queue.txt"

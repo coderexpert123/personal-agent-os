@@ -11,6 +11,17 @@ function sliceSnippet(stderr: string, idx: number, len = 500): string {
   return stderr.slice(start, end).replace(/\s+/g, ' ').trim();
 }
 
+/** What a failed Antigravity run says about its sign-in: the provider or the
+ *  CLI refused it, every model family stayed silent (the router's line), or
+ *  nothing. */
+export function agySigninEvidence(text: string): 'rejected' | 'silent' | null {
+  // Host matches BOTH the decoded and the URL-encoded redirect_uri forms.
+  if (/antigravity\.google(?:\/|%2F)oauth-callback/i.test(text)
+    && /authentication (required|timed out|failed or timed out)/i.test(text)) return 'rejected';
+  if (/\bunauthorized_client\b|\binvalid_grant\b/i.test(text)) return 'rejected';
+  return text.includes('AGY_SIGNIN_SUSPECT') ? 'silent' : null;
+}
+
 // Gemini's daily quota resets at midnight in Google's billing timezone (Pacific).
 // Override via PA_GEMINI_RESET_TZ if Google ever changes this.
 const GEMINI_RESET_TZ = process.env.PA_GEMINI_RESET_TZ || 'America/Los_Angeles';
@@ -110,14 +121,12 @@ export function classifyGeminiError(stderr: string): RateLimitParseResult | null
     };
   }
 
-  // Rule A: agy Antigravity Google OAuth expiry (2026-09-27, app.log line 3709).
-  // Exact-phrase match only, per this file's no-loose-heuristics rule.
-  // Host matches BOTH the decoded and the URL-encoded redirect_uri forms —
-  // the real log line carries it encoded (%2F, never a literal slash).
-  const hasAgyOAuthCallback = /antigravity\.google(?:\/|%2F)oauth-callback/i.test(stderr);
-  const hasAgyAuthExpired = /Authentication required/i.test(stderr) && /authentication (timed out|failed or timed out)/i.test(stderr);
-  if (hasAgyOAuthCallback && hasAgyAuthExpired) {
-    const markerIdx = stderr.search(/Authentication required/i) >= 0 ? stderr.search(/Authentication required/i) : 0;
+  // Rule A: agy sign-in refused (2026-09-27, app.log line 3709). Exact
+  // phrases only, per this file's no-loose-heuristics rule; before the quota
+  // rules, because a refused sign-in also arrives as "quota check failed".
+  if (agySigninEvidence(stderr) === 'rejected') {
+    const marker = stderr.search(/Authentication required/i);
+    const markerIdx = marker >= 0 ? marker : Math.max(0, stderr.search(/unauthorized_client|invalid_grant|antigravity\.google/i));
     const minutes = 360;
     return {
       minutes,

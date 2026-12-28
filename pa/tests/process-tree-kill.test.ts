@@ -18,7 +18,7 @@ import { mkdtemp, rm } from 'fs/promises';
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { killProcessTree } from '../src/process-tree.js';
+import { killProcessTree, killProcessTreeAndConfirm, getProcessSnapshot } from '../src/process-tree.js';
 
 const IS_WIN = process.platform === 'win32';
 const SKIP_REASON = IS_WIN && 'POSIX-only — Windows uses taskkill /T /F, not process groups';
@@ -109,5 +109,79 @@ describe('killProcessTree (POSIX process-group semantics)', () => {
 
     assert.ok(await waitUntil(() => !isAlive(parent.pid!)), 'parent should be dead after killProcessTree (fallback walk)');
     assert.ok(await waitUntil(() => !isAlive(grandchildPid)), 'grandchild should be dead after killProcessTree (fallback walk)');
+  });
+});
+
+describe('killProcessTreeAndConfirm (real processes)', () => {
+  /** A shell and its child, both deaf to SIGTERM. */
+  function spawnStubborn(pidFile: string, detached: boolean): ChildProcess {
+    const script = 'trap "" TERM; (while :; do sleep 0.2; done) & echo $! > "$1"; while :; do sleep 0.2; done';
+    const p = spawn('sh', ['-c', script, 'proctest', pidFile], { detached, stdio: 'ignore' });
+    spawnedPids.push(p.pid!);
+    return p;
+  }
+
+  for (const detached of [true, false]) {
+    it(`SIGTERM ignored, ${detached ? 'own' : 'shared'} process group: dead when it returns`, { skip: SKIP_REASON }, async () => {
+      const pidFile = join(scratchDir, 'child.pid');
+      const parent = spawnStubborn(pidFile, detached);
+      const childPid = await waitForPidFile(pidFile);
+      spawnedPids.push(childPid);
+      assert.deepEqual(await killProcessTreeAndConfirm(parent.pid!, { graceMs: 300 }), []);
+      assert.deepEqual([isAlive(parent.pid!), isAlive(childPid)], [false, false]);
+    });
+  }
+
+  it('a group member whose own parent died before the kill is reached', { skip: SKIP_REASON }, async () => {
+    const pidFile = join(scratchDir, 'orphan.pid');
+    const parent = spawn('sh', ['-c', '(trap "" TERM; (while :; do sleep 0.2; done) & echo $! > "$1"); while :; do sleep 0.2; done', 'proctest', pidFile], { detached: true, stdio: 'ignore' });
+    spawnedPids.push(parent.pid!);
+    const orphan = await waitForPidFile(pidFile);
+    spawnedPids.push(orphan);
+    assert.ok(await waitUntil(() => isAlive(orphan)));
+    assert.deepEqual(await killProcessTreeAndConfirm(parent.pid!, { graceMs: 300 }), []);
+    // Killed; pid 1 may still have to collect it.
+    assert.ok(await waitUntil(() => !isAlive(orphan), 1000));
+  });
+
+  it('a pid whose holder changed during the grace gets no SIGKILL and is no survivor', { skip: SKIP_REASON }, async () => {
+    const pidFile = join(scratchDir, 'child.pid');
+    const parent = spawnStubborn(pidFile, false);
+    const childPid = await waitForPidFile(pidFile);
+    spawnedPids.push(childPid);
+    let calls = 0;
+    const survivors = await killProcessTreeAndConfirm(parent.pid!, {
+      graceMs: 300,
+      getSnapshot: async () => {
+        const snap = new Map(await getProcessSnapshot(undefined, true));
+        // The second reading shows the child's pid under a process created a minute later.
+        if (++calls === 2) snap.set(childPid, { ...snap.get(childPid)!, parentPid: 1, createdMs: Date.now() + 60_000 });
+        return snap;
+      },
+    });
+    assert.deepEqual(survivors, []);
+    assert.equal(isAlive(parent.pid!), false);
+    assert.equal(isAlive(childPid), true, 'a stranger must not be killed');
+  });
+
+  it('no process list before the first signal: a pid whose holder is younger than that signal gets no SIGKILL', { skip: SKIP_REASON }, async () => {
+    const pidFile = join(scratchDir, 'child.pid');
+    const parent = spawnStubborn(pidFile, false);
+    const childPid = await waitForPidFile(pidFile);
+    spawnedPids.push(childPid);
+    // Real processes are only told apart from the signal once they are older than ps can round.
+    await new Promise((r) => setTimeout(r, 1_500));
+    await killProcessTreeAndConfirm(parent.pid!, {
+      tracked: [childPid],
+      snapshot: new Map(),
+      graceMs: 300,
+      getSnapshot: async () => {
+        const snap = new Map(await getProcessSnapshot(undefined, true));
+        snap.set(childPid, { ...snap.get(childPid)!, parentPid: 1, createdMs: Date.now() + 60_000 });
+        return snap;
+      },
+    });
+    assert.equal(isAlive(parent.pid!), false, 'the worker itself is older than the signal and is killed');
+    assert.equal(isAlive(childPid), true, 'a stranger must not be killed');
   });
 });

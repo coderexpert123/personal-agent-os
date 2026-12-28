@@ -148,6 +148,18 @@ describe('PA_WORKER_DISPATCH_ID env injection (worker-exec.ts, WP-5 D12)', () =>
     assert.notEqual(first.output.trim(), second.output.trim());
   });
 
+  it('sets the run start time beside the dispatch id, never an inherited one', async () => {
+    const script = await writeScript('started-at.js',
+      'process.stdout.write(process.env.PA_WORKER_STARTED_AT === undefined ? "UNDEFINED" : process.env.PA_WORKER_STARTED_AT);');
+    const before = Date.now();
+    const result = await executeWorker(makeWorker({ command: 'node', args: [script] }), 'unused', {
+      timeout: 10, resource: 'topic--100_5', env: { PA_WORKER_STARTED_AT: '2001-01-01T00:00:00.000Z' },
+    });
+    assert.equal(result.success, true);
+    const at = Date.parse(result.output.trim());
+    assert.ok(at >= before && at <= Date.now(), `expected a fresh start time, got ${result.output.trim()}`);
+  });
+
   it('does not let caller override PA_WORKER_DISPATCH_ID via options.env', async () => {
     const script = await writeScript('dispatch-id-override.js', PRINT_DISPATCH_ID_SCRIPT);
     const worker = makeWorker({ command: 'node', args: [script] });
@@ -224,5 +236,16 @@ describe('RunOptions.getEnv per-hop env hook (worker-exec.ts, WS3 2026-09-18)', 
     const captured = (await readFile(capturePath, 'utf8')).trim().split('\n');
     assert.deepEqual(captured, ['stamped-by-hopone|fail', 'stamped-by-hoptwo|ok'],
       'hopone must stamp hopone and hoptwo must stamp hoptwo — not the first-chosen worker twice, and never the allowlist-stripped static value');
+  });
+});
+
+describe('PA_WORKER_STARTED_AT env injection (worker-exec.ts)', () => {
+  it('tells the helper when this run was started', async () => {
+    const script = await writeScript('started-at.js', 'process.stdout.write(process.env.PA_WORKER_STARTED_AT || "UNDEFINED");');
+    const before = Date.now();
+    const result = await executeWorker(makeWorker({ command: 'node', args: [script] }), 'unused', { timeout: 10 });
+    const value = result.output.trim();
+    assert.match(value, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+    assert.ok(Date.parse(value) >= before && Date.parse(value) <= Date.now(), value);
   });
 });

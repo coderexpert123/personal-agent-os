@@ -245,10 +245,10 @@ describe('task-state spec (request-status wave 1)', () => {
 
   it('A5 the one label map', () => {
     assert.deepEqual(taskStateLabels(), {
-      received: 'Recorded',
-      transcribing: 'Transcribing',
-      routed: 'Routed',
-      running: 'Running',
+      received: 'Received',
+      transcribing: 'Received',
+      routed: 'Starting',
+      running: 'Working',
       awaiting_input: 'Needs You',
       transcribe_failed: 'Couldn’t hear that',
       done: 'Done',

@@ -64,6 +64,18 @@ def make_ledger(tmp_path: Path) -> Path:
     return db_path
 
 
+def write_vault(pa_home: Path, password: str) -> None:
+    """A real encrypted store under the temp PA_HOME (credential_vault's format)."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    vault = pa_home / "vault"
+    vault.mkdir(parents=True)
+    key, nonce = AESGCM.generate_key(bit_length=256), os.urandom(12)
+    plain = json.dumps({"site": {"password": password}}).encode("utf-8")
+    (vault / "vault.key").write_bytes(key)
+    (vault / "credentials.enc").write_bytes(b"PAVLT01" + nonce + AESGCM(key).encrypt(nonce, plain, b"PAVLT01"))
+
+
 def seed_task(db_path: Path, task_id: str, state: str, request_text: str,
               created_at: str, conversation_id: str, tenant_id: str = TENANT_ID) -> None:
     conn = sqlite3.connect(db_path)
@@ -212,12 +224,23 @@ def test_tp3_for_names_a_message_of_this_conversation(tmp_path: Path) -> None:
     assert "not the --task itself" in me.stderr
 
 
+def register(pa_home: Path, dispatch: str, pid: int, started: str) -> None:
+    pids = pa_home / "worker-pids"
+    pids.mkdir(exist_ok=True)
+    (pids / f"{pid}.json").write_text(json.dumps({
+        "pid": pid, "spawnedBy": os.getpid(), "worker": "claude", "skill": "pwa-0_1-th1",
+        "dispatchId": dispatch, "startedAt": started}), encoding="utf-8")
+
+
 def test_tp4_ownership_by_dispatch(tmp_path: Path) -> None:
     db = seed(tmp_path)
-    r = part(tmp_path, "a", "--long", "Alpha text.", dispatch="dsp-2")
-    assert r.returncode == 1 and "is held by another run" in r.stdout
+    register(tmp_path, "dsp-2", os.getppid(), iso_at(0))
+    register(tmp_path, "dsp-1", os.getpid(), iso_at(5))
+    r = part(tmp_path, "a", "--long", "Alpha text.", dispatch="dsp-2",
+             extra_env={"PA_WORKER_RESOURCE": "pwa-0_1-th1"})
+    assert r.returncode == 1 and "another helper now has this request" in r.stdout
     r = part(tmp_path, "a", "--long", "Alpha text.", dispatch=None)
-    assert r.returncode == 1 and "is held by another run" in r.stdout
+    assert r.returncode == 1 and "another helper now has this request" in r.stdout
     assert part_events(db) == []
     set_dispatch(db, ROOT, None)
     r = part(tmp_path, "a", "--long", "Alpha text.", dispatch=None)
@@ -275,10 +298,8 @@ def test_tp7_text_guards(tmp_path: Path) -> None:
     assert len(wall) >= 1300
     r = part(tmp_path, "a", "--long", wall)
     assert r.returncode == 2 and "the part text is a wall" in r.stderr, r.stderr
-    vault = tmp_path / "vault.py"
-    vault.write_text("print('[\"s3cr3t-Vault-777\"]')\n", encoding="utf-8")
-    r = part(tmp_path, "a", "--long", "the key is s3cr3t-Vault-777",
-             extra_env={"PA_VAULT_VALUES_CMD": f"{sys.executable} {vault}"})
+    write_vault(tmp_path, "s3cr3t-Vault-777")
+    r = part(tmp_path, "a", "--long", "the key is s3cr3t-Vault-777")
     assert r.returncode == 2
     assert "refused: the answer contains a saved password" in r.stdout
     assert part_events(db) == []
@@ -463,3 +484,13 @@ def test_tp13_member_waiting_for_the_operator_is_not_closed(tmp_path: Path) -> N
     res = part(tmp_path, "payments", "--for", MEMBER, "--long", ANSWER)
     assert res.returncode == 0, res.stdout + res.stderr
     assert task_row(db, MEMBER)[0] == "awaiting_input"
+
+
+def test_tp4b_a_dead_holder_no_longer_blocks_a_part(tmp_path: Path) -> None:
+    db = seed(tmp_path)
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait(timeout=30)
+    register(tmp_path, "dsp-1", gone.pid, iso_at(5))
+    r = part(tmp_path, "a", "--long", "Alpha text.", dispatch="dsp-2")
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert len(part_events(db)) == 1

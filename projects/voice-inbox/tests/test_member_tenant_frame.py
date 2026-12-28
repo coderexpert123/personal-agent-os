@@ -248,6 +248,8 @@ def test_operator_slots_are_head_byte_identity():
             "If a tool needs authorization (URL, code, key, password, or an "
             "unanswerable yes/no): pa auth request with the shape, pa auth wait, "
             "then re-run non-interactively — never stall or ask in chat. "
+            "Look for a saved login first: pa/scripts/credential_vault.py list; "
+    "codes: totp_code.py. "
         ),
         "self_reroute_clause": (
             "Choose the topic autonomously — never ask which (torn: the closest "

@@ -28,9 +28,10 @@ Plaintext is UTF-8 JSON: {"<service>": {"username", "password", "note",
 key/value pairs (e.g. card_number, expiry, cvv) for entries that aren't a
 plain username/password login.
 
-Usage:
-    python credential_vault.py set --service e-exampleterm8 --password 'xxx' [--username exampleterm11] [--note '...']
-    python credential_vault.py set --service my-visa-card --field card_number=4111111111111111 --field expiry=09/28 --field cvv=123 --field cardholder='exampleterm1' --note 'ExampleBank Bank'
+Usage (secrets go on stdin, one line each: password first, then each --field-stdin in order;
+--password / --field still work but other accounts can see command lines):
+    python credential_vault.py set --service e-exampleterm8 --password-stdin [--username exampleterm11] [--note '...']
+    python credential_vault.py set --service my-visa-card --field-stdin card_number --field-stdin cvv --field expiry=09/28 --note 'ExampleBank'
     python credential_vault.py get --service e-exampleterm8        # prints JSON incl. password/fields
     python credential_vault.py list                            # prints JSON array, no secret values
     python credential_vault.py delete --service e-exampleterm8
@@ -318,9 +319,27 @@ def _save_store(store: dict) -> str:
     return _mirror_backup()
 
 
+def _read_stdin_value(label: str) -> str:
+    """One line from stdin (hidden prompt on a terminal), never argv."""
+    if sys.stdin.isatty():
+        value = getpass.getpass(f"{label}: ")
+    else:
+        value = sys.stdin.readline().rstrip("\r\n")
+    if not value:
+        raise SystemExit(f"vault: no value on stdin for {label}")
+    return value
+
+
 def cmd_set(args: argparse.Namespace) -> None:
+    password_stdin = getattr(args, "password_stdin", False)
+    if password_stdin and args.password is not None:
+        raise SystemExit("vault: use --password or --password-stdin, not both")
+    # One line each: the password first, then --field-stdin names in the order given.
+    if password_stdin:
+        args.password = _read_stdin_value("password")
+    args.field = args.field + [f"{name}={_read_stdin_value(name)}" for name in getattr(args, "field_stdin", [])]
     if args.password is None and not args.field:
-        raise SystemExit("vault: set requires --password or at least one --field")
+        raise SystemExit("vault: set requires --password, --password-stdin, --field or --field-stdin")
     store = _load_store()
     entry = store.get(args.service, {})
     if args.username is not None:
@@ -448,11 +467,34 @@ def cmd_backup(_args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
-def cmd_values(_args: argparse.Namespace) -> None:
-    """Print all secret strings for leak guards (never display)."""
-    store = _load_store()
+class VaultUnreadable(RuntimeError):
+    """A store exists but cannot be read. The message never carries vault content."""
+
+
+def secret_values() -> list[str]:
+    """All secret strings, read in process for leak guards (never display).
+
+    [] when there is no store file; VaultUnreadable when there is one that
+    cannot be read. Read-only: never creates a key. A member worker gets []
+    without the key being touched.
+    """
+    if os.environ.get("PA_WORKER_TENANT_ROLE") == "member":
+        return []
+    try:
+        blob = STORE_PATH.read_bytes()
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise VaultUnreadable(f"vault: store unreadable ({e.__class__.__name__})") from None
+    try:
+        if blob[:7] != MAGIC:
+            raise ValueError
+        store = _decrypt_blob(blob, KEY_PATH.read_bytes())
+        entries = list(store.values())
+    except Exception as e:  # noqa: BLE001 - "from None": a decode error holds the plaintext
+        raise VaultUnreadable(f"vault: store unreadable ({e.__class__.__name__})") from None
     secrets = set()
-    for entry in store.values():
+    for entry in entries:
         if not isinstance(entry, dict):
             continue
         password = entry.get("password")
@@ -462,10 +504,18 @@ def cmd_values(_args: argparse.Namespace) -> None:
         for value in (fields.values() if isinstance(fields, dict) else ()):
             if isinstance(value, str) and len(value) >= 6:
                 secrets.add(value)
+    return sorted(secrets)
+
+
+def cmd_values(_args: argparse.Namespace) -> None:
+    """Print all secret strings for leak guards (never display)."""
     # ASCII escapes on purpose: a piped stdout on Windows is cp1252, so a raw
     # non-ASCII secret (e.g. "₹") would crash this command (guard fails open)
     # or reach the guard mangled (guard misses it).
-    print(json.dumps(sorted(secrets)))
+    try:
+        print(json.dumps(secret_values()))
+    except VaultUnreadable as e:
+        raise SystemExit(str(e))
 
 
 def main() -> None:
@@ -477,6 +527,14 @@ def main() -> None:
     p_set.add_argument("--service", required=True, help="Short stable key, e.g. e-exampleterm8")
     p_set.add_argument("--username")
     p_set.add_argument("--password")
+    p_set.add_argument("--password-stdin", action="store_true", help="read the password from the first stdin line")
+    p_set.add_argument(
+        "--field-stdin",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="read this field's value from stdin, repeatable; one line each, after the password, in the order given",
+    )
     p_set.add_argument("--note")
     p_set.add_argument(
         "--field",
@@ -523,6 +581,9 @@ def main() -> None:
     except (AttributeError, ValueError):
         pass
     args = parser.parse_args()
+    if args.cmd == "set" and (args.password is not None or args.field):
+        print("vault: WARNING other accounts on this machine can see command lines; "
+              "pass secrets with --password-stdin / --field-stdin NAME", file=sys.stderr)
     args.func(args)
 
 

@@ -170,6 +170,14 @@ export async function loadSkill(name: string): Promise<Skill> {
     }
   }
 
+  // may_trigger: a list of skill names; anything else means no triggers.
+  let mayTrigger: string[] | undefined;
+  if (Array.isArray(meta.may_trigger)) {
+    mayTrigger = meta.may_trigger.map((n: unknown) => String(n));
+  } else if (meta.may_trigger !== undefined && meta.may_trigger !== null) {
+    console.warn(`[skills] ${name}: ignoring may_trigger, it must be a list of skill names`);
+  }
+
   // cwd and cmd support ${VAR} interpolation against process.env (Cat J).
   // Resolution order: interpolate first, then resolvePath() expands "~".
   const cwdInterp = interpolate(meta.cwd);
@@ -187,6 +195,7 @@ export async function loadSkill(name: string): Promise<Skill> {
     trigger_description: meta.trigger_description,
     description: meta.description,
     inject_triggers: !!meta.inject_triggers,
+    ...(mayTrigger ? { may_trigger: mayTrigger } : {}),
     worker: meta.worker,
     ...(workerPin !== undefined ? { worker_pin: workerPin } : {}),
     cmd: interpolate(meta.cmd),

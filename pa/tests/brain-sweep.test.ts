@@ -15,6 +15,7 @@ import {
   type SweepDeferralsStore,
 } from '../src/lib/brain-sweep.js';
 import { toIST } from '../src/ist.js';
+import { PA_CLAUDE_BUDGET, ROOT_CLAUDE_BUDGET } from '../src/lib/docs-lint.js';
 import type { TreeSnapshot } from '../src/lib/worker-edit-audit.js';
 
 const HOUR = 60 * 60 * 1000;
@@ -182,6 +183,62 @@ describe('brain-sweep', () => {
     assert.equal(message, `update-brain: pre-update snapshot ${istDate(NOW)} — alice\n`);
     assert.equal(git(r, ['status', '--porcelain']).trim(), '');
     assert.equal(notify.calls.length, 0, 'zero deferrals ⇒ no alert');
+  });
+
+  it('leaves a notes file that is past its size budget uncommitted, so the release never meets it', async () => {
+    const r = await dirtyManagedRepo();
+    await writeFile(join(r, 'CLAUDE.md'), 'x'.repeat(ROOT_CLAUDE_BUDGET + 1), 'utf8');
+    const old = new Date(NOW - HOUR);
+    await utimes(join(r, 'CLAUDE.md'), old, old);
+    const notify = captureNotify();
+
+    const res = await runBrainSweep({
+      now: NOW,
+      repoRootFn: async () => r,
+      readLedgerFn: async () => [ledgerRec(['CLAUDE.md', 'inventory/x.md'], 'alice', null)],
+      notifyFn: notify.fn,
+    });
+
+    assert.deepEqual(res.committed.flatMap((g) => g.paths), ['inventory/x.md']);
+    assert.deepEqual(res.deferred, [{ path: 'CLAUDE.md', reason: 'over-size-budget' }]);
+    assert.match(git(r, ['status', '--porcelain']), /CLAUDE\.md/);
+    assert.equal(notify.calls.length, 1, 'the operator is told once');
+  });
+
+  it('nightly save with reports off: an over-size notes file is still announced, the routine leftovers are not', async () => {
+    const r = await dirtyManagedRepo();
+    await mkdir(join(r, 'pa'));
+    await writeFile(join(r, 'pa', 'CLAUDE.md'), 'ok', 'utf8');
+    await writeFile(join(r, 'other.txt'), 'a', 'utf8');
+    git(r, ['add', '--', 'pa/CLAUDE.md', 'other.txt']);
+    git(r, ['commit', '-q', '-m', 'docs', '--', 'pa/CLAUDE.md', 'other.txt']);
+    await writeFile(join(r, 'pa', 'CLAUDE.md'), 'x'.repeat(PA_CLAUDE_BUDGET + 1), 'utf8');
+    await writeFile(join(r, 'other.txt'), 'b', 'utf8');
+    const old = new Date(NOW - HOUR);
+    for (const f of [join(r, 'pa', 'CLAUDE.md'), join(r, 'other.txt')]) await utimes(f, old, old);
+    const notify = captureNotify();
+    const night = (owners: Map<string, never[]>) => runBrainSweep({
+      now: NOW,
+      repoRootFn: async () => r,
+      readLedgerFn: async () => [ledgerRec(['pa/CLAUDE.md'], 'alice', null)],
+      notifyFn: notify.fn,
+      scope: 'tracked',
+      liveOwnerWindowMs: 24 * HOUR,
+      readLiveOwnersFn: (async () => owners) as never,
+      alert: false,
+    });
+
+    // Someone is still working on it: not the operator's business yet.
+    const busy = await night(new Map([['pa/CLAUDE.md', [{ owner: { session: 'alice' } } as never]]]));
+    assert.deepEqual(busy.committed, []);
+    assert.equal(notify.calls.length, 0);
+
+    const res = await night(new Map());
+    assert.deepEqual(res.committed, []);
+    assert.equal(res.alertSent, true);
+    assert.equal(notify.calls.length, 1);
+    assert.match(notify.calls[0].body, /pa\/CLAUDE\.md/);
+    assert.doesNotMatch(notify.calls[0].body, /other\.txt|over-size-budget/);
   });
 
   it('registry fallback attribution (ledger empty; registry owns inventory/)', async () => {

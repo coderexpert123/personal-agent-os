@@ -1,10 +1,11 @@
 import { spawn } from 'child_process';
 import { loadConfig } from './config.js';
-import { loadSecrets } from './secrets.js';
+import { loadSecrets, loadSecretsSync } from './secrets.js';
 import type { WorkerConfig, CommandResult, RunOptions, FailoverNotifyPayload } from './types.js';
 import { notifyUser } from './lib/notify.js';
 import { blackboard } from './blackboard.js';
 import { logger } from './lib/log.js';
+import { redactSecrets } from './lib/redact.js';
 import { constraintSetsAt, resolveConstraintRules, partitionDemoted } from './lib/constraint-rules.js';
 import { admissionClassFor } from './lib/dynamic-slots.js';
 import { isWorkerCoolingDown, recordRateLimit, parseRateLimitDuration, classifyRateLimit, workerRateLimitFamily, getCooldownStatus, getWorkerCooldown, clearRateLimitCache, autoDispatchEligibility, recordWorkerFault, clearWorkerFaultStreak, isWorkerQuotaExhaustedWithNoSuccess } from './rate-limits.js';
@@ -12,9 +13,10 @@ import type { AutoDispatchEligibilityOpts, AutoDispatchIneligibility } from './r
 import { stopWorkerByResource } from './lib/worker-stop-core.js';
 import { voiceInboxTaskStates } from './lib/voice-inbox-ledger.js';
 import { resolveProfileCliEnvSync } from './lib/profiles.js';
+import { CLAUDE_SIGNED_OUT_MESSAGE, claudeFallbackEnv, isClaudeSigninFailure, recoverClaudeSignin } from './lib/auth/claude-signin.js';
 // Local binding for the concurrent-dispatch hold (the re-export below keeps
 // the public import path stable for existing consumers).
-import { WORKER_ALREADY_ACTIVE_ERROR } from './worker-exec.js';
+import { WORKER_ALREADY_ACTIVE_ERROR, stripUnlistedSecrets } from './worker-exec.js';
 
 // Re-exports for backward compatibility — all existing imports from workers.js continue to work
 export { executeWorker, collectBgAlerts, selectKillTargets, _setOrphanSweepDepsForTest, WORKER_ALREADY_ACTIVE_ERROR } from './worker-exec.js';
@@ -41,6 +43,9 @@ export async function checkWorkerDetailed(worker: WorkerConfig, env?: Record<str
   // never retries, so the final result is always this probe's — but the log is
   // emitted at final-result level like every other classification, not here).
   let spawnErrorMessage = '';
+  // The check command is the worker's CLI too: same secrets rule as a real run.
+  const checkEnv: NodeJS.ProcessEnv = { ...process.env, ...resolveProfileCliEnvSync(), ...env };
+  stripUnlistedSecrets(checkEnv, worker);
   const runProbe = (): Promise<WorkerCheckDetail> => {
     return new Promise((resolve) => {
       let stderr = '';
@@ -53,7 +58,7 @@ export async function checkWorkerDetailed(worker: WorkerConfig, env?: Record<str
         // per-profile CLI config dirs (e.g. CLAUDE_CONFIG_DIR). Same merge
         // position as worker-exec's mergedEnv: above ambient process.env,
         // below caller-supplied env (secrets). Fail-open: invalid ⇒ {}.
-        env: { ...process.env, ...resolveProfileCliEnvSync(), ...env },
+        env: checkEnv,
         windowsHide: true,
       });
       child.stderr?.on('data', (d: Buffer) => { stderr += d.toString(); });
@@ -590,7 +595,8 @@ export async function getAvailableWorkers(): Promise<Array<WorkerConfig & { avai
 /**
  * Filter secrets for a worker based on its secret_allowlist.
  *
- * If the worker has no secret_allowlist, return all secrets unchanged (backward compatible).
+ * No secret_allowlist (or an empty one): nothing from secrets.env; keys of the
+ * bag that are not secrets.env's (framework stamps) pass.
  * If the worker has a secret_allowlist, return only the named secrets that exist.
  * Warn about any names in the allowlist that don't exist in secrets.env.
  */
@@ -598,9 +604,9 @@ export function filterSecretsForWorker(
   allSecrets: Record<string, string>,
   worker: WorkerConfig
 ): Record<string, string> {
-  // No allowlist = receive all secrets (current behavior, backward compatible)
   if (!worker.secret_allowlist || worker.secret_allowlist.length === 0) {
-    return allSecrets;
+    const stored = loadSecretsSync();
+    return Object.fromEntries(Object.entries(allSecrets).filter(([name]) => stored[name] === undefined));
   }
 
   const filtered: Record<string, string> = {};
@@ -735,7 +741,9 @@ export async function runWithFailover(
   }
 
   let finalResult: CommandResult = { success: false, output: '', error: NO_WORKERS_AVAILABLE_ERROR, exitCode: -1 };
+  let endedOnLimit = false; // the last helper tried refused because of its limit
   let finalWorkerName = 'none';
+  let claudeSigninTried = false;
   let anyAttempted = false;
 
   // AI-092 gap, closed 2026-08-02. A Telegram /stop kills the worker that is
@@ -838,6 +846,31 @@ export async function runWithFailover(
       }
     }
     return undefined;
+  };
+
+  // AI-617: what the next candidate is told about the one that ran before it.
+  let ranBefore: string | undefined;
+  const promptWithHandover = async (): Promise<string> => {
+    if (options.handoverSection === undefined) return prompt;
+    try {
+      const section = await options.handoverSection(ranBefore);
+      return section ? `${prompt}\n\n${section}` : prompt;
+    } catch (err) {
+      logger.warn('workers', `hand-over text failed; the next helper gets the plain prompt: ${(err as Error).message}`, ctx);
+      return prompt;
+    }
+  };
+  // The error text rides the log fields, never the message (AI-617).
+  const failureCtx = (r: CommandResult): Record<string, unknown> =>
+    ({ ...ctx, error: (redactSecrets(r.error ?? 'unknown') as string).replace(/\s+/g, ' ').slice(0, 300) });
+  // A short wait at the provider ends this candidate too: say so, or the hop has no cause.
+  const reportTransient = async (from: number, cls: { classification?: FailoverNotifyPayload['classification']; source?: FailoverNotifyPayload['source'] }): Promise<void> => {
+    if (!options.onWorkerSwitch) return;
+    const next = await nextProbeableWorker(from);
+    await options.onWorkerSwitch({
+      from: workers[from].name, to: next?.name ?? null, kind: 'rate-limit', reasonText: 'transient retry in progress',
+      classification: cls.classification, source: cls.source, silent: true,
+    });
   };
 
   for (let i = 0; i < workers.length; i++) {
@@ -968,17 +1001,20 @@ export async function runWithFailover(
     anyAttempted = true;
 
     // Filter secrets for this worker based on its secret_allowlist (defense-in-depth)
-    const workerSecrets = filterSecretsForWorker(allSecrets, worker);
+    const workerSecrets = worker.name === 'claude'
+      ? { ...filterSecretsForWorker(allSecrets, worker), ...claudeFallbackEnv() }
+      : filterSecretsForWorker(allSecrets, worker);
 
     const workerExtraArgs = options.getExtraArgs ? options.getExtraArgs(worker) : options.extraArgs;
     const nextHopExists = await hasEligibleCandidateAfter(i);
+    const hopPrompt = await promptWithHandover();
     // AI-263: arm the registration-window stop watcher for THIS attempt. It
     // sits quiet (one cheap in-memory poll per tick) unless the caller's
     // cancellation flips during the check→register window above.
     const stopRace = options.isCancelled && options.resource
       ? startStopRaceWatch(options.resource, cancelled, ctx)
       : null;
-    let result = await exec(worker, prompt, {
+    let result = await exec(worker, hopPrompt, {
       ...options,
       extraArgs: workerExtraArgs,
       env: workerSecrets,
@@ -1001,7 +1037,7 @@ export async function runWithFailover(
     if (!result.success && result.error === WORKER_ALREADY_ACTIVE_ERROR && !options.noFallback) {
       result = await holdBehindLiveDispatch({
         worker,
-        prompt,
+        prompt: hopPrompt,
         attemptOpts: {
           ...options,
           extraArgs: workerExtraArgs,
@@ -1034,7 +1070,7 @@ export async function runWithFailover(
     if (!result.success && isHostSpawnFailureResult(result) && !options.noFallback) {
       result = await holdThroughHostSpawnFailure({
         worker,
-        prompt,
+        prompt: hopPrompt,
         attemptOpts: {
           ...options,
           extraArgs: workerExtraArgs,
@@ -1062,7 +1098,7 @@ export async function runWithFailover(
     if (!result.success && isModelCapBusyResult(result) && !options.noFallback) {
       result = await holdBehindModelCapRefusal({
         worker,
-        prompt,
+        prompt: hopPrompt,
         attemptOpts: {
           ...options,
           extraArgs: workerExtraArgs,
@@ -1082,7 +1118,10 @@ export async function runWithFailover(
       }
     }
     finalResult = result;
+    endedOnLimit = false;
     finalWorkerName = worker.name;
+    // A refusal before the start left nothing to hand over.
+    if (result.error !== WORKER_ALREADY_ACTIVE_ERROR && !isModelCapBusyResult(result) && !isHostSpawnFailureResult(result)) ranBefore = worker.name;
 
     // WP-1-park: parked-behind-tracked-run logic (after concurrent-dispatch hold).
     // WP1 (2026-11-24): an abandoned dispatch must never take the park arm — it
@@ -1162,6 +1201,34 @@ export async function runWithFailover(
     // claude/zclaude: bypass text-pattern gate entirely.
     // Session JSONL (exact 429 api_error events) is the only authoritative mechanism.
     // null → no rate-limit evidence → treat as regular failure.
+    // A Claude run that failed on its sign-in (2026-12-25): once more when
+    // it is signed in after all or the one-year token can take over; otherwise
+    // say exactly that Claude is signed out, skip it for a while and go on to the next worker.
+    if (worker.name === 'claude' && !claudeSigninTried && isClaudeSigninFailure(`${result.output}\n${result.error ?? ''}`)) {
+      claudeSigninTried = true;
+      if (await recoverClaudeSignin()) {
+        logger.info('workers', 'claude has a sign-in — trying the same run once more', ctx);
+        i--;
+        continue;
+      }
+      logger.warn('workers', 'claude is signed out — skipping it for 30m', ctx);
+      result.error = CLAUDE_SIGNED_OUT_MESSAGE;
+      await recordRateLimit('claude', 30, 'Signed out', 'auth-error');
+      if (options.onWorkerSwitch) {
+        const nextWorker = await nextProbeableWorker(i);
+        await options.onWorkerSwitch({
+          from: worker.name,
+          to: nextWorker?.name ?? null,
+          kind: 'failure',
+          reasonText: CLAUDE_SIGNED_OUT_MESSAGE,
+          classification: 'auth-error',
+        });
+        switchEvents.push({ from: worker.name, to: nextWorker?.name ?? 'none', reason: CLAUDE_SIGNED_OUT_MESSAGE });
+      }
+      if (options.noFallback) return { result, worker: worker.name };
+      continue;
+    }
+
     if (worker.name === 'claude' || worker.name === 'zclaude') {
       const cls = await classifyRateLimit(
         worker.name,
@@ -1174,7 +1241,7 @@ export async function runWithFailover(
 
       if (cls === null) {
         // No session evidence of a rate limit — this is a regular execution failure.
-        logger.warn('workers', `failure: ${worker.name} (exit:${result.exitCode}) — no rate-limit evidence`, ctx);
+        logger.warn('workers', `failure: ${worker.name} (exit:${result.exitCode}) — no rate-limit evidence`, failureCtx(result));
         if (options.onWorkerSwitch) {
           let nextWorker: WorkerConfig | undefined;
           for (let j = i + 1; j < workers.length; j++) {
@@ -1203,12 +1270,15 @@ export async function runWithFailover(
         logger.info('workers', `skip: ${worker.name} transient retry in progress`, ctx);
         const { appendUnparseableRateLimit } = await import('./rate-limit-unparseable-log.js');
         await appendUnparseableRateLimit({ timestamp: new Date().toISOString(), worker: worker.name, raw: cls.raw ?? result.error ?? '', session_id: result.sessionId, classification: cls.classification, reason: 'minutes-zero' });
+        endedOnLimit = true;
+        await reportTransient(i, cls);
         continue;
       }
 
       logger.warn('workers', `rate limited: ${worker.name} — session confirms 429 (${cls.source})`, ctx);
       const reason = `[${cls.classification}] ${cls.source} — ${cls.raw ?? ''}`;
       await recordRateLimit(worker.name, cls.minutes, reason, cls.classification, result.modelCapTag, { modelOnly: cls.modelOnly === true });
+      endedOnLimit = true;
 
       if (options.onWorkerSwitch) {
         let nextWorker: WorkerConfig | undefined;
@@ -1300,7 +1370,7 @@ export async function runWithFailover(
 
       if (cls === null) {
         // Pattern fired but classifier found no rate-limit structure — treat as regular failure.
-        logger.warn('workers', `failure: ${worker.name} — rate-limit pattern matched but classifier returned null`, ctx);
+        logger.warn('workers', `failure: ${worker.name} — rate-limit pattern matched but classifier returned null`, failureCtx(result));
         if (options.onWorkerSwitch) {
           let nextWorker: WorkerConfig | undefined;
           for (let j = i + 1; j < workers.length; j++) {
@@ -1314,7 +1384,7 @@ export async function runWithFailover(
             from: worker.name,
             to: nextWorker?.name ?? null,
             kind: 'failure',
-            reasonText: `exit:${result.exitCode} — pattern matched but not a rate limit`,
+            reasonText: `exit:${result.exitCode} — ${result.error ?? 'unknown'} (a rate-limit pattern matched, but it is not one)`,
           };
           await options.onWorkerSwitch(payload);
           switchEvents.push({ from: worker.name, to: nextWorker?.name ?? 'none', reason: payload.reasonText });
@@ -1329,6 +1399,8 @@ export async function runWithFailover(
         logger.info('workers', `skip: ${worker.name} transient retry in progress`, ctx);
         const { appendUnparseableRateLimit } = await import('./rate-limit-unparseable-log.js');
         await appendUnparseableRateLimit({ timestamp: new Date().toISOString(), worker: worker.name, raw: cls.raw ?? result.error ?? '', session_id: result.sessionId, classification: cls.classification, reason: 'minutes-zero' });
+        endedOnLimit = true;
+        await reportTransient(i, cls);
         continue;
       }
 
@@ -1340,6 +1412,7 @@ export async function runWithFailover(
 
       const reason = `[${cls.classification}] ${cls.source} — ${cls.raw ?? rl.snippet ?? ''}`;
       await recordRateLimit(worker.name, cls.minutes, reason, cls.classification, result.modelCapTag, { modelOnly: cls.modelOnly === true });
+      endedOnLimit = true;
 
       if (options.onWorkerSwitch) {
         let nextWorker: WorkerConfig | undefined;
@@ -1368,7 +1441,7 @@ export async function runWithFailover(
     }
 
     // Plain execution failure (not rate-limit, not unavailable)
-    logger.warn('workers', `failure: ${worker.name} (exit:${result.exitCode})`, ctx);
+    logger.warn('workers', `failure: ${worker.name} (exit:${result.exitCode})`, failureCtx(result));
     if (options.onWorkerSwitch) {
       const nextWorker = await nextProbeableWorker(i);
       const payload: FailoverNotifyPayload = {
@@ -1483,5 +1556,6 @@ export async function runWithFailover(
     }
   }
 
+  if (endedOnLimit) finalResult = { ...finalResult, limitWall: true };
   return { result: finalResult, worker: finalWorkerName };
 }

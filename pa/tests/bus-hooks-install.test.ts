@@ -10,7 +10,7 @@ import { join } from 'path';
 // HOME, temp PA_HOME and a fixture repo checkout; nothing touches a live config.
 
 const LAUNCHER = '#!/bin/sh\n# fixture pa-hook.sh\nexit 0\n';
-const FIVE = ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'FileChanged'];
+const EVENTS = ['SessionStart', 'PreToolUse', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'FileChanged'];
 
 const LEGACY_START =
   'PA_WORKER=claude PA_HOOK_EVENT=SessionStart python3 "/old/repo/pa/scripts/hooks/bus-session-start.py" || PA_WORKER=claude PA_HOOK_EVENT=SessionStart python "/old/repo/pa/scripts/hooks/bus-session-start.py"';
@@ -75,14 +75,14 @@ describe('bus hook installer (P3)', () => {
     assert.equal(existsSync(join(home, '.pa-home')), false);
   });
 
-  it('merges the five entries into a missing settings file, and a second run adds nothing', async () => {
+  it('merges the six entries into a missing settings file, and a second run adds nothing', async () => {
     const mod = await load();
     const first = await mod.installBusHooks(opts({ settingsPaths: [userSettings()] }));
-    assert.deepEqual(first.settings[0].added.sort(), FIVE.map((e) => `hooks.${e}`).sort());
+    assert.deepEqual(first.settings[0].added.sort(), EVENTS.map((e) => `hooks.${e}`).sort());
     assert.equal(first.settings[0].removedLegacy, 0);
     assert.equal(first.settings[0].backup, undefined, 'a file created from {} has nothing to back up');
     const bytes = readFileSync(userSettings(), 'utf8');
-    for (const e of FIVE) assert.equal(readJson(userSettings()).hooks[e].length, 1);
+    for (const e of EVENTS) assert.equal(readJson(userSettings()).hooks[e].length, 1);
 
     const second = await mod.installBusHooks(opts({ settingsPaths: [userSettings()] }));
     assert.deepEqual(second.settings[0].added, []);
@@ -146,7 +146,7 @@ describe('bus hook installer (P3)', () => {
     assert.equal(st.recordOk, true);
     assert.equal(st.launcherMatches, true);
     for (const s of st.settings) {
-      assert.deepEqual([...s.present].sort(), [...FIVE].sort());
+      assert.deepEqual([...s.present].sort(), [...EVENTS].sort());
       assert.deepEqual(s.missing, []);
       assert.equal(s.legacy, 0);
     }
@@ -158,7 +158,7 @@ describe('bus hook installer (P3)', () => {
     assert.equal(empty.recordOk, false);
     assert.equal(empty.launcherMatches, false);
     assert.deepEqual(empty.settings[0].present, []);
-    assert.equal(empty.settings[0].missing.length, 5);
+    assert.equal(empty.settings[0].missing.length, 6);
 
     writeFileSync(userSettings(), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: LEGACY_INJECT }] }] } }), 'utf8');
     const legacy = await mod.busHooksStatus(opts({ settingsPaths: [userSettings()] }));
@@ -169,6 +169,9 @@ describe('bus hook installer (P3)', () => {
     writeFileSync(project, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: LEGACY_INJECT }] }] } }), 'utf8');
     const dup = await mod.busHooksStatus(opts({ settingsPaths: [userSettings()], projectSettingsPath: project }));
     assert.ok(dup.projectDuplicates.length > 0, 'project duplicate reported');
+    writeFileSync(project, JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'python3 "/old/repo/pa/scripts/hooks/checkout-guard.py"' }] }] } }), 'utf8');
+    const guard = await mod.busHooksStatus(opts({ settingsPaths: [userSettings()], projectSettingsPath: project }));
+    assert.deepEqual(guard.projectDuplicates, ['PreToolUse'], 'a leftover project-level guard would run twice');
     const clean = await mod.busHooksStatus(opts({ settingsPaths: [userSettings()] }));
     assert.deepEqual(clean.projectDuplicates, []);
 

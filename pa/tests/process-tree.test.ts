@@ -23,6 +23,7 @@ import {
   _resetSnapshotCacheForTest,
 } from '../src/process-tree.js';
 import type { ExecFn, ProcessRecord } from '../src/process-tree.js';
+import * as processTree from '../src/process-tree.js';
 
 const IS_WIN = platform() === 'win32';
 
@@ -579,7 +580,7 @@ describe('psSnapshotCommand (AI-299 darwin branch)', () => {
   it('GNU/Linux keeps the current form byte-identical', () => {
     assert.equal(
       psSnapshotCommand('linux'),
-      'ps -eo pid=,ppid=,etimes= --no-headers 2>/dev/null || ps -eo pid,ppid'
+      'ps -eo pid=,ppid=,etimes=,time= --no-headers 2>/dev/null || ps -eo pid,ppid'
     );
   });
 
@@ -589,6 +590,7 @@ describe('psSnapshotCommand (AI-299 darwin branch)', () => {
     assert.ok(cmd.includes('etime='), `darwin form must request the BSD etime column: ${cmd}`);
     assert.ok(!cmd.includes('etimes'), `BSD ps has no etimes keyword: ${cmd}`);
     assert.ok(cmd.includes('ppid'), 'darwin form must keep the ppid column');
+    assert.ok(cmd.includes(',time='), `darwin form must request the CPU time column: ${cmd}`);
   });
 });
 
@@ -640,7 +642,36 @@ describe('POSIX snapshot createdMs from the elapsed column', () => {
   });
 });
 
+describe('CPU time in the snapshot (PA-25)', () => {
+  it('parseCpuMs reads every form the ps time column prints', () => {
+    const rows: Array<[string, number]> = [['0:00.15', 150], ['90:49.17', 5449170], ['01:02:03', 3723000], ['1-00:00:01', 86401000]];
+    for (const [input, ms] of rows) assert.equal(processTree.parseCpuMs(input), ms, input);
+    for (const bad of ['', '12', 'abc']) assert.ok(Number.isNaN(processTree.parseCpuMs(bad)), JSON.stringify(bad));
+  });
+
+  it('a four-column POSIX row carries cpuMs, a three-column row does not', { skip: IS_WIN }, async () => {
+    const snapshot = await getProcessSnapshot(async () => ({ stdout: '    1     0 05:06 0:01.25\n    2     1 05:06', stderr: '' }));
+    assert.equal(snapshot.get(1)?.cpuMs, 1250);
+    assert.ok(snapshot.has(2));
+    assert.equal(snapshot.get(2)?.cpuMs, undefined);
+  });
+
+  it('parseWindowsSnapshot reads arrays, a single object and null times', () => {
+    const row = { ProcessId: 40, ParentProcessId: 4, CommandLine: 'node D:/example/a.js', KernelModeTime: 1_500_000, UserModeTime: 2_500_000, CreatedMs: 1_700_000_000_000 };
+    const expected = { parentPid: 4, cmdline: 'node D:/example/a.js', createdMs: 1_700_000_000_000, cpuMs: 400 };
+    assert.deepEqual(processTree.parseWindowsSnapshot(JSON.stringify([row])).get(40), expected);
+    assert.deepEqual(processTree.parseWindowsSnapshot(JSON.stringify(row)).get(40), expected);
+    const bare = { ProcessId: 41, ParentProcessId: 4, CommandLine: null, KernelModeTime: null, UserModeTime: null, CreatedMs: null };
+    assert.deepEqual(processTree.parseWindowsSnapshot(JSON.stringify([bare])).get(41), { parentPid: 4, cmdline: '' });
+  });
+});
+
 describe('live process snapshot', () => {
+  it('reports CPU time used by this process', { skip: platform() !== 'darwin' && platform() !== 'win32' }, async () => {
+    const record = (await getProcessSnapshot(undefined, true)).get(process.pid);
+    assert.ok(record?.cpuMs !== undefined && record.cpuMs > 0, `own cpuMs: ${record?.cpuMs}`);
+  });
+
   it('reports this process start time', { skip: platform() !== 'darwin' && platform() !== 'win32' }, async () => {
     const record = (await getProcessSnapshot(undefined, true)).get(process.pid);
     const expected = Date.now() - process.uptime() * 1000;
@@ -650,5 +681,39 @@ describe('live process snapshot', () => {
       Math.abs(record.createdMs - expected) < 10_000,
       `createdMs ${record.createdMs} not within 10s of ${expected}`
     );
+  });
+});
+
+describe('withCommandLines: command lines for the pids a POSIX snapshot left blank', () => {
+  const withCommandLines = processTree.withCommandLines;
+  const snapshot = (): Map<number, ProcessRecord> => new Map([
+    [10, { parentPid: 1, cmdline: '', createdMs: 5 }],
+    [11, { parentPid: 10, cmdline: '' }],
+    [12, { parentPid: 1, cmdline: '' }],
+  ]);
+  const read = async (pids: number[]): Promise<Map<number, string>> => new Map(pids.map((p) => [p, `node D:/example/${p}.js`]));
+
+  it('returns the same object on win32 and when no listed pid is blank', async () => {
+    const s = snapshot();
+    assert.equal(await withCommandLines(s, [10], 'win32', read), s);
+    assert.equal(await withCommandLines(s, [999], 'darwin', read), s);
+    const full = new Map([[10, { parentPid: 1, cmdline: 'node' }]]);
+    assert.equal(await withCommandLines(full, [10], 'darwin', read), full);
+  });
+
+  it('returns a copy whose listed records carry the command lines, leaving the input alone', async () => {
+    const s = snapshot();
+    const out = await withCommandLines(s, [10, 11, 999], 'darwin', read);
+    assert.notEqual(out, s);
+    assert.deepEqual(out.get(10), { parentPid: 1, cmdline: 'node D:/example/10.js', createdMs: 5 });
+    assert.equal(out.get(11)!.cmdline, 'node D:/example/11.js');
+    assert.equal(out.get(12)!.cmdline, '');
+    assert.equal(out.has(999), false);
+    assert.equal(s.get(10)!.cmdline, '');
+  });
+
+  it('a failed read returns the snapshot unchanged', async () => {
+    const s = snapshot();
+    assert.equal(await withCommandLines(s, [10], 'darwin', async () => { throw new Error('no ps'); }), s);
   });
 });

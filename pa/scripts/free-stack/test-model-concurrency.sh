@@ -12,6 +12,13 @@ export PA_MODEL_VERDICT_DIR="$SCR/verdicts"; mkdir -p "$PA_MODEL_VERDICT_DIR"
 export PA_MODEL_CAP_WAIT_MS=300
 unset PA_MODEL_CONCURRENCY PA_MODEL_CAP_DEFAULT PA_ALLOW_GIT_STASH
 SLOTS="$PA_HOME/model-concurrency-slots"
+# POSIX: an installed `pa` may reset PATH and run another checkout (the Mac's ~/.local/bin/pa does
+# both), losing the fake CLIs under `pa hop`. This shim runs THIS checkout's build, PATH untouched.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ;; *)
+  mkdir -p "$SCR/pashim"
+  printf '#!/usr/bin/env bash\nexec node "%s/pa/dist/bin/pa.js" "$@"\n' "$REPO" > "$SCR/pashim/pa"
+  chmod +x "$SCR/pashim/pa"; export PATH="$SCR/pashim:$PATH";;
+esac
 PASS=0
 fail() { echo "FAIL: $1"; echo "(scratch left at $SCR)"; exit 1; }
 ok() { PASS=$((PASS + 1)); echo "ok $PASS - $1"; }
@@ -130,7 +137,7 @@ pa model-cap --cap kgzclaude-default 2>/dev/null | grep -qx 3 || fail "6pre: kgz
 rm -rf "$SCR/logs6"
 ( export PATH="$FAKEBIN6:$PATH"; BRIEFS_DIR="$SCR/briefs" LANE_LOG_DIR="$SCR/logs6" LANE_CHAINS="$SCR/chains.sh" \
   LANE_FILELOCK_DIR="$SCR/filelocks" bash "$REPO/pa/scripts/free-stack/lane.sh" "$SCR/queue.txt" >/dev/null 2>&1 )
-grep -qaE "probe failed/rate-limited|RATELIMIT zz-wpd-noop" "$SCR/logs6/lane.status" || fail "6a: lane did not see the rate limit (see $SCR/logs6/lane.status)"
+grep -qaE "probe rate-limited|RATELIMIT zz-wpd-noop" "$SCR/logs6/lane.status" || fail "6a: lane did not see the rate limit (see $SCR/logs6/lane.status)"
 c6=$(pa model-cap --cap kgzclaude-default 2>/dev/null); [ "$c6" = 1 ] || fail "6b: lane.sh claimed pool kgzclaude-default cap '$c6' after a rate limit (want 1)"
 pa model-cap --list 2>/dev/null | grep -q '"kgzclaude-x"' && fail "6c: lane.sh learned into kgzclaude-x, a tag no run claims"
 # lane-v2.sh is Windows-only (it starts kg CLIs through `cmd //c`, launched by dag-driver via WMI),
@@ -141,7 +148,7 @@ printf 'BUILDERS="kgqclaude:x"\nVERIFIERS="kgqclaude:x"\n' > "$SCR/chains6.sh"
 rm -rf "$SCR/logs6b"
 ( export PATH="$FAKEBIN6:$PATH"; BRIEFS_DIR="$SCR/briefs" LANE_LOG_DIR="$SCR/logs6b" LANE_CHAINS="$SCR/chains6.sh" \
   LANE_FILELOCK_DIR="$SCR/filelocks" bash "$REPO/pa/scripts/free-stack/lane-v2.sh" "$SCR/queue.txt" >/dev/null 2>&1 )
-grep -qaE "probe failed/rate-limited|RATELIMIT zz-wpd-noop" "$SCR/logs6b/lane.status" || fail "6d: lane-v2 did not see the rate limit (see $SCR/logs6b/lane.status)"
+grep -qaE "probe rate-limited|RATELIMIT zz-wpd-noop" "$SCR/logs6b/lane.status" || fail "6d: lane-v2 did not see the rate limit (see $SCR/logs6b/lane.status)"
 c6b=$(pa model-cap --cap kgqclaude-default 2>/dev/null); [ "$c6b" = 1 ] || fail "6e: lane-v2.sh claimed pool kgqclaude-default cap '$c6b' after a rate limit (want 1)"
 fi
 ok "rate-limited kg probe drops the claimed per-CLI pool (lane.sh + lane-v2.sh), never the per-model key"
@@ -178,7 +185,7 @@ rm -rf "$SCR/logs8"
   export PA_MODEL_VERDICT_DIR="$SCR/verdicts8"; mkdir -p "$PA_MODEL_VERDICT_DIR"  # case 6's dead kgzclaude-x verdict must not skip the probe
   ( export PATH="$FAKEBIN8:$PATH"; BRIEFS_DIR="$SCR/briefs" LANE_LOG_DIR="$SCR/logs8" LANE_CHAINS="$SCR/chains.sh" \
     LANE_FILELOCK_DIR="$SCR/filelocks" bash "$REPO/pa/scripts/free-stack/lane.sh" "$SCR/queue.txt" >/dev/null 2>&1 )
-  grep -qa "probe failed/rate-limited" "$SCR/logs8/lane.status" || { echo "FAIL: 8a: lane did not log the probe failure (see $SCR/logs8/lane.status)"; exit 1; }
+  grep -qa "probe failed: no reply" "$SCR/logs8/lane.status" || { echo "FAIL: 8a: lane did not log the probe failure (see $SCR/logs8/lane.status)"; exit 1; }
   c8=$(pa model-cap --cap kgzclaude-default 2>/dev/null)
   [ "$c8" = 3 ] || { echo "FAIL: 8b: plain probe failure shed capacity (kgzclaude-default cap '$c8', want default 3)"; exit 1; }
   pa model-cap --list 2>/dev/null | grep -q '"kgzclaude-default"' && { echo "FAIL: 8c: plain probe failure learned a kgzclaude-default row"; exit 1; }
@@ -317,7 +324,7 @@ rm -rf "$SCR/logs10"; mkdir -p "$SCR/verdicts10"
     BRIEFS_DIR="$SCR/briefs" LANE_LOG_DIR="$SCR/logs10" LANE_CHAINS="$SCR/chains.sh" \
     LANE_FILELOCK_DIR="$SCR/filelocks"
   bash "$REPO/pa/scripts/free-stack/lane.sh" "$SCR/queue.txt" >/dev/null 2>&1 )
-grep -qa "probe failed/rate-limited" "$SCR/logs10/lane.status" || fail "10a: candidate was not skipped (see $SCR/logs10/lane.status)"
+grep -qa "probe failed: no reply" "$SCR/logs10/lane.status" || fail "10a: candidate was not skipped (see $SCR/logs10/lane.status)"
 grep -qa "ESCALATE zz-wpd-noop" "$SCR/logs10/lane.status" || fail "10b: run did not escalate (see $SCR/logs10/lane.status)"
 python - "$PA_HOME/voice-inbox/ledger.sqlite" "$TID10" <<'PY' || fail "10c: see the FAIL lines above"
 import json, sqlite3, sys
@@ -331,9 +338,9 @@ want = [
     {"step": "Building: the background build lane has started working through its queue.",
      "sub_worker": {"run": "logs10"}},
     # first skip: the skip is already evidence — it rides the line.
-    {"step": "Building: the first free helper is busy or rate-limited, trying the next one.",
+    {"step": "Building: the first free helper is not available, trying the next one.",
      "sub_worker": {"run": "logs10", "skipped": ["kgzclaude/x"]}},
-    {"step": "Stuck: zz wpd noop could not get free capacity — every free helper is rate-limited or down. Flagged for a different approach.",
+    {"step": "Stuck: zz wpd noop could not get a free helper — 1 no reply. Flagged for a different approach.",
      "sub_worker": {"run": "logs10", "skipped": ["kgzclaude/x"]}},
     # audit-fix wave AF-13: an escalated lane.sh run no longer posts "All queued background work has finished."
 ]
@@ -408,11 +415,11 @@ def evs(tid):
     return [json.loads(r[0] or "{}") for r in c.execute(
         "SELECT payload_json FROM events WHERE task_id = ? AND kind = 'task.progress' ORDER BY event_id", (tid,))]
 errs = []
-stuck = {"step": "Stuck: zz wpd noop could not get free capacity — every free helper is rate-limited or down. Flagged for a different approach.",
+stuck = {"step": "Stuck: zz wpd noop could not get a free helper — 1 no reply. Flagged for a different approach.",
          "sub_worker": {"run": "", "skipped": ["kgzclaude/x"]}}
 want_a = [
     {"step": "Building: the background build lane has started working through its queue.", "sub_worker": {"run": "logs11a"}},
-    {"step": "Building: the first free helper is busy or rate-limited, trying the next one.", "sub_worker": {"run": "logs11a", "skipped": ["kgzclaude/x"]}},
+    {"step": "Building: the first free helper is not available, trying the next one.", "sub_worker": {"run": "logs11a", "skipped": ["kgzclaude/x"]}},
     dict(stuck, sub_worker={"run": "logs11a", "skipped": ["kgzclaude/x"]}),
     # audit-fix wave AF-13: an escalated lane.sh run no longer posts "All queued background work has finished."
 ]

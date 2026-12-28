@@ -22,7 +22,8 @@
 const LIVE_FRAME_MS = 200;
 const LIVE_STATUS_MS = 2000;
 const LIVE_MISS_STOP = 2;
-const LIVE_STALL_MS = 8000; // no new frame this long while live -> the lighter "Reconnecting…" overlay
+const LIVE_STALL_MS = 15000; // no new frame this long while live -> the lighter "Reconnecting…" overlay (a still picture repeats every 7-12 s)
+const LIVE_PICK_MS = 4000;   // how long a status still naming the old screen is ignored after a press
 
 const liveWatch = {
   tasks: [],              // task_ids the status poll asks about
@@ -44,6 +45,9 @@ const liveWatch = {
   dims: new Map(),        // task_id -> { w, h } — the page dims the status
                           // route reports; the take-over mapper scales
                           // displayed pixels up to these (v2)
+  displays: new Map(),    // task_id -> { count, current } — a computer with several screens
+  pick: null,             // { taskId, index, stale, until } — the screen just pressed
+  frameTs: null,          // x-frame-ts of the active task's newest picture, sent back as since
 };
 
 /**
@@ -55,9 +59,10 @@ async function fetchLiveFrame(taskId) {
   const headers = {};
   const token = getToken();
   if (token) headers['Authorization'] = 'Bearer ' + token;
+  const since = liveWatch.frameTs ? '?since=' + encodeURIComponent(liveWatch.frameTs) : '';
   let res;
   try {
-    res = await fetch(API + '/live/' + encodeURIComponent(taskId) + '/frame', { headers });
+    res = await fetch(API + '/live/' + encodeURIComponent(taskId) + '/frame' + since, { headers });
   } catch (e) {
     throw new ApiError(0, 'Could not reach the server.');
   }
@@ -98,6 +103,9 @@ function syncLiveWatch(conv) {
   for (const id of liveWatch.dims.keys()) {
     if (!liveWatch.tasks.includes(id)) liveWatch.dims.delete(id);
   }
+  for (const id of liveWatch.displays.keys()) {
+    if (!liveWatch.tasks.includes(id)) liveWatch.displays.delete(id);
+  }
   if (!liveWatch.tasks.length) { stopLiveWatch(); return; }
   if (liveWatch.active) {
     mountLivePane(liveWatch.active);
@@ -127,6 +135,9 @@ async function liveStatusTick() {
           typeof body.height === 'number' && body.height > 0) {
         noteLiveDims(taskId, body.width, body.height);
       }
+      if (body && body.displays) liveWatch.displays.set(taskId, body.displays);
+      else liveWatch.displays.delete(taskId);
+      syncLiveDisplays();
       if (body && body.live === true) {
         liveWatch.misses.delete(taskId);
         activateLive(taskId);
@@ -176,12 +187,14 @@ function mountLivePane(taskId) {
     liveWatch.spinner = slot.querySelector('.live-spinner');
     liveWatch.spinnerMode = null;
     syncLiveSpinner();
+    syncLiveDisplays();
     return;
   }
   const img = h('img', { class: 'live-frame', alt: '' });
   // The first decoded frame (and every later one) clears / re-arms the spinner.
   img.addEventListener('load', onLiveImgLoad);
   if (liveWatch.blobUrl) img.src = liveWatch.blobUrl;
+  else liveWatch.frameTs = null; // an empty <img> must be sent a picture
   liveWatch.img = img;
   // View gestures (pinch/pan/double-tap/ctrl+wheel) are NOT page input — they
   // attach at mount and live until the pane is rebuilt, so they work in
@@ -206,7 +219,7 @@ function mountLivePane(taskId) {
   // display:none while the pane is an inline card. Their input listeners
   // attach/detach with the fullscreen state itself (attachLiveInput).
   const urlInput = h('input', {
-    class: 'live-url', type: 'url', placeholder: 'Address',
+    class: 'live-url live-page-only', type: 'url', placeholder: 'Address',
     'aria-label': 'Address', autocomplete: 'off', spellcheck: 'false',
     enterkeyhint: 'go',
   });
@@ -242,15 +255,15 @@ function mountLivePane(taskId) {
       }, crossIcon(16, 'currentColor'))),
     h('div', { class: 'live-toolbar' },
       h('button', {
-        class: 'live-nav', type: 'button',
+        class: 'live-nav live-page-only', type: 'button',
         onclick: () => postInput({ type: 'back' }),
       }, 'Back'),
       h('button', {
-        class: 'live-nav', type: 'button',
+        class: 'live-nav live-page-only', type: 'button',
         onclick: () => postInput({ type: 'forward' }),
       }, 'Forward'),
       h('button', {
-        class: 'live-nav', type: 'button',
+        class: 'live-nav live-page-only', type: 'button',
         onclick: () => postInput({ type: 'reload' }),
       }, 'Reload'),
       h('button', {
@@ -263,6 +276,7 @@ function mountLivePane(taskId) {
         class: 'live-exit', type: 'button',
         onclick: () => exitLiveFullscreen(),
       }, 'Stop taking over')),
+    h('div', { class: 'live-displays', role: 'group', 'aria-label': 'Screens' }),
     viewport,
     typeInput);
   liveInput.pane = pane;
@@ -275,6 +289,7 @@ function mountLivePane(taskId) {
   // this just writes the identity transform.
   applyLiveView();
   syncLiveSpinner();
+  syncLiveDisplays();
   // A conversation re-render rebuilds this slot under the take-over: the
   // fresh nodes carry neither the fallback class nor any listener, so the
   // still-active state re-arms onto them (native fullscreen cannot survive
@@ -282,8 +297,78 @@ function mountLivePane(taskId) {
   // the teardown; this branch is the CSS-fallback path only).
   if (liveInput.on && liveInput.taskId === taskId) {
     if (liveInput.fallback) pane.classList.add('live-fullscreen');
+    liveInput.typeValue = ''; // the new field is empty
     attachLiveInput();
   }
+}
+
+/** The row of screen buttons for the active task, hidden while there are
+ *  fewer than 2 screens. Buttons are rebuilt only when the count changes. */
+function syncLiveDisplays() {
+  const taskId = liveWatch.active;
+  const pane = liveInput.pane;
+  const row = pane && pane.querySelector && pane.querySelector('.live-displays');
+  if (!row) return;
+  const info = liveWatch.displays.get(taskId);
+  const count = info && info.count >= 2 ? info.count : 0;
+  row.hidden = !count;
+  if (count) pane.classList.add('live-computer');
+  else pane.classList.remove('live-computer');
+  // Button order: screens 1..count, then all of them together (index 0).
+  if (row.__liveCount !== count) {
+    row.__liveCount = count;
+    const buttons = [];
+    for (let i = 0; count && i <= count; i++) {
+      const index = i < count ? i + 1 : 0;
+      buttons.push(h('button', {
+        class: 'live-nav', type: 'button',
+        onclick: () => chooseLiveDisplay(taskId, index),
+      }, index ? 'Screen ' + index : count === 2 ? 'Both' : 'All'));
+    }
+    row.replaceChildren(...buttons);
+  }
+  if (!count) return;
+  const pick = liveWatch.pick;
+  const stale = pick && pick.taskId === taskId && Date.now() < pick.until && pick.stale.has(info.current);
+  const current = stale ? pick.index : info.current;
+  for (let i = 0; i <= count; i++) {
+    row.children[i].setAttribute('aria-pressed', current === (i < count ? i + 1 : 0) ? 'true' : 'false');
+  }
+}
+
+/** Choosing what to watch is not page input, so it posts in the inline card
+ *  too, past postInput's fullscreen gate. A gesture still under way belongs
+ *  to the old picture and is dropped. */
+function chooseLiveDisplay(taskId, index) {
+  // The choices a late status may still name: the one shown now, and any pressed over just before.
+  const last = liveWatch.pick;
+  const held = last && last.taskId === taskId && Date.now() < last.until;
+  const stale = new Set(held ? [...last.stale, last.index] : []);
+  const info = liveWatch.displays.get(taskId);
+  if (info) stale.add(info.current);
+  stale.delete(index);
+  const pick = { taskId, index, stale, until: Date.now() + LIVE_PICK_MS };
+  liveWatch.pick = pick;
+  syncLiveDisplays();
+  resetLiveView();
+  cancelLivePendingTap();
+  abandonLiveDrag();
+  if (liveInput.touch) {
+    clearTimeout(liveInput.touch.longTimer);
+    clearTimeout(liveInput.touch.dragTimer);
+  }
+  liveInput.touch = null;
+  liveInput.pinch = null;
+  liveInput.mouse = null;
+  api('/live/' + encodeURIComponent(taskId) + '/input', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'display', index }),
+  }).catch(() => {
+    if (liveWatch.pick !== pick) return; // a later press owns the buttons now
+    liveWatch.pick = null;
+    syncLiveDisplays();
+  });
 }
 
 /** Which loading overlay the pane needs right now: 'connecting' until the
@@ -339,6 +424,7 @@ async function liveFrameTick() {
       if (liveWatch.blobUrl) URL.revokeObjectURL(liveWatch.blobUrl);
       liveWatch.blobUrl = URL.createObjectURL(blob);
       if (liveWatch.img) liveWatch.img.src = liveWatch.blobUrl;
+      liveWatch.frameTs = (res.headers && res.headers.get && res.headers.get('x-frame-ts')) || null;
     } else if (res.status === 404) {
       liveWatch.tasks = liveWatch.tasks.filter((id) => id !== taskId);
       deactivateLive(taskId);
@@ -372,6 +458,8 @@ function deactivateLive(taskId) {
   liveWatch.lastFrameAt = 0;
   liveWatch.spinner = null;
   liveWatch.spinnerMode = null;
+  liveWatch.frameTs = null;
+  liveWatch.pick = null;
   if (liveWatch.frameTimer) { clearInterval(liveWatch.frameTimer); liveWatch.frameTimer = null; }
   if (liveWatch.blobUrl) { URL.revokeObjectURL(liveWatch.blobUrl); liveWatch.blobUrl = null; }
   const slot = document.getElementById('live-slot-' + taskId);
@@ -404,6 +492,7 @@ function stopLiveWatch() {
   liveWatch.tasks = [];
   liveWatch.misses.clear();
   liveWatch.dims.clear();
+  liveWatch.displays.clear();
   if (liveWatch.active) deactivateLive(liveWatch.active);
 }
 
@@ -423,8 +512,10 @@ function resetLiveWatchDismissals() {
 // modes. Two independent checks still enforce the input invariant: the
 // strictly-remote listeners (pane keydown, type-field input) attach only on
 // entry and detach on exit, and postInput — the single funnel every send
-// goes through — refuses to fire while liveInput.on is false. NO input POST
-// leaves this client unless the operator is looking at a fullscreen pane.
+// goes through — refuses to fire while liveInput.on is false. NO page input
+// leaves this client unless the operator is looking at a fullscreen pane; the
+// one exception is the release of a button already held on the page. Choosing
+// a screen (chooseLiveDisplay) is not page input and posts in both modes.
 // ---------------------------------------------------------------------------
 
 const LIVE_TAP_MAX_PX = 10;       // beyond this a press reads as a scroll
@@ -433,6 +524,7 @@ const LIVE_LONGPRESS_MS = 600;    // a no-movement hold this long is a longpress
 const LIVE_DRAG_ARM_MS = 400;     // press-and-hold to arm drag mode (between tap/longpress)
 const LIVE_SCROLL_FLUSH_MS = 50;  // scroll sends collapse to <= 20/s
 const LIVE_DRAG_FLUSH_MS = 50;    // dragmove sends collapse to <= 20/s
+const LIVE_DRAG_POST_MS = 8000;   // a drag POST that never settles is given up, or it would block every later drag
 const LIVE_INPUT_INFLIGHT_MAX = 8;
 const LIVE_VIEW_MIN_S = 1;        // local view-zoom scale bounds (v3)
 const LIVE_VIEW_MAX_S = 6;
@@ -465,6 +557,7 @@ const LIVE_KEYS = new Set([
 
 const liveInput = {
   on: false,           // the fullscreen gate — the one bit everything keys on
+  heldRender: false,   // a page rebuild was skipped under take-over; done on the way out
   fallback: false,     // .live-fullscreen CSS mode (API absent or denied)
   taskId: null,        // the task being driven
   pane: null,          // the live .live-pane root — rebuilt per render, refs refresh in mountLivePane
@@ -480,8 +573,10 @@ const liveInput = {
   // gesture leave strictly one after another — a POST starts only once the
   // previous drag POST settled, so the bridge never sees mouseMoved before
   // mousePressed or a released-before-last-move order.
-  dragQueue: [],       // serialized pending drag commands (moves collapse latest-wins)
+  dragQueue: [],       // serialized pending { task, cmd } (moves collapse latest-wins)
   dragInFlight: false, // one drag-phase POST outstanding at a time
+  dragAt: null,        // last page point of the drag whose dragstart was queued, else null
+  dragDown: false,     // a dragstart left and its dragend has not: the remote button is held
   touch: null,         // the one-finger gesture in progress
   pinch: null,         // the two-finger gesture in progress (local view zoom)
   mouse: null,         // the mouse drag in progress
@@ -504,17 +599,18 @@ function enterLiveFullscreen(taskId) {
   liveInput.taskId = taskId;
   const pane = liveInput.pane;
   const req = pane.requestFullscreen || pane.webkitRequestFullscreen;
-  if (!req) { enterCssFullscreen(pane); return; }
+  if (!req) { enterCssFullscreen(); return; }
   try {
-    Promise.resolve(req.call(pane)).catch(() => enterCssFullscreen(pane));
+    Promise.resolve(req.call(pane)).catch(() => enterCssFullscreen());
   } catch {
-    enterCssFullscreen(pane);
+    enterCssFullscreen();
   }
 }
 
 /** iOS Safari and denied requests land here: the pane goes fixed-viewport. */
-function enterCssFullscreen(pane) {
-  if (liveInput.on) return; // the native path already won
+function enterCssFullscreen() {
+  const pane = liveInput.pane; // the page may have been redrawn since the press
+  if (liveInput.on || !pane || pane.isConnected === false) return; // the native path already won, or no pane is left
   liveInput.fallback = true;
   pane.classList.add('live-fullscreen');
   setLiveInputActive(true);
@@ -556,6 +652,7 @@ document.addEventListener('webkitfullscreenchange', onLiveFullscreenChange);
 
 function setLiveInputActive(on) {
   if (on === liveInput.on) return;
+  if (!on) abandonLiveDrag(); // before the gate closes, so the release can still leave
   liveInput.on = on;
   if (on) {
     attachLiveInput();
@@ -575,7 +672,21 @@ function setLiveInputActive(on) {
       field.value = '';
     }
     liveInput.typeValue = '';
+    if (liveInput.heldRender) {
+      liveInput.heldRender = false;
+      // Deferred: this exit can be reached from inside refreshConversation.
+      setTimeout(() => {
+        if (typeof refreshConversation === 'function') refreshConversation().catch(() => {});
+      }, 0);
+    }
   }
+}
+
+/** True while the operator controls a pane that is on the page: rebuilding the
+ *  conversation then would replace the focused type field (closing the phone
+ *  keyboard) and throw a native take-over out of full screen. */
+function liveTakeoverHoldsPage() {
+  return !!(liveInput.on && liveInput.pane && liveInput.pane.isConnected !== false);
 }
 
 /** The stream going away while the operator holds it: full reset. */
@@ -626,15 +737,13 @@ function attachLiveInput() {
 }
 
 function detachLiveInput() {
+  abandonLiveDrag();
   for (const [target, type, fn, opts] of liveInput.detach) {
     target.removeEventListener(type, fn, opts);
   }
   liveInput.detach = [];
   if (liveInput.scrollTimer) { clearTimeout(liveInput.scrollTimer); liveInput.scrollTimer = null; }
   liveInput.pendingScroll = null;
-  if (liveInput.dragTimer) { clearTimeout(liveInput.dragTimer); liveInput.dragTimer = null; }
-  liveInput.pendingDrag = null;
-  liveInput.dragQueue.length = 0; // queued drag commands never fire after detach
   liveInput.touch = null;
   liveInput.pinch = null;
   liveInput.mouse = null;
@@ -642,7 +751,7 @@ function detachLiveInput() {
 }
 
 /**
- * Every operator command exits through here — the second half of the
+ * Every page-input command exits through here — the second half of the
  * fullscreen-only invariant. Fire-and-forget with a small in-flight cap:
  * past the cap a scroll or dragmove folds into its pending merge, anything
  * else drops — EXCEPT dragstart/dragend, which can never be dropped (a lost
@@ -690,7 +799,9 @@ function postInput(cmd) {
  * freshest position, not a replayed trail), and a dragend is queued after it,
  * ALWAYS sent. dragstart/dragend bypass the in-flight cap by never consulting
  * it here — they still count toward liveInput.inFlight while outstanding, so
- * the rest of the flood cap keeps working.
+ * the rest of the flood cap keeps working. Each entry keeps the task it was
+ * made for, and each POST has a time limit so one hung request cannot hold
+ * the lane.
  */
 function queueLiveDrag(cmd) {
   const queue = liveInput.dragQueue;
@@ -702,40 +813,72 @@ function queueLiveDrag(cmd) {
     if (liveInput.dragTimer) { clearTimeout(liveInput.dragTimer); liveInput.dragTimer = null; }
     const pending = liveInput.pendingDrag;
     liveInput.pendingDrag = null;
-    while (queue.length && queue[queue.length - 1].type === 'dragmove') queue.pop();
-    if (pending) queue.push(pending);
-    queue.push(cmd);
+    popQueuedDragMoves();
+    if (pending) queue.push({ task: liveInput.taskId, cmd: pending });
+    queue.push({ task: liveInput.taskId, cmd });
   } else if (cmd.type === 'dragmove') {
     const last = queue[queue.length - 1];
-    if (last && last.type === 'dragend') {
+    if (last && last.cmd.type === 'dragend') {
       return true; // a move after the gesture's end is stale — never send it
-    } else if (last && last.type === 'dragmove') {
-      queue[queue.length - 1] = cmd; // latest wins
+    } else if (last && last.cmd.type === 'dragmove') {
+      queue[queue.length - 1] = { task: liveInput.taskId, cmd }; // latest wins
     } else {
-      queue.push(cmd);
+      queue.push({ task: liveInput.taskId, cmd });
     }
   } else {
-    queue.push(cmd);
+    queue.push({ task: liveInput.taskId, cmd });
   }
   liveDragPump();
   return true; // enqueued or sent — never silently dropped
 }
 
-function liveDragPump() {
-  if (liveInput.dragInFlight || !liveInput.dragQueue.length) return;
-  if (!liveInput.on || liveInput.taskId !== liveWatch.active) {
-    // The gate closed mid-gesture (fullscreen exit, task switch): the queued
-    // remainder is void, the remote gesture already ended or never will.
-    liveInput.dragQueue.length = 0;
+function popQueuedDragMoves() {
+  const queue = liveInput.dragQueue;
+  while (queue.length && queue[queue.length - 1].cmd.type === 'dragmove') queue.pop();
+}
+
+/**
+ * A drag given up without a lift (second finger, touchcancel, layout change,
+ * leaving fullscreen) still owes the remote page its release: the bridge lets
+ * go of the mouse only on dragend. A dragstart that has not left yet is simply
+ * withdrawn.
+ */
+function abandonLiveDrag() {
+  if (liveInput.dragTimer) { clearTimeout(liveInput.dragTimer); liveInput.dragTimer = null; }
+  liveInput.pendingDrag = null;
+  popQueuedDragMoves();
+  const at = liveInput.dragAt;
+  if (!at) return;
+  liveInput.dragAt = null;
+  const queue = liveInput.dragQueue;
+  if (queue.length && queue[queue.length - 1].cmd.type === 'dragstart') {
+    queue.pop();
     return;
   }
-  const cmd = liveInput.dragQueue.shift();
+  queueLiveDrag({ type: 'dragend', x: at.x, y: at.y });
+}
+
+function liveDragPump() {
+  if (liveInput.dragInFlight) return;
+  const queue = liveInput.dragQueue;
+  let entry = queue.shift();
+  // With the gate closed (fullscreen exit, task switch) only the release of a
+  // button already held on the page may leave; the rest is dropped.
+  while (entry && (!liveInput.on || entry.task !== liveWatch.active) &&
+         !(entry.cmd.type === 'dragend' && liveInput.dragDown)) {
+    entry = queue.shift();
+  }
+  if (!entry) return;
+  const { task, cmd } = entry;
+  if (cmd.type === 'dragstart') liveInput.dragDown = true;
+  else if (cmd.type === 'dragend') liveInput.dragDown = false;
   liveInput.dragInFlight = true;
   liveInput.inFlight++;
-  api('/live/' + encodeURIComponent(liveInput.taskId) + '/input', {
+  api('/live/' + encodeURIComponent(task) + '/input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(cmd),
+    signal: AbortSignal.timeout(LIVE_DRAG_POST_MS),
   }).catch(() => { /* a failed command never reaches the page */ })
     .finally(() => {
       liveInput.inFlight--;
@@ -787,12 +930,13 @@ function liveScrollFlush() {
 function sendLiveDragStart(clientX, clientY) {
   const pt = toPagePoint(clientX, clientY);
   if (!pt) return;
-  postInput({ type: 'dragstart', x: pt.x, y: pt.y });
+  if (postInput({ type: 'dragstart', x: pt.x, y: pt.y })) liveInput.dragAt = pt;
 }
 
 function sendLiveDragMove(clientX, clientY, deltaX, deltaY) {
   const pt = toPagePoint(clientX, clientY);
   if (!pt) return;
+  if (liveInput.dragAt) liveInput.dragAt = pt;
   const scale = liveDeltaScale();
   const cmd = {
     type: 'dragmove', x: pt.x, y: pt.y,
@@ -823,8 +967,10 @@ function liveDragFlush() {
 }
 
 function sendLiveDragEnd(clientX, clientY) {
-  const pt = toPagePoint(clientX, clientY);
+  // A lift the layout can no longer map still releases at the last known point.
+  const pt = toPagePoint(clientX, clientY) || liveInput.dragAt;
   if (!pt) return;
+  liveInput.dragAt = null;
   // The serialized lane drains the coalesced-move buffer ahead of the
   // dragend itself (queueLiveDrag), so the end always goes out — and in order.
   postInput({ type: 'dragend', x: pt.x, y: pt.y });
@@ -1099,6 +1245,7 @@ function onLiveTouchStart(e) {
     if (liveInput.touch && liveInput.touch.longTimer) clearTimeout(liveInput.touch.longTimer);
     if (liveInput.touch && liveInput.touch.dragTimer) clearTimeout(liveInput.touch.dragTimer);
     liveInput.touch = null;
+    abandonLiveDrag();
     // A multi-touch gesture voids a tap still waiting out its double-tap
     // window: the first finger's tap must not fire under a pinch.
     cancelLivePendingTap();
@@ -1283,6 +1430,7 @@ function onLiveTouchCancel() {
   }
   liveInput.touch = null;
   liveInput.pinch = null;
+  abandonLiveDrag();
 }
 
 /**
@@ -1326,6 +1474,7 @@ function onLiveViewportChange() {
   if (sig === liveInput.sig) return;
   liveInput.sig = sig;
   liveInput.resizeAt = Date.now();
+  abandonLiveDrag();
   if (liveInput.touch) {
     clearTimeout(liveInput.touch.longTimer);
     clearTimeout(liveInput.touch.dragTimer);

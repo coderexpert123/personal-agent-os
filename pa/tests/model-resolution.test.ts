@@ -676,3 +676,86 @@ describe('resolveHopModel — R3 score band', () => {
     assert.equal(r.model, 'm-opus');
   });
 });
+
+// The pick from measured scores and live prices. Scores and prices are invented.
+// `a-lab/newcomer` sorts first and nothing is known about it; the overlay holds
+// a wrong price of 0 for the dear, weak model.
+describe('resolveHopModel — the scored pick', () => {
+  const NEWCOMER = 'a-lab/newcomer';
+  const WEAK = 'b-lab/dear-weak';
+  const GOOD = 'c-lab/good';
+  const STRONG = 'd-lab/strong';
+  const FREE = 'e-lab/strongest:free';
+  const price = (outputPerM: number) => ({ inputPerM: outputPerM / 5, outputPerM, free: false, effortLevels: ['medium'] });
+  const profile = (inputPerM: number, outputPerM: number) => ({
+    aliases: [], strengths: { reasoning: 0.9 }, latency: 'fast' as const, quotaBurn: 'light' as const,
+    cost: { kind: 'per-token' as const, inputPerM, outputPerM }, asOf: '2026-12-28',
+  });
+  const deps = (o: { live?: string[]; scores?: Record<string, number> } = {}): ModelResolutionDeps => ({
+    catalog: {
+      version: 1, generatedAt: '2026-12-28T00:00:00Z', deprecated: {},
+      workers: {
+        opencode: {
+          live: o.live ?? [NEWCOMER, WEAK, GOOD, STRONG], source: 'fixture', probed: true,
+          details: {
+            [NEWCOMER]: price(5), [WEAK]: price(40), [GOOD]: price(2), [STRONG]: price(10),
+            [FREE]: { inputPerM: 0, outputPerM: 0, free: true, effortLevels: ['medium'] },
+          },
+        },
+      },
+    },
+    prefs: EMPTY_PREFS,
+    runtime: { version: 1, models: { [NEWCOMER]: profile(1, 5), [WEAK]: profile(0, 0), [GOOD]: profile(1, 2), [STRONG]: profile(2, 10) } },
+    ...(o.scores ? {
+      scores: {
+        own: null,
+        scores: {
+          version: 1 as const, at: 'x', sources: {},
+          models: Object.fromEntries(Object.entries(o.scores).map(([k, tests]) => [k, { medium: { tests } }])),
+        },
+      },
+    } : {}),
+  });
+  const SCORES = { 'dear-weak': 20, good: 40, strong: 60 };
+  const pick = (d: ModelResolutionDeps, score: 1 | 3 | 5, exclude?: ReadonlySet<string>) =>
+    resolveHopModel('opencode', { tier: 'standard', score }, d, undefined, exclude);
+
+  it('takes the cheapest model that clears the difficulty, else the strongest', () => {
+    assert.equal(pick(deps({ scores: SCORES }), 1).model, GOOD);
+    assert.equal(pick(deps({ scores: SCORES }), 3).model, GOOD);
+    assert.equal(pick(deps({ scores: SCORES }), 5).model, STRONG);
+  });
+
+  it('takes a free marketplace model only when nothing else has a score', () => {
+    const live = [NEWCOMER, GOOD, FREE];
+    assert.equal(pick(deps({ live, scores: { good: 40, strongest: 70 } }), 5).model, GOOD);
+    assert.equal(pick(deps({ live, scores: { strongest: 70 } }), 5).model, FREE);
+  });
+
+  it('without scores, a live price beats a wrong stored one', () => {
+    assert.equal(pick(deps({ live: [WEAK, GOOD] }), 3).model, GOOD);
+  });
+
+  it('gives the next best by the same rule for an excluded model, and none when all are excluded', () => {
+    assert.equal(pick(deps({ scores: SCORES }), 3, new Set([GOOD])).model, STRONG);
+    const none = pick(deps({ scores: SCORES }), 3, new Set([NEWCOMER, WEAK, GOOD, STRONG]));
+    assert.equal(none.model, undefined);
+    assert.equal(none.allDisabled, false);
+  });
+
+  it('judges a model at the level it will run at, not at its best level', () => {
+    const d = deps({ scores: SCORES });
+    const live = ['cheap-small', 'dear-large'];
+    const effortLevels = ['low', 'medium', 'high', 'max'];
+    d.catalog!.workers = { claude: { live, source: 'fixture', probed: true, details: {
+      'cheap-small': { inputPerM: 1, outputPerM: 5, free: false, effortLevels },
+      'dear-large': { inputPerM: 5, outputPerM: 25, free: false, effortLevels },
+    } } };
+    // Difficulty 4 runs at high: there only the larger model is good enough.
+    d.scores!.scores!.models = {
+      'cheap-small': { high: { tests: 30 }, max: { tests: 45 } },
+      'dear-large': { high: { tests: 42 }, max: { tests: 50 } },
+    };
+    assert.equal(resolveHopModel('claude', { tier: 'standard', score: 4 }, d).model, 'dear-large');
+  });
+});

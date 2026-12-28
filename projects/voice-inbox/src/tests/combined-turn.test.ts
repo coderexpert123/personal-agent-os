@@ -23,7 +23,7 @@ const SHAPES_SRC = readFileSync(join(PKG_ROOT, 'public', 'answer-shapes.js'), 'u
 describe('combined turn rendering (source invariant)', () => {
   it('groupCombinedTurns function exists and is referenced by renderConversationBody', () => {
     assert.ok(APP_SRC.includes('function groupCombinedTurns('), 'groupCombinedTurns must be defined');
-    assert.ok(APP_SRC.includes('conversationTurns(attachCoveredFollowups(groupCombinedTurns('), 'renderConversationBody must call groupCombinedTurns (with covered follow-ups attached after grouping)');
+    assert.ok(APP_SRC.includes('conversationTurns(foldAnswerVersions(attachCoveredFollowups(groupCombinedTurns('), 'renderConversationBody must call groupCombinedTurns (with covered follow-ups attached after grouping)');
   });
 
   it('renderTurnContent handles turn_requests for multiple .said nodes', () => {
@@ -754,7 +754,7 @@ describe('covered follow-ups join the turn that answered them', () => {
   });
 
   it('the render call site attaches covered follow-ups AFTER grouping', () => {
-    assert.ok(APP_SRC.includes('conversationTurns(attachCoveredFollowups(groupCombinedTurns('),
+    assert.ok(APP_SRC.includes('conversationTurns(foldAnswerVersions(attachCoveredFollowups(groupCombinedTurns('),
       'renderConversationBody must call attachCoveredFollowups(groupCombinedTurns(...))');
   });
 });

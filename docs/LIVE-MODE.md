@@ -105,7 +105,7 @@ cd projects/voice-inbox
 node scripts/gateway_setup.mjs deploy --name my-pa-gateway --app-package com.personalagentos.voiceinbox
 ```
 
-It prints the gateway's address, such as `https://my-pa-gateway.you.workers.dev`. Add `https://my-pa-gateway.you.workers.dev/callback` to the Google client.
+It prints the gateway's address, such as `https://my-pa-gateway.you.workers.dev`. Add `https://my-pa-gateway.you.workers.dev/callback` and `https://my-pa-gateway.you.workers.dev/connect` to the Google client (sign-in and connecting a Google account; never share one address between them).
 
 Then tell the gateway about this computer. Use your Gmail address, and the addresses from steps 3 and 4:
 
@@ -193,6 +193,7 @@ Away from Wi-Fi, Android switches wireless debugging off. Live mode still works 
 Hold the app's icon and choose **Live mode**, or use the button on the app's notification. Then just talk.
 
 - It shows short words at the bottom of the screen, and beeps when it asks you something. It never speaks.
+- An answer longer than two lines opens as a floating note over your screen. It can also be a flow chart, chart, table or drawing. You can drag, throw or pinch a note, make it small and bring it back, or save it to your inbox.
 - Say "stop" to stop what it is doing, and "stop listening" to switch it off. It also switches off after 3 quiet minutes.
 - Before a press that sends, pays, books or deletes, it asks you, and names what and how much.
 - Live mode does not read or press inside the apps on [a short built-in list](../projects/voice-inbox/android/app/src/main/java/com/personalagentos/voiceinbox/BubbleDenylist.java). It holds a few Indian bank and payment apps and some password managers. A screen with a password box is left to you too.

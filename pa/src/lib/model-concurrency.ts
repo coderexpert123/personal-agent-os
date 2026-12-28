@@ -172,8 +172,9 @@ export function effectiveCap(state: ModelConcurrencyState, tag: string, nowMs?: 
     return getDefaultCap();
   }
   if (row.source === 'operator') return row.cap;
+  // Ageing only lifts a limit an old refusal lowered; it never cuts one that was earned.
   if (row.lastRateLimitedAtMs !== null && now - row.lastRateLimitedAtMs >= getLearnTtlMs()) {
-    return getDefaultCap();
+    return Math.max(row.cap, getDefaultCap());
   }
   return row.cap;
 }
@@ -572,27 +573,16 @@ function mutateGroup(
   const newState = { ...state, savedAtMs: deps.clock(), groups: { ...state.groups } };
   let row = newState.groups[tag];
   if (!row) {
-    // A new group under a CLI the operator pinned via `<cli>-default` starts
-    // as an OPERATOR row at the inherited cap (operator rows never learn);
-    // anything else starts as today's learned default.
-    const inherited = inheritedOperatorRow(state, tag);
-    row = inherited
-      ? {
-          cap: inherited.cap,
-          source: 'operator',
-          lastRateLimitedAtMs: null,
-          lastRaiseAtMs: null,
-          successSinceDrop: 0,
-          events: 0,
-        }
-      : {
-          cap: getDefaultCap(),
-          source: 'learned',
-          lastRateLimitedAtMs: null,
-          lastRaiseAtMs: null,
-          successSinceDrop: 0,
-          events: 0,
-        };
+    // Every new row is a learned one: a tag that inherits an operator
+    // `<cli>-default` never gets a row of its own (both note* guards).
+    row = {
+      cap: getDefaultCap(),
+      source: 'learned',
+      lastRateLimitedAtMs: null,
+      lastRaiseAtMs: null,
+      successSinceDrop: 0,
+      events: 0,
+    };
     newState.groups[tag] = row;
   }
   mutator(row);
@@ -613,8 +603,11 @@ export async function noteModelRateLimit(tag: string, resetSecs?: number | null,
   // mutateGroup would materialize the inherited operator row and then halve
   // it (the one-way ratchet this guard exists for, deep-recheck 2026-10-30).
   if (!existing && inheritedOperatorRow(state, tag)) return;
+  // Drop from the limit in force, not the stored number (they differ once aged).
+  // Read before mutateGroup, which changes the same row object.
+  const base = effectiveCap(state, tag, now);
   const newState = mutateGroup(state, tag, (row) => {
-    row.cap = Math.max(1, Math.floor(row.cap / 2));
+    row.cap = Math.max(1, Math.floor(base / 2));
     row.lastRateLimitedAtMs = now;
     row.successSinceDrop = 0;
     row.events += 1;
@@ -628,6 +621,8 @@ export async function noteModelRunSuccess(tag: string, home?: string): Promise<v
   const state = await readState(home);
   const row = state.groups[tag];
   if (row && row.source === 'operator') return;
+  if (!row && inheritedOperatorRow(state, tag)) return; // would freeze a copy of the tool-wide limit
+  const base = effectiveCap(state, tag, now);
   const newState = mutateGroup(state, tag, (r) => {
     r.successSinceDrop += 1;
     // Quiet window measured from the last penalty OR the last raise: a tag
@@ -639,9 +634,9 @@ export async function noteModelRunSuccess(tag: string, home?: string): Promise<v
     if (
       now - refMs >= getRaiseQuietMs() &&
       r.successSinceDrop >= getRaiseMinRuns() &&
-      r.cap < getMaxCap()
+      base < getMaxCap()
     ) {
-      r.cap += 1;
+      r.cap = base + 1;
       r.successSinceDrop = 0;
       r.lastRaiseAtMs = now;
     }

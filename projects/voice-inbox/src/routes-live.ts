@@ -48,6 +48,7 @@ const INPUT_TYPES: ReadonlySet<string> = new Set([
   'back',
   'forward',
   'reload',
+  'display',
 ]);
 /** Coordinate bound when the live frame's real page dims are unknown
  *  (spec: a generous 4096×4096). */
@@ -102,6 +103,16 @@ function jpegDimensions(buf: Buffer): { width: number; height: number } | undefi
   return undefined;
 }
 
+/** The bridge's `x-live-displays: <count>;<current>` header: count 2..9,
+ *  current 0..count. Anything else reads as absent. */
+function parseDisplays(header: string | undefined): { count: number; current: number } | null {
+  const m = /^([2-9]);(\d)$/.exec(header ?? '');
+  if (!m) return null;
+  const count = Number(m[1]);
+  const current = Number(m[2]);
+  return current <= count ? { count, current } : null;
+}
+
 // Same body as routes.ts's private asObject — duplicated here rather than
 // widening routes.ts's export surface (the WP pins exactly four exports).
 function asObject(body: Buffer): Record<string, unknown> | null {
@@ -121,7 +132,7 @@ function asObject(body: Buffer): Record<string, unknown> | null {
  * config.screencastIngestToken. The bridge's authority is this shared
  * secret — it carries no paired-device session, so authenticateSession is
  * never involved on the write paths. */
-function ingestTokenOk(req: ApiRequest, deps: RouteDeps): boolean {
+export function ingestTokenOk(req: ApiRequest, deps: RouteDeps): boolean {
   const expected = deps.config.screencastIngestToken;
   if (expected === undefined || expected === '') return false;
   const header = headerOf(req.headers, 'authorization');
@@ -144,7 +155,8 @@ function liveFrameIngest(req: ApiRequest, taskId: string, deps: RouteDeps): ApiR
   }
   if (!ingestTokenOk(req, deps)) return { status: 401, body: UNAUTHORIZED };
   if (!taskExistsAnyTenant(deps.db, taskId)) return errorBody(404, 'not found');
-  if (!store.putFrame(taskId, req.body, jpegDimensions(req.body))) {
+  const displays = parseDisplays(headerOf(req.headers, 'x-live-displays'));
+  if (!store.putFrame(taskId, req.body, { ...jpegDimensions(req.body), displays })) {
     return errorBody(
       413,
       `frame exceeds screencast_max_frame_bytes (${deps.config.screencastMaxFrameBytes ?? CONFIG_DEFAULTS.screencastMaxFrameBytes})`
@@ -156,11 +168,17 @@ function liveFrameIngest(req: ApiRequest, taskId: string, deps: RouteDeps): ApiR
 /** GET /live/:taskId/frame — the PWA's pull. Session + tenant check happen
  * in the mount dispatch below. Returns the newest frame as ApiResponse.buffer
  * (server.ts's sendBuffer: image/jpeg, content-length, no-store); no fresh
- * frame → 204 No Content. */
-function liveFramePull(taskId: string, deps: RouteDeps): ApiResponse {
+ * frame → 204 No Content, and so does `?since=` naming the stored frame's ts. */
+function liveFramePull(req: ApiRequest, taskId: string, deps: RouteDeps): ApiResponse {
   const frame = deps.screencastStore?.getFrame(taskId);
   if (frame === undefined) return { status: 204, body: null };
-  return { status: 200, body: null, buffer: { data: frame.buf, contentType: 'image/jpeg' } };
+  const ts = String(frame.ts);
+  if (req.query.get('since') === ts) return { status: 204, body: null };
+  return {
+    status: 200,
+    body: null,
+    buffer: { data: frame.buf, contentType: 'image/jpeg', headers: { 'x-frame-ts': ts } },
+  };
 }
 
 /** GET /live/:taskId — the PWA's cheap liveness status poll. */
@@ -176,6 +194,7 @@ function liveStatus(taskId: string, deps: RouteDeps): ApiResponse {
     ts: meta.ts,
     width: meta.width,
     height: meta.height,
+    ...(meta.displays ? { displays: meta.displays } : {}),
     ...(operatorInputAt !== null ? { operator_input_at: operatorInputAt } : {}),
   });
 }
@@ -340,6 +359,13 @@ function validateInputCommand(
     case 'forward':
     case 'reload':
       return { ok: true, cmd: { type: t } };
+    case 'display': {
+      const index = body['index'];
+      if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index > 9) {
+        return { ok: false, error: 'index must be an integer 0..9' };
+      }
+      return { ok: true, cmd: { type: t, index } };
+    }
   }
   return { ok: false, error: 'unsupported input type' }; // unreachable — INPUT_TYPES gates t
 }
@@ -400,7 +426,7 @@ function liveInputEnqueue(req: ApiRequest, taskId: string, deps: RouteDeps): Api
   if (!screencastInputEnabled(deps) || store === undefined) {
     return errorBody(503, 'screencast input disabled');
   }
-  const tenant = authenticateSession(deps.db, headerOf(req.headers, 'authorization'), deps.now);
+  const tenant = authenticateSession(deps.db, headerOf(req.headers, 'authorization'), deps.now, deps.config.ssoAllowlist);
   if (!tenant) return { status: 401, body: UNAUTHORIZED };
   // Member take-over (operator decision 2026-11-30, member capabilities wave):
   // a member may drive the live page of her OWN task; the tenant-scoped
@@ -429,18 +455,21 @@ function liveInputEnqueue(req: ApiRequest, taskId: string, deps: RouteDeps): Api
   // needed; app.js renders it as a work line and excludes it from the
   // progress-step count. A failed write degrades to a warn — the accepted
   // input is already queued and must not be dropped for logging.
-  try {
-    const li = validated.cmd;
-    const chars =
-      li.type === 'type' ? (li.text ?? '').length :
-      li.type === 'navigate' ? (li.url ?? '').length :
-      li.type === 'key' ? (li.key ?? '').length : 0;
-    appendEvent(deps.db, tenant.tenant_id, taskId, 'task.progress', {
-      summary: `Operator live input: ${li.type} (${chars} chars)`,
-      payload: { live_input: { type: li.type, chars } },
-    });
-  } catch (e) {
-    console.warn('live-input work-log write failed:', e);
+  // A display choice only changes what is watched: it is not logged.
+  if (validated.cmd.type !== 'display') {
+    try {
+      const li = validated.cmd;
+      const chars =
+        li.type === 'type' ? (li.text ?? '').length :
+        li.type === 'navigate' ? (li.url ?? '').length :
+        li.type === 'key' ? (li.key ?? '').length : 0;
+      appendEvent(deps.db, tenant.tenant_id, taskId, 'task.progress', {
+        summary: `Operator live input: ${li.type} (${chars} chars)`,
+        payload: { live_input: { type: li.type, chars } },
+      });
+    } catch (e) {
+      console.warn('live-input work-log write failed:', e);
+    }
   }
   return json({ ok: true, seq: result });
 }
@@ -500,10 +529,10 @@ export async function handleLiveRoute(
   if (method === 'GET' && isInputPath) return liveInputPoll(req, liveTaskId, deps);
   if (method === 'DELETE' && isTaskPath) return liveClear(req, liveTaskId, deps);
   if (method === 'GET') {
-    const liveTenant = authenticateSession(deps.db, headerOf(req.headers, 'authorization'), deps.now);
+    const liveTenant = authenticateSession(deps.db, headerOf(req.headers, 'authorization'), deps.now, deps.config.ssoAllowlist);
     if (!liveTenant) return { status: 401, body: UNAUTHORIZED };
     if (!getTask(deps.db, liveTenant.tenant_id, liveTaskId)) return errorBody(404, 'not found');
-    return isFramePath ? liveFramePull(liveTaskId, deps) : liveStatus(liveTaskId, deps);
+    return isFramePath ? liveFramePull(req, liveTaskId, deps) : liveStatus(liveTaskId, deps);
   }
   return errorBody(405, 'method not allowed');
 }

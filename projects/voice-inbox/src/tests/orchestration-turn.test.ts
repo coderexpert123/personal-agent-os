@@ -611,10 +611,10 @@ describe('orchestration turn - source pins after the retirement', () => {
     assert.ok(!app.includes('orchestration_turn'), 'no per-turn marker field is read');
   });
 
-  it('routes.ts: the per-turn flag is gone; the share drop-list keeps the conversation flag', () => {
+  it('routes.ts: the per-turn flag is gone; the share summary never carries the conversation flag', () => {
     const src = readFileSync(join(PKG_ROOT, 'src', 'routes.ts'), 'utf8');
     assert.ok(!src.includes('orchestration_turn:'), 'detail no longer emits a per-turn flag');
-    assert.ok(src.includes('orchestration_active: _dropOrchestrationActive'), 'share drop-list entry');
+    assert.ok(src.includes('const summary = { conversation_id: conversationId, state, request_text, result_summary };'), 'share allow-list');
     assert.ok(src.includes('liveBackgroundTaskIds'), 'the server-layer registry read is present');
   });
 

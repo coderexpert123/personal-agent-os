@@ -41,7 +41,7 @@ import { paHome } from '../../paths.js';
 import { safeLockOptions } from '../safe-lock.js';
 import { withBoundedQueue } from '../stall.js';
 import { isProcessAlive } from '../../worker-pids.js';
-import { getProcessSnapshot, type ProcessRecord } from '../../process-tree.js';
+import { getProcessSnapshot, killProcessTreeAndConfirm, type ProcessRecord } from '../../process-tree.js';
 import { log } from '../log.js';
 
 /** > the 20-min relogin watchdog + slack: a dead-pid record this old is stale
@@ -77,6 +77,10 @@ export interface ReloginRunRecord {
    *  usable cmdline: a snapshot `createdMs` far from this value means the pid
    *  now belongs to a different process. */
   holder_start_ms?: number;
+  /** The sign-in program the holder has running now, and when it was started:
+   *  what a later run needs to stop it if the holder crashed. */
+  child_pid?: number;
+  child_started_ms?: number;
   /** The holder minted at least one sign-in card (2026-10-05 silent-death
    *  wave). A run that reaches a terminal failure WITHOUT this stamp showed the
    *  operator nothing at all — the 2026-10-04 incident — so its absence on the
@@ -273,7 +277,8 @@ export async function acquireRun(
   opts: { isAlive?: (pid: number) => boolean; now?: number; requestedBy?: string; snapshotFn?: RunSnapshotFn } = {}
 ): Promise<{ ok: true } | { ok: false; reason: 'busy'; holder: ReloginRunRecord }> {
   const now = opts.now ?? Date.now();
-  return withRunStateLock(async () => {
+  let replaced: ReloginRunRecord | undefined;
+  const result = await withRunStateLock(async () => {
     const path = reloginRunsPath();
     const state = await loadState(path);
     const existing = state.active[provider];
@@ -289,6 +294,7 @@ export async function acquireRun(
         return { ok: false as const, reason: 'busy' as const, holder: existing };
       }
       delete state.active[provider];
+      replaced = existing;
       log('warn', 'relogin-run-state', 'reaped stale relogin run record', {
         provider,
         dead_pid: existing.pid,
@@ -306,6 +312,9 @@ export async function acquireRun(
     await saveState(path, state);
     return { ok: true as const };
   });
+  // Outside the lock: the stop waits for the program to die.
+  if (replaced !== undefined) await stopLeftoverChild(replaced, opts.snapshotFn);
+  return result;
 }
 
 /**
@@ -448,6 +457,41 @@ export async function noteMint(provider: string, pid: number): Promise<void> {
     });
   } catch {
     // annotating a run must never fail the mint that produced the card
+  }
+}
+
+/** Record the sign-in program the live holder just started. Holder-only and
+ *  never throws, like noteMint. */
+export async function noteRunChild(provider: string, pid: number, childPid: number, startedMs: number): Promise<void> {
+  try {
+    await withRunStateLock(async () => {
+      const path = reloginRunsPath();
+      const state = await loadState(path);
+      const held = state.active[provider];
+      if (held === undefined || held.pid !== pid) return;
+      held.child_pid = childPid;
+      held.child_started_ms = startedMs;
+      await saveState(path, state);
+    });
+  } catch {
+    // annotating a run must never fail the sign-in it describes
+  }
+}
+
+/** A crashed run's sign-in program still holds the old challenge: stop it. Only
+ *  when the process list shows that pid started when the record says; anything
+ *  unknown is left alone. */
+async function stopLeftoverChild(record: ReloginRunRecord, snapshotFn: RunSnapshotFn | undefined): Promise<void> {
+  const { child_pid: childPid, child_started_ms: startedMs } = record;
+  if (childPid === undefined || startedMs === undefined) return;
+  try {
+    const snapshot = await (snapshotFn ?? (() => getProcessSnapshot(undefined, true)))();
+    const createdMs = snapshot.get(childPid)?.createdMs;
+    if (createdMs === undefined || Math.abs(createdMs - startedMs) > 10_000) return;
+    const left = await killProcessTreeAndConfirm(childPid, { notBeforeMs: startedMs - 10_000, snapshot });
+    log('warn', 'relogin-run-state', left.length === 0 ? 'stopped the sign-in program a crashed run left' : 'the sign-in program a crashed run left survived its stop', { provider: record.provider, child_pid: childPid });
+  } catch (err) {
+    log('warn', 'relogin-run-state', 'could not stop a leftover sign-in program', { provider: record.provider, child_pid: childPid, error: String(err) });
   }
 }
 

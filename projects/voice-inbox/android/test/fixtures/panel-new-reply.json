@@ -1,0 +1,21 @@
+{
+ "show": "Here's your Goa packing list, saving it now.",
+ "panel": {
+  "title": "Goa packing list",
+  "text": "- Sunscreen\n- Swimwear"
+ },
+ "panel_do": {
+  "do": "save",
+  "ids": [
+   "new"
+  ]
+ },
+ "panel_dos": [
+  {
+   "do": "save",
+   "ids": [
+    "new"
+   ]
+  }
+ ]
+}

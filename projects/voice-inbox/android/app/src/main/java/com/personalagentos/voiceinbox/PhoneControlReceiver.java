@@ -1,5 +1,6 @@
 package com.personalagentos.voiceinbox;
 
+import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -23,13 +24,17 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * The "Assistant is using your phone" banner. Driven over adb by
  * scripts/phone_control.py with ordered broadcasts; the result data tells the
  * script whether it may go on ("active") or the person pressed Stop
  * ("stopped"). The receiver demands android.permission.DUMP from the sender,
- * which the adb shell holds and ordinary apps cannot get.
+ * which the adb shell holds and ordinary apps cannot get. While another request
+ * has the phone, "queue" answers "waiting-N" and "start" answers "busy"; neither
+ * touches the banner, which is the holder's.
  *
  * The banner has two layers in the same place, each with a working Stop:
  * an application overlay, and an accessibility overlay on top of it whenever
@@ -55,8 +60,6 @@ public class PhoneControlReceiver extends BroadcastReceiver {
   /** The banner's second line reads "waiting" instead of the purpose (no command for a while). */
   private static boolean waitingShown = false;
   private static int edge = Gravity.TOP;
-  /** Live voice control (LiveModeService) holds the session: no banner, its words are LiveCaption's. */
-  private static boolean heldByLive = false;
   private static final int GROUND = Color.rgb(156, 39, 16);
   /** How long to wait for the banner to arrive where it was sent. */
   private static final long MOVE_LIMIT_MS = 1000;
@@ -131,7 +134,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     @Override
     public void run() {
       long now = SystemClock.elapsedRealtime();
-      if (!SESSION.bannerDue(now) || heldByLive) return;
+      if (!SESSION.bannerDue(now) || SESSION.byLive()) return;
       if (SESSION.waiting(now)) {
         waitingShown = true;
         showText();
@@ -186,6 +189,10 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     }
     // Live voice control without a voice, for a check over adb: switched on, told something, switched off.
     if (op != null && op.startsWith("live-")) {
+      if ("live-end".equals(op) && sid != null && !sid.isEmpty() && SESSION.heldByOther(sid, now)) {
+        reply(PhoneControlSession.BUSY); // that live mode is someone else's
+        return;
+      }
       reply(LiveModeService.overAdb(context.getApplicationContext(), op, intent.getStringExtra("text")));
       return;
     }
@@ -194,24 +201,21 @@ public class PhoneControlReceiver extends BroadcastReceiver {
       return;
     }
     String result;
-    if ("start".equals(op)) {
-      if (!Settings.canDrawOverlays(context)) {
-        reply("no-overlay");
-        return;
-      }
-      result = SESSION.start(sid, now);
+    if ("start".equals(op) || "queue".equals(op)) {
+      result = ask(context, op, sid, now);
     } else if ("beat".equals(op)) {
       result = SESSION.beat(sid, now);
     } else if ("end".equals(op)) {
-      SESSION.end(sid);
-      result = PhoneControlSession.NONE;
+      result = end(sid, now);
     } else {
       result = SESSION.status(sid, now);
     }
-    if (PhoneControlSession.ACTIVE.equals(result) && ("start".equals(op) || "beat".equals(op))) commandCame();
-    if (PhoneControlSession.ACTIVE.equals(result)) heldByLive = false; // the assistant's own session, with its banner
-    if (SESSION.bannerDue(now) && !heldByLive) {
-      if (!show(context.getApplicationContext(), intent.getStringExtra("purpose"),
+    boolean active = PhoneControlSession.ACTIVE.equals(result);
+    if (active && ("start".equals(op) || "queue".equals(op) || "beat".equals(op))) commandCame();
+    if (active && ("start".equals(op) || "beat".equals(op))) touchMayCome();
+    if (SESSION.bannerShown(now)) {
+      // Only the holder's call touches the banner.
+      if (active && !show(context.getApplicationContext(), intent.getStringExtra("purpose"),
           "bottom".equals(intent.getStringExtra("edge")))) {
         SESSION.end(sid);
         result = "no-overlay";
@@ -224,6 +228,26 @@ public class PhoneControlReceiver extends BroadcastReceiver {
       return;
     }
     reply(result);
+  }
+
+  /** A request for the phone, "start" or "queue", over either link. Main thread only. */
+  private static String ask(Context context, String op, String sid, long now) {
+    if (!Settings.canDrawOverlays(context)) return "no-overlay";
+    SESSION.liveBusy(LiveModeService.busyForPerson());
+    if ("start".equals(op)) return SESSION.start(sid, now);
+    KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
+    if (keyguard != null && keyguard.isKeyguardLocked()
+        && !PhoneControlSession.STOPPED.equals(SESSION.status(sid, now))) {
+      SESSION.keepPlace(sid, now);
+      return "locked";
+    }
+    return SESSION.queue(sid, now);
+  }
+
+  /** "none", or "busy" when the banner still up is another request's. */
+  private static String end(String sid, long now) {
+    SESSION.end(sid);
+    return SESSION.bannerShown(now) ? PhoneControlSession.BUSY : PhoneControlSession.NONE;
   }
 
   /**
@@ -245,6 +269,8 @@ public class PhoneControlReceiver extends BroadcastReceiver {
           }
           status = "not-moved";
         }
+        // The touch follows this answer, not the broadcast it answers: the moment is counted from here.
+        if (PhoneControlSession.ACTIVE.equals(status)) touchMayCome();
         pending.setResultData(status);
         pending.finish();
       }
@@ -255,27 +281,29 @@ public class PhoneControlReceiver extends BroadcastReceiver {
    * The banner side of a phone step that came over the app's own link instead
    * of adb (PhoneRemote, 18 Dec 2026): the same session rules as onReceive.
    * A beat that finds the lease lapsed starts it again, as the script's own
-   * guard does over adb; only Stop is final. Main thread only.
+   * guard does over adb, unless someone else has the phone or is next; only Stop is
+   * final. Main thread only.
    */
   static String remoteBanner(Context context, String op, String sid, String purpose, boolean bottom) {
     long now = SystemClock.elapsedRealtime();
     String result;
-    if ("start".equals(op)) {
-      if (!Settings.canDrawOverlays(context)) return "no-overlay";
-      result = SESSION.start(sid, now);
+    if ("held-by-other".equals(op)) {
+      return SESSION.heldByOther(sid, now) ? PhoneControlSession.BUSY : PhoneControlSession.NONE;
+    }
+    if ("start".equals(op) || "queue".equals(op)) {
+      result = ask(context, op, sid, now);
     } else if ("beat".equals(op)) {
       result = SESSION.beat(sid, now);
-      if (PhoneControlSession.NONE.equals(result)) result = SESSION.start(sid, now);
+      if (PhoneControlSession.NONE.equals(result)) result = ask(context, "start", sid, now);
     } else if ("end".equals(op)) {
-      SESSION.end(sid);
-      result = PhoneControlSession.NONE;
+      result = end(sid, now);
     } else {
       result = SESSION.status(sid, now);
     }
-    if (PhoneControlSession.ACTIVE.equals(result) && ("start".equals(op) || "beat".equals(op))) commandCame();
-    if (PhoneControlSession.ACTIVE.equals(result)) heldByLive = false;
-    if (SESSION.bannerDue(now) && !heldByLive) {
-      if (!show(context.getApplicationContext(), purpose, bottom)) {
+    boolean active = PhoneControlSession.ACTIVE.equals(result);
+    if (active && ("start".equals(op) || "queue".equals(op) || "beat".equals(op))) commandCame();
+    if (SESSION.bannerShown(now)) {
+      if (active && !show(context.getApplicationContext(), purpose, bottom)) {
         SESSION.end(sid);
         result = "no-overlay";
       }
@@ -286,24 +314,27 @@ public class PhoneControlReceiver extends BroadcastReceiver {
   }
 
   /**
-   * Live voice control's side of the session (LiveModeService, 18 Dec 2026): the same one
-   * the assistant uses, so a job stops the moment its session is gone, but without the
-   * banner. "start" opens it, or moves a running live one to a new id, which stops the job
-   * of the old id; it never takes the phone from the assistant ("busy"). "beat" renews it.
+   * Live voice control's side of the session (LiveModeService, 18 Dec 2026): the same one the
+   * assistant uses, so a job stops the moment its session is gone. host is the assistant's
+   * session that handed the phone over (handOffHost), or empty. "start" takes a first or a new
+   * id, which stops the job of the old one; the rules are PhoneControlSession.liveStart.
    * Main thread only.
    */
-  static String live(String op, String sid) {
+  static String live(String op, String host, String sid) {
     long now = SystemClock.elapsedRealtime();
     if ("end".equals(op)) {
-      SESSION.end(sid);
-      if (!SESSION.bannerDue(now)) heldByLive = false;
+      SESSION.liveEnd(sid);
       return PhoneControlSession.NONE;
     }
-    if (!"start".equals(op)) return SESSION.beat(sid, now);
-    if (SESSION.bannerDue(now) && !heldByLive) return "busy";
-    hide();
-    heldByLive = true;
-    return SESSION.start(sid, now);
+    if (!"start".equals(op)) return SESSION.liveBeat(sid, now);
+    String result = SESSION.liveStart(host, sid, now);
+    if (PhoneControlSession.ACTIVE.equals(result) && SESSION.byLive()) hide();
+    return result;
+  }
+
+  /** The assistant's session that is on now, or empty. Main thread only. */
+  static String handOffHost() {
+    return SESSION.host(SystemClock.elapsedRealtime());
   }
 
   /** The banner is laid out in the half of the screen it was last sent to. */
@@ -326,13 +357,13 @@ public class PhoneControlReceiver extends BroadcastReceiver {
       return;
     }
     DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
-    final Rect banner = bannerSpot();
+    final List<Rect> over = spots(bannerSpot(), false);
     PendingResult pending = goAsync();
-    // Named classes, not lambdas: build.ps1 compiles against android.jar alone.
+    // Named classes, not lambdas: build_app.mjs compiles against android.jar alone.
     new Thread("phone-screen-read") {
       @Override
       public void run() {
-        final String tree = PhoneScreenReader.read(service, banner);
+        final String tree = PhoneScreenReader.read(service, over);
         MAIN.post(new Runnable() {
           @Override
           public void run() {
@@ -368,23 +399,36 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     return status[0];
   }
 
-  /** bannerSpot() for a job off the main thread. */
-  static Rect bannerArea() {
-    final Rect[] spot = {new Rect()};
+  /**
+   * Where windows of ours lie over the app, the banner first, then live mode's floating notes (27 Dec 2026), for a job
+   * off the main thread. forTouch: what a finger would hit, which a note that lets touches through is not.
+   */
+  static List<Rect> ourAreas(final boolean forTouch) {
+    final List<Rect> areas = new ArrayList<Rect>();
     final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
     MAIN.post(new Runnable() {
       @Override
       public void run() {
-        spot[0] = bannerSpot();
+        areas.addAll(spots(bannerSpot(), forTouch));
         done.countDown();
       }
     });
     try {
-      done.await(2, java.util.concurrent.TimeUnit.SECONDS);
+      // Nothing only means that nothing under our windows counts as visible.
+      if (!done.await(2, java.util.concurrent.TimeUnit.SECONDS)) return new ArrayList<Rect>();
     } catch (InterruptedException e) {
-      // an empty spot only means nothing under the banner counts as visible
+      return new ArrayList<Rect>();
     }
-    return spot[0];
+    return areas;
+  }
+
+  /** Main thread. */
+  private static List<Rect> spots(Rect banner, boolean forTouch) {
+    List<Rect> out = new ArrayList<Rect>();
+    out.add(banner);
+    LivePanelDeck deck = LivePanelDeck.peek();
+    if (deck != null) out.addAll(deck.areas(forTouch));
+    return out;
   }
 
   /** What this app has lying over other apps goes out of the way for one touch under it, and comes back. Any thread. */
@@ -397,6 +441,8 @@ public class PhoneControlReceiver extends BroadcastReceiver {
         if (base != null) base.view.setVisibility(how);
         DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
         if (service != null) service.bubbleAside(on);
+        LivePanelDeck deck = LivePanelDeck.peek();
+        if (deck != null) deck.aside(on);
       }
     });
   }
@@ -431,6 +477,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
       return false;
     }
     showTop();
+    tellNotes();
     MAIN.removeCallbacks(LEASE_CHECK);
     MAIN.post(LEASE_CHECK);
     return true;
@@ -462,12 +509,16 @@ public class PhoneControlReceiver extends BroadcastReceiver {
 
   /** The dictation service (re)connected: put the top layer back if a session is on. */
   static void onServiceReady() {
-    if (!heldByLive && SESSION.bannerDue(SystemClock.elapsedRealtime())) showTop();
+    if (SESSION.bannerShown(SystemClock.elapsedRealtime())) showTop();
+    LivePanelDeck deck = LivePanelDeck.peek();
+    if (deck != null) deck.hostChanged();
   }
 
   /** The dictation service is going away and takes its windows with it. */
   static void onServiceGone() {
     dropTop();
+    LivePanelDeck deck = LivePanelDeck.peek();
+    if (deck != null) deck.hostGone();
   }
 
   private static void hide() {
@@ -479,6 +530,39 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     base = null;
     purposeText = "";
     if (gone != null) gone.remove();
+    tellNotes();
+  }
+
+  /**
+   * A floating note was just put up, over everything that was there: the banner goes back above it, so that a note
+   * never lies over its Stop (27 Dec 2026). Only the top layer can be under a note. Main thread.
+   */
+  static void bannerOnTop() {
+    if (top == null) return;
+    // Standing aside for a touch, it comes back standing aside.
+    int how = top.view.getVisibility();
+    dropTop();
+    showTop();
+    if (top != null) top.view.setVisibility(how);
+  }
+
+  /**
+   * Every move of the computer's asks about the session right before it touches (phone_control.py, banner_guard),
+   * so this is where live mode's floating notes learn to step out of its way (27 Dec 2026). Main thread.
+   */
+  private static void touchMayCome() {
+    LivePanelDeck deck = LivePanelDeck.peek();
+    if (deck != null) deck.touchComing();
+  }
+
+  /** The assistant has the phone. Main thread. */
+  static boolean bannerUp() {
+    return base != null;
+  }
+
+  private static void tellNotes() {
+    LivePanelDeck deck = LivePanelDeck.peek();
+    if (deck != null) deck.bannerChanged();
   }
 
   /** Shows all of its text: smaller letters first, then more lines; never cut off. */
@@ -539,6 +623,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
       public void onClick(View v) {
         SESSION.stopByPerson();
         hide();
+        LiveModeService.stoppedByPerson(); // live mode working under this session goes off at once
       }
     });
     row.addView(stop);

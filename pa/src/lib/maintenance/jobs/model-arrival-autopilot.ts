@@ -3,29 +3,27 @@
  *
  * Operator directive 2026-11-28 (vi-1113539c5971): "remove the gates. Nothing
  * should be manual. No need to do yes or no." A newly released model is found
- * by the daily catalog job but used to stall: no capability scores, toggles
- * left off, routing rows still pointing at retired models, and no alarm until
- * a human asked. This job is the deterministic closer: no LLM, no card, no
- * question, no operator input — four steps in a fixed order on every tick.
+ * by the daily catalog job but used to stall: toggles left off, routing rows
+ * still pointing at retired models, and no alarm until a human asked. This job
+ * is the deterministic closer: no LLM, no card, no question, no operator input —
+ * three steps in a fixed order on every tick. It writes no capability scores:
+ * the pickers read measured scores and live prices.
  *
- *   1. PROVISION CAPABILITIES — add a family-prior baseline for every live id
- *      with no overlay / shipped / researched entry. Existing entries are
- *      NEVER touched: the operator's overlay always wins.
- *   2. BORN-ENABLED TOGGLES — create model-prefs.json model["<worker>/<id>"]
+ *   1. BORN-ENABLED TOGGLES — create model-prefs.json model["<worker>/<id>"]
  *      keys that do not exist yet, with `true`. An existing `false` is an
  *      operator decision and stays (control, not a gate).
- *   3. TABLE SELF-HEAL — a routing row naming a retired model is rewritten to
+ *   2. TABLE SELF-HEAL — a routing row naming a retired model is rewritten to
  *      its live next-generation level-matched successor (else the worker's
  *      catalog default). The rewrite renders its value through the existing
  *      comment-preserving splice path (yaml-splice) and lands as a narrow
  *      scalar replacement plus one provenance comment, so every other config
  *      byte — including comments inside the table — survives.
- *   4. REPORT — detail lists provisioned ids, created toggles, healed rows and
- *      unhealable rows. An unhealable row is the only alert line; there are no
- *      decision cards and no prompts of any kind (the directive forbids them).
+ *   3. REPORT — detail lists created toggles, healed rows and unhealable rows.
+ *      An unhealable row is the only alert line; there are no decision cards
+ *      and no prompts of any kind (the directive forbids them).
  *
- * Time comes from `ctx.now` only (F23) — the baseline `asOf` and heal comment
- * date are the run's date. NOT registered here: registry.ts owns the entry.
+ * Time comes from `ctx.now` only (F23) — the heal comment date is the run's
+ * date. NOT registered here: registry.ts owns the entry.
  */
 
 import { readFile } from 'fs/promises';
@@ -36,17 +34,8 @@ import { paHome, configPath } from '../../../paths.js';
 import { writeFileAtomic } from '../../atomic-write.js';
 import {
   readModelCatalogFile,
-  resolveDefaultModel,
   type ModelCatalogFile,
 } from '../../model-catalog.js';
-import {
-  modelCapabilitiesPath,
-  readModelCapabilitiesFile,
-  type ModelCapabilitiesFile,
-} from '../../model-capabilities.js';
-import { SHIPPED_PROFILES, type ShippedModelProfile } from '../../model-router/profiles-shipped.js';
-import type { CostBasis } from '../../model-router/metadata.js';
-import { readProfileStore, type ProfileStoreFile } from '../../model-router/profiles.js';
 import {
   loadModelPrefs,
   modelPrefsPath,
@@ -70,26 +59,16 @@ const LEVELS: ReadonlySet<string> = new Set(['low', 'medium', 'high', 'xhigh']);
  * CLOSED — it returns `skipped: 'partial-deps'` and touches nothing — because
  * the omitted writer would otherwise default to the LIVE install's file and a
  * probe's fixture data would overwrite it. The pairs:
- * `readCatalogFn`/`readCapabilitiesFn` -> `writeCapabilitiesFn`,
- * `loadPrefsFn` -> `writePrefsFn`, `readConfigRawFn`/`loadConfigFn` ->
- * `writeConfigRawFn`. `readStoreFn` is read-only for this job and is never
- * paired.
+ * `readCatalogFn`/`loadPrefsFn` -> `writePrefsFn` (a test catalog must never
+ * write live toggles), `readConfigRawFn`/`loadConfigFn` -> `writeConfigRawFn`.
  */
 export interface ArrivalAutopilotDeps {
   loadConfigFn?: () => Promise<PaConfig>;
   readConfigRawFn?: () => Promise<string>;
   writeConfigRawFn?: (text: string) => Promise<void>;
   readCatalogFn?: () => ModelCatalogFile | null;
-  readCapabilitiesFn?: (path?: string) => ModelCapabilitiesFile | null;
-  writeCapabilitiesFn?: (file: ModelCapabilitiesFile, path?: string) => Promise<void>;
-  readStoreFn?: () => Promise<ProfileStoreFile | undefined>;
   loadPrefsFn?: (home?: string) => ModelPrefs;
   writePrefsFn?: (prefs: ModelPrefs, path?: string) => Promise<void>;
-}
-
-interface SourceProfile {
-  id: string;
-  profile: ShippedModelProfile;
 }
 
 interface HealOutcome {
@@ -158,214 +137,6 @@ function healComment(date: string): string {
   return `# auto-healed ${date} by model-arrival-autopilot (directive 2026-11-28, vi-1113539c5971)`;
 }
 
-// ---------------------------------------------------------------------------
-// Step 1 — capability provisioning
-// ---------------------------------------------------------------------------
-
-/** Plain-object guard for untrusted overlay/catalog data (no arrays, no null). */
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-/** Finite-number guard shared by cost validation and copying. */
-function finiteNumber(v: unknown): v is number {
-  return typeof v === 'number' && Number.isFinite(v);
-}
-
-/** Structural check before an untrusted CostBasis is cloned into an overlay. */
-function validCost(c: unknown): c is CostBasis {
-  if (!isPlainObject(c)) return false;
-  if (c.kind === 'per-token') return finiteNumber(c.inputPerM) && finiteNumber(c.outputPerM);
-  if (c.kind === 'flat') return c.basis === 'subscription' || c.basis === 'quota';
-  return false;
-}
-
-/** Seed + overlay + each profile's aliases, first id wins (never invent values). */
-function collectSources(runtime: ModelCapabilitiesFile | null): SourceProfile[] {
-  const out: SourceProfile[] = [];
-  const seen = new Set<string>();
-  const push = (id: string, profile: ShippedModelProfile): void => {
-    if (typeof id !== 'string' || !id || seen.has(id)) return;
-    seen.add(id);
-    out.push({ id, profile });
-  };
-  for (const [id, profile] of Object.entries(SHIPPED_PROFILES.models)) push(id, profile);
-  if (runtime) {
-    for (const [id, profile] of Object.entries(runtime.models)) {
-      if (!isPlainObject(profile)) continue; // a partial overlay must not abort the run
-      push(id, profile as unknown as ShippedModelProfile);
-    }
-  }
-  // Alias cards (e.g. gemini-4-argon's -low/-medium/-high variants) are
-  // capability evidence too — but only when no real entry owns that id.
-  for (const { profile } of [...out]) {
-    for (const alias of Array.isArray(profile.aliases) ? profile.aliases : []) push(alias, profile);
-  }
-  return out;
-}
-
-/**
- * Family prior: exact level suffix, longest leading dotted-prefix family, then
- * the closest PREVIOUS generation (a family generation step, never a same-gen
- * guess). gemini-4-hydrogen-low therefore inherits gemini-3.8-flash-low, not
- * gemini-3.8-flash-medium (wrong level) and not gemini-4-argon-low (same gen).
- */
-export function pickFamilyPrior(id: string, sources: readonly SourceProfile[]): ShippedModelProfile | undefined {
-  const level = levelOf(id);
-  const prefix = familyPrefixOf(id);
-  const gen = generationOf(id);
-  let best: { profile: ShippedModelProfile; prefixLen: number; prior: number; dist: number; srcGen: number } | undefined;
-  for (const source of sources) {
-    const srcLevel = levelOf(source.id);
-    if (level === undefined ? srcLevel !== undefined : srcLevel !== level) continue;
-    const prefixLen = commonPrefixLen(prefix, familyPrefixOf(source.id));
-    if (prefixLen === 0) continue;
-    const maybeGen = generationOf(source.id);
-    const srcGen = maybeGen ?? -1;
-    const prior = gen !== undefined && maybeGen !== undefined && maybeGen < gen ? 0 : 1;
-    const dist = gen !== undefined && maybeGen !== undefined ? Math.abs(gen - maybeGen) : Number.MAX_SAFE_INTEGER;
-    if (
-      best === undefined ||
-      prefixLen > best.prefixLen ||
-      (prefixLen === best.prefixLen &&
-        (prior < best.prior ||
-          (prior === best.prior && (dist < best.dist || (dist === best.dist && srcGen > best.srcGen)))))
-    ) {
-      best = { profile: source.profile, prefixLen, prior, dist, srcGen };
-    }
-  }
-  return best?.profile;
-}
-
-/**
- * Cost facts for a live id from ANY worker entry that serves it. Try the id
- * as-is first, then the id with a trailing `[1m]` stripped (z.ai context
- * variants are often catalogued under the base id). Per-token rates win over
- * credits; a partial/incomplete pricing set is ignored so today's cost stays
- * untouched. Dollars and plan credits are never mixed into one basis.
- */
-function catalogCostFor(
-  id: string,
-  workers: readonly string[],
-  catalog: ModelCatalogFile | null,
-): CostBasis | undefined {
-  if (!catalog) return undefined;
-  const ids = [id];
-  const stripped = id.replace(/\[1m\]$/, '');
-  if (stripped !== id) ids.push(stripped);
-  const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-  for (const candidate of ids) {
-    for (const worker of workers) {
-      const d = catalog.workers[worker]?.details?.[candidate];
-      if (!d) continue;
-      if (finite(d.inputPerM) && finite(d.outputPerM)) {
-        return {
-          kind: 'per-token',
-          inputPerM: d.inputPerM,
-          outputPerM: d.outputPerM,
-          ...(finite(d.cachedInputPerM) ? { cachedInputPerM: d.cachedInputPerM } : {}),
-        };
-      }
-      const credits = d.credits;
-      if (credits && finite(credits.input) && finite(credits.cachedInput) && finite(credits.output)) {
-        return {
-          kind: 'flat',
-          basis: 'quota',
-          credits: { input: credits.input, cachedInput: credits.cachedInput, output: credits.output },
-          ...(finite(d.relativeCost) ? { relativeCost: d.relativeCost } : {}),
-        };
-      }
-    }
-  }
-  return undefined;
-}
-
-function baselineProfile(
-  id: string,
-  sources: readonly SourceProfile[],
-  workers: readonly string[],
-  catalog: ModelCatalogFile | null,
-  date: string,
-): ShippedModelProfile {
-  const kin = pickFamilyPrior(id, sources);
-  let profile: ShippedModelProfile;
-  if (kin) {
-    profile = kin;
-  } else {
-    // No kin -> the worker's shipped default profile (catalog first, demoted
-    // shipped workerDefault only when the catalog has no opinion).
-    let found: ShippedModelProfile | undefined;
-    for (const worker of workers) {
-      const def = resolveDefaultModel(catalog, worker) ?? SHIPPED_PROFILES.workerDefaults[worker];
-      const source = def ? sources.find((s) => s.id === def) : undefined;
-      if (source) {
-        found = source.profile;
-        break;
-      }
-    }
-    profile = found ?? {
-      aliases: [],
-      strengths: { speed: 0.5, tool_use: 0.4 },
-      latency: 'medium',
-      quotaBurn: 'light',
-      cost: { kind: 'flat', basis: 'quota' },
-      asOf: date,
-    };
-  }
-  // All other fields keep today's derivation; only cost is overlaid, and
-  // capabilitiesOf deep-copies it so the catalog facts survive that copy.
-  return capabilitiesOf(profile, date, catalogCostFor(id, workers, catalog));
-}
-
-/** Deep copy of a validated CostBasis — the nested `credits` is never shared,
- *  and malformed optional fields are dropped rather than copied into an entry. */
-function cloneCost(cost: CostBasis): CostBasis {
-  if (cost.kind === 'per-token') {
-    return {
-      kind: 'per-token',
-      inputPerM: cost.inputPerM,
-      outputPerM: cost.outputPerM,
-      ...(finiteNumber(cost.cachedInputPerM) ? { cachedInputPerM: cost.cachedInputPerM } : {}),
-    };
-  }
-  const credits = cost.credits;
-  return {
-    kind: 'flat',
-    basis: cost.basis,
-    ...(isPlainObject(credits) &&
-      finiteNumber(credits.input) &&
-      finiteNumber(credits.cachedInput) &&
-      finiteNumber(credits.output)
-      ? { credits: { input: credits.input, cachedInput: credits.cachedInput, output: credits.output } }
-      : {}),
-    ...(finiteNumber(cost.relativeCost) ? { relativeCost: cost.relativeCost } : {}),
-  };
-}
-
-/** Copy capability facts only — never ranking or another model's aliases.
- *  An optional cost overlay (from the catalog) wins over the source profile's
- *  cost and is deep-copied before it lands in the provisioned entry. A missing
- *  or malformed cost falls back to the conservative flat/quota basis; it never
- *  throws out of the run (verification 2026-11-28, vi-8c1531333eda). */
-function capabilitiesOf(
-  profile: ShippedModelProfile,
-  date: string,
-  costOverlay?: CostBasis,
-): ShippedModelProfile {
-  const base: unknown = costOverlay !== undefined ? costOverlay : profile.cost;
-  const cost: CostBasis = validCost(base)
-    ? cloneCost(base)
-    : { kind: 'flat', basis: 'quota' };
-  return {
-    aliases: [],
-    strengths: { ...profile.strengths },
-    latency: profile.latency,
-    quotaBurn: profile.quotaBurn,
-    cost,
-    asOf: date,
-  };
-}
-
 /** Every live id with the workers that serve it, in catalog insertion order. */
 function liveModels(catalog: ModelCatalogFile | null): Map<string, string[]> {
   const out = new Map<string, string[]>();
@@ -384,7 +155,7 @@ function liveModels(catalog: ModelCatalogFile | null): Map<string, string[]> {
 }
 
 // ---------------------------------------------------------------------------
-// Step 3 — table self-heal
+// Step 2 — table self-heal
 // ---------------------------------------------------------------------------
 
 /**
@@ -511,19 +282,15 @@ export async function runArrivalAutopilot(
 
   // Fail closed on a partial deps object (PA-6, incident 2026-11-28 14:55:43Z):
   // a probe injecting read seams while the default LIVE writers stayed
-  // in place replaced the real capability overlay. Evaluated BEFORE any read
-  // or write of the catalog, capabilities, store or prefs — zero writes, zero
-  // reads when it fires. `readStoreFn` is read-only here and is not paired.
+  // in place overwrote a live file. Evaluated BEFORE any read or write of the
+  // catalog or prefs — zero writes, zero reads when it fires.
   const partialDeps: string[] = [];
-  const capReads = [
+  const prefReads = [
     deps.readCatalogFn ? 'readCatalogFn' : '',
-    deps.readCapabilitiesFn ? 'readCapabilitiesFn' : '',
+    deps.loadPrefsFn ? 'loadPrefsFn' : '',
   ].filter(Boolean);
-  if (capReads.length > 0 && !deps.writeCapabilitiesFn) {
-    partialDeps.push(`${capReads.join(', ')} without writeCapabilitiesFn`);
-  }
-  if (deps.loadPrefsFn && !deps.writePrefsFn) {
-    partialDeps.push('loadPrefsFn without writePrefsFn');
+  if (prefReads.length > 0 && !deps.writePrefsFn) {
+    partialDeps.push(`${prefReads.join(', ')} without writePrefsFn`);
   }
   const cfgReads = [
     deps.readConfigRawFn ? 'readConfigRawFn' : '',
@@ -544,48 +311,13 @@ export async function runArrivalAutopilot(
   }
 
   const catalog = (deps.readCatalogFn ?? readModelCatalogFile)();
-  const runtime = (deps.readCapabilitiesFn ?? readModelCapabilitiesFile)();
-  const store = await (deps.readStoreFn ?? readProfileStore)().catch(() => undefined);
   const live = liveModels(catalog);
 
   // Reported step failures (PA-6 non-blocking finding): every write step
   // reports through here instead of throwing out of `run`.
   const stepErrors: string[] = [];
 
-  // --- 1. capabilities: additive overlay, operator entries never touched ---
-  const sources = collectSources(runtime);
-  const researched = store?.researched?.models ?? {};
-  const overlay: ModelCapabilitiesFile = runtime
-    ? { version: 1, models: { ...runtime.models } }
-    : { version: 1, models: {} };
-  const provisioned: string[] = [];
-  const errors: string[] = [];
-  for (const [id, workers] of live) {
-    if (overlay.models[id] || SHIPPED_PROFILES.models[id] || researched[id]) continue;
-    try {
-      overlay.models[id] = baselineProfile(id, sources, workers, catalog, date);
-      provisioned.push(id);
-    } catch (err) {
-      // One unbuildable id must never abort the other ids or the two next steps.
-      errors.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-  if (provisioned.length > 0) {
-    try {
-      await (deps.writeCapabilitiesFn ??
-        ((file: ModelCapabilitiesFile) => writeFileAtomic(modelCapabilitiesPath(), `${JSON.stringify(file, null, 2)}\n`)))(overlay);
-    } catch (err) {
-      // Reported like the other write steps, never thrown (PA-6 non-blocking
-      // finding): those ids were NOT persisted, so the detail must not claim
-      // they were provisioned.
-      stepErrors.push(
-        `capabilities: ${err instanceof Error ? err.message : String(err)}; not persisted: ${provisioned.join(', ')}`,
-      );
-      provisioned.length = 0;
-    }
-  }
-
-  // --- 2. toggles: create missing keys as true; an explicit false is control ---
+  // --- 1. toggles: create missing keys as true; an explicit false is control ---
   const createdToggles: string[] = [];
   try {
     const prefs = (deps.loadPrefsFn ?? loadModelPrefs)();
@@ -607,7 +339,7 @@ export async function runArrivalAutopilot(
     stepErrors.push(`toggles: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // --- 3. table self-heal: repaired on EVERY tick, so an old-copy restore is
+  // --- 2. table self-heal: repaired on EVERY tick, so an old-copy restore is
   //        fixed within a day without a human.
   const healed: string[] = [];
   const unhealable: string[] = [];
@@ -649,20 +381,17 @@ export async function runArrivalAutopilot(
   }
 
   const detail: Record<string, unknown> = {
-    provisioned,
     createdToggles,
     healed,
     unhealable,
   };
-  if (errors.length > 0) detail.errors = errors;
   if (stepErrors.length > 0) detail.stepErrors = stepErrors;
   // The ONLY alert line: no card, no question, no prompt (directive 2026-11-28).
   const alertParts: string[] = [];
   if (unhealable.length > 0) alertParts.push(`unhealable routing row(s): ${unhealable.join(', ')}`);
-  if (errors.length > 0) alertParts.push(`errors: ${errors.join(', ')}`);
   if (stepErrors.length > 0) alertParts.push(`step errors: ${stepErrors.join(', ')}`);
   if (alertParts.length > 0) detail.alert = alertParts.join('; ');
-  return { touched: provisioned.length + createdToggles.length + healed.length, detail };
+  return { touched: createdToggles.length + healed.length, detail };
 }
 
 export const modelArrivalAutopilotJob: MaintenanceJob = {
@@ -670,7 +399,7 @@ export const modelArrivalAutopilotJob: MaintenanceJob = {
   host: 'pa',
   everyMs: DAY_MS,
   description:
-    'Daily, deterministic and LLM-free: provision baseline capabilities for newly live models, born-enable their preference toggles, and self-heal routing-table rows that still name retired models back onto a live successor (comment-preserving splice + provenance comment). No cards, no questions — operator directive 2026-11-28.',
+    'Daily, deterministic and LLM-free: born-enable the preference toggles of newly live models and self-heal routing-table rows that still name retired models back onto a live successor (comment-preserving splice + provenance comment). No cards, no questions — operator directive 2026-11-28.',
   destructive: false,
   shedWhenDegraded: true,
   targets: [], // writes only its own durable stores — own-state, not retention

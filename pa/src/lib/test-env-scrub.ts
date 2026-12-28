@@ -71,6 +71,8 @@ export const DEPLOYMENT_ENV_SCRUB: readonly string[] = [
   'PA_BUS_REPO',       // resolveSessionBusAddress repo override
   'PA_SESSION',        // claim.ts session fallback + bus session key
   'PA_WORKER_DISPATCH_ID', // claim.ts dispatchId/pid auto-fill
+  'PA_WORKER_STARTED_AT', // _live_runs.py: the run's start time
+  'PA_WORKER_RESOURCE', // watch.ts: a lane worker must name its conversation
   'PA_TASK_ID',        // claim.ts taskId auto-fill
   // task_telemetry.py touches this file on every call, and a lane reads its mtime
   // as the run's liveness: a suite run inside a lane worker must not reach it.

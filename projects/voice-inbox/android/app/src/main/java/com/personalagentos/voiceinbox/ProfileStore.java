@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The SharedPreferences codec + directory merge for the phone's profiles
@@ -28,6 +29,8 @@ public final class ProfileStore {
   public static final String KEY_COUNT = "profiles.count";
   public static final String KEY_CURRENT = "profiles.current";
   public static final String KEY_DICTATION = "dictation.profile";
+  /** A string set: the keys of profiles whose server said live mode does not run there. */
+  public static final String KEY_LIVE_OFF = "live.off";
   public static final String KEY_DIR_TOKEN = "gateway.dir_token";
   public static final String KEY_DIR_REFRESHED_MS = "gateway.dir_refreshed_ms";
   public static final String KEY_HANDOFF_VERIFIER = "gateway.handoff_verifier";
@@ -329,14 +332,43 @@ public final class ProfileStore {
     return p == null || p.label == null ? "" : p.label;
   }
 
+  /**
+   * Live mode works with the profile that has the phone, whichever one is open in the app (operator, 27 Dec 2026):
+   * the current one unless its server said live mode does not run there (off), else the first other one that is
+   * signed in and not off, else the current one.
+   */
+  static String liveKey(List<Profile> profiles, String currentKey, Set<String> off) {
+    if (profiles == null || currentKey == null || off == null || !off.contains(currentKey)) return currentKey;
+    for (Profile p : profiles) {
+      if (p != null && p.hasSession() && !p.key().equals(currentKey) && !off.contains(p.key())) return p.key();
+    }
+    return currentKey;
+  }
+
   /** The stored KEY_CURRENT when it names a profile, else the first profile's key, else "". */
   public static String currentKey(Map<String, ?> prefs, List<Profile> profiles) {
     return storedKey(prefs, profiles, KEY_CURRENT);
   }
 
-  /** The stored KEY_DICTATION when it names a profile, else the first profile's key, else "". */
+  /** What to store as the dictation profile when the list changes. Written down even when never chosen: a new
+   *  sign-in can put another profile first. Except Work: it gets what is called out, and everything else only when
+   *  somebody chose that, not because it was signed in first. */
+  static String keepDictation(Map<String, ?> prefs, List<Profile> before, List<Profile> after) {
+    String key = str(prefs.get(KEY_DICTATION));
+    if (key.isEmpty()) {
+      key = dictationKey(prefs, before);
+      if (DictationCallout.isWork(labelOf(before, key))) return "";
+    }
+    return carryKey(key, before, after);
+  }
+
+  /**
+   * The stored KEY_DICTATION, also when that profile has left the list: the sound must not go to another one, so it
+   * has to be signed in again or another one chosen. The first profile's key when nothing is stored, else "".
+   */
   public static String dictationKey(Map<String, ?> prefs, List<Profile> profiles) {
-    return storedKey(prefs, profiles, KEY_DICTATION);
+    String stored = prefs == null ? "" : str(prefs.get(KEY_DICTATION));
+    return stored.isEmpty() ? storedKey(prefs, profiles, KEY_DICTATION) : stored;
   }
 
   private static String storedKey(Map<String, ?> prefs, List<Profile> profiles, String key) {

@@ -1,7 +1,7 @@
 /**
  * Turn parts (2026-11-30, slice A) — the server half: the conversation detail
- * projects each turn's answer_parts[] (an answered Ask that is not a status
- * line or an ack, plus worker parts read from task.result_ready events), the
+ * projects each turn's answer_parts[] (an answered Ask that is not an ack, a
+ * short status answer included, plus worker parts read from task.result_ready events), the
  * Ask follow-up says which channel it rendered on, part text leaves the
  * server only through answer_parts, and a server without the follow-up engine
  * (it failed to start) omits the key. Contract: CONTRACTS.md "Follow-ups v2" -> Turn
@@ -192,12 +192,23 @@ describe('turn parts — routes', () => {
     assert.deepEqual(Object.keys(turn.glance_lines[0]).sort(), ['answer', 'at', 'followup', 'question', 'source', 'task_id']);
   });
 
-  it('TP2 a brain-routed status check stays a work-log line: no part, channel line', async () => {
+  it('TP2 a brain-routed status check is an answer part with its question, channel part', async () => {
     const R = running('Migrate the billing tables');
-    await ask(R, 'how far along is it?');
+    const F = await ask(R, 'how far along is it?');
     const turn = await detailTurn(R);
-    assert.deepEqual(turn.answer_parts, []);
+    assert.deepEqual(turn.answer_parts!.map((p) => [p.id, p.question, p.text]), [[`ask-${F}`, 'how far along is it?', 'It is copying rows.']]);
+    assert.equal((turn.glance_lines[0].followup!.answer as { channel: string }).channel, 'part');
+  });
+
+  it('TP2b a row stored earlier with channel line also comes back as an answer part', async () => {
+    const R = running('Migrate the billing tables');
+    const F = await ask(R, 'how far along is it?');
+    const stored = JSON.parse(getFollowup(db, TENANT, F)!.answer_json!) as Record<string, unknown>;
+    db.prepare('UPDATE followups SET answer_json = ? WHERE tenant_id = ? AND task_id = ?')
+      .run(JSON.stringify({ ...stored, channel: 'line' }), TENANT, F);
+    const turn = await detailTurn(R);
     assert.equal((turn.glance_lines[0].followup!.answer as { channel: string }).channel, 'line');
+    assert.deepEqual(turn.answer_parts!.map((p) => [p.id, p.question]), [[`ask-${F}`, 'how far along is it?']]);
   });
 
   it('TP3 thanks is an acknowledgement: no part, channel ack', async () => {
@@ -274,27 +285,33 @@ describe('turn parts — routes', () => {
     assert.equal(res.status, 200);
     const turns = (res.body as { conversation: { turns: TurnRow[] } }).conversation.turns;
     for (const t of turns) assert.equal('answer_parts' in t, false);
-    const mine = turns.find((t) => t.task_id === R)!;
-    const ready = mine.events.find((e) => e.kind === 'task.result_ready')!;
-    assert.deepEqual(ready.payload.part, { key: 'plan' });
+    // The share turn carries no events at all, so no part text can ride one.
+    assert.equal('events' in turns.find((t) => t.task_id === R)!, false);
+    assert.equal(JSON.stringify(res.body).includes('Plan v1'), false);
   });
 });
 
 describe('turn parts — units', () => {
-  it('TU1 askChannel: status checks are lines only when short; operator Asks are parts', () => {
-    const c = (question: string, decidedBy: 'brain' | 'operator', a: { summary: string; ack?: boolean; notFound?: boolean }) =>
-      askChannel({ question, decidedBy, answer: { ack: a.ack ?? false, summary: a.summary, notFound: a.notFound ?? false } });
-    assert.equal(c('thanks', 'brain', { ack: true, summary: 'Acknowledged.' }), 'ack');
-    assert.equal(c('what bucket?', 'operator', { summary: "I can't find that in this conversation.", notFound: true }), 'not_found');
-    assert.equal(c('how far along is it?', 'brain', { summary: 'It is copying rows. About half done.' }), 'line');
-    assert.equal(c('status?', 'operator', { summary: 'It is copying rows.' }), 'line');
-    assert.equal(c('which tables does the migration touch?', 'operator', { summary: 'Invoices and payments.' }), 'part');
-    assert.equal(c('how far along is it?', 'brain', { summary: 'One. Two. Three.' }), 'part');
-    assert.equal(c('how far along is it?', 'brain', { summary: 'Copying rows\nand indexes' }), 'part');
-    assert.equal(c('how far along is it?', 'brain', { summary: 'x'.repeat(301) }), 'part');
+  it('TU1 askChannel: every real answer is a part, a short status answer included', () => {
+    const c = (a: { summary: string; ack?: boolean; notFound?: boolean }) =>
+      askChannel({ answer: { ack: a.ack ?? false, summary: a.summary, notFound: a.notFound ?? false } });
+    assert.equal(c({ ack: true, summary: 'Acknowledged.' }), 'ack');
+    assert.equal(c({ summary: "I can't find that in this conversation.", notFound: true }), 'not_found');
+    assert.equal(c({ summary: 'It is copying rows. About half done.' }), 'part');
+    assert.equal(c({ summary: 'It is copying rows.' }), 'part');
+    assert.equal(c({ summary: 'Invoices and payments.' }), 'part');
+    assert.equal(c({ summary: 'One. Two. Three.' }), 'part');
+    assert.equal(c({ summary: 'Copying rows\nand indexes' }), 'part');
+    assert.equal(c({ summary: 'x'.repeat(301) }), 'part');
+    const o = (outcome: 'status' | 'ack' | 'not_found' | 'needs_work') =>
+      askChannel({ answer: { ack: false, summary: 'It is copying rows.', notFound: false }, outcome });
+    assert.equal(o('status'), 'part');
+    assert.equal(o('ack'), 'ack');
+    assert.equal(o('not_found'), 'not_found');
+    assert.equal(o('needs_work'), undefined);
   });
 
-  it('TU2 askLineIsPart: historic rows without channel read as parts; legacy Glance lines and acks never', () => {
+  it('TU2 askLineIsPart: historic line rows and rows without channel read as parts; legacy Glance lines and acks never', () => {
     const f = (kind: PublicFollowup['kind'], answer: PublicFollowup['answer']): PublicFollowup => ({
       state: 'answered', requested: 'auto', kind, decided_by: 'brain', reason: null, version: 1,
       undo_until: null, target_task: null, continued_on: null, answer, last_error: null,
@@ -304,13 +321,13 @@ describe('turn parts — units', () => {
     assert.equal(askLineIsPart(f('queue', null)), false);
     assert.equal(askLineIsPart(f('ask', null)), true);
     assert.equal(askLineIsPart(f('ask', ans(true, null))), false);
-    assert.equal(askLineIsPart(f('ask', ans(false, 'line'))), false);
+    assert.equal(askLineIsPart(f('ask', ans(false, 'line'))), true);
     assert.equal(askLineIsPart(f('ask', ans(false, 'part'))), true);
     assert.equal(askLineIsPart(f('ask', ans(false, 'not_found'))), true);
     assert.equal(askLineIsPart(f('ask', ans(false, null))), true);
   });
 
-  it('TPX1 the real detail payload renders in the real app: the Ask part sits in the answer region, its marker and the status answer in the work log', async () => {
+  it('TPX1 the real detail payload renders in the real app: both Ask parts sit in the answer region, one marker each in the work log', async () => {
     const { readFileSync } = await import('node:fs');
     type El = { nodeType: number; className: string; attrs: Record<string, string>; children: unknown[]; textContent?: string; [k: string]: unknown };
     const makeEl = (tag: string): El => {
@@ -368,7 +385,7 @@ describe('turn parts — units', () => {
 
     const R = running('Migrate the billing tables');
     const F = await ask(R, 'which tables does the migration touch?', 'ask');
-    await ask(R, 'how far along is it?');
+    const F2 = await ask(R, 'how far along is it?');
     const dres = await handle(request('GET', `/api/v1/conversations/${R}`));
     assert.equal(dres.status, 200);
     const conversation = (dres.body as { conversation: { tasks: Array<{ task_id: string }> } }).conversation;
@@ -377,15 +394,17 @@ describe('turn parts — units', () => {
     const nodes = app.renderTurnContent(turn, conversation, null, {});
 
     const parts = findByClass(nodes, 'turn-part');
-    assert.equal(parts.length, 1, 'exactly one .turn-part');
-    assert.equal(parts[0].attrs.id, 'part-ask-' + F);
+    assert.deepEqual(parts.map((p) => p.attrs.id), ['part-ask-' + F, 'part-ask-' + F2], 'two .turn-part blocks above the final');
     assert.ok(textOf(parts[0]).includes('It touches invoices and payments.'), textOf(parts[0]));
+    assert.ok(textOf(parts[1]).includes('It is copying rows.'), textOf(parts[1]));
     const log = findByClass(nodes, 'work-log')[0];
     assert.ok(log, 'a work-log element is expected');
-    const marks = findByClass(log, 'fu-mark');
-    assert.ok(marks.some((m) => textOf(m).includes('You asked: “which tables does the migration touch?” ↓')), marks.map(textOf).join(' | '));
-    const glance = findByClass(log, 'glance-line');
-    assert.ok(glance.some((g) => textOf(g).includes('You asked: how far along is it?')), glance.map(textOf).join(' | '));
+    const marks = findByClass(log, 'fu-mark').map(textOf);
+    for (const q of ['which tables does the migration touch?', 'how far along is it?']) {
+      assert.equal(marks.filter((m) => m.includes(`You asked: “${q}” ↓`)).length, 1, marks.join(' | '));
+    }
+    const glance = findByClass(log, 'glance-line').map(textOf);
+    assert.equal(glance.some((g) => g.includes('how far along') || g.includes('It is copying rows.')), false, glance.join(' | '));
     assert.equal(findByClass(nodes, 'fu-answer').length, 0, 'no under-the-log Ask block');
   });
 });

@@ -19,15 +19,12 @@ import {
   recordRateLimitClassification,
   readClassificationCatalog,
   evaluateQuotaContractDrift,
-  draftQuotaContractPatch,
   classificationCatalogPath,
 } from '../src/lib/quota-contract-drift.js';
 import { detectD11, LOG_DETECTORS } from '../src/lib/systemic-log-detectors.js';
 import { writeJsonAtomic } from '../src/lib/atomic-write.js';
 import { detectorCtx, isoAgo } from './systemic-fixture.js';
 import { classifyRateLimit, clearRateLimitCache } from '../src/rate-limits.js';
-import { gateAndApprove } from '../src/self-improver.js';
-import { loadDraft, listDrafts } from '../src/drafts.js';
 
 const NOW = Date.parse('2026-10-11T12:00:00.000Z');
 const H = 3_600_000;
@@ -207,74 +204,6 @@ describe('quota-contract-drift — classifyRateLimit catalog hook (real consumer
     assert.ok(miss, 'the miss must be ledgered (drift evidence)');
     const after = await readClassificationCatalog(PA_HOME);
     assert.equal(after.agy, undefined, 'a miss must never update the classification catalog');
-  });
-});
-
-describe('quota-contract-drift — draftQuotaContractPatch lands a DraftProposal, never an apply', () => {
-  it('saves a pending draft proposal with subsystem target metadata', async () => {
-    const { name, status, proposal } = await draftQuotaContractPatch({
-      worker: 'agy',
-      misses: 3,
-      lastClassifiedAt: new Date(NOW - 30 * H).toISOString(),
-      evidence: ['upstream quota policy v2 rejected the request (code Q-99)'],
-      draftedPatch: 'PATCH: rate-limits-gemini.ts Rule 5 — recognize policy=drifted bodies as quota-per-minute.\nTEST: can-fail fixture in tests/rate-limits-gemini-agy-auth.test.ts.',
-    });
-    assert.equal(status, 'saved');
-    assert.equal(proposal.target_kind, 'subsystem');
-    assert.equal(proposal.target_skill, 'rate-limits');
-    assert.equal(proposal.family, 'quota-contract-drift');
-    assert.equal(proposal.code_target, 'pa/src/rate-limits.ts');
-
-    const loaded = await loadDraft(name);
-    assert.equal(loaded.meta.status, 'pending', 'draft must land PENDING — the floor + review decide, never the drafter');
-    assert.ok(loaded.skill.prompt.includes('policy=drifted'), 'draft prompt carries the drafted patch text');
-  });
-
-  it('skips a duplicate draft (same patch text)', async () => {
-    const patch = 'PATCH dup-check: recognize policy=drifted-dup bodies.';
-    const first = await draftQuotaContractPatch({
-      worker: 'ctrl-dup', misses: 3, lastClassifiedAt: new Date(NOW - 30 * H).toISOString(),
-      evidence: [], draftedPatch: patch,
-    });
-    assert.equal(first.status, 'saved');
-    const second = await draftQuotaContractPatch({
-      worker: 'ctrl-dup', misses: 3, lastClassifiedAt: new Date(NOW - 30 * H).toISOString(),
-      evidence: [], draftedPatch: patch,
-    });
-    assert.equal(second.status, 'duplicate-skipped');
-  });
-});
-
-describe('quota-contract-drift — validation floor: a failing patch never deploys', () => {
-  it('CAN-FAIL: gateAndApprove over the real saved proposal with a failing code-fix leaves NO deployed change', async () => {
-    const { proposal } = await draftQuotaContractPatch({
-      worker: 'codex-floor',
-      misses: 3,
-      lastClassifiedAt: new Date(NOW - 30 * H).toISOString(),
-      evidence: ['codex usage-limit shape unrecognized (floor test)'],
-      draftedPatch: 'PATCH floor-test: intentionally failing parser patch.',
-    });
-
-    const entries = await gateAndApprove(
-      [{ proposal, sourceType: 'failure' as const }],
-      {
-        attemptCodeFixFn: async () => ({ outcome: 'code-fix-skipped-worker-failed' as const, reason: 'patch failed build+tests (floor test)' }),
-        readRecentFailuresFn: async () => [],
-        appendFixRecordFn: async () => {},
-      },
-    );
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].outcome, 'code-fix-skipped-worker-failed');
-
-    // The proposal layer decided — no live skill was deployed or approved.
-    const skills = await readdir(join(PA_HOME, 'skills')).catch(() => [] as string[]);
-    assert.ok(!skills.some((s) => s.startsWith('quota-contract-')), 'no quota-contract skill may be deployed');
-    const all = await listDrafts();
-    const floorDraft = all.find((d) => d.skill.name === proposal.name);
-    if (floorDraft) {
-      assert.equal(floorDraft.meta.status, 'rejected_auto', 'a failed code-fix marks the trigger draft rejected_auto, never approved');
-    }
-    // Either way the invariant holds: the patch content never became a live skill.
   });
 });
 

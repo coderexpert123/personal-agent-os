@@ -180,6 +180,7 @@ interface AppVm {
     conversationHeaderWord: (conv: Record<string, unknown>) => { text: string; tone: string };
     plainWorkText: (text: unknown) => unknown;
     state: { expanded: Set<string>; expandedSteps: Set<string> };
+    EVENT_FALLBACK: Record<string, string>;
   };
   fetchCalls: string[];
 }
@@ -212,7 +213,7 @@ function loadApp(): AppVm {
     'URL',
     'requestAnimationFrame',
     stripped +
-      '\n; return { workBlock, latestProgressStep, conversationHeaderWord, plainWorkText, state };'
+      '\n; return { workBlock, latestProgressStep, conversationHeaderWord, plainWorkText, state, EVENT_FALLBACK };'
   );
   const storage = new Map<string, string>([['vi.session_token', 'sess-tok']]);
   // A URL subclass shadows the global inside the factory scope — subclassing
@@ -246,6 +247,30 @@ function loadApp(): AppVm {
 }
 
 describe('workBlock fold-in (vm)', () => {
+  it('a re-send to the same topic and a pause are not shown as a move', () => {
+    const { app } = loadApp();
+    const at = (min: number, payload: Record<string, unknown>) =>
+      ({ kind: 'task.rerouted', ts: `2026-09-22T10:0${min}:00.000Z`, payload });
+    const task = {
+      task_id: 'vi-sent01',
+      state: 'running',
+      created_at: '2026-09-22T10:00:00.000Z',
+      updated_at: '2026-09-22T10:05:00.000Z',
+      events: [
+        at(1, { from: '0_5', to: '0_5', reason: 'first' }),
+        at(2, { from: '0_5', to: '0_7', reason: 'second' }),
+        at(3, { parked: true, laps: 3 }),
+      ],
+      input_requests: [],
+    };
+    const text = textOf(app.workBlock(task as never, { tasks: [task] } as never));
+    const count = (needle: string): number => text.split(needle).length - 1;
+    assert.equal(count(app.EVENT_FALLBACK['task.rerouted']!), 1, text);
+    assert.equal(count('Sent again'), 1, text);
+    assert.equal(count('Paused, waiting for you'), 1, text);
+    assert.equal(count('first'), 1, 'the reason line stays');
+  });
+
   it('ask/answer cards fold under their events, a snap renders, live_input stays out of the count', async () => {
     const { app, fetchCalls } = loadApp();
     const task = {
@@ -388,7 +413,7 @@ describe('workBlock fold-in (vm)', () => {
     const word = app.conversationHeaderWord(conv as never);
     assert.equal(
       word.text,
-      'Running · Verifying',
+      'Working · Verifying',
       'the phase must come from the running member, not the newest (cancelled) member'
     );
   });
@@ -528,8 +553,8 @@ function legacyFixture(): Record<string, unknown> {
  *  plain-language in brief 02 (2026-11-03): the mapped label only. */
 const LEGACY_GOLDEN: WorkChild[] = [
   { className: 'work-line work-provenance faded', text: 'Z-Claude · GLM X · medium effort' },
-  { className: 'work-line', text: 'Task received' },
-  { className: 'work-line', text: 'Task routed to a topicplaced' },
+  { className: 'work-line', text: 'Received' },
+  { className: 'work-line', text: 'Sent to a workerplaced' },
   { className: 'work-line', text: 'Started' },
   { className: 'work-line', text: 'Reading: the inbox rules' },
 ];
@@ -604,8 +629,8 @@ describe('workBlock failover hops (vm, 2026-10-30)', () => {
     // included — and the Started line is plain. The second bare 'started' is
     // skipped, so exactly ONE 'Started' line renders.
     assertChildrenMatch(classifyWorkLog(block), [
-      ['line', 'Task received'],
-      ['line', 'Task routed'],
+      ['line', 'Received'],
+      ['line', 'Sent to a worker'],
       ['hop', 'Antigravity · Gemini 3.8 Flash · high effort'],
       ['line', 'Started'],
       ['line', 'agy stopped before finishing, continuing on zclaude'],
@@ -647,6 +672,51 @@ describe('workBlock failover hops (vm, 2026-10-30)', () => {
       ['hop', 'Z-Claude · GLM 5.3 Flash (1M context) · medium effort'],
       ['line', 'Reading: the alerts'],
     ]);
+  });
+
+  it('AI-605: a helper that has only started still has a line under its heading', () => {
+    const { app } = loadApp();
+    const agy = { cli: 'agy', model: 'gemini-x', effort: 'high' };
+    const z = { cli: 'zclaude', effort: 'medium' };
+    const task: Record<string, unknown> = {
+      task_id: 'vi-takeover001',
+      state: 'running',
+      created_at: '2026-10-30T10:00:00.000Z',
+      updated_at: '2026-10-30T10:03:00.000Z',
+      worker_cli: 'zclaude',
+      worker_model: null,
+      worker_effort: 'medium',
+      events: [
+        progressEvent(1, '2026-10-30T10:00:30.000Z', { step: 'started', worker: agy }),
+        progressEvent(2, '2026-10-30T10:00:40.000Z', { step: 'Checking the queue' }),
+        progressEvent(3, '2026-10-30T10:02:00.000Z', {
+          step: 'agy stopped before finishing, continuing on zclaude',
+          worker_switch: { from: 'agy', to: 'zclaude', failover: true },
+          worker: z,
+        }),
+        progressEvent(4, '2026-10-30T10:02:10.000Z', { step: 'started', worker: z }),
+      ],
+    };
+    const kids = classifyWorkLog(app.workBlock(task, { tasks: [task] } as never) as MockEl);
+    const lastHop = kids.map((k) => k.kind).lastIndexOf('hop');
+    assert.deepEqual(kids.slice(lastHop + 1).map((k) => k.text.startsWith('Started')), [true],
+      'the taking-over helper shows its Started line until it reports a step');
+  });
+
+  it('AI-356: a request that has done nothing yet reads Starting, with no time', () => {
+    const { app } = loadApp();
+    const created = new Date(Date.now() - 5 * 60_000).toISOString();
+    const task: Record<string, unknown> = {
+      task_id: 'vi-waiting0001',
+      state: 'routed',
+      created_at: created,
+      updated_at: created,
+      events: [receivedEvent(1, created), routedEvent(2, created)],
+    };
+    const block = app.workBlock(task, { tasks: [task] } as never) as MockEl;
+    const label = textOf(findByClass(block, 'work-live')[0]);
+    assert.match(label, /Starting/);
+    assert.doesNotMatch(label, /Worked for/);
   });
 
   it('H4: malformed worker payloads everywhere → the legacy structure (golden equality)', () => {
@@ -803,8 +873,8 @@ describe('workBlock failover hops (vm, 2026-10-30)', () => {
     const block = app.workBlock(task as never, { tasks: [task] } as never) as MockEl;
     assertChildrenMatch(classifyWorkLog(block), [
       ['hop', 'Z-Claude · GLM X · medium effort'],
-      ['line', 'Task received'],
-      ['line', 'Task routed'],
+      ['line', 'Received'],
+      ['line', 'Sent to a worker'],
       ['line', 'Started'],
       ['line', 'Reading: the inbox rules'],
       ['hop', 'Background build'],
@@ -1073,7 +1143,7 @@ describe('brief 02: plain-language work log (2026-11-03)', () => {
     // Identity headings (2026-11-09): the first hop names its own worker, the
     // hand-off names the one that took over (compact format, no "Took over — ").
     assertChildrenMatch(kids, [
-      ['line', 'Task received'],
+      ['line', 'Received'],
       ['hop', 'Antigravity · Gemini 3.8 Flash · high effort'],
       ['line', 'Started'],
       ['line', 'The first helper stopped before finishing — another one picked the work up'],
@@ -1083,7 +1153,7 @@ describe('brief 02: plain-language work log (2026-11-03)', () => {
     // FAIL-proof: the 2026-11-08 renderer (no first-hop heading, identity
     // inline on Started) MUST fail this shape.
     const oldRenderShape: Array<[ChildKind, string]> = [
-      ['line', 'Task received'],
+      ['line', 'Received'],
       ['line', 'Started — Antigravity · Gemini 3.8 Flash · high effort'],
       ['line', 'The first helper stopped before finishing — another one picked the work up — Z-Claude · GLM 5.3 Flash (1M context) · medium effort'],
       ['hop', 'Another helper took over (Z-Claude)'],
@@ -1143,7 +1213,7 @@ describe('model display in the work log (2026-11-08 regression fix)', () => {
     };
     const kids = classifyWorkLog(app.workBlock(task as never, { tasks: [task] } as never) as MockEl);
     assertChildrenMatch(kids, [
-      ['line', 'Task received'],
+      ['line', 'Received'],
       ['hop', 'Devin · SWE-2 · high effort'],
       ['line', 'Started'],
       ['line', 'Another helper took over the work'],

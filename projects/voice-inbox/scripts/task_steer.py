@@ -71,6 +71,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from route_task import (  # noqa: E402
+    is_machine_turn,
     begin_immediate, emit, fail, is_status_chase_text, make_ref_id, now_iso,
     open_ledger, transition_task,
     TERMINAL_TASK_STATES,
@@ -80,11 +81,11 @@ STEER_OUTCOMES = ("redirected", "queued", "queued-instead", "started")
 STEER_OUTCOME_SUMMARIES = {
     "redirected": "Took over from your earlier message",
     "queued": "Waiting for the current task — next up",
-    "queued-instead": "Couldn’t interrupt — queued instead",
+    "queued-instead": "Couldn’t stop the current work, so this will wait",
     "started": "The earlier work had already finished — started right away",
 }
 REDIRECTED_CANCEL_SUMMARY = "Redirected by your next message"
-SUPERSEDED_CANCEL_SUMMARY = "Superseded by a newer request in this conversation."
+SUPERSEDED_CANCEL_SUMMARY = "Replaced by a newer message"
 BATCH_LANDED_SUMMARY = "Picked up together with your other messages"
 SINGLE_LANDED_SUMMARY = "Picked up — the earlier task finished"
 TURN_GROUP_SUMMARY = "Answered together with your other messages in one reply"
@@ -124,21 +125,6 @@ def newest_pending_ask_created_at(conn, task_id: str) -> str | None:
         " ORDER BY created_at DESC, request_id DESC LIMIT 1",
         (task_id,)).fetchone()
     return row["created_at"] if row is not None else None
-
-
-def is_machine_turn(conn, task_id: str) -> bool:
-    """True when the task's newest task.received payload is a JSON object
-    with origin == "system". Missing, malformed, or non-object -> False."""
-    row = conn.execute(
-        "SELECT payload_json FROM events WHERE task_id = ? AND kind = 'task.received'"
-        " ORDER BY event_id DESC LIMIT 1", (task_id,)).fetchone()
-    if row is None:
-        return False
-    try:
-        payload = json.loads(row[0])
-    except (TypeError, ValueError):
-        return False
-    return isinstance(payload, dict) and payload.get("origin") == "system"
 
 
 def task_id_arg(value: str) -> str:

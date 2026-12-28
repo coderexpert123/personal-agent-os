@@ -21,11 +21,11 @@ after(() => { for (const s of servers) { s.close(); s.closeAllConnections(); } }
 const read = (p: string) => JSON.parse(readFileSync(p, 'utf8')) as any;
 const iso = (ms: number) => new Date(ms).toISOString();
 
-interface Owner { url: string; get: () => LimitsOwner; restart: () => void; down: boolean }
+interface Owner { url: string; get: () => LimitsOwner; restart: (flush?: boolean) => void; down: boolean }
 /** The owner behind a real HTTP server, as the app server mounts it. */
 async function serveOwner(home: string): Promise<Owner> {
   let owner = createLimitsOwner(home);
-  const o: Owner = { url: '', down: false, get: () => owner, restart: () => { owner.flush(); owner = createLimitsOwner(home); } };
+  const o: Owner = { url: '', down: false, get: () => owner, restart: (flush = true) => { if (flush) owner.flush(); owner = createLimitsOwner(home); } };
   const server = createServer((req, res) => {
     if (o.down) { req.socket.destroy(); return; }
     let raw = '';
@@ -229,6 +229,17 @@ describe('shared limits: the owner', () => {
     assert.equal(await claimModelSlot('claude-x', { home: win.home, waitMs: 300 }), null);
     await both();
     assert.equal(win.prefs().cli.codex, false);
+  });
+
+  it('remembers a place granted just before it was cut off', async () => {
+    const { mac, win, both, owner } = await pair();
+    await setOperatorCaps({ 'claude-x': 1 }, mac.home);
+    await setOperatorCaps({ 'claude-x': 1 }, win.home);
+    await both(3);
+    owner.get().flush();
+    assert.ok(await claimModelSlot('claude-x', { home: mac.home, waitMs: 300 }));
+    owner.restart(false); // no exchange since, and no time to save
+    assert.equal(await claimModelSlot('claude-x', { home: win.home, waitMs: 300 }), null);
   });
 
   it('answers only computers it knows, and nobody when it is not an owner', async () => {

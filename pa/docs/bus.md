@@ -14,7 +14,7 @@ The code described here is in the repository. What runs on a given machine depen
 
 | Part | State on a machine |
 |------|--------------------|
-| Hook wake, counts and Stop delivery | Live only after `pa bus hooks install` has put the five entries in the user-level Claude settings. Before that, only the older project-level hook wiring inside a PA checkout runs, so a session started in another directory gets no bus hooks |
+| Hook wake, counts and Stop delivery | Live only after `pa bus hooks install` has put its entries in the user-level Claude settings. Before that, only the older project-level hook wiring inside a PA checkout runs, so a session started in another directory gets no bus hooks |
 | Card arm and fallback ladder | Run inside the `bus-deliver` maintenance job, which is always on |
 | Cross-machine mail | Works only when both ends have a version 2 machine list (see Machine list) and a running maintenance service. A machine-to-machine link also needs an installed receiver and the matching forced-command key line on the peer; a same-machine profile peer needs a `transport: "local"` entry with the peer's `paHome` (see Profile peers). Until both ends have these, a qualified send fails with a stated code |
 | Current rollout | The Mac installs the hooks at its cutover step. Windows keeps its existing behaviour until the operator, the human who runs the install, approves its step |
@@ -108,6 +108,13 @@ A reply sets `reply_to` to the original envelope's `id`. Receivers SHOULD
 include `reply_to` when responding to a specific message so the sender can
 correlate. Content-hash dedup treats a reply to `id=X` differently than a
 fresh send of the same body — the hash input includes `reply_to`.
+
+## Handing work over
+
+Before handing work to the other profile or machine, check that it may push and
+that its copy of the code is current. Close or cancel its task with that
+machine's own task scripts, never by a note to a busy worker. Say who holds the
+work now.
 
 ## Hops cap and dead-letter
 
@@ -759,17 +766,18 @@ The profile and machine come from `origin`. No text written by the sender enters
 
 ### Hooks for Claude Code
 
-One launcher, `pa/scripts/hooks/pa-hook.sh`, is the only bus entry in the user-level Claude settings. `pa bus hooks install` copies it byte-identical to `~/.claude/hooks/pa-hook.sh`, records the checkout's hook directory in `<PA_HOME>/bus/hooks-dir` and writes the install home into a one-line `~/.pa-home` pointer. The five entries below call it as `sh "$HOME/.claude/hooks/pa-hook.sh" <script> <Event>`.
+One launcher, `pa/scripts/hooks/pa-hook.sh`, is the only pa entry the installer writes into the user-level Claude settings. `pa bus hooks install` copies it byte-identical to `~/.claude/hooks/pa-hook.sh`, records the checkout's hook directory in `<PA_HOME>/bus/hooks-dir` and writes the install home into a one-line `~/.pa-home` pointer. The six entries below call it as `sh "$HOME/.claude/hooks/pa-hook.sh" <script> <Event>`.
 
 | Event | Script | Matcher | Timeout |
 |-------|--------|---------|---------|
 | `SessionStart` | `bus-session-start.py` | all | 10 s |
+| `PreToolUse` | `checkout-guard.py` | `Bash` | 5 s |
 | `UserPromptSubmit` | `bus-inject-claude.py` | all | 10 s |
 | `PostToolUse` | `bus-inject-claude.py` | `Edit\|Write\|MultiEdit\|NotebookEdit\|Bash` | 10 s |
 | `Stop` | `bus-inject-claude.py` | all | 20 s |
 | `FileChanged` | `bus-watch-claude.py` (with `asyncRewake`) | all | 30 s |
 
-The launcher exits 0 silently whenever anything is missing, so it never breaks a session. It runs only the three named scripts (`bus-session-start.py`, `bus-inject-claude.py`, `bus-watch-claude.py`). It looks for the `hooks-dir` record under `PA_HOME` when that is set, else under the home named in `~/.pa-home`, else under `$HOME/.pa`. The launcher never exports a `PA_HOME` of its own. The hook scripts resolve the home the same way, in the order `PA_HOME`, the `~/.pa-home` pointer, then `~/.pa`, and export nothing.
+The launcher exits 0 silently whenever anything is missing, so it never breaks a session. It runs only the four named scripts (`bus-session-start.py`, `bus-inject-claude.py`, `bus-watch-claude.py`, `checkout-guard.py`). The guard is not part of the bus: it is wired here so sessions started outside the checkout get it too. It looks for the `hooks-dir` record under `PA_HOME` when that is set, else under the home named in `~/.pa-home`, else under `$HOME/.pa`. The launcher never exports a `PA_HOME` of its own. The hook scripts resolve the home the same way, in the order `PA_HOME`, the `~/.pa-home` pointer, then `~/.pa`, and export nothing.
 
 The launcher picks `python3`, then `python`, unless `PYTHON` names an interpreter. One source of hook logic lives in the checkout, so a session in any directory gets delivery.
 

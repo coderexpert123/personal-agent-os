@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'events';
 import { join } from 'path';
 import { PassThrough, Writable } from 'stream';
-import { createTempPaHome, createTempConfig, cleanup } from './helpers.js';
+import { createTempPaHome, createTempConfig, createTempSecrets, cleanup } from './helpers.js';
 import { launchAcpSession } from '../src/lib/bus-acp.js';
 
 // Profiles phase-2 follow-up: launchAcpSession spawns the ACP adapter with
@@ -91,6 +91,26 @@ describe('bus-acp: profile.cli_env reaches the ACP child env', () => {
       (childProcess as { spawn: unknown }).spawn = savedSpawn;
       if (savedAmbient === undefined) delete process.env.CLAUDE_CONFIG_DIR;
       else process.env.CLAUDE_CONFIG_DIR = savedAmbient;
+    }
+  });
+});
+
+describe('bus-acp: secret_allowlist holds for the ACP child too', () => {
+  it('a worker receives only the secrets.env keys its list names; no list, none', async () => {
+    await createTempSecrets(tempDir, 'ACP_API_KEY=k\n');
+    process.env.ACP_API_KEY = 'k'; // the host process inherited it
+    const savedSpawn = childProcess.spawn;
+    const cap: CapturedSpawn[] = [];
+    (childProcess as { spawn: unknown }).spawn = fakeAcpChild(cap);
+    try {
+      const row = { name: 'devin', command: 'devin', args: [], check: '', priority: 1, rate_limit_patterns: [] };
+      for (const config of [undefined, row, { ...row, secret_allowlist: ['ACP_API_KEY'] }]) {
+        await (await launchAcpSession('devin', { config })).close();
+      }
+      assert.deepEqual(cap.map((c) => c.options.env?.ACP_API_KEY), [undefined, undefined, 'k']);
+    } finally {
+      (childProcess as { spawn: unknown }).spawn = savedSpawn;
+      delete process.env.ACP_API_KEY;
     }
   });
 });

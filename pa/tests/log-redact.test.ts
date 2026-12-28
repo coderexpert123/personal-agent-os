@@ -125,6 +125,49 @@ TOKEN=xyz9876543211234567890abcdefghij
     assert.equal(logEntry.normalText, 'No secrets here');
   });
 
+  it('keeps a token out of the console and the file, in context and in the message', async () => {
+    const inContext = 'sk-1234567890abcdefghijklmnop';
+    const inMessage = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz123456';
+    const printed: string[] = [];
+    const realLog = console.log;
+    const realError = console.error;
+    console.log = console.error = (...args: unknown[]) => { printed.push(args.join(' ')); };
+    try {
+      for (const level of ['info', 'error'] as const) {
+        log(level, 'test-module', `failed with ${inMessage}`, { nested: { key: inContext } });
+      }
+    } finally {
+      console.log = realLog;
+      console.error = realError;
+    }
+    await flushLog();
+
+    const stored = readFileSync(join(TEST_PA_HOME, 'app.log.jsonl'), 'utf8');
+    for (const out of [printed.join('\n'), stored]) {
+      assert.ok(!out.includes(inContext), `context token shown: ${out}`);
+      assert.ok(!out.includes(inMessage), `message token shown: ${out}`);
+    }
+    assert.equal(printed.length, 2);
+    assert.ok(printed[0].endsWith('[test-module] failed with <redacted:token> {"nested":{"key":"<redacted:token>"}}'), printed[0]);
+  });
+
+  it('keeps the text of an Error passed as the message, redacted, in both places', async () => {
+    const token = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz123456';
+    const printed: string[] = [];
+    const realError = console.error;
+    console.error = (...args: unknown[]) => { printed.push(args.join(' ')); };
+    try {
+      log('error', 'test-module', new Error(`boom ${token}`) as unknown as string);
+    } finally {
+      console.error = realError;
+    }
+    await flushLog();
+
+    assert.ok(printed[0].endsWith('[test-module] Error: boom <redacted:token>'), printed[0]);
+    const lines = readFileSync(join(TEST_PA_HOME, 'app.log.jsonl'), 'utf8').trim().split('\n');
+    assert.equal(JSON.parse(lines[lines.length - 1]).message, 'Error: boom <redacted:token>');
+  });
+
   it('should not redact short common words in context', async () => {
     log('info', 'test-module', 'Common words test', {
       message: 'The password is password and the secret is secret',

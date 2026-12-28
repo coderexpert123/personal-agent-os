@@ -307,6 +307,7 @@ describe('the unified surface body (renderSystemBody)', () => {
       sliceFunction('systemAttentionSection'),
       sliceFunction('systemActivityRow'),
       sliceFunction('systemActivitySection'),
+      sliceFunction('shownSettingsSections'),
       sliceFunction('systemSettingsSection'),
       sliceFunction('renderSystemBody'),
       'renderSystemBody(STATUS, attention, activity);',
@@ -388,11 +389,11 @@ describe('the unified surface body (renderSystemBody)', () => {
     const { body, renderAgain } = runBody(state);
     assert.ok(textOf(body).includes('Technical details'), 'the disclosure head renders');
     assert.ok(!textOf(body).includes('What it ran and decided'));
-    assert.ok(!textOf(body).includes('Live workers'), 'collapsed means no stat rows');
+    assert.ok(!textOf(body).includes('Workers running'), 'collapsed means no stat rows');
     assert.ok(textOf(body).includes('Needs fixing'), 'problems are never folded');
     state.systemStatsOpen = true;
     renderAgain();
-    assert.ok(textOf(body).includes('Live workers'), 'expanded shows the stat rows');
+    assert.ok(textOf(body).includes('Workers running'), 'expanded shows the stat rows');
   });
 
   it('Activity collapses to one summary row by default; expanded is the full list plus Show less', () => {
@@ -481,7 +482,7 @@ describe('systemStateWord: machine vocabulary gets plain words', () => {
     assert.equal(systemStateWord('rejected_auto'), 'Looked at, not applied');
     assert.equal(systemStateWord('failure-backoff'), 'Waiting after a failure');
     assert.equal(systemStateWord('report-only'), 'Watch only');
-    assert.equal(systemStateWord('failed'), 'Failed', 'existing entries keep their words');
+    assert.equal(systemStateWord('failed'), 'Didn’t work', 'existing entries keep their words');
     assert.equal(systemStateWord('skipped'), 'Skipped');
   });
 });
@@ -631,6 +632,7 @@ function runSettingsList(fnName: string, section: string) {
   const source = [
     sliceConst('SETTINGS_SECTIONS'),
     sliceConst('SETTINGS_BUILT'),
+    sliceFunction('shownSettingsSections'),
     sliceFunction(fnName),
     `return { out: ${fnName}(${JSON.stringify(section)}) };`,
   ].join('\n');

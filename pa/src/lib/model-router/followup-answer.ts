@@ -39,6 +39,8 @@ export interface FollowupAnswerEvidence {
     elapsedMinutes?: number;
     steps: readonly string[];
     waitingFor?: string;
+    /** Titles (else texts) of parts this turn's messages already delivered. */
+    delivered?: readonly string[];
   };
   /** Digest of the running session's recent history (newest last). */
   history?: string;
@@ -96,6 +98,7 @@ export function buildAnswerPrompt(ev: FollowupAnswerEvidence): string {
     lines.push(`Work: ${ev.running.request.slice(0, 600)}`);
     lines.push(`State: ${ev.running.state}${ev.running.elapsedMinutes !== undefined ? `, running ${ev.running.elapsedMinutes} min` : ''}`);
     if (ev.running.steps.length > 0) lines.push(`Progress (newest last): ${ev.running.steps.slice(-12).join('; ')}`);
+    if (ev.running.delivered?.length) lines.push(`Already delivered: ${briefItems(ev.running.delivered)}`);
     if (ev.running.waitingFor) lines.push(`Waiting for the operator: ${ev.running.waitingFor}`);
   }
   if (ev.history) lines.push(`Session history (newest last):\n${ev.history}`);
@@ -189,12 +192,20 @@ function endSentence(text: string): string {
   return /[.!?…:]$/.test(t) ? t : `${t}.`;
 }
 
-/** The no-model floor: the newest step, in plain words. */
+/** Delivered items as short clauses (titles or first sentences). */
+function briefItems(items: readonly string[]): string {
+  return items.map((t) => firstSentence(t, 100).replace(/[.;:!?…]+$/, '')).join('; ');
+}
+
+/** The no-model floor: what was already delivered and the newest step, in plain words. */
 export function templateAnswer(ev: FollowupAnswerEvidence): string {
   if (!ev.running) return 'There is no work running in this conversation right now.';
   const step = ev.running.steps[ev.running.steps.length - 1];
   const mins = ev.running.elapsedMinutes !== undefined ? ` It has been running for about ${ev.running.elapsedMinutes} minutes.` : '';
-  if (ev.running.waitingFor) return `It is waiting for your answer: ${endSentence(firstSentence(ev.running.waitingFor, 140))}${mins}`;
+  const delivered = ev.running.delivered ?? [];
+  const done = delivered.length > 0 ? `Already answered: ${briefItems(delivered.slice(-3))}.` : '';
+  if (ev.running.waitingFor) return `${done === '' ? '' : `${done} `}It is waiting for your answer: ${endSentence(firstSentence(ev.running.waitingFor, 140))}${mins}`;
+  if (done !== '') return `${done} The rest is still in progress.${step ? ` The latest step: ${endSentence(firstSentence(step, 160))}` : ''}`;
   if (step) return `It's still working. The latest step: ${endSentence(firstSentence(step, 160))}${mins}`;
   return `It's still working; it has not reported a step yet.${mins}`;
 }
@@ -254,6 +265,7 @@ export interface LiveState {
   now: string; request?: string; state?: string; elapsedMinutes?: number;
   recentSteps?: readonly string[]; totalSteps?: number; waitingFor?: string;
   queued?: readonly string[]; recentAsks?: ReadonlyArray<{ question: string; answer: string }>;
+  delivered?: readonly string[];
 }
 export interface EvidenceAnswerInput {
   question: string; live: LiveState; evidenceDir: string; readRoots: readonly string[];
@@ -297,6 +309,7 @@ function liveBlock(live: LiveState): string[] {
     lines.push(`Latest steps, newest last (${live.totalSteps ?? steps.length} in all, every one is in live.md):`);
     for (const st of steps) lines.push(`- ${st}`);
   }
+  if (live.delivered?.length) lines.push(`Already delivered: ${briefItems(live.delivered)}`);
   if (live.waitingFor) lines.push(`Waiting for the person: ${live.waitingFor}`);
   if (live.queued && live.queued.length > 0) lines.push(`Queued for after this turn: ${live.queued.map((q) => q.slice(0, 120)).join(' | ')}`);
   return lines;
@@ -527,6 +540,7 @@ function templateFor(input: EvidenceAnswerInput): EvidenceAnswer {
       request: l.request ?? '', state: l.state ?? 'running',
       ...(l.elapsedMinutes !== undefined ? { elapsedMinutes: l.elapsedMinutes } : {}),
       steps: l.recentSteps ?? [], ...(l.waitingFor ? { waitingFor: l.waitingFor } : {}),
+      ...(l.delivered ? { delivered: l.delivered } : {}),
     } } : {}),
   });
   const text = shapeForClose(redactEvidenceText(raw));

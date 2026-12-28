@@ -94,7 +94,7 @@ describe('timing sheet rows (2026-12-06 turn-timing slice 2)', () => {
       ],
     });
     const rows = rowsOf(task);
-    assert.deepEqual(rows.map((r) => r.label), ['Asked', 'Routed', 'Work started', 'Replied']);
+    assert.deepEqual(rows.map((r) => r.label), ['Asked', 'Sent to a worker', 'Work started', 'Replied']);
     assert.equal(rows[0].stamp, clock(Date.parse(iso(2026, 11, 7, 21, 4, 12))));
     assert.equal(rows[3].stamp, clock(Date.parse(iso(2026, 11, 7, 21, 6, 40))));
     // Work started -> Replied is 95 s here: the gap shows on the Replied row.
@@ -103,7 +103,7 @@ describe('timing sheet rows (2026-12-06 turn-timing slice 2)', () => {
     assert.equal(rows[1].gap, null, rows[1].gap as string);
     assert.equal(rows[2].gap, null, rows[2].gap as string);
     // Queue gap 53 s: under the 60 s line, no Queued row.
-    assert.ok(!rows.some((r) => r.label === 'Queued'));
+    assert.ok(!rows.some((r) => r.label === 'Waited'));
   });
 
   it('TS2 the Queued row exists only when the queue gap reached 60 s', () => {
@@ -115,12 +115,12 @@ describe('timing sheet rows (2026-12-06 turn-timing slice 2)', () => {
       ],
     });
     const rows = rowsOf(queued);
-    assert.deepEqual(rows.map((r) => r.label), ['Asked', 'Queued', 'Work started', 'Replied']);
+    assert.deepEqual(rows.map((r) => r.label), ['Asked', 'Waited', 'Work started', 'Replied']);
     const queuedRow = rows[1];
     assert.equal(queuedRow.stamp, fns.duration(Date.parse(iso(2026, 11, 7, 21, 6, 30)) - Date.parse(iso(2026, 11, 7, 21, 4, 12))), queuedRow.stamp);
     const fast = doneTask(); // work started 53 s after the ask
     const fastRows = rowsOf(fast);
-    assert.ok(!fastRows.some((r) => r.label === 'Queued'), fastRows.map((r) => r.label).join(','));
+    assert.ok(!fastRows.some((r) => r.label === 'Waited'), fastRows.map((r) => r.label).join(','));
   });
 
   it('TS3 no routed marker -> no Routed row', () => {
@@ -162,7 +162,7 @@ describe('timing sheet rows (2026-12-06 turn-timing slice 2)', () => {
     assert.equal(cancelledRows[cancelledRows.length - 1].label, 'Stopped');
     assert.equal(cancelledRows[cancelledRows.length - 1].stamp, clock(Date.parse(iso(2026, 11, 7, 21, 6, 40))));
     const failedRows = rowsOf(doneTask({ state: 'failed', result_summary: '' }));
-    assert.equal(failedRows[failedRows.length - 1].label, 'Failed');
+    assert.equal(failedRows[failedRows.length - 1].label, 'Didn’t work');
   });
 
   it('TS6 an unparsable part stamp omits that row and keeps the others intact', () => {

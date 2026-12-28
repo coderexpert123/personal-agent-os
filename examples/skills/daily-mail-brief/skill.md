@@ -6,6 +6,8 @@ secrets:
   - OBSIDIAN_BRIEFS_DIR
   - PA_FRAMEWORK_ROOT
 worker: agy
+may_trigger:
+  - portfolio-reports
 operator_output: true
 cmd: "python3 scripts/run_brief.py || python scripts/run_brief.py"
 ---

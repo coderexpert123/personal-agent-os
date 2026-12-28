@@ -8,10 +8,12 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 
 /** Live voice control (18 Dec 2026): cutting speech, the words on the screen, and the wiring. */
 public final class LiveModeTest {
@@ -30,6 +32,7 @@ public final class LiveModeTest {
     pins();
     underTheBanner();
     wiring();
+    elsewhereRounds();
     places();
     System.out.println("LiveModeTest: " + (checks - failures) + "/" + checks + " ok");
     if (failures > 0) System.exit(1);
@@ -65,6 +68,23 @@ public final class LiveModeTest {
     check("the whole sentence is in it, with the moment before it",
         frames >= 60 + 40 + LiveVad.PAUSE_FRAMES && frames <= 60 + 40 + 2 * LiveVad.PAUSE_FRAMES + LiveVad.BEFORE_FRAMES);
 
+    // The operator, 28 Dec 2026: "Hey buddy" was heard and nothing after it. As loud as they measured, in a room as quiet.
+    // It closed 12 s after the last answer, once in the middle of their next sentence (operator, 28 Dec 2026).
+    check("a called session waits a minute", !LiveVad.freeOver(59_000, false) && LiveVad.freeOver(61_000, false));
+    check("and does not close on somebody who is speaking", !LiveVad.freeOver(70_000, true));
+    check("but a TV does not hold it open for ever", LiveVad.freeOver(81_000, true));
+
+    LiveVad called = new LiveVad(LiveVad.LEAST_FREE), held = new LiveVad();
+    feed(called, random, 5, 60);
+    feed(called, random, 130, 40);
+    check("after a call from across the room a quiet sentence is heard", feed(called, random, 5, LiveVad.PAUSE_FRAMES + 5) != null);
+    feed(held, random, 5, 60);
+    feed(held, random, 130, 40);
+    check("a phone in the hand still takes that for the room next door", feed(held, random, 5, LiveVad.PAUSE_FRAMES + 5) == null);
+    LiveVad fanFar = new LiveVad(LiveVad.LEAST_FREE);
+    feed(fanFar, random, 60, 300);
+    check("a fan is not speech after a call either", feed(fanFar, random, 110, 300) == null && !fanFar.speaking());
+
     LiveVad knock = new LiveVad();
     feed(knock, random, 60, 200);
     check("a knock is not speech", feed(knock, random, 3000, 5) == null
@@ -80,6 +100,13 @@ public final class LiveModeTest {
     short[] cut = feed(endless, random, 2000, LiveVad.MOST_FRAMES + 5);
     check("talk without a pause is cut at the limit", cut != null && cut.length <= LiveVad.MOST_FRAMES * LiveVad.FRAME);
 
+    LiveVad parts = new LiveVad();
+    parts.parts(true);
+    feed(parts, random, 60, 50);
+    short[] part = feed(parts, random, 2000, LiveVad.PART_FRAMES + 5);
+    check("long talk goes to the listener in parts, and goes on", part != null && part.length <= LiveVad.PART_FRAMES * LiveVad.FRAME && parts.speaking());
+    short[] rest = feed(parts, random, 60, LiveVad.PAUSE_FRAMES + 5);
+    check("and its end always comes, also when only quiet was left", rest != null && !parts.goesOn() && !parts.speaking());
     LiveVad longTalk = new LiveVad();
     feed(longTalk, random, 60, 200);
     for (int i = 0; i < 18; i++) {
@@ -185,8 +212,14 @@ public final class LiveModeTest {
     check("a stop, a change or a plain press does not wait, whoever is speaking", t.due(true, 9501) == stop);
     t.heard(20_000);
     t.answered(5, job);
-    check("a TV in the room is not waited for for ever", t.due(true, 20_000 + LiveTurn.MOST_MS - 1) == null
-        && t.due(true, 20_000 + LiveTurn.MOST_MS) == job);
+    long most = 20_000 + 2500 + LiveTurn.UNJUDGED_MS;
+    check("speech nobody has judged yet holds it a few seconds, not for ever", t.due(true, most - 1) == null && t.due(true, most) == job);
+    t.heard(40_000);
+    t.answered(6, job);
+    t.more(44_000);
+    check("more of the same request is waited for", t.due(true, 40_000 + 2500 + LiveTurn.UNJUDGED_MS) == null && t.due(false, 44_000 + 2500 - LiveTurn.CUT_MS) == job);
+    t.more(50_000);
+    check("and alone it is no request", !t.open());
   }
 
   private static void words() {
@@ -327,10 +360,10 @@ public final class LiveModeTest {
         && !caption.contains("setBackground") && !caption.contains("new Button"));
     check("a question goes once it is answered, a press that waits for a yes keeps its question",
         service.contains("isEmpty() && asking && pending == null) answered();"));
-    check("live mode puts up no banner", !service.contains("phone_control_stop") && banner.contains("if (SESSION.bannerDue(now) && !heldByLive) {")
-        && banner.contains("if (!heldByLive && SESSION.bannerDue("));
+    check("live mode puts up no banner", !service.contains("phone_control_stop") && banner.contains("if (SESSION.bannerShown(now)) {")
+        && banner.contains("if (SESSION.bannerShown(SystemClock.elapsedRealtime())) showTop();"));
     check("it never takes the phone from the assistant",
-        banner.contains("if (SESSION.bannerDue(now) && !heldByLive) return \"busy\";"));
+        banner.contains("SESSION.liveStart(host, sid, now)") && service.contains("switchOn(context, \"\");"));
     String mic = read(pkg.resolve("LiveMic.java"));
     check("it has no voice", !service.contains("TextToSpeech") && !service.contains("AUDIOFOCUS_GAIN)") && !service.contains("AUDIOFOCUS_GAIN_TRANSIENT)") && !manifest.contains("TTS_SERVICE"));
     check("its one sound is the beep of a question", occurrences(service, "startTone(") == 1 && occurrences(service, " beep();") == 1
@@ -342,9 +375,29 @@ public final class LiveModeTest {
     check("the sound is compared by its level only", !mic.contains("FileOutputStream") && !mic.contains("LiveVad.wav"));
     check("a locked screen, a call and quiet switch it off", service.contains("Intent.ACTION_SCREEN_OFF")
         && service.contains("AudioManager.MODE_IN_CALL") && service.contains("IDLE_MS = 180_000"));
-    check("it works with the profile open in the app, not the dictation one", read(pkg.resolve("DictationApiClient.java"))
-        .contains("ProfileStore.currentKey(all, profiles)") && service.contains("client.openLabel()"));
-    check("it does not start during a call", service.contains("} else if (inCall()) {"));
+    String client = read(pkg.resolve("DictationApiClient.java"));
+    check("it works with the profile that has the phone, never the dictation one", client.contains("private volatile String kept;")
+        && client.contains("ProfileStore.liveKey(profiles, ProfileStore.currentKey(all, profiles), liveOff(all))")
+        && service.contains("client.openLabel()"));
+    check("the stored set is copied, and changed only under one lock", client.contains("new HashSet<String>()")
+        && client.contains("synchronized boolean elsewhere(String key)") && client.contains("synchronized void runsAgain(String key)"));
+    check("an answer is judged against the profile that gave it", service.contains("String at = client.openKey();")
+        && service.contains("client.postJson(at, \"api/v1/voice-live/\" + path,")
+        && service.contains("Boolean.TRUE.equals(reply.get(\"elsewhere\")) && moves-- > 0 && client.elsewhere(at)"));
+    check("ready has its short wait, moves like the rest, and asks the open profile whether it runs there again",
+        service.contains("post(\"ready\", body)") && service.contains("\"ready\".equals(path) ? 10_000")
+        && service.contains("client.runsAgain(app)"));
+    check("the opened conversation always names its profile", service.contains(
+        "String key = Boolean.TRUE.equals(reply.get(\"other\")) ? client.otherKey() : client.openKey();")
+        && service.contains("if (!key.isEmpty()) there.putExtra(ProfileStore.EXTRA_PROFILE_ID, key);"));
+    check("it says that it can carry a question to the other notes", service.contains("body.put(\"relays\", true);"));
+    check("the question is taken from every first and later thinking answer", occurrences(service, "relay(first);") == 1
+        && occurrences(service, "relay(reply);") == 2
+        && service.contains("relay(reply);\n          if (on && reply != null && \"thinking\""));
+    check("what the other notes say goes back, also when they could not be asked",
+        service.contains("toOther(\"lookup\", body)") && service.contains("instanceof String) known.put(\"known\"")
+        && service.contains("post(\"known\", known);"));
+    check("it does not start during a call", service.contains("return R.string.live_mode_call;"));
     check("a TV in the room does not keep it on", service.contains("quiet > (mid ? most + LAST_WORDS_MS : most)"));
     check("it listens longer only while the assistant has something of theirs", service.contains("most = away || awayOther ? AWAY_MS : IDLE_MS")
         && service.contains("AWAY_MS = 600_000"));
@@ -397,8 +450,27 @@ public final class LiveModeTest {
         && occurrences(service, "forget();") == 2 && service.contains("Log.i(TAG, \"live mode PIN: \" + made);") && !service.contains("putString("));
     check("what was said for one kind of page goes into no other", runner.contains("!gate.kind.equals(kind) || !gate.takes(value)")
         && service.contains("!gate.kind.equals(LiveText.text(pin, \"kind\")) || !gate.takes(value)"));
-    check("without full access Jev does not see a bank", runner.contains("run.keepsOut = job.get(\"full\") != null && !run.fullAccess;")
+    check("without full access Jev does not see a bank", runner.contains("run.keepsOut = job.get(\"full\") != null && !run.fullAccess ||")
         && runner.contains("return job.keepsOut && LiveModeService.isPrivate(service, app);"));
+  }
+
+  /** Every server says elsewhere: each round rules one profile out, so the sending ends (operator, 27 Dec 2026). */
+  private static void elsewhereRounds() {
+    List<Profile> all = Arrays.asList(signedIn("a"), signedIn("b"), signedIn("c"));
+    Set<String> off = new HashSet<String>();
+    String at = "a", asked = "";
+    for (int round = 0; round <= all.size(); round++) {
+      asked += at;
+      off.add(at);
+      String next = ProfileStore.liveKey(all, at, off);
+      if (next.equals(at)) break;
+      at = next;
+    }
+    check("each profile is asked once, and it stops when none is left", asked.equals("abc") && at.equals("c"));
+  }
+
+  private static Profile signedIn(String id) {
+    return new Profile(id, id, "https://" + id + ".ts.net", "", "", "", "tok", "", "");
   }
 
   /** Places the model names in its picture, and the page they were on. */
@@ -411,6 +483,14 @@ public final class LiveModeTest {
         && LiveText.step(steps, 0).equals("Dragging the bar of the video"));
     steps = LiveText.onScreen(Arrays.asList("Long press 20,200: the message Wow", "Tap the thumbs-up"), 3f, 3.05f);
     check("a hold is a place too, and reads as one", steps.get(0).equals("Hold 60,610: the message Wow") && LiveText.step(steps, 0).equals("Holding the message Wow"));
+    steps = LiveText.onScreen(Arrays.asList("Double-tap 180,420: the map", "double click at (20, 200): the photo"), 3f, 3.05f);
+    check("a double tap is a place too, and reads as one", steps.equals(Arrays.asList("Double-tap 540,1281: the map", "Double-tap 60,610: the photo"))
+        && LiveText.step(steps, 0).equals("Double-tapping the map"));
+    java.util.regex.Matcher read = PhoneSteps.DOUBLE.matcher(steps.get(0));
+    check("the rescaled step is one the phone reads", read.matches() && "540".equals(read.group(1)) && "1281".equals(read.group(2))
+        && "the map".equals(read.group(3).trim()));
+    check("after a double tap the screen is read at once, as after a touch",
+        LiveText.atPlace(Collections.<String, Object>singletonMap("did", Arrays.asList("double tap the map"))));
     String was = "in.org.npci.upiapp\nPay 500\nTo Asha\nBank account\n10:41";
     check("a clock that moved leaves it the same page", LiveText.samePage(was, was.replace("10:41", "10:42")));
     check("another app or another page is not", !LiveText.samePage(was, was.replace("in.org.npci.upiapp", "com.whatsapp"))

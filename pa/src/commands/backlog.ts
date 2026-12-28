@@ -5,9 +5,11 @@ import { promisify } from 'util';
 import { randomUUID } from 'crypto';
 import { dirname, join } from 'path';
 import {
+  DEFAULT_BACKLOG_PREFIX,
   listFragments,
   mergeFragments,
   parseBacklog,
+  splitTargetId,
   writeFragment,
   type WriteFragmentInput,
 } from '../lib/backlog-merge.js';
@@ -294,21 +296,21 @@ export const CANDIDATE_REPORT_CAVEAT =
 async function findCompletionClaimCandidates(
   repoRoot: string,
   prefix: string,
-): Promise<{ id: number; title: string; line: string }[]> {
+): Promise<{ prefix: string; id: number; title: string; line: string }[]> {
   const layout = await discoverLayout(repoRoot, prefix);
   const surfaces = layout.files.length > 0
     ? layout.files.map((f) => f.content)
     : (layout.routerContent !== null ? [layout.routerContent] : []);
   // zero open-*.md ⇒ monolith fallback — the pending/archive read paths
   // keep working through the pre-migration window (decision, this spec).
-  const candidates: { id: number; title: string; line: string }[] = [];
+  const candidates: { prefix: string; id: number; title: string; line: string }[] = [];
   for (const content of surfaces) {
     const model = parseBacklog(content, prefix);
     for (const sec of model.sections) {
       for (const e of sec.entries) {
         const firstPara = e.paraEnd >= e.paraStart ? model.lines[e.paraStart] : '';
         if (COMPLETION_CLAIM_RE.test(firstPara) && !DONE_STATUS_LINE_RE.test(firstPara)) {
-          candidates.push({ id: e.id, title: e.title, line: firstPara });
+          candidates.push({ prefix: e.prefix, id: e.id, title: e.title, line: firstPara });
         }
       }
     }
@@ -378,8 +380,20 @@ async function writeVerb(
     };
   }
   const { root: repoRoot, prefix } = await ctxFn();
+  if (fragment.verb === 'status') await refuseUnknownLegacyTarget(repoRoot, String(fragment.target), prefix);
   const stem = await writeFragment(repoRoot, fragment, session, { prefix });
   console.log(JSON.stringify({ ok: true, fragment: relFragmentPath(stem, false) }));
+}
+
+/** An id from before the profile had its own prefix is accepted only when that
+ *  entry is still open here, so a profile that never used `AI-` still says no. */
+async function refuseUnknownLegacyTarget(repoRoot: string, target: string, prefix: string): Promise<void> {
+  const wanted = splitTargetId(target);
+  if (wanted.prefix === prefix || wanted.prefix !== DEFAULT_BACKLOG_PREFIX) return;
+  const layout = await discoverLayout(repoRoot, prefix);
+  const models = [...layout.files.map((f) => f.model), parseBacklog(layout.routerContent ?? '', prefix)];
+  const open = models.some((m) => m.sections.some((s) => s.entries.some((e) => e.prefix === wanted.prefix && e.id === wanted.id)));
+  if (!open) throw new Error(`no open entry ${target}`);
 }
 
 export async function backlogCommand(args: string[] = [], deps: BacklogCommandDeps = {}): Promise<void> {
@@ -449,7 +463,7 @@ export async function backlogCommand(args: string[] = [], deps: BacklogCommandDe
       human.push(`QUARANTINE ${stem}  ${error}`);
     }
     const candidateItems = await findCompletionClaimCandidates(repoRoot, prefix);
-    const candidates = candidateItems.map((c) => ({ id: `${prefix}-${c.id}`, title: c.title, line: c.line }));
+    const candidates = candidateItems.map((c) => ({ id: `${c.prefix}-${c.id}`, title: c.title, line: c.line }));
     if (candidates.length > 0) {
       human.push(`CANDIDATES (${CANDIDATE_REPORT_CAVEAT})`);
       for (const c of candidates) {
@@ -572,7 +586,7 @@ async function archiveDryRun(repoRoot: string, date: string, archiveRel: string,
     JSON.stringify({
       dryRun: true,
       archived: moved.length,
-      ids: moved.map((m) => `${prefix}-${m.id}`),
+      ids: moved.map((m) => `${m.prefix}-${m.id}`),
       archiveFile: archiveRel,
       files: archiveTouchedFiles(plans),
     }),
@@ -607,7 +621,7 @@ async function archiveWrite(repoRoot: string, date: string, archiveRel: string, 
     JSON.stringify({
       ok: true,
       archived: moved.length,
-      ids: moved.map((m) => `${prefix}-${m.id}`),
+      ids: moved.map((m) => `${m.prefix}-${m.id}`),
       archiveFile: archiveRel,
       files: archiveTouchedFiles(plans),
     }),
@@ -721,7 +735,7 @@ function assertZeroLoss(args: {
   prefix: string;
 }): void {
   const { preLines, extracted, routerContent, prefix } = args;
-  const headingRe = new RegExp(`^#### \\[${prefix}-\\d+\\] .*$`);
+  const headingRe = new RegExp(`^#### \\[(?:${prefix}|${DEFAULT_BACKLOG_PREFIX})-\\d+\\] .*$`);
 
   // (a) heading-line multiset equality.
   const pre = preLines.filter((l) => headingRe.test(l)).sort();

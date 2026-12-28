@@ -209,6 +209,43 @@ class CredentialVaultTest(unittest.TestCase):
             self.assertIsInstance(v, str)
             self.assertGreaterEqual(len(v), 6)
 
+    def test_secret_values_in_process(self):
+        """In-process values: [] with no store, raises when the store cannot be read."""
+        self.assertEqual(self.mod.secret_values(), [])
+        self.assertFalse((self.vault_dir / "vault.key").exists(), "reading must not create a key")
+        self._run_cmd("set", "--service", "svc", "--password", "invented-pass-1", "--field", "pin=invented-pin")
+        self.assertEqual(self.mod.secret_values(), ["invented-pass-1", "invented-pin"])
+        key = (self.vault_dir / "vault.key").read_bytes()
+        (self.vault_dir / "vault.key").unlink()
+        with self.assertRaises(self.mod.VaultUnreadable):
+            self.mod.secret_values()
+        (self.vault_dir / "vault.key").write_bytes(key)
+        (self.vault_dir / "credentials.enc").write_bytes(b"not a vault")
+        with self.assertRaises(self.mod.VaultUnreadable):
+            self.mod.secret_values()
+
+    def test_set_reads_secrets_from_stdin(self):
+        env = _subprocess_env_with_user_site(dict(
+            os.environ, PA_HOME=str(self.tmp), HOME=str(self.tmp),
+            PA_VAULT_BACKUP_DIR=str(self.tmp / "no-drive" / "b"), PA_VAULT_REPO_KEY_DIR=str(self.tmp / "repo")))
+        env.pop("PA_WORKER_TENANT_ROLE", None)
+        (self.tmp / "config.yaml").write_text(": : not yaml [", encoding="utf-8")
+
+        def cli(*args, stdin=""):
+            return subprocess.run([sys.executable, str(HERE / "credential_vault.py"), *args],
+                                  input=stdin, capture_output=True, text=True, env=env, timeout=120)
+
+        r = cli("set", "--service", "svc", "--password-stdin", "--field-stdin", "pin",
+                stdin="invented-pass-2\ninvented-pin-2\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("WARNING other accounts", r.stderr)
+        got = json.loads(cli("get", "--service", "svc").stdout)
+        self.assertEqual((got["password"], got["fields"]["pin"]), ("invented-pass-2", "invented-pin-2"))
+        old = cli("set", "--service", "svc", "--password", "invented-pass-3")
+        self.assertEqual(old.returncode, 0, old.stderr)
+        self.assertIn("WARNING other accounts", old.stderr)
+        self.assertNotEqual(cli("set", "--service", "svc", "--password-stdin").returncode, 0)
+
     def test_values_deduplicates(self):
         """values command deduplicates identical secrets."""
         self._run_cmd(

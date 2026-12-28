@@ -83,7 +83,7 @@ def test_sp1_self_referencing_supersede_pointer_is_stripped(tmp_path, monkeypatc
     assert tws.fetch_one(db_path, "SELECT state FROM tasks WHERE task_id = ?",
                          (HEAD,))["state"] == "cancelled"
     cancel = _latest_cancel(db_path, HEAD)
-    assert cancel["summary"] == "Superseded by a newer request in this conversation."
+    assert cancel["summary"] == "Replaced by a newer message"
     # … but its pointer no longer names the cancelled task itself.
     for key in POINTER_KEYS:
         assert key not in cancel["payload"], (key, cancel["payload"])

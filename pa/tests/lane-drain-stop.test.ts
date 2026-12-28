@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import * as storeModule from '../src/lib/lane-engine/thread-store.js';
 import {
   THREAD_ACTIVITY_THROTTLE_MS,
@@ -12,6 +13,7 @@ import {
   createThread,
   getThread,
   queueThreadInput,
+  updateThread,
   _clearThreadsForTest,
   _resetThreadStoreConfigForTest,
   _setStoreDirForTest,
@@ -22,6 +24,7 @@ import {
   _setActivityPumpIntervalForTest,
 } from '../src/lib/lane-engine/executor.js';
 import type { LaneThreadAdapter } from '../src/lib/lane-engine/executor.js';
+import { voiceInboxLedgerPath } from '../src/lib/voice-inbox-ledger.js';
 import type { RunOptions } from '../src/types.js';
 
 // Audit-fix wave AF-19 (race 1): a stop landing between the pending-input
@@ -227,6 +230,62 @@ describe('lane drain stop (AF-19)', () => {
     assert.equal(prep.drainedText, 'follow-up');
     const rec = await getThread(TG_KEY, r.id);
     assert.deepEqual(rec?.pendingInput, []);
+  });
+
+  it('DS6: an answer the run already used starts no extra turn; what else waits still runs', async () => {
+    const USED = 'vi-00000000000a';
+    const OPEN = 'vi-00000000000b';
+    mkdirSync(join(home, 'pa-home', 'voice-inbox'), { recursive: true });
+    const db = new Database(voiceInboxLedgerPath());
+    db.exec('CREATE TABLE tasks (task_id TEXT PRIMARY KEY, state TEXT)');
+    db.prepare("INSERT INTO tasks VALUES (?, 'running'), (?, 'running')").run(USED, OPEN);
+    const answer = `[Voice inbox task ${USED}] Answer for ir-00000000000a is at /answers/a.txt — read it; never repeat its value in chat. Continue the task from where it paused, then finish with task_complete.py.`;
+    const other = `[Voice task ${OPEN}] and the second city?`;
+    /** One run that reads its answer while it works, closes its task and ends. */
+    const drive = async (waiting: string[], serves: string[]): Promise<{ id: string; turns: string[]; fired: string[] }> => {
+      db.prepare("UPDATE tasks SET state = 'running' WHERE task_id = ?").run(USED);
+      const created = await createThread(TG_KEY, { title: 't-one', goal: `[Voice task ${USED}] sign in`, workdir: home, voiceTaskIds: serves });
+      assert.ok(created.ok);
+      const turns: string[] = [];
+      const fired: string[] = [];
+      await executeLaneThread({
+        key: TG_KEY,
+        thread: created.thread,
+        adapter: fakeAdapter([], {}, {
+          prepareDispatch: async (input) => {
+            turns.push(input.drainedText);
+            return { prompt: 'p', options: { resource: input.resource, isCancelled: input.isCancelled } as RunOptions };
+          },
+          fire: (claimed) => { fired.push(...claimed.map((c) => c.id)); },
+        }),
+        dispatch: async () => {
+          if (turns.length === 1) {
+            for (const text of waiting) assert.ok((await queueThreadInput(TG_KEY, created.thread.id, text)).ok);
+            db.prepare("UPDATE tasks SET state = 'done' WHERE task_id = ?").run(USED);
+          }
+          return { worker: 'wa', result: { success: true, output: 'signed in', exitCode: 0 } };
+        },
+      });
+      return { id: created.thread.id, turns, fired };
+    };
+    try {
+      const both = await drive([answer, other], [USED, OPEN]);
+      assert.deepEqual(both.turns, ['', other], 'only the open message gets a turn');
+
+      for (const serves of [[USED, OPEN], [USED]]) {
+        const next = await createThread(TG_KEY, { title: 't-two', goal: 'goal two', workdir: home });
+        assert.ok(next.ok);
+        await updateThread(TG_KEY, next.thread.id, { status: 'queued' });
+        const alone = await drive([answer], serves);
+        assert.deepEqual(alone.turns, [''], 'the used answer starts no turn');
+        const rec = await getThread(TG_KEY, alone.id);
+        assert.equal(rec?.status, 'done', 'a finished run stays finished');
+        assert.deepEqual(rec?.pendingInput, [], 'and the answer does not wait for the next message');
+        assert.deepEqual(alone.fired, [next.thread.id], 'the lane goes on with what waited');
+      }
+    } finally {
+      db.close();
+    }
   });
 
   it('DS5: the store primitive', async () => {

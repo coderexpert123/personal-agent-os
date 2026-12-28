@@ -4,6 +4,7 @@ import { resolveStateDir, findLatestStateFile, relocatedClaudeProjectsDir } from
 import type { RateLimitParseResult } from './rate-limits.js';
 import { DEFAULT_COOLDOWN_MINUTES, BURST_RETRY_COOLDOWN_S } from './rate-limits.js';
 import { formatIST } from './ist.js';
+import { log } from './lib/log.js';
 
 export interface ApiErrorEvent {
   status: number;
@@ -447,6 +448,11 @@ function extractMinutesFromText(text: string, worker?: string): { minutes: numbe
 
   // Absolute timestamp (non-zclaude, or zclaude without relative duration)
   if (absMinutes !== null) {
+    // A date and time with no zone, from a provider whose zone is not known, can be hours out.
+    // The systemic D15 detector counts these lines.
+    if (absMatch && !absMatch[7] && !isZclaude) {
+      log('warn', 'rate-limits', `reset time zone assumed: ${worker ?? 'claude'} wrote ${absMatch.slice(1, 4).join('-')} ${absMatch.slice(4, 7).join(':')}`);
+    }
     return {
       minutes: absMinutes,
       source: absSource,

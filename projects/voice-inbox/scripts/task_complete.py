@@ -59,6 +59,22 @@ Because conversation_meta and suggested_items stay untouched,
 than applied — combined with `--replace-routing-receipt` they are refused
 at parse time instead (exit 2, before the ledger is touched).
 
+A close leaves alone a request another live run holds (AI-615, PA-10, PA-58;
+rules in `_live_runs.py`). The row's `worker_dispatch_id` names the holder, and
+a `PA_HOME/worker-pids` row with that id and a running pid makes it live. A step
+from another run takes the hold only when that run replaced the holder (same lane
+and not started before it, or the request moved to the run's topic); a replaced
+or batch run only posts, and its `task.failed` is refused. A run's start time is
+its registry row's, or for its own missing row `PA_WORKER_STARTED_AT`. A worker's
+own final close and part are refused only by a later run of its own lane: after a
+move both runs may live, and either answer is good. A missing or `unknown` lane
+never blocks them, and a caller without a dispatch id is never refused a close.
+A batched message is held by a live run on another lane as well, whatever the
+order. It then stays open and is listed in `turn_uncovered`; naming it in
+`--covers` or `--repair-covers` is refused, and a `--part ... --for` leaves it
+open. Known gap: a newer run in another conversation of the same topic is kept
+off until the old process ends; its next step then takes the hold.
+
 `--attach <path>` (repeatable) attaches a result artifact — a generated
 image, PDF, export — to the finished task. Each file is copied into the
 task's attachment directory (``PA_HOME/voice-inbox/files/<task_id>/``)
@@ -106,7 +122,6 @@ import logging
 import os
 import re
 import secrets
-import shlex
 import shutil
 from pathlib import Path
 import sqlite3
@@ -121,6 +136,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _member_tenant_guard  # noqa: E402  (member-tenant fence, C32)
 import topic_ownership  # noqa: E402  (account-isolation §3.9.6: ONE python twin of the ownership rule)
 import machine_noise  # noqa: E402  (operator directive 2026-12-06: ONE noise table for the gate and the purge)
+from _live_runs import held_by_other_live_run, pid_alive  # noqa: E402  (who works on a request)
 
 # ---------------------------------------------------------------------------
 # BEGIN SHARED LEDGER HELPER
@@ -349,12 +365,22 @@ def set_conversation_meta(conn, conversation_id: str, tenant_id: str, ts: str,
     params: list[object] = []
     if title is not None:
         value = title.strip()[:TITLE_MAX]
-        suppressed = bool(stored_title) and not force and (
+        # A provisional feedback name ("Feedback: …" never stamped) takes one
+        # curated "Feedback: …" name past every gate; the write stamps it.
+        names_feedback = (not title_if_absent and "title_updated_at" in cols
+                          and not values.get("title_updated_at")
+                          and stored_title.startswith("Feedback: ")
+                          and value.startswith("Feedback: ") and value.strip() != stored_title)
+        # The placeholder sent back is not a name, not even under force.
+        echo = (value.strip() == stored_title and stored_title.startswith("Feedback: ")
+                and "title_updated_at" in cols and not values.get("title_updated_at"))
+        suppressed = bool(stored_title) and (echo or not force) and not names_feedback and (
             title_if_absent
             or summary_containment(summary_tokens(value), summary_tokens(stored_title))
             >= TITLE_STICKY_MIN_OVERLAP
             or title_age_h < TITLE_STICKY_MIN_AGE_HOURS)
-        if not suppressed and bool(stored_title) and not force and not title_if_absent:
+        if (not suppressed and bool(stored_title) and not force and not title_if_absent
+                and not names_feedback):
             title_overlap = summary_containment(summary_tokens(value), summary_tokens(stored_title))
             if (task_count >= FLIP_GUARD_MIN_CONVERSATION_TASKS
                     and title_overlap < TITLE_FLIP_MAX_OVERLAP):
@@ -639,6 +665,39 @@ for _stream in (sys.stdout, sys.stderr):
 # END SHARED LEDGER HELPER
 
 
+def feedback_name_refusal(task_id: str, title: str | None) -> str | None:
+    """The refusal for a worker close that would leave a provisional feedback
+    name (title "Feedback: …", title_updated_at NULL) without a curated one;
+    None when the close may go ahead. Read-only, so it runs before anything is
+    written. A finished task and a pre-migration ledger are never refused."""
+    conn = open_ledger()
+    try:
+        cols = {c[1] for c in conn.execute("PRAGMA table_info(conversation_meta)").fetchall()}
+        if "title_updated_at" not in cols:
+            return None
+        row = conn.execute(
+            "SELECT t.state, m.title, m.title_updated_at FROM tasks t"
+            " JOIN conversation_meta m ON m.conversation_id = t.conversation_id"
+            " WHERE t.task_id = ?", (task_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None or row[0] in TERMINAL_TASK_STATES or row[2]:
+        return None
+    stored = (row[1] or "").strip()
+    if not stored.startswith("Feedback: "):
+        return None
+    name = (title or "").strip()
+    topic, _, ask = name.removeprefix("Feedback: ").partition(" \u2014 ")
+    if (name.startswith("Feedback: ") and topic.strip() and ask.strip()
+            and len(name) <= TITLE_MAX and name != stored):
+        return None
+    return (f'this feedback thread still has the placeholder name "{stored}". Nothing was '
+            'written. Re-run the same command with a better --title: "Feedback: <topic> \u2014 '
+            '<what the operator is complaining about or asking for>", 60 characters at most, '
+            'in your own plain words (never the message copied or cut off). Between the two parts '
+            'put the long dash \u2014 with a space on each side; a hyphen is not accepted.')
+
+
 _NEGATED_RE = re.compile(r"\b(?:not|no|never|cannot|yet|\w+n['\u2019]t)\b", re.IGNORECASE)
 
 
@@ -742,17 +801,21 @@ def keep_note_values(raw) -> list[str]:
 # directing the operator to the Passwords page. This prevents accidental
 # leakage of credentials into chat/answers.
 #
-# The vault script is resolved from this file's location: <repo>/pa/scripts/
-# credential_vault.py. Interpreter is sys.executable. 15s timeout.
-# Test seam: env PA_VAULT_VALUES_CMD — if set, run that command line
-# (shlex-split, no shell) and parse its stdout as the JSON array, so tests
-# never touch the real vault.
-# Fail OPEN: missing script, timeout, non-zero exit, or non-JSON output all
-# produce one stderr warning line and NO refusal.
+# The store is decrypted in this process (pa/scripts/credential_vault.py,
+# secret_values): no command to override and no timeout to run out.
+# Fail CLOSED: no store means nothing to leak, but a store that exists and
+# cannot be read refuses the close so the worker retries.
 # ---------------------------------------------------------------------------
-VAULT_VALUES_TIMEOUT = 15.0
 REFUSAL_MESSAGE = ("refused: the answer contains a saved password. Never show "
                    "passwords in answers — say it is on the Passwords page in Settings.")
+VAULT_UNAVAILABLE_MESSAGE = ("refused: the saved passwords could not be read, so this answer "
+                             "was not checked for them. Nothing was saved. Retry the close.")
+# Run under another interpreter when this one lacks the crypto package: the
+# texts go in on stdin and only a verdict comes back.
+_VAULT_VERDICT_SNIPPET = (
+    "import json, sys; sys.path.append(sys.argv[1]); import credential_vault as v; "
+    "texts = json.load(sys.stdin); "
+    "print('LEAK' if any(s and s in t for s in v.secret_values() for t in texts) else 'CLEAN')")
 
 
 def _read_text_best_effort(path: str) -> str | None:
@@ -787,7 +850,8 @@ def _collect_answer_texts(args: argparse.Namespace) -> list[str]:
     """Every operator-visible text this run can persist: --summary, --short,
     --recap, --next, --title, --suggest, --long, the --long-file body, the
     --structured file (raw and every decoded JSON string), --reason (a failed
-    card's reason / a repair's progress step) and --trigger-summary."""
+    card's reason / a repair's progress step), --trigger-summary and
+    --keep-note."""
     texts: list[str] = []
     for value in (args.summary, args.short, args.recap, args.next, args.title,
                   getattr(args, "long", None), getattr(args, "reason", None),
@@ -796,6 +860,10 @@ def _collect_answer_texts(args: argparse.Namespace) -> list[str]:
             texts.append(value)
     if args.suggest:
         texts.extend(s for s in args.suggest if s)
+    keep_note = getattr(args, "keep_note", None)
+    if keep_note:  # as given, and as stored (spaces collapsed)
+        texts.extend(keep_note)
+        texts.extend(keep_note_values(keep_note))
     long_file = getattr(args, "long_file", None)
     if long_file:
         body = _read_text_best_effort(long_file)
@@ -826,65 +894,48 @@ def refuse_secret_leak() -> NoReturn:
     fail(REFUSAL_MESSAGE, code=2)
 
 
-def _get_vault_values() -> list[str] | None:
-    """Run credential_vault.py values and return the list of secrets.
-    
-    Returns None on any failure (fail-open), or the list of secret strings.
-    """
-    # Test seam: allow overriding the command for testing
-    cmd_override = os.environ.get("PA_VAULT_VALUES_CMD")
-    if cmd_override:
-        try:
-            cmd = shlex.split(cmd_override)
-        except ValueError:
-            print("vault leak guard: failed to parse PA_VAULT_VALUES_CMD", file=sys.stderr)
-            return None
-    else:
-        vault_script = _vault_script_path()
-        if not vault_script.exists():
-            print("vault leak guard: credential_vault.py not found", file=sys.stderr)
-            return None
-        cmd = [sys.executable, str(vault_script), "values"]
-    
+def _vault_store_exists() -> bool:
+    """credential_vault.py's STORE_PATH, known without its crypto import."""
+    home = Path(os.environ.get("PA_HOME") or (Path.home() / ".pa"))
+    return (home / "vault" / "credentials.enc").exists()
+
+
+def _fallback_pythons() -> list[str]:
+    """~/.pa-python, then the account's own ~/.local/bin/python3 (an account
+    set up from another one's has only that). Never PATH or an env variable:
+    they are the worker's to choose."""
+    sub = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+    paths = (Path.home().joinpath(".pa-python", *sub), Path.home() / ".local" / "bin" / "python3")
+    return [str(p) for p in paths if os.access(p, os.X_OK)]
+
+
+def _texts_leak(texts: list[str]) -> bool:
+    """True when a saved secret appears in `texts`. Raises when it cannot tell."""
+    if not _vault_store_exists():
+        return False
+    script_dir = str(_vault_script_path().parent)
     try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=VAULT_VALUES_TIMEOUT,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except subprocess.TimeoutExpired:
-        print("vault leak guard: credential_vault.py values timed out", file=sys.stderr)
-        return None
-    except OSError as e:
-        print(f"vault leak guard: failed to run credential_vault.py ({e})", file=sys.stderr)
-        return None
-    
-    if result.returncode != 0:
-        print(f"vault leak guard: credential_vault.py values exited {result.returncode}", file=sys.stderr)
-        return None
-    
-    try:
-        values = json.loads(result.stdout.strip())
-    except json.JSONDecodeError:
-        print("vault leak guard: credential_vault.py values returned invalid JSON", file=sys.stderr)
-        return None
-    
-    if not isinstance(values, list):
-        print("vault leak guard: credential_vault.py values returned non-array JSON", file=sys.stderr)
-        return None
-    
-    # Filter to strings only
-    return [v for v in values if isinstance(v, str)]
+        sys.path.append(script_dir)
+        import credential_vault
+    except ImportError:
+        for python in _fallback_pythons():
+            result = subprocess.run(
+                [python, "-I", "-c", _VAULT_VERDICT_SNIPPET, script_dir],
+                input=json.dumps(texts), capture_output=True, text=True)
+            verdict = result.stdout.strip()
+            if result.returncode == 0 and verdict in ("LEAK", "CLEAN"):
+                return verdict == "LEAK"
+        raise RuntimeError("no interpreter here can read the vault")
+    finally:
+        sys.path.remove(script_dir)
+    return any(s and s in text for s in credential_vault.secret_values() for text in texts)
 
 
 def check_secret_leak(args: argparse.Namespace) -> bool:
     """Check if any vault secret appears in the answer texts.
     
     Returns True if a leak was detected and the completion should be refused.
-    Returns False if no leak or fail-open (vault unavailable).
+    Refuses the close itself when a vault exists and cannot be read.
     """
     if _member_tenant_guard.is_member():
         # Members cannot read the vault (credential_vault.py refuses them by
@@ -893,22 +944,11 @@ def check_secret_leak(args: argparse.Namespace) -> bool:
         logging.getLogger("task_complete").info(
             "vault leak guard skipped: member role cannot read the vault")
         return False
-    vault_values = _get_vault_values()
-    if vault_values is None:
-        # Fail open - vault unavailable, allow completion
-        return False
-    
-    if not vault_values:
-        # No secrets in vault, nothing to check
-        return False
-    
-    answer_texts = _collect_answer_texts(args)
-    for text in answer_texts:
-        for secret in vault_values:
-            if secret and secret in text:
-                return True
-    
-    return False
+    try:
+        return _texts_leak(_collect_answer_texts(args))
+    except (Exception, SystemExit) as exc:  # the class only: a message may quote the store
+        print(f"vault leak guard: {exc.__class__.__name__}", file=sys.stderr)
+        fail(VAULT_UNAVAILABLE_MESSAGE, code=2)
 
 
 # ---------------------------------------------------------------------------
@@ -1304,12 +1344,8 @@ def wall_of_paragraphs_refusal(text: str | None) -> str | None:
 # watch-job row whose source.originTaskId names the task. The refusal names
 # the arm recipe, so the way out is the rule's own instruction: arm the
 # return first, then complete again — or finish the work and answer with
-# what IS done. The phrase list is the python twin of PROMISE_PHRASES in
-# pa/src/lib/promise-critic.ts (the ONE promise vocabulary, also the bot and
-# PWA lane critic's); pinned list-equal by
-# tests/test_task_complete_promise_guard.py — edit both together.
-# Matching is contiguous-substring, case-insensitive — the same match the TS
-# critic runs — so negations ("I won't follow up", "will not resume") and
+# what IS done. PROMISE_PHRASES below is the only list of these shapes.
+# Matching is contiguous-substring, case-insensitive, so negations ("I won't follow up", "will not resume") and
 # past tense ("I resumed") never fire, because no phrase is a substring of
 # them.
 # ---------------------------------------------------------------------------
@@ -1531,11 +1567,11 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
         text = text[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(text)
-    except (ValueError, TypeError):
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def unresolved_cr_followup(conn, task_ids: list[str], home: str | None = None) -> tuple[str, str] | None:
@@ -2035,11 +2071,15 @@ def attention_body(short: str | None, summary: str | None, recap: str | None) ->
     return body
 
 
-def fire_attention_ping(title: str, body: str) -> None:
+def fire_attention_ping(title: str, body: str, conversation_id: str | None = None) -> None:
+    """`conversation_id` makes a tap open that conversation and gives the
+    notification its own group; without it `pa ping` groups by title."""
+    url = f"./#c={conversation_id}" if conversation_id else None
     log_path = os.environ.get("PA_ATTENTION_LOG")
     if log_path:
         with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"title": title, "body": body}, ensure_ascii=False) + "\n")
+            fh.write(json.dumps({"title": title, "body": body, **({"url": url} if url else {})},
+                                ensure_ascii=False) + "\n")
         return
     if os.environ.get("PA_NOTIFY_DISABLED") == "1":
         return
@@ -2053,7 +2093,8 @@ def fire_attention_ping(title: str, body: str) -> None:
             json.dump({"title": title, "body": body}, handle, ensure_ascii=False)
         # --no-pwacard: the ledger row is already the durable card; the pwaCard leg would mint a duplicate.
         subprocess.Popen(
-            [exe, "ping", "--payload-file", payload_path, "--cleanup", "--no-pwacard"],
+            [exe, "ping", "--payload-file", payload_path, "--cleanup", "--no-pwacard",
+             *(["--url", url] if url else [])],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -3037,9 +3078,10 @@ def close_turn_members(conn, caller_id: str, covers: list[str] | None = None,
     caller's stored value, and members inherit the same). Returns a tuple
     `(closed, uncovered)` where `closed` are member ids closed `done` with the
     answer copied, and `uncovered` are member ids this reply did NOT close and
-    left exactly as they were (a failed member with no coverage, or a live one
-    the worker declared `--uncovered`). Members in `awaiting_input` or other
-    states are skipped with stderr lines and do not appear in either list.
+    left exactly as they were (a failed member with no coverage, a live one the
+    worker declared `--uncovered`, or one another live run holds). Members in
+    `awaiting_input` or other states are skipped with stderr lines and do not
+    appear in either list.
 
     Coverage (2026-11-09, "it should fail during the reply itself"): a member
     is covered when the worker declared it (`covers` / `covers_all` -> a
@@ -3122,11 +3164,23 @@ def close_turn_members(conn, caller_id: str, covers: list[str] | None = None,
                            (member,)).fetchone()
         states[member] = row[0] if row is not None else "missing"
 
+    # A message another live run works on is that run's to answer: its fresh
+    # progress steps are its own work, not coverage by this reply.
+    held = {m for m in members
+            if states[m] in ("routed", "running", "failed") and m not in declared_uncovered
+            and held_by_other_live_run(conn, m)}
+    named_held = [m for m in members if m in held and m in declared_covers]
+    if named_held:
+        fail(f"{', '.join(named_held)}: another helper is working on this message right now, "
+             "so this reply cannot cover it. Nothing was written. Run task_complete.py again "
+             "without --covers for it; it stays open for that helper's answer")
+
     # Phase 1 - declarations. An explicit --uncovered wins over everything
     # (no marker, no close); --covers / --covers-all write the worker-authored
     # marker on live or failed members (awaiting_input etc. are never touched).
     for member in members:
-        if member in declared_uncovered or states[member] not in ("routed", "running", "failed"):
+        if (member in declared_uncovered or member in held
+                or states[member] not in ("routed", "running", "failed")):
             continue
         if member in declared_covers or covers_all:
             record_coverage_declaration(conn, member, caller_id)
@@ -3138,10 +3192,10 @@ def close_turn_members(conn, caller_id: str, covers: list[str] | None = None,
     for member in members:
         member_marker_ts = newest_turn_marker_ts(conn, member)
         floor_ts = member_marker_ts if member_marker_ts is not None else caller_marker_ts
-        covered_by_member[member] = (member not in declared_uncovered
+        covered_by_member[member] = (member not in declared_uncovered and member not in held
                                      and member_covered(conn, member, floor_ts))
         if (states[member] in ("routed", "running") and member not in declared_uncovered
-                and not covered_by_member[member]):
+                and member not in held and not covered_by_member[member]):
             refused.append(member)
     if refused:
         fail(uncovered_refusal(conn, caller_id, refused))
@@ -3152,6 +3206,12 @@ def close_turn_members(conn, caller_id: str, covers: list[str] | None = None,
     for member in members:
         state = states[member]
         covered = covered_by_member[member]
+
+        if member in held:
+            print(f"task_complete.py: turn member {member} was left open: another helper"
+                  " is working on it", file=sys.stderr)
+            uncovered.append(member)
+            continue
 
         if state in ("routed", "running"):
             if member in declared_uncovered:
@@ -3263,10 +3323,13 @@ def run_repair(args: argparse.Namespace) -> None:
                         and failed_payload.get("turn_group") == group):
                     fail(f"{member} did not fail as 'uncovered' in group {group} (a real "
                          "dispatch failure is never repaired here)")
+                if held_by_other_live_run(conn, member):
+                    fail(f"{member}: another helper is working on this message right now - "
+                         "nothing was repaired")
             for member in members:
                 record_coverage_declaration(
                     conn, member, args.task,
-                    step=f"Coverage declared after the fact: {args.reason.strip()}")
+                    step=f"Added afterwards: {args.reason.strip()}")
                 transition_task(conn, member, "done", "task.completed",
                                 {"answered_in": args.task, "turn_group": group},
                                 sets=member_sets, allow_failed_turn_member=True)
@@ -3451,45 +3514,6 @@ def parse_async_note(note: object) -> tuple[str, str | None, str | None] | None:
     if len(rest) == 1 and rest[0] in ASYNC_NOTE_SUB_TOKENS:
         return state, note_task_id, None
     return state, note_task_id, (rest[-1] if rest else None)
-
-
-def pid_alive(pid: object) -> bool:
-    """True when `pid` names a running process — twin of the TS isProcessAlive
-    (`process.kill(pid, 0)`, EPERM counting as alive). Windows has no signal 0
-    (os.kill there TERMINATES the process), so the Win32 handle query stands in;
-    a pid we may not open reads as alive, exactly as EPERM does."""
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        if os.name == "nt":
-            import ctypes
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            STILL_ACTIVE = 259
-            ERROR_INVALID_PARAMETER = 87
-            kernel32 = ctypes.windll.kernel32
-            kernel32.OpenProcess.restype = ctypes.c_void_p
-            kernel32.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
-            kernel32.GetExitCodeProcess.argtypes = (ctypes.c_void_p,
-                                                    ctypes.POINTER(ctypes.c_ulong))
-            kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
-            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-            if not handle:
-                # No such pid is the only "definitely dead" answer; any other
-                # failure (access denied, protected process) means it exists.
-                return kernel32.GetLastError() != ERROR_INVALID_PARAMETER
-            try:
-                code = ctypes.c_ulong()
-                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                    return True
-                return code.value == STILL_ACTIVE
-            finally:
-                kernel32.CloseHandle(handle)
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except OSError:
-        return False
 
 
 def read_lane_records(path: str, now: float) -> list[dict]:
@@ -3708,6 +3732,10 @@ def close_member_from_part(conn, caller: dict, member_id: str, key: str,
     if member_marker is None or member_marker.get("turn_group") != group:
         return None
     if row[1] in ("routed", "running"):
+        if held_by_other_live_run(conn, member_id):
+            print(f"task_complete.py: turn member {member_id} was left open: another helper"
+                  " is working on it", file=sys.stderr)
+            return None
         try:
             transition_task(conn, member_id, "done", "task.completed",
                             {"answered_in": caller["task_id"], "turn_group": group,
@@ -3791,7 +3819,6 @@ def run_part(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     if check_secret_leak(args):
         refuse_secret_leak()
 
-    caller = (os.environ.get("PA_WORKER_DISPATCH_ID") or "").strip()
     conn = open_ledger()
     try:
         with conn:
@@ -3802,10 +3829,9 @@ def run_part(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
             task = dict(row)
             if task["state"] in TERMINAL_TASK_STATES:
                 fail(f"task {args.task} is {task['state']}; no further parts are accepted")
-            row_dispatch = (task.get("worker_dispatch_id") or "").strip()
-            if row_dispatch and caller != row_dispatch:
-                fail(f"task {args.task} is held by another run (dispatch {row_dispatch}); a part "
-                     "is accepted only from the run that holds the task")
+            if held_by_other_live_run(conn, args.task, final_close=True):
+                fail(f"another helper now has this request ({args.task}): this part was not sent. "
+                     "Nothing was written")
             if args.part_for is not None:
                 fr = conn.execute("SELECT tenant_id, conversation_id FROM tasks WHERE task_id = ?",
                                   (args.part_for,)).fetchone()
@@ -4113,6 +4139,8 @@ def main(argv: list[str] | None = None) -> None:
             if value:
                 parser.error(f"--repair-title takes only --conversation-id/--title; "
                              f"drop {flag}")
+        if check_secret_leak(args):
+            refuse_secret_leak()
         run_repair_title(args)
         return
 
@@ -4375,6 +4403,16 @@ def main(argv: list[str] | None = None) -> None:
             fail(f"--structured: invalid JSON in {args.structured}: {exc}")
         result_structured_json = validate_structured(parsed, args.structured)
 
+    # A worker's close names a feedback thread (machine closes carry no
+    # dispatch id). Checked before the attachment copies and the ledger work.
+    if (not (args.create or args.glance or args.replace_routing_receipt)
+            and (os.environ.get("PA_WORKER_DISPATCH_ID") or "").strip()):
+        name_refusal = feedback_name_refusal(args.task, args.title)
+        if name_refusal:
+            # fail()'s JSON escapes the dash; this copy is the one to copy from.
+            print(name_refusal, file=sys.stderr)
+            fail(name_refusal)
+
     # Result artifacts copy BEFORE the ledger work (task_blocker_ask.py's
     # ordering): every path must exist up front — a missing one fails
     # side-effect-free — and a later refusal keeps the copies as evidence.
@@ -4530,6 +4568,15 @@ def main(argv: list[str] | None = None) -> None:
                     if is_salvage:
                         message += (" — this task was closed by an automatic salvage closure with no dispatch identity; pass --replace-routing-receipt to replace it with your answer")
                     fail(message)
+
+            # A timed-out run that outlived its replacement in the same lane must
+            # not answer over it. A routing receipt being replaced is exempt: its row
+            # can still name the routing run, whose answer is the one being corrected.
+            if (caller_dispatch_id is not None
+                    and not (replace_mode and is_routing_receipt)
+                    and held_by_other_live_run(conn, args.task, final_close=True)):
+                fail(f"another helper now has this request ({args.task}): stop without "
+                     "answering. Nothing was written")
 
             # Live background-run seam (2026-10-29, turn lifecycle; extended
             # 2026-12-16 to the whole conversation): the turn is not finished
@@ -4702,6 +4749,7 @@ def main(argv: list[str] | None = None) -> None:
                          (os.environ.get("PA_WORKER_EFFORT") or "").strip() or None),
                     ]
             parked_closed: list[str] = []
+            uncovered_members: list[str] = []
             if replace_mode:
                 # State stays `done` — this is a receipt REPLACEMENT, not a
                 # state transition, so transition_task's source-state gate
@@ -4890,8 +4938,11 @@ def main(argv: list[str] | None = None) -> None:
     # opened (2026-09-11) — the mirror is what reaches the operator.
     if not args.glance:
         fire_attention_ping(
-            args.title or f"Task done — {args.task}",
+            args.title or "Ready",
             attention_body(args.short, args.summary, args.recap),
+            # "Ready" is every untitled completion's title: grouped by it, one
+            # would silently replace another.
+            None if args.title else task["conversation_id"],
         )
     if origin_topic:
         fire_origin_delivery(origin_topic, args.task, args.summary)
@@ -4900,6 +4951,8 @@ def main(argv: list[str] | None = None) -> None:
               "cancelled_pending_inputs": cancelled_pending_inputs}
     if parked_closed:
         result["parked_covered"] = parked_closed
+    if uncovered_members:
+        result["turn_uncovered"] = uncovered_members
     if attached:
         result["attachments"] = [name for name, _ in attached]
         result["attachment_paths"] = [path for _, path in attached]

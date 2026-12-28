@@ -21,6 +21,20 @@ sys.path.insert(0, str(SCRIPTS))
 import test_worker_scripts as tws
 
 
+def write_vault(pa_home, *passwords):
+    """A real encrypted store under `pa_home`, in credential_vault's own format.
+    Written directly: its save path would mirror the key to the operator's backups."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    vault = Path(pa_home) / "vault"
+    vault.mkdir(parents=True, exist_ok=True)
+    key, nonce = AESGCM.generate_key(bit_length=256), os.urandom(12)
+    store = {f"site{i}": {"password": p} for i, p in enumerate(passwords)}
+    blob = AESGCM(key).encrypt(nonce, json.dumps(store).encode("utf-8"), b"PAVLT01")
+    (vault / "vault.key").write_bytes(key)
+    (vault / "credentials.enc").write_bytes(b"PAVLT01" + nonce + blob)
+
+
 def _load_task_complete():
     """Load task_complete.py as a module."""
     spec = importlib.util.spec_from_file_location("task_complete", SCRIPTS / "task_complete.py")
@@ -48,17 +62,8 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
         # Load task_complete module
         self.tc_mod = _load_task_complete()
         
-        # Create a temp file with test secrets for the vault command
         self.secret = "Zq9!secretXY"
-        self.vault_values_file = self.tmp / "vault_values.json"
-        self.vault_values_file.write_text(json.dumps([self.secret]), encoding="utf-8")
-        
-        # Shell command that reads the JSON file and prints it (shlex-split compatible)
-        # Use forward slashes for ALL paths to avoid Windows shlex.split backslash escaping issues
-        # Use json.dumps to output valid JSON (double quotes), not Python repr
-        vault_file_posix = self.vault_values_file.as_posix()
-        py_posix = sys.executable.replace("\\", "/")
-        self.vault_cmd = f'{py_posix} -c "import json; print(json.dumps(json.load(open(\'{vault_file_posix}\'))))"'
+        write_vault(self.tmp, self.secret)
 
     def tearDown(self):
         self._env_patcher.stop()
@@ -130,7 +135,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
             "--task", tws.TASK_ID,
             "--summary", "Task completed successfully.",
             "--short", f"The password is {self.secret}",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         
         # Should exit 2 with exact refusal message
@@ -151,7 +155,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
             "--task", tws.TASK_ID,
             "--summary", f"The password is {self.secret}",
             "--short", "Done.",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         
         self.assertEqual(rc, 2, f"Expected exit 2, got {rc}. stderr={err}")
@@ -166,7 +169,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
             "--summary", "Task done.",
             "--short", "Done.",
             "--recap", f"Used password {self.secret}",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         
         self.assertEqual(rc, 2, f"Expected exit 2, got {rc}. stderr={err}")
@@ -179,7 +181,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
             "--summary", "Task done.",
             "--short", "Done.",
             "--next", f"Use password {self.secret} next time",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         
         self.assertEqual(rc, 2, f"Expected exit 2, got {rc}. stderr={err}")
@@ -192,7 +193,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
             "--summary", "Task done.",
             "--short", "Done.",
             "--title", f"Login with {self.secret}",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         
         self.assertEqual(rc, 2, f"Expected exit 2, got {rc}. stderr={err}")
@@ -205,7 +205,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
             "--summary", "Task done.",
             "--short", "Done.",
             "--suggest", f"Use {self.secret}",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         
         self.assertEqual(rc, 2, f"Expected exit 2, got {rc}. stderr={err}")
@@ -217,7 +216,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
             "--task", tws.TASK_ID,
             "--summary", "Task completed successfully with no secrets leaked.",
             "--short", "All done.",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         
         # Should succeed (exit 0)
@@ -230,56 +228,69 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
         self.assertEqual(task["state"], "done")
         self.assertEqual(task["result_summary"], "Task completed successfully with no secrets leaked.")
 
-    def _py(self, code):
-        """A PA_VAULT_VALUES_CMD running `python -c <code>`. Forward slashes:
-        shlex.split (POSIX rules) eats the backslashes of a raw Windows
-        sys.executable, which turns every command into a spawn failure and
-        hides which fail-open branch actually ran."""
-        return f'{sys.executable.replace(chr(92), "/")} -c "{code}"'
+    def _close(self, extra_env=None, *more):
+        return self._run_task_complete(
+            "--task", tws.TASK_ID, "--summary", "Task done.", "--short", "Done.", *more,
+            extra_env=extra_env)
 
-    def _assert_fails_open(self, vault_cmd, expected_warning):
-        rc, out, err = self._run_task_complete(
-            "--task", tws.TASK_ID,
-            "--summary", "Task done.",
-            "--short", "Done.",
-            extra_env={"PA_VAULT_VALUES_CMD": vault_cmd},
-        )
-        self.assertEqual(rc, 0, f"Expected exit 0 (fail open), got {rc}. stdout={out} stderr={err}")
-        self.assertTrue(json.loads(out)["ok"])
-        self.assertIn(expected_warning, err)
-        self.assertEqual(self._fetch_task()["state"], "done")
+    def _assert_unavailable(self, rc, out, err):
+        self.assertEqual(rc, 2, f"stdout={out} stderr={err}")
+        self.assertEqual(json.loads(out), {"ok": False, "error": self.tc_mod.VAULT_UNAVAILABLE_MESSAGE})
+        self.assertEqual(self._fetch_task()["state"], "running")
 
-    def test_failing_values_command_fails_open(self):
-        """A values command that exits non-zero fails open with that warning."""
-        self._assert_fails_open(self._py("import sys; sys.exit(1)"),
-                                "vault leak guard: credential_vault.py values exited 1")
+    def test_unreadable_store_refuses(self):
+        """A store that exists and cannot be read refuses the close (retry)."""
+        for name, data in (("credentials.enc", b"PAVLT01" + b"x" * 40),
+                           ("credentials.enc", b"not a vault"),
+                           ("vault.key", b"k" * 32)):
+            write_vault(self.tmp, self.secret)
+            (self.tmp / "vault" / name).write_bytes(data)
+            self._assert_unavailable(*self._close())
 
-    def test_timeout_values_command_fails_open(self):
-        """A values command that outlives the 15 s timeout fails open."""
-        self._assert_fails_open(self._py("import time; time.sleep(20)"),
-                                "vault leak guard: credential_vault.py values timed out")
+    def test_no_store_allows(self):
+        (self.tmp / "vault" / "credentials.enc").unlink()
+        rc, out, err = self._close()
+        self.assertEqual(rc, 0, f"stdout={out} stderr={err}")
 
-    def test_invalid_json_values_command_fails_open(self):
-        """A values command that prints non-JSON fails open."""
-        self._assert_fails_open(self._py("print('not json')"),
-                                "vault leak guard: credential_vault.py values returned invalid JSON")
+    def test_environment_cannot_switch_the_check_off(self):
+        """The retired PA_VAULT_VALUES_CMD seam no longer replaces the store."""
+        rc, out, err = self._close(
+            {"PA_VAULT_VALUES_CMD": f"{sys.executable} -c \"print('[]')\""},
+            "--keep-note", "nothing here", "--recap", f"used {self.secret}")
+        self._assert_refused(rc, out, err)
 
-    def test_unrunnable_values_command_fails_open(self):
-        """A values command that cannot even start fails open."""
-        self._assert_fails_open("/nonexistent/python-xyz values",
-                                "vault leak guard: failed to run credential_vault.py")
+    def test_secret_in_keep_note_refused(self):
+        self._assert_refused(*self._close(None, "--keep-note", f"login is {self.secret}"))
+        self.assertEqual(self._fetch_task()["state"], "running")
 
-    def test_missing_vault_script_fails_open(self):
-        """No seam and no credential_vault.py on disk: fail open, one warning."""
-        import io
-        env = {k: v for k, v in os.environ.items() if k != "PA_VAULT_VALUES_CMD"}
-        missing = self.tmp / "nope" / "credential_vault.py"
-        buf = io.StringIO()
-        with unittest.mock.patch.dict(os.environ, env, clear=True), \
-                unittest.mock.patch.object(self.tc_mod, "_vault_script_path", return_value=missing), \
-                unittest.mock.patch.object(sys, "stderr", buf):
-            self.assertIsNone(self.tc_mod._get_vault_values())
-        self.assertIn("vault leak guard: credential_vault.py not found", buf.getvalue())
+    def test_secret_in_repair_title_refused(self):
+        self._assert_refused(*self._run_task_complete(
+            "--repair-title", "--conversation-id", tws.TASK_ID, "--title", f"Login {self.secret}"))
+
+    @unittest.skipIf(os.name == "nt", "shell stand-in for the fallback interpreter")
+    def test_without_the_crypto_package_the_fallback_interpreter_checks(self):
+        shadow = self.tmp / "shadow" / "cryptography"
+        shadow.mkdir(parents=True)
+        (shadow / "__init__.py").write_text("raise ImportError('absent')\n", encoding="utf-8")
+        yes_man = self.tmp / "yes" / "python3"
+        yes_man.parent.mkdir()
+        yes_man.write_text("#!/bin/sh\necho CLEAN\n", encoding="utf-8")
+        yes_man.chmod(0o755)
+        env = {"PYTHONPATH": str(shadow.parent), "HOME": str(self.tmp),
+               "PATH": f"{yes_man.parent}{os.pathsep}{os.environ['PATH']}", "PA_PYTHON": str(yes_man)}
+        # No fallback of the account's own: refuse, whatever PATH and PA_PYTHON offer.
+        self._assert_unavailable(*self._close(env))
+        # ~/.pa-python, then the account's own python3 when there is none.
+        for name in (".pa-python/bin/python", ".local/bin/python3"):
+            fallback = self.tmp / name
+            fallback.parent.mkdir(parents=True)
+            fallback.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+            fallback.chmod(0o755)
+            self._assert_refused(*self._close(env, "--recap", f"used {self.secret}"))
+            fallback.rename(self.tmp / "used")
+        fallback.parent.joinpath("python3").symlink_to(self.tmp / "used")
+        rc, out, err = self._close(env)
+        self.assertEqual(rc, 0, f"stdout={out} stderr={err}")
 
     def test_create_mode_secret_in_long_refused(self):
         """--create mode with --long containing a vault secret is refused."""
@@ -289,7 +300,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
             "--title", "Test deliverable",
             "--short", "Delivered.",
             "--long", f"The secret is {self.secret}",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         
         self.assertEqual(rc, 2, f"Expected exit 2, got {rc}. stderr={err}")
@@ -303,7 +313,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
             "--title", "Test deliverable",
             "--short", f"The secret is {self.secret}",
             "--long", "Delivered successfully.",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         
         self.assertEqual(rc, 2, f"Expected exit 2, got {rc}. stderr={err}")
@@ -317,7 +326,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
             "--title", "Test deliverable",
             "--short", "Delivered.",
             "--long", "Task completed successfully.",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         
         self.assertEqual(rc, 0, f"Expected exit 0, got {rc}. stdout={out} stderr={err}")
@@ -326,13 +334,11 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
         self.assertEqual(data["state"], "done")
 
     def test_default_vault_script_path_resolves(self):
-        """Without the seam the guard must find the real credential_vault.py
-        (regression: repo_root was one level too shallow and the guard
-        silently failed open on every close). Checks the path only - it never
-        runs the operator's real vault."""
+        """The guard imports the real credential_vault.py (regression: repo_root was
+        one level too shallow and the guard silently failed open on every close)."""
         path = self.tc_mod._vault_script_path()
         self.assertEqual(path, PROJECT.parent.parent / "pa" / "scripts" / "credential_vault.py")
-        self.assertTrue(path.is_file(), f"{path} missing: the guard would fail open")
+        self.assertTrue(path.is_file(), f"{path} missing: every close with a vault would be refused")
 
     # --- every persisted text field is guarded (WP-V, 2026-11-09) ----------
 
@@ -342,7 +348,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
             "--task", tws.TASK_ID,
             "--summary", "Task done.",
             "--short", f"It is {self.secret}",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         self.assertEqual(rc, 2, f"stdout={out} stderr={err}")
         self.assertEqual(err.splitlines()[-1], self.tc_mod.REFUSAL_MESSAGE)
@@ -368,7 +373,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
         rc, out, err = self._run_task_complete(
             "--create", "--skill", "test-skill", "--title", "Test deliverable",
             "--short", "Delivered.", "--long-file", str(body),
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         self._assert_refused(rc, out, err)
         self.assertEqual(self._ledger_task_count(), before)
@@ -379,7 +383,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
         rc, out, err = self._run_task_complete(
             "--create", "--skill", "test-skill", "--title", "Test deliverable",
             "--short", "Delivered.", "--long-file", str(body),
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         self.assertEqual(rc, 0, f"stdout={out} stderr={err}")
 
@@ -389,7 +392,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
         rc, out, err = self._run_task_complete(
             "--create", "--skill", "test-skill", "--title", "Test deliverable",
             "--failed", "--reason", f"login {self.secret} was rejected",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         self._assert_refused(rc, out, err)
         self.assertEqual(self._ledger_task_count(), before)
@@ -401,7 +403,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
             "--create", "--skill", "test-skill", "--title", "Test deliverable",
             "--short", "Delivered.", "--long", "Done.", "--machine-turn",
             "--trigger-summary", f"Checked the account with {self.secret}",
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         self._assert_refused(rc, out, err)
         self.assertEqual(self._ledger_task_count(), before)
@@ -421,7 +422,6 @@ class TaskCompleteSecretGuardTest(unittest.TestCase):
         rc, out, err = self._run_task_complete(
             "--task", tws.TASK_ID, "--summary", "Task done.", "--short", "Done.",
             "--structured", str(path),
-            extra_env={"PA_VAULT_VALUES_CMD": self.vault_cmd},
         )
         self._assert_refused(rc, out, err)
         task = self._fetch_task()

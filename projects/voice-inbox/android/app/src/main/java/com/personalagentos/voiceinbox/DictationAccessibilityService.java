@@ -386,18 +386,25 @@ public class DictationAccessibilityService extends AccessibilityService {
         && (getPackageName().equals(pkg) || BubbleDenylist.isDenied(pkg));
     boolean canSetText = !denied && hasAction(target, AccessibilityNodeInfo.ACTION_SET_TEXT);
     boolean canPaste = !denied && hasAction(target, AccessibilityNodeInfo.ACTION_PASTE);
-    InsertPlan.Method method = InsertPlan.decide(canSetText, canPaste);
-    if (method == InsertPlan.Method.SET_TEXT) {
-      boolean ok = trySetText(target, text);
-      Log.i(TAG, "dictation insert method=set_text ok=" + ok + " pkg=" + pkg);
-      if (!ok) fallbackToClipboard(text);
-    } else if (method == InsertPlan.Method.PASTE) {
-      boolean ok = tryPaste(target, text);
-      Log.i(TAG, "dictation insert method=paste ok=" + ok + " pkg=" + pkg);
-      if (!ok) fallbackToClipboard(text);
-    } else {
+    final AccessibilityNodeInfo field = target;
+    final String words = text;
+    final String app = pkg;
+    InsertPlan.Method method = InsertPlan.run(canSetText, canPaste, new InsertPlan.Actions() {
+      @Override public boolean setText() {
+        boolean ok = trySetText(field, words);
+        Log.i(TAG, "dictation insert method=set_text ok=" + ok + " pkg=" + app);
+        return ok;
+      }
+
+      @Override public boolean paste() {
+        boolean ok = tryPaste(field, words);
+        Log.i(TAG, "dictation insert method=paste ok=" + ok + " pkg=" + app);
+        return ok;
+      }
+    });
+    if (method == InsertPlan.Method.CLIPBOARD_NOTICE) {
       Log.i(TAG, "dictation insert method=clipboard reason="
-          + (denied ? "denied" : "no-action") + " pkg=" + pkg);
+          + (denied ? "denied" : canSetText || canPaste ? "refused" : "no-action") + " pkg=" + pkg);
       fallbackToClipboard(text);
     }
     recycleNode(target);

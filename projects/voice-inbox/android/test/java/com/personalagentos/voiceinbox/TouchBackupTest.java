@@ -69,6 +69,7 @@ public final class TouchBackupTest {
     check("hold supported", TouchBackupPolicy.supports("hold"));
     check("swipe supported", TouchBackupPolicy.supports("swipe"));
     check("drag supported", TouchBackupPolicy.supports("drag"));
+    check("double supported", TouchBackupPolicy.supports("double"));
     check("type unsupported", !TouchBackupPolicy.supports("type"));
     check("enter unsupported", !TouchBackupPolicy.supports("enter"));
     check("null kind unsupported", !TouchBackupPolicy.supports(null));

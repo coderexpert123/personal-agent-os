@@ -175,6 +175,7 @@ export interface LaneExecutorPa {
   captureLaneSession?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').captureLaneSession;
   isLaneSessionValid?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').isLaneSessionValid;
   laneResumeArgsFor?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').resumeArgsForWorker;
+  laneSessionHasAnswer?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').laneSessionHasAnswer;
   /** WP2c (2026-12-07): pa's ONE worker-cooldown reader — the availability
    *  seam the failover cascade's own eligibility already consults
    *  (rate-limits.ts isWorkerCoolingDown, re-exported from workers.ts).
@@ -242,11 +243,6 @@ export interface LaneExecutorPa {
    *  surface that injects neither still posts in production. */
   runVoiceLedgerScript?: typeof import('../../../pa/dist/src/lib/voice-running-stamp.js').runVoiceLedgerScript;
   voiceInboxWorkerScriptPath?: typeof import('../../../pa/dist/src/lib/voice-running-stamp.js').voiceInboxWorkerScriptPath;
-  /** Promise critic (2026-10-16, moved into pa): the vi-side unarmed_promise
-   *  detector, run at the PA_META harvest seam (the ONE place the server sees
-   *  the reply text). Optional like every seam — absent, the lane harvests
-   *  exactly as before (no violation rows). */
-  runPromiseCritic?: typeof import('../../../pa/dist/src/lib/promise-critic.js').runPromiseCritic;
   /** WP-J build-tier deferral policy (2026-11-05): the ONE ambiguous-deferral
    *  violations writer (the critic pattern, ONE rules-violations.jsonl writer
    *  in pa). Optional like every seam — absent, an ambiguous shape still fails
@@ -960,6 +956,7 @@ export async function prepareLaneDispatch(
   log: LaneLog,
   resume?: LaneResume,
   retry?: LaneRetry,
+  previousStop?: Parameters<NonNullable<LaneExecutorPa['createFailoverHopTracker']>>[0],
 ): Promise<{ prompt: string; options: Record<string, unknown> }> {
   const home = deps.paHomeDir ?? paHome();
   const workdir = join(home, 'topic-brains', job.key);
@@ -1348,6 +1345,7 @@ export async function prepareLaneDispatch(
   let validSessions: Array<LaneResume['session']> = [];
   if (resume !== undefined && deps.pa.isLaneSessionValid !== undefined && deps.pa.laneResumeArgsFor !== undefined) {
     const isValid = deps.pa.isLaneSessionValid;
+    const hasAnswer = deps.pa.laneSessionHasAnswer;
     const resumeArgsFor = deps.pa.laneResumeArgsFor;
     const lineage: LaneSessionEntry[] = resume.lineage !== undefined && resume.lineage.length > 0
       ? [...resume.lineage]
@@ -1383,7 +1381,9 @@ export async function prepareLaneDispatch(
       }
       const paLog = copy !== undefined && copy !== hint ? copy : undefined;
       listed.push({ worker: e.worker, session_id: e.session_id, ...(hint ? { hint } : {}), ...(paLog ? { paLog } : {}) });
-      if (await isValid(session, workdir).catch(() => false)) {
+      // A session that never answered has nothing to resume.
+      if (await isValid(session, workdir).catch(() => false)
+        && (hasAnswer === undefined || await hasAnswer(session, workdir).catch(() => true))) {
         // WP2c (2026-12-07): a captured session whose OWN worker carries an
         // active bench is never RESUMED — resuming is what re-drove a
         // quota-benched worker (operator-observed: a 7-day-window claude
@@ -1572,7 +1572,7 @@ ${resume.drainedText}`,
         } satisfies PaRoutingEnvMeta)
       : {};
 
-  const failoverHops = deps.pa.createFailoverHopTracker?.();
+  const failoverHops = deps.pa.createFailoverHopTracker?.(previousStop);
   // WP-5 (R1): the running stamp's topicKey stays the ROUTING key — the
   // ledger's routed_to is NEVER suffixed, so a suffixed topicKey would never
   // match ownership and member rows would never flip routed→running.
@@ -1716,7 +1716,7 @@ ${resume.drainedText}`,
           stampHook.served(model, info, async (name: string) => (options.getEnv as (w: unknown) => Record<string, string>)(await fullWorker(name))),
       } : {}),
       ...(failoverHops !== undefined ? {
-        onWorkerSwitch: async (p: { from: string; kind: string; classification?: string }) => { failoverHops.onWorkerSwitch(p); },
+        onWorkerSwitch: async (p: { from: string; kind: string; classification?: string; reasonText?: string }) => { failoverHops.onWorkerSwitch(p); },
       } : {}),
       ...(preferredWorker !== undefined ? { preferredWorker } : {}),
       // Carried picks (2026-12-15): every worker the operator picked earlier
@@ -1849,11 +1849,6 @@ export async function runPwaMetaActions(
 ): Promise<string[]> {
   const parsed = deps.pa.parsePaMeta(output);
   const notices: string[] = [];
-  // Promise critic (vi side, 2026-10-16): follow-up mechanisms armed THIS turn,
-  // computed while the accepted actions run (registered watch_job, delivered
-  // question, fired run_skill — the run_skill arming the bot's reply-send seam
-  // cannot see is visible here).
-  let followUpArmed = false;
   // Only time spent waiting on kb_note writes counts against it.
   let kbNoteBudgetMs = deps.kbNoteTimeoutMs ?? KB_NOTE_WAIT_BUDGET_MS;
   const home = deps.paHomeDir ?? paHome();
@@ -1922,8 +1917,6 @@ export async function runPwaMetaActions(
         if (code !== 0) {
           log('warn', `question action for ${taskId} failed (exit ${String(code)}): ${stderr.trim().slice(0, 200)}`, { task_id: taskId, resource: job.resource });
           notices.push('_(question could not be delivered)_');
-        } else {
-          followUpArmed = true;
         }
       }
       continue;
@@ -1975,7 +1968,6 @@ export async function runPwaMetaActions(
         }
         try {
           const reg = await deps.pa.addWatchJob(candidate);
-          if (reg.ok) followUpArmed = true;
           notices.push(
             reg.ok
               ? `_(Watch registered: ${reg.watch?.id ?? ''} — I'll report here when it completes.)_`
@@ -2042,7 +2034,6 @@ export async function runPwaMetaActions(
     if (type === 'run_skill') {
       const skillName = typeof action.skill === 'string' ? action.skill : '';
       if (/^[a-zA-Z0-9_-]+$/.test(skillName) && !deps.pa.PA_META_PROTECTED_SKILLS.has(skillName)) {
-        followUpArmed = true;
         // Operator decision A4 (2026-12-07): the spawned `pa run` is a
         // conversation deliverable — the governing operator pick (the fold's
         // newest, pa's firstManualSelect rule over the SAME tasks.manual_select
@@ -2094,22 +2085,6 @@ export async function runPwaMetaActions(
       continue;
     }
   }
-
-  // Promise critic (vi side, 2026-10-16): the lane dispatch IS the async job,
-  // so a promise-shaped reply that armed no follow-up this turn is the same
-  // unarmed_promise violation the bot logs from its reply-send seam — logged to
-  // the SAME rules-violations.jsonl in the AI-165 record shape (refId null: a
-  // PWA lane mints none). Log-only; the critic never throws and an absent seam
-  // (pa-free test stubs) skips silently. The unified pwa adapter harvests through
-  // this one function, so this is the single vi call site.
-  deps.pa.runPromiseCritic?.({
-      text: parsed.cleaned,
-      chatId: Number(chatIdStr),
-      threadId: Number(threadIdStr),
-      refId: null,
-      asyncJobDispatched: true,
-      followUpArmed,
-    });
 
   // Turn log (§1.8's "into the turn log"): the stripped reply plus every
   // notice, appended under the lane workdir — the lane's own audit record.

@@ -34,13 +34,15 @@ import {
 import { LEDGER_SCHEMA_VERSION, openLedger } from './ledger.js';
 import { bindSqliteDriver } from './sqlite-driver.js';
 import { runSqliteGuard } from './sqlite-guard.js';
-import { createRouter, type ApiRequest, type RouteDeps } from './routes.js';
+import { createRouter, UNAUTHORIZED, type ApiRequest, type RouteDeps } from './routes.js';
+import { ingestTokenOk } from './routes-live.js';
+import type { SettingsModelSignin } from './settings-models.js';
 import { pairGateOpen } from './pair-gate.js';
 import { createScreencastStore } from './screencast-store.js';
 import { createScreencastInputStore } from './screencast-input-store.js';
 import { createRequestLogger, redactPathForLog } from './request-log.js';
 import { edgeFactsOf } from './edge-trust.js';
-import { authenticateSession, resolveJwtSecret, sha256Hex } from './identity.js';
+import { authenticateSession, resolveJwtSecret, sessionTokenHash, sha256Hex } from './identity.js';
 import {
   createEventHub,
   createShellNudge,
@@ -57,6 +59,7 @@ import { WAITING_AUTO_START_GRACE_MS, runWaitingSweep } from './waiting-sweep.js
 import { resumeHeldVoiceAnswers } from './voice-answer.js';
 import { registerRouteQueueKick } from './bridge-writer.js';
 import { conditionalJson } from './conditional-get.js';
+import { acceptsGzip, GZIP_MIN_BYTES, gzipStaticFile, gzipText } from './compress.js';
 import { startDescriptorPublish } from './gateway-publish.js';
 import { startDoctorWatcher, stopDoctorWatcher } from './doctor.js';
 import { prewarmSystemStatus } from './system-status.js';
@@ -93,6 +96,9 @@ const MIME_TYPES: Record<string, string> = {
   '.apk': 'application/vnd.android.package-archive',
 };
 
+/** Static file extensions gzip may compress; APKs and images/audio stay raw. */
+const COMPRESSIBLE_STATIC_EXT = new Set(['.js', '.css', '.html', '.json', '.webmanifest', '.svg']);
+
 /** WS upgrade path, consistent with the relay client URL algorithm (spec D1). */
 export const WS_PATH = '/api/v1/ws';
 
@@ -118,7 +124,7 @@ interface RequestRecord {
   bytesOut: number;
 }
 
-export function serveStatic(pathname: string, res: ServerResponse, record: RequestRecord): void {
+export function serveStatic(pathname: string, res: ServerResponse, record: RequestRecord, acceptEncoding?: string | string[]): void {
   const relative = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
   const target = resolve(STATIC_ROOT, relative);
   // Traversal guard: the resolved path must stay inside public/.
@@ -136,12 +142,22 @@ export function serveStatic(pathname: string, res: ServerResponse, record: Reque
     res.end(JSON.stringify({ ok: false, error: 'not found' }));
     return;
   }
-  const type = MIME_TYPES[extname(target).toLowerCase()] ?? 'application/octet-stream';
+  // Developer notes live in public/ too; the app serves no markdown.
+  if (extname(target).toLowerCase() === '.md') {
+    record.status = 404;
+    record.bytesOut = Buffer.byteLength(JSON.stringify({ ok: false, error: 'not found' }));
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'not found' }));
+    return;
+  }
+  const stat = statSync(target);
+  const ext = extname(target).toLowerCase();
+  const type = MIME_TYPES[ext] ?? 'application/octet-stream';
   const headers: Record<string, string> = { 'content-type': type };
   /* Same hotfix: an explicit length lets Android's downloader finish the file —
    * a streamed response without one can save truncated and fail install. */
   if (type === 'application/vnd.android.package-archive') {
-    headers['content-length'] = String(statSync(target).size);
+    headers['content-length'] = String(stat.size);
   }
   if (relative === 'sw.js') {
     headers['cache-control'] = 'no-cache, no-store, must-revalidate';
@@ -150,11 +166,24 @@ export function serveStatic(pathname: string, res: ServerResponse, record: Reque
   if (shellVer) {
     headers['x-shell-version'] = shellVer;
   }
+  if (COMPRESSIBLE_STATIC_EXT.has(ext) && stat.size >= GZIP_MIN_BYTES && acceptsGzip(acceptEncoding)) {
+    const gz = gzipStaticFile(target, stat.mtimeMs, stat.size);
+    headers['content-encoding'] = 'gzip';
+    headers['vary'] = 'accept-encoding';
+    headers['content-length'] = String(gz.length);
+    res.writeHead(200, headers);
+    record.status = 200;
+    record.bytesOut = gz.length;
+    res.end(gz);
+    return;
+  }
   res.writeHead(200, headers);
   record.status = 200;
-  record.bytesOut = statSync(target).size;
+  record.bytesOut = stat.size;
   createReadStream(target).pipe(res);
 }
+
+const PRE_AUTH_BODY_CAP = 64 * 1024;
 
 /** Buffer the request body with a hard cap; resolve null when over it. */
 function readBody(req: IncomingMessage, capBytes: number): Promise<Buffer | null> {
@@ -167,7 +196,10 @@ function readBody(req: IncomingMessage, capBytes: number): Promise<Buffer | null
       if (size > capBytes) {
         over = true;
         chunks.length = 0;
-        req.destroy();
+        // Read on and discard: a sender cut off mid-body sees a reset, not the
+        // answer. Node's request timeout ends a sender that never finishes.
+        req.removeAllListeners('data');
+        req.resume();
         resolvePromise(null);
         return;
       }
@@ -183,58 +215,79 @@ function readBody(req: IncomingMessage, capBytes: number): Promise<Buffer | null
   });
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, record?: RequestRecord): void {
+function sendJson(res: ServerResponse, status: number, body: unknown, record?: RequestRecord, acceptEncoding?: string | string[]): void {
   // body == null (or undefined) → an EMPTY payload, not the text "null": a
   // 204 (the live-frame pull's no-frame answer) must not carry a body, and
   // Node refuses non-empty writes on one (ERR_HTTP_BODY_NOT_ALLOWED).
   const payload = body === null || body === undefined ? '' : JSON.stringify(body);
-  sendJsonPayload(res, status, payload, record);
+  sendJsonPayload(res, status, payload, record, {}, acceptEncoding);
 }
 
 /** Relay speed RS2: writes an already-serialized JSON payload; extraHeaders
- *  ride after the fixed pair (the conditional-GET etag). */
+ * ride after the fixed pair (the conditional-GET etag). When the optional
+ * Accept-Encoding header allows gzip (and the body is >= 1024 bytes, not a
+ * 204/304), the body is gzipped and content-encoding/vary/content-length are
+ * set; existing callers pass no acceptEncoding and get plain bytes as before. */
 export function sendJsonPayload(
   res: ServerResponse,
   status: number,
   payload: string,
   record?: RequestRecord,
-  extraHeaders: Record<string, string> = {}
+  extraHeaders: Record<string, string> = {},
+  acceptEncoding?: string | string[]
 ): void {
+  const byteLength = Buffer.byteLength(payload);
+  const compress = status !== 204 && status !== 304 && byteLength >= GZIP_MIN_BYTES && acceptsGzip(acceptEncoding);
+  const compressed = compress ? gzipText(payload) : null;
   if (record) {
     record.status = status;
-    record.bytesOut = Buffer.byteLength(payload);
+    record.bytesOut = compressed ? compressed.length : byteLength;
   }
   const headers: Record<string, string> = {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     ...extraHeaders,
   };
+  if (compressed) {
+    headers['content-encoding'] = 'gzip';
+    headers['vary'] = 'accept-encoding';
+    headers['content-length'] = String(compressed.length);
+  }
   const shellVer = currentShellVersion();
   if (shellVer) {
     headers['x-shell-version'] = shellVer;
     headers['access-control-expose-headers'] = 'x-shell-version';
   }
   res.writeHead(status, headers);
-  res.end(payload);
+  res.end(compressed ?? payload);
 }
 
 /** C1: the callback's phone-facing landing page — an exact HTML string, no
- * CSS, no script, no external asset (§3.5). */
-export function sendHtml(res: ServerResponse, status: number, html: string, record?: RequestRecord): void {
+ * CSS, no script, no external asset (§3.5). Same optional gzip contract as
+ * sendJsonPayload; existing callers get plain bytes. */
+export function sendHtml(res: ServerResponse, status: number, html: string, record?: RequestRecord, acceptEncoding?: string | string[]): void {
+  const byteLength = Buffer.byteLength(html);
+  const compress = status !== 204 && status !== 304 && byteLength >= GZIP_MIN_BYTES && acceptsGzip(acceptEncoding);
+  const compressed = compress ? gzipText(html) : null;
   if (record) {
     record.status = status;
-    record.bytesOut = Buffer.byteLength(html);
+    record.bytesOut = compressed ? compressed.length : byteLength;
   }
   const headers: Record<string, string> = {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
   };
+  if (compressed) {
+    headers['content-encoding'] = 'gzip';
+    headers['vary'] = 'accept-encoding';
+    headers['content-length'] = String(compressed.length);
+  }
   const shellVer = currentShellVersion();
   if (shellVer) {
     headers['x-shell-version'] = shellVer;
   }
   res.writeHead(status, headers);
-  res.end(html);
+  res.end(compressed ?? html);
 }
 
 /** Content-Disposition for a signed attachment download (2026-09-28): a pure
@@ -289,10 +342,10 @@ function sendFile(
 /** AI-246: the ApiResponse.buffer shape — raw in-memory bytes (the live
  * screencast frame pull's JPEG) with an explicit content-type + length +
  * no-store. Not a file: nothing touches disk. */
-function sendBuffer(
+export function sendBuffer(
   res: ServerResponse,
   status: number,
-  buffer: { data: Buffer; contentType: string },
+  buffer: { data: Buffer; contentType: string; headers?: Record<string, string> },
   record?: RequestRecord
 ): void {
   if (record) {
@@ -303,6 +356,7 @@ function sendBuffer(
     'content-type': buffer.contentType,
     'content-length': buffer.data.length,
     'cache-control': 'no-store',
+    ...buffer.headers,
   });
   res.end(buffer.data);
 }
@@ -335,7 +389,31 @@ async function main(): Promise<number> {
 
   runSqliteGuard('boot', { repoRoot: REPO_ROOT });
 
+  // Claude's own sign-in, read at most once a minute (it starts the CLI).
+  let signinRead: { at: number; value: Promise<SettingsModelSignin | null> } | null = null;
+  const claudeSignin: RouteDeps['claudeSignin'] = {
+    read: () => {
+      if (signinRead === null || Date.now() - signinRead.at > 60_000) {
+        signinRead = {
+          at: Date.now(),
+          value: (async () => {
+            const lib = await import('../../../pa/dist/src/lib/auth/claude-signin.js');
+            const s = await lib.readClaudeSignin();
+            if (s?.loggedIn) await lib.noteSignedIn();
+            return s === null ? null : { logged_in: s.loggedIn, expires_at: s.expiresAt, covered: lib.longLivedToken() !== null };
+          })(),
+        };
+      }
+      return signinRead.value;
+    },
+  };
   const routeDeps: RouteDeps = {
+    claudeSignin,
+    startSignin: async (worker) => {
+      const lib = await import('../../../pa/dist/src/lib/auth/auto-relogin.js');
+      if (worker === 'claude') signinRead = null;
+      return lib.maybeAutoRelogin(worker, { attended: true, force: true });
+    },
     db,
     config,
     repoRoot: REPO_ROOT,
@@ -457,18 +535,32 @@ async function main(): Promise<number> {
   // on /api/v1/ws in server.on('upgrade') below.
   const wss = new WebSocketServer({ noServer: true });
 
+  // Sessions behind the open sockets, so a sign-out can close them.
+  const sockets = new Map<WebSocket, { tenantId: string; tokenHash: string }>();
+  routeDeps.onSessionsRevoked = (tenantId, tokenHash) => {
+    for (const [ws, s] of sockets) {
+      if (s.tenantId === tenantId && (tokenHash === null || s.tokenHash === tokenHash)) ws.terminate();
+    }
+  };
+
   // Transport cap (vi-39ab14f84f14): 1 MB JSON slack plus whatever attachment
   // knobs are explicitly set; when NEITHER is set the cap is Infinity — no
   // transport limit at all, matching the no-cap default (size > Infinity is
-  // never true). Accepted trade-off: the body buffers in memory before this
-  // check, so an unbounded request is bounded only by the machine — fine for
-  // a 127.0.0.1-only bind under an operator-directed no-cap default.
+  // never true). The body buffers in memory, and the relay and `tailscale serve`
+  // both forward to this port, so only a signed-in sender (or the screencast
+  // bridge, by its ingest token) gets this cap; anyone else gets 64 KB.
   const bodyCap =
     config.maxUploadMb === undefined && config.maxAttachmentTotalMb === undefined
       ? Infinity
       : (config.maxUploadMb !== undefined ? config.maxUploadMb * 1024 * 1024 : 0) +
         (config.maxAttachmentTotalMb !== undefined ? config.maxAttachmentTotalMb * 1024 * 1024 : 0) +
         1024 * 1024;
+  const bodyCapFor = (req: IncomingMessage, pathname: string): number => {
+    const known =
+      authenticateSession(db, req.headers.authorization, undefined, config.ssoAllowlist) !== undefined ||
+      (/^\/api\/v1\/live\/[^/]+\/frame$/.test(pathname) && ingestTokenOk({ headers: req.headers } as ApiRequest, routeDeps));
+    return known ? bodyCap : Math.min(bodyCap, PRE_AUTH_BODY_CAP);
+  };
 
   const server = createServer(async (req, res) => {
     const startedAt = Date.now();
@@ -494,7 +586,7 @@ async function main(): Promise<number> {
           ok: true,
           n: eventHub.nudgeSeq(),
           shell: shellVersionReader.current(),
-        }, record);
+        }, record, req.headers['accept-encoding']);
         return;
       }
       // ws-push cutover (2026-11-05): the SSE route is deleted. Change
@@ -506,11 +598,11 @@ async function main(): Promise<number> {
       // dispatch below because share.html itself does not live at this path.
       if (/^\/s\/[A-Za-z0-9_-]+$/.test(url.pathname)) {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
-          sendJson(res, 405, { ok: false, error: 'method not allowed' }, record);
+          sendJson(res, 405, { ok: false, error: 'method not allowed' }, record, req.headers['accept-encoding']);
           return;
         }
         const html = readFileSync(join(STATIC_ROOT, 'share.html'), 'utf8');
-        sendHtml(res, 200, html, record);
+        sendHtml(res, 200, html, record, req.headers['accept-encoding']);
         return;
       }
       // Raw-html frames (2026-09-14; ticketed 2026-11-23): frame-route.ts
@@ -547,25 +639,30 @@ async function main(): Promise<number> {
         const raw = await readBody(req, 4 * 1024 * 1024);
         const out = raw && shared.owner.handle(url.pathname.slice(shared.prefix.length), req.headers.authorization, raw.toString('utf8'));
         if (!out) {
-          sendJson(res, raw ? 404 : 413, { ok: false, error: raw ? 'not found' : 'payload too large' }, record);
+          sendJson(res, raw ? 404 : 413, { ok: false, error: raw ? 'not found' : 'payload too large' }, record, req.headers['accept-encoding']);
           return;
         }
         logged = out.status !== 200;
-        sendJson(res, out.status, out.body, record);
+        sendJson(res, out.status, out.body, record, req.headers['accept-encoding']);
         if (out.changed) shared.loop.nudge();
         return;
       }
       if (!url.pathname.startsWith('/api/')) {
         if (req.method === 'GET' || req.method === 'HEAD') {
-          serveStatic(url.pathname, res, record);
+          serveStatic(url.pathname, res, record, req.headers['accept-encoding']);
         } else {
-          sendJson(res, 405, { ok: false, error: 'method not allowed' }, record);
+          sendJson(res, 405, { ok: false, error: 'method not allowed' }, record, req.headers['accept-encoding']);
         }
         return;
       }
-      const body = await readBody(req, bodyCap);
+      const body = await readBody(req, bodyCapFor(req, url.pathname));
       if (body === null) {
-        sendJson(res, 413, { ok: false, error: 'payload too large' }, record);
+        // An expired session is told so, exactly as for a small request.
+        if (req.headers.authorization && bodyCapFor(req, url.pathname) !== bodyCap) {
+          sendJson(res, 401, UNAUTHORIZED, record, req.headers['accept-encoding']);
+          return;
+        }
+        sendJson(res, 413, { ok: false, error: 'payload too large' }, record, req.headers['accept-encoding']);
         return;
       }
       bytesIn = body.length;
@@ -583,22 +680,24 @@ async function main(): Promise<number> {
       if (apiRes.file !== undefined) {
         sendFile(res, apiRes.file, record);
       } else if (apiRes.html !== undefined) {
-        sendHtml(res, apiRes.status, apiRes.html, record);
+        sendHtml(res, apiRes.status, apiRes.html, record, req.headers['accept-encoding']);
       } else if (apiRes.buffer !== undefined) {
         sendBuffer(res, apiRes.status, apiRes.buffer, record);
+      } else if (apiRes.headers !== undefined) {
+        sendJsonPayload(res, apiRes.status, JSON.stringify(apiRes.body), record, apiRes.headers, req.headers['accept-encoding']);
       } else if (
         conditionalGetOn && method === 'GET' && apiRes.status === 200 &&
         apiRes.body !== null && apiRes.body !== undefined
       ) {
         const conditional = conditionalJson(apiRes.body, req.headers['if-none-match']);
-        sendJsonPayload(res, conditional.status, conditional.payload, record, { etag: conditional.etag });
+        sendJsonPayload(res, conditional.status, conditional.payload, record, { etag: conditional.etag }, req.headers['accept-encoding']);
       } else {
-        sendJson(res, apiRes.status, apiRes.body, record);
+        sendJson(res, apiRes.status, apiRes.body, record, req.headers['accept-encoding']);
       }
     } catch {
       // Last-resort guard: the router maps its own errors; nothing should
       // reach here.
-      sendJson(res, 500, { ok: false, error: 'internal error' }, record);
+      sendJson(res, 500, { ok: false, error: 'internal error' }, record, req.headers['accept-encoding']);
     } finally {
       if (logged) logRequest({
         ts: new Date(startedAt).toISOString(),
@@ -654,7 +753,7 @@ async function main(): Promise<number> {
       socket.destroy();
       return;
     }
-    const tenant = authenticateSession(db, `Bearer ${token}`);
+    const tenant = authenticateSession(db, `Bearer ${token}`, undefined, config.ssoAllowlist);
     if (!tenant) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
@@ -679,7 +778,11 @@ async function main(): Promise<number> {
       const off = eventHub.addClient((event) => {
         ws.send(JSON.stringify({ event }));
       });
-      ws.on('close', off);
+      sockets.set(ws, { tenantId: tenant.tenant_id, tokenHash: sessionTokenHash(token.trim()) });
+      ws.on('close', () => {
+        sockets.delete(ws);
+        off();
+      });
       ws.on('error', () => ws.terminate());
       ws.on('message', (m) => {
         if (String(m) === 'ping') ws.send('pong');
@@ -731,10 +834,21 @@ async function main(): Promise<number> {
   }, 5 * 60_000);
   quotaTimer.unref();
 
+  // Claude's sign-in is watched from here for the same reason: on a Mac only
+  // this process can open the Keychain it sits in.
+  const signinTimer = setInterval(() => {
+    void (async () => {
+      const { claudeSigninCheckJob } = await import('../../../pa/dist/src/lib/maintenance/jobs/claude-signin-check.js');
+      await claudeSigninCheckJob.run({ now: Date.now(), everyMs: 3_600_000 });
+    })().catch((e) => console.error('voice-inbox: sign-in check failed:', e instanceof Error ? e.message : e));
+  }, 60 * 60_000);
+  signinTimer.unref();
+
   const shutdown = (signal: string) => {
     console.log(`voice-inbox: ${signal} — closing`);
     clearInterval(waitingSweepTimer);
     clearInterval(quotaTimer);
+    clearInterval(signinTimer);
     shared?.loop.stop();
     shared?.owner.flush();
     void channelEngine.stop();

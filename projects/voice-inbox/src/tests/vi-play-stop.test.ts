@@ -153,7 +153,7 @@ describe('VI-PLAY-STOP — recording stop control + back-nav cleanup', () => {
     await tick(); await tick();
     assert.equal(sb.audioPlayerState.size, 1, 'playing recording is tracked in the map');
     assert.equal(btn.getAttribute('aria-label'), 'Stop playback', 'playing state flips the aria-label');
-    assert.match(textOf(btn), /Stop/, 'playing state shows the Stop label');
+    assert.deepEqual(btn.children, [{ icon: 'stop' }], 'the button is only the stop icon');
   });
 
   it('PS2: tapping Stop pauses, deletes the map entry, revokes the URL and restores the button — never replays', async () => {
@@ -171,7 +171,7 @@ describe('VI-PLAY-STOP — recording stop control + back-nav cleanup', () => {
     assert.equal(sb.audioPlayerState.has('t1'), false, 'map entry deleted');
     assert.deepEqual(sb.revoked, ['blob:fake-t1'], 'blob URL revoked');
     assert.equal(btn.getAttribute('aria-label'), 'Play recording', 'button restored to idle');
-    assert.match(textOf(btn), /Play recording/, 'button label restored');
+    assert.deepEqual(btn.children, [{ icon: 'play' }], 'the button is only the play icon again');
   });
 
   it('PS3: `ended` cleans the map, revokes the URL and restores the button', async () => {

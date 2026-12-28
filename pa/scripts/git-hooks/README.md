@@ -78,7 +78,8 @@ checkout is re-cloned. **Re-run the installer after every edit to the source.**
 It ends with `drift check: CLEAN (<n> hooks)`; `--check` prints the same line
 without writing, or `drift check: FAILED (<hook>: missing|differs)` with exit 1.
 
-**Configure personal patterns** (`~/.pa/pii-tripwires.txt`, create if absent):
+**Configure personal patterns** (`~/.pa/pii-tripwires.txt`, create if absent; the release read,
+`scan_verdict.py`, refuses to run on a machine that has no entry in it):
 ```
 # One Python regex per line, matched case-insensitively. Lines starting with
 # '#' and blank lines are ignored.

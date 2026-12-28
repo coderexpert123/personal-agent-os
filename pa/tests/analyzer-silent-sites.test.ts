@@ -1,3 +1,4 @@
+import { seedOperatorTurns } from './operator-turns-fixture.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFile, mkdir, readFile } from 'fs/promises';
@@ -20,13 +21,8 @@ describe('analyzer terminal failure alert', () => {
   it('returns empty array on runner failure without throwing', async () => {
     const { analyzeConversationPatterns } = await import('../src/analyzer.js');
 
-    // Write a conversation-history.jsonl with a recent turn to avoid short-circuit
-    const turn = JSON.stringify({
-      role: 'user',
-      text: 'test message',
-      timestamp: new Date().toISOString(),
-    });
-    await writeFile(join(tempDir, 'conversation-history.jsonl'), turn + '\n', 'utf8');
+    // A recent operator message, so the run does not short-circuit
+    seedOperatorTurns(tempDir, [{ text: 'test message', timestamp: new Date().toISOString() }]);
 
     // Create a config with a worker that will fail
     const failScript = join(tempDir, 'fail-analyzer.js');

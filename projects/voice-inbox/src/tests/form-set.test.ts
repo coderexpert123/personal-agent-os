@@ -617,6 +617,26 @@ describe('submitFormset (three modes)', () => {
     assert.deepEqual(env.calls[0].files, [file]);
   });
 
+  it('Attach opens the picker and the attached file is sent with the answers', async () => {
+    const env = makeEnv();
+    const api = formsetFns(env);
+    const root = api.renderFormSet(choiceData(), TASK)!;
+    const attach = findAll(root, 'formset-attach')[0]!;
+    const fileInput = walk(attach).find((e) => e.attrs['type'] === 'file')!;
+    let opened = 0;
+    fileInput.click = () => { opened++; };
+    walk(attach).find((e) => e.attrs['aria-label'] === 'Attach an image or document')!.click();
+    assert.equal(opened, 1, 'the Attach tap must open the file picker');
+    const file = { name: 'statement.pdf' };
+    fileInput.files = [file];
+    for (const fn of fileInput.listeners['change'] ?? []) fn();
+    const steps = api.formsetSteps(choiceData()) as unknown[];
+    const result = await api.submitFormset('create-task', steps, { account: 'Savings', otp: '1' },
+      choiceData(), TASK.task_id);
+    assert.equal(result, 'continued');
+    assert.deepEqual(env.calls[0].files, [file]);
+  });
+
   it('a createTask failure reports failed, never throws', async () => {
     const env = makeEnv();
     env.createTaskImpl = async () => { throw new Error('network down'); };

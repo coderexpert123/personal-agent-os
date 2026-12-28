@@ -495,9 +495,6 @@ describe('claude-cli-refresh autopilot failure reported by return (real autopilo
       loadConfigFn: async () => ({}) as never,
       writeConfigRawFn: async () => {},
       readCatalogFn: () => paDoc(),
-      readCapabilitiesFn: () => null as never,
-      writeCapabilitiesFn: async () => {},
-      readStoreFn: async () => undefined as never,
       loadPrefsFn: () => {
         throw new Error('prefs boom');
       },
@@ -537,9 +534,6 @@ describe('claude-cli-refresh autopilot failure reported by return (real autopilo
       loadConfigFn: async () => ({}) as never,
       writeConfigRawFn: async () => {},
       readCatalogFn: () => paDoc(),
-      readCapabilitiesFn: () => null as never,
-      writeCapabilitiesFn: async () => {},
-      readStoreFn: async () => undefined as never,
       loadPrefsFn: () => ({ cli: {}, model: {} }),
       writePrefsFn: async () => {},
     });

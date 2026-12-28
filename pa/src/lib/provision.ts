@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { chmod, copyFile, mkdir, readFile, unlink } from 'fs/promises';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
+import { parse as parseYaml } from 'yaml';
 import { applyAdditive, KeyCollisionError } from './coexistence.js';
 import { paHome } from '../paths.js';
 import { writeFileAtomic, writeJsonAtomic } from './atomic-write.js';
@@ -95,7 +96,38 @@ export interface Discovery {
 
 export interface ProvisionIo {
   print(line: string): void;
-  ask(question: string): Promise<string>;
+  /** `key` names the question for an answers file; the console asks by `question`. */
+  ask(question: string, key: AnswerKey): Promise<string>;
+}
+
+/** Every question the ladder can put, by its name in an answers file. */
+export const ANSWER_KEYS = ['connect', 'keep_settings', 'hooks', 'harness', 'free_tiers', 'keep_copy'] as const;
+export type AnswerKey = (typeof ANSWER_KEYS)[number];
+
+/** The unattended set-up (`pa init --provision --answers <file>`): a YAML map
+ *  with yes or no for every key, one answer for all CLIs. All keys are required
+ *  and checked before anything is written, so no question is ever guessed. */
+export function answersIo(text: string, print: (line: string) => void): ProvisionIo {
+  const map = (parseYaml(text) ?? {}) as Record<string, unknown>;
+  const yesNo = (v: unknown): string | undefined =>
+    v === true || v === 'yes' ? 'yes' : v === false || v === 'no' ? 'no' : undefined;
+  const wrong = [
+    ...ANSWER_KEYS.filter((k) => yesNo(map[k]) === undefined),
+    ...Object.keys(map).filter((k) => !(ANSWER_KEYS as readonly string[]).includes(k)),
+  ];
+  if (wrong.length) {
+    throw new Error(
+      `the answers file needs yes or no for each of ${ANSWER_KEYS.join(', ')} and nothing else; check: ${wrong.join(', ')}`,
+    );
+  }
+  return {
+    print,
+    ask: async (question, key) => {
+      const answer = yesNo(map[key]) as string;
+      print(`${question} ${answer}`);
+      return answer;
+    },
+  };
 }
 
 /** A6 placeholder pattern set (spec §1) — the pre-Wave-A stand-in. SHAPE
@@ -214,7 +246,7 @@ export function busHookCommand(script: string, event: string): string {
   return `sh "${BUS_HOOK_LAUNCHER}" ${script} ${event}`;
 }
 
-/** SPEC 3.9: the five Claude hook entries, appended BESIDE a user's own hooks
+/** SPEC 3.9 plus the checkout guard: the Claude hook entries, appended BESIDE a user's own hooks
  *  (array-append mode). Claude only. `_repoRoot` is accepted for call-site
  *  stability; commands are repo-independent because the launcher finds the
  *  hook directory through `<PA_HOME>/bus/hooks-dir`. */
@@ -224,6 +256,15 @@ export function hookEntriesForCli(cli: LadderCli, _repoRoot?: string): Array<{ k
     {
       key: 'hooks.SessionStart',
       value: [{ hooks: [{ type: 'command', command: busHookCommand('bus-session-start.py', 'SessionStart'), timeout: 10 }] }],
+    },
+    // Sessions started outside the code folder never load its project settings,
+    // so the guard against reverting another session's work is wired here.
+    {
+      key: 'hooks.PreToolUse',
+      value: [{
+        matcher: 'Bash',
+        hooks: [{ type: 'command', command: busHookCommand('checkout-guard.py', 'PreToolUse'), timeout: 5 }],
+      }],
     },
     {
       key: 'hooks.UserPromptSubmit',
@@ -254,7 +295,8 @@ export function hookEntriesForCli(cli: LadderCli, _repoRoot?: string): Array<{ k
 // ---------------------------------------------------------------------------
 
 const BUS_SCRIPT_RE = /bus-session-start\.py|bus-inject-claude\.py/;
-const BUS_ANY_SCRIPT_RE = /bus-session-start\.py|bus-inject-claude\.py|bus-watch-claude\.py/;
+/** Every script the user-level launcher runs; one in project settings too runs twice. */
+const BUS_ANY_SCRIPT_RE = /bus-session-start\.py|bus-inject-claude\.py|bus-watch-claude\.py|checkout-guard\.py/;
 
 interface BusHookPaths {
   recordPath: string;
@@ -638,9 +680,10 @@ export interface ProvisionOptions {
 async function askWithEscape(
   io: ProvisionIo,
   question: string,
+  key: AnswerKey,
   keysPresent: boolean,
 ): Promise<'yes' | 'no' | LadderShape> {
-  const answer = (await io.ask(`${question} (yes/no, or: ${ESCAPE_HATCH_PROMPT})`)).trim();
+  const answer = (await io.ask(`${question} (yes/no, or: ${ESCAPE_HATCH_PROMPT})`, key)).trim();
   const lowered = answer.toLowerCase();
   if (lowered.startsWith('y')) return 'yes';
   if (lowered.startsWith('n')) return 'no';
@@ -696,6 +739,7 @@ export async function runProvisionLadder(opts: ProvisionOptions): Promise<Provis
     const answer = await askWithEscape(
       io,
       'keep your existing settings and skip this connection?',
+      'keep_settings',
       keysPresent,
     );
     if (answer === 'yes') {
@@ -715,6 +759,7 @@ export async function runProvisionLadder(opts: ProvisionOptions): Promise<Provis
     if (!HOOK_CLIS.includes(cli)) return;
     const answer = (await io.ask(
       `may the assistant also notice when you are using ${cli}, so they can work together? (yes/no)`,
+      'hooks',
     ))
       .trim()
       .toLowerCase();
@@ -755,7 +800,7 @@ export async function runProvisionLadder(opts: ProvisionOptions): Promise<Provis
   async function keysOnlyBranch(): Promise<void> {
     if (provisioned.length > 0) return;
     print('You have an API key but no assistant CLI on PATH. A harness that works directly with a base URL and a key can be set up.');
-    const answer = await askWithEscape(io, 'set up opencode as your assistant harness?', keysPresent);
+    const answer = await askWithEscape(io, 'set up opencode as your assistant harness?', 'harness', keysPresent);
     if (answer === 'yes') {
       await provisionFreeTier('opencode');
     } else if (answer === 'no') {
@@ -772,7 +817,7 @@ export async function runProvisionLadder(opts: ProvisionOptions): Promise<Provis
 
   // Step 2 — ask about each discovered CLI.
   for (const cli of found) {
-    const answer = await askWithEscape(io, `you already use ${cli.name} — may the assistant connect to it?`, keysPresent);
+    const answer = await askWithEscape(io, `you already use ${cli.name} — may the assistant connect to it?`, 'connect', keysPresent);
     if (answer === 'yes') {
       await tryConfigure(cli.name, 'accepted-existing');
     } else if (answer === 'no') {
@@ -796,7 +841,7 @@ export async function runProvisionLadder(opts: ProvisionOptions): Promise<Provis
       print('No assistant CLIs or API keys found. Free tiers are available:');
       print('  - opencode: free tier, first-class support.');
       print('  - devin:    free tier, best-effort (attempted, never blocks).');
-      const answer = await askWithEscape(io, 'provision the free tiers now?', keysPresent);
+      const answer = await askWithEscape(io, 'provision the free tiers now?', 'free_tiers', keysPresent);
       if (answer === 'yes') {
         for (const cli of FREE_TIER_ORDER) {
           await provisionFreeTier(cli);
@@ -810,7 +855,7 @@ export async function runProvisionLadder(opts: ProvisionOptions): Promise<Provis
   }
 
   // Step 4 — preserve ask (C4, D11). Asked once.
-  const preserveAnswer = (await io.ask("keep a copy of your assistant's own changes? (yes/no)")).trim().toLowerCase();
+  const preserveAnswer = (await io.ask("keep a copy of your assistant's own changes? (yes/no)", 'keep_copy')).trim().toLowerCase();
   const gitWorkflow = preserveAnswer.startsWith('y');
   if (gitWorkflow) {
     print(PRESERVE_VIA_NOTE);

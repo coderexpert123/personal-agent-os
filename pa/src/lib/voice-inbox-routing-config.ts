@@ -31,6 +31,9 @@ export interface VoiceInboxRoutingFileConfig {
    *  steer arm's only consumer. Twin: projects/voice-inbox/src/config.ts
    *  (ONE reader each — no python twin). */
   steerResume?: boolean;
+  /** Operational emergency stop for the stuck-helper stop; absent = on. This is
+   *  its only reader. (`voice_inbox.stuck_helper_stop`; set only for a boolean.) */
+  stuckHelperStop?: boolean;
   /** K1: set to 'live' whenever the `model_router` block is a mapping (the
    *  brain decides placement on the voice-inbox route drain); absent = no
    *  router block, no brain intake. */
@@ -68,6 +71,8 @@ export function readVoiceInboxRoutingFileConfig(path: string = configPath()): Vo
     }
     const steerResume = parsed?.voice_inbox?.steer_resume;
     if (typeof steerResume === 'boolean') out.steerResume = steerResume;
+    const stuckHelperStop = parsed?.voice_inbox?.stuck_helper_stop;
+    if (typeof stuckHelperStop === 'boolean') out.stuckHelperStop = stuckHelperStop;
     const routerRaw = parsed?.model_router;
     if (routerRaw && typeof routerRaw === 'object' && !Array.isArray(routerRaw)) {
       out.pwaBrain = 'live';
@@ -125,4 +130,22 @@ export function readSteerResumeCached(nowMs: number = Date.now(), path?: string)
 /** Test seam — drop the steer-resume cache. */
 export function _resetSteerResumeCacheForTest(): void {
   steerResumeCache = undefined;
+}
+
+let stuckHelperStopCache: { atMs: number; value: boolean } | undefined;
+
+/** `voice_inbox.stuck_helper_stop` (PA-25) behind its own 5 s cache. Default on:
+ *  only an explicit `false` reads false. Never throws (the file reader is
+ *  fail-soft). */
+export function readStuckHelperStopCached(nowMs: number = Date.now(), path?: string): boolean {
+  if (stuckHelperStopCache === undefined || nowMs - stuckHelperStopCache.atMs >= STEER_RESUME_CACHE_MS) {
+    const cfg = path === undefined ? readVoiceInboxRoutingFileConfig() : readVoiceInboxRoutingFileConfig(path);
+    stuckHelperStopCache = { atMs: nowMs, value: cfg.stuckHelperStop !== false };
+  }
+  return stuckHelperStopCache.value;
+}
+
+/** Test seam — drop the stuck-helper-stop cache. */
+export function _resetStuckHelperStopCacheForTest(): void {
+  stuckHelperStopCache = undefined;
 }

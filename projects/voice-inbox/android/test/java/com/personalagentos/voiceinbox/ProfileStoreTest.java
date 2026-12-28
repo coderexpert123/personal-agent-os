@@ -3,8 +3,10 @@ package com.personalagentos.voiceinbox;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * JVM tests for the profile store + directory merge (WP-13, cloud gateway).
@@ -30,12 +32,14 @@ public final class ProfileStoreTest {
     mergeKeepsIdWithSession();
     mergeKeepsUnmatchedAdoptedLast();
     currentAndDictationKeys();
+    dictationStaysHome();
     normalizeOriginCases();
     keysToClear();
     replaceCases();
     originMatchesCases();
     otherProfileKeyAndLabelCases();
     shortcutEntryCases();
+    liveKeyCases();
 
     System.out.println((failures == 0 ? "PASS" : "FAIL") + " - " + checks + " checks, " + failures + " failed");
     if (failures > 0) System.exit(1);
@@ -214,6 +218,28 @@ public final class ProfileStoreTest {
         ProfileStore.currentKey(new HashMap<String, Object>(), new ArrayList<Profile>()).isEmpty());
   }
 
+  private static void dictationStaysHome() {
+    Profile a = profile("a-id", "A", "https://a.example", "", "", "", "", "", "");
+    Profile b = profile("b-id", "B", "https://b.example", "", "", "", "", "", "");
+    Map<String, Object> prefs = new HashMap<>();
+    check("never chosen, a sign-in puts another profile first: the old first one is kept",
+        "a-id".equals(ProfileStore.keepDictation(prefs, Arrays.asList(a, b), Arrays.asList(b, a))));
+    prefs.put(ProfileStore.KEY_DICTATION, "b-id");
+    check("a chosen dictation profile is kept",
+        "b-id".equals(ProfileStore.keepDictation(prefs, Arrays.asList(a, b), Arrays.asList(b, a))));
+    prefs.put(ProfileStore.KEY_DICTATION, "a-id");
+    List<Profile> gone = Arrays.asList(b);
+    check("the dictation profile has left the list: its key stays, no other profile gets the sound",
+        "a-id".equals(ProfileStore.keepDictation(prefs, Arrays.asList(a, b), gone))
+            && "a-id".equals(ProfileStore.dictationKey(prefs, gone))
+            && ProfileStore.find(gone, ProfileStore.dictationKey(prefs, gone)) == null);
+    Profile work = profile("w-id", "Work", "https://w.example", "", "", "", "", "", "");
+    check("Work signed in first is not written down as the dictation profile",
+        ProfileStore.keepDictation(new HashMap<String, Object>(), Arrays.asList(work), Arrays.asList(a, work)).isEmpty());
+    check("the first sign-in stores nothing",
+        ProfileStore.keepDictation(new HashMap<String, Object>(), new ArrayList<Profile>(), Arrays.asList(a)).isEmpty());
+  }
+
   // --- normalizeOrigin (mirrors relay/test/gateway-protocol.test.mjs) ----------
 
   private static void normalizeOriginCases() {
@@ -372,6 +398,39 @@ public final class ProfileStoreTest {
     check("carryKey null lists -> old key", "legacy".equals(ProfileStore.carryKey("legacy", null, null)));
     check("carryKey old key absent from before -> old key",
         "ghost".equals(ProfileStore.carryKey("ghost", before, after)));
+  }
+
+  /** Live mode works with the profile that has the phone (operator, 27 Dec 2026). */
+  private static void liveKeyCases() {
+    Profile work = profile("work", "Work", "https://w.ts.net", "", "member", "", "tok", "", "");
+    Profile mine = profile("mine", "Personal", "https://p.ts.net", "", "operator", "", "tok", "", "");
+    Profile signedOut = profile("mine", "Personal", "https://p.ts.net", "", "operator", "", "", "", "");
+    Profile third = profile("third", "Third", "https://t.ts.net", "", "member", "", "tok", "", "");
+    List<Profile> two = Arrays.asList(work, mine);
+    check("liveKey: the open one when it is not off", "work".equals(ProfileStore.liveKey(two, "work", keys())));
+    check("liveKey: the open one when only the other is off", "work".equals(ProfileStore.liveKey(two, "work", keys("mine"))));
+    check("liveKey: open one off -> the other signed-in one", "mine".equals(ProfileStore.liveKey(two, "work", keys("work"))));
+    check("liveKey: the other signed out -> the open one",
+        "work".equals(ProfileStore.liveKey(Arrays.asList(work, signedOut), "work", keys("work"))));
+    check("liveKey: both off -> the open one", "work".equals(ProfileStore.liveKey(two, "work", keys("work", "mine"))));
+    check("liveKey: one profile", "work".equals(ProfileStore.liveKey(Arrays.asList(work), "work", keys("work"))));
+    List<Profile> three = Arrays.asList(work, signedOut, third);
+    check("liveKey: three, the first signed-in one in list order",
+        "third".equals(ProfileStore.liveKey(three, "work", keys("work"))));
+    check("liveKey: three, list order decides", "mine".equals(ProfileStore.liveKey(Arrays.asList(work, mine, third), "work", keys("work"))));
+    check("liveKey: three, one off is passed over",
+        "third".equals(ProfileStore.liveKey(Arrays.asList(work, mine, third), "work", keys("work", "mine"))));
+    check("liveKey: null set", "work".equals(ProfileStore.liveKey(two, "work", null)));
+    check("liveKey: unknown keys in the set", "work".equals(ProfileStore.liveKey(two, "work", keys("gone")))
+        && "mine".equals(ProfileStore.liveKey(two, "work", keys("gone", "work"))));
+    check("liveKey: null or empty list keeps the key", "work".equals(ProfileStore.liveKey(null, "work", keys("work")))
+        && "work".equals(ProfileStore.liveKey(Arrays.<Profile>asList(), "work", keys("work"))));
+    check("liveKey: no key stays no key", ProfileStore.liveKey(two, null, keys("work")) == null
+        && "".equals(ProfileStore.liveKey(two, "", keys("work"))));
+  }
+
+  private static Set<String> keys(String... keys) {
+    return new HashSet<String>(Arrays.asList(keys));
   }
 
   private static Profile profile(String id, String label, String direct, String relay,

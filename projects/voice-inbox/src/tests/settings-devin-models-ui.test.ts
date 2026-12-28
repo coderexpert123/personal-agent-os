@@ -307,6 +307,21 @@ describe('Devin on the Models page', () => {
     assert.match(subs[0], /^resets /);
   });
 
+  it('an assistant with no paid plan counts only its free models in the headline (AI-512)', () => {
+    const payload = devinPayload();
+    const worker = (payload.workers as Array<Record<string, unknown>>)[0];
+    worker.models = [
+      ...Array.from({ length: 7 }, (_, i) => ({ ...row('free-' + i, 'Free ' + i, true), enabled: i > 1 })),
+      ...Array.from({ length: 30 }, (_, i) => row('paid-' + i, 'Paid ' + i, false)),
+    ];
+    worker.models_total = 37;
+    delete worker.quota;
+    const headline = () => textOf(findAll(devinCard(makeEnv(), payload).card, 'settings-cli-line2')[0]);
+    assert.equal(headline(), '5 of 7 free models on');
+    const paid = devinPayload();
+    assert.equal(textOf(findAll(devinCard(makeEnv(), paid).card, 'settings-cli-line2')[0]), '7 models');
+  });
+
   it('no card-level Price line: the prices sit on the model rows', () => {
     const { card } = devinCard(makeEnv());
     const meta = findAll(card, 'settings-meta')[0];

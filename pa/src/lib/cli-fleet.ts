@@ -27,6 +27,7 @@ import { writeFileAtomic } from './atomic-write.js';
 import { busHookCommand } from './provision.js';
 import { spliceConfigText, firstCollateralOffset } from './model-router/policy/yaml-splice.js';
 import { parseDocument, isMap, isSeq, isScalar, type YAMLMap } from 'yaml';
+import { vendorCommandEnv } from './vendor-env.js';
 
 // ---------------------------------------------------------------------------
 // The frozen manifest schema (spec WP-E1 step 1 + §S6)
@@ -315,10 +316,10 @@ export interface ProbeFindings {
   versionOk: boolean;
 }
 
-function runCapture(cmd: string, args: string[], timeoutMs: number): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+function runCapture(cmd: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     try {
-      const child = spawn(cmd, args, { shell: true, windowsHide: true, timeout: timeoutMs });
+      const child = spawn(cmd, args, { shell: true, windowsHide: true, timeout: timeoutMs, env });
       let stdout = '';
       let stderr = '';
       child.stdout?.on('data', (c: Buffer) => { stdout += c.toString('utf8'); });
@@ -342,7 +343,7 @@ export async function probeBinary(m: Pick<CliFleetManifest, 'binary' | 'version_
   // version_probe is a shell string ("foo --version") — split on whitespace,
   // spawn argv-style through the shell layer.
   const parts = m.version_probe.trim().split(/\s+/);
-  const probe = await runCapture(parts[0] ?? m.binary, parts.slice(1), 15_000);
+  const probe = await runCapture(parts[0] ?? m.binary, parts.slice(1), 15_000, vendorCommandEnv(m.binary));
   const versionText = (probe.stdout.trim() || probe.stderr.trim()).split(/\r?\n/)[0]?.trim() ?? '';
   return {
     binary: m.binary,

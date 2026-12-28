@@ -36,8 +36,6 @@ import { writeFragment } from './backlog-merge.js';
 import { readAuditRecords, type AuditRecord } from './improvement-audit.js';
 import {
   analyzeSystemicFailures,
-  draftQuotaContractDriftPatches,
-  type QuotaDriftDraftOutcome,
 } from '../failure-analyzer.js';
 import { runWithFailover } from '../workers.js';
 import { redactSecrets } from './redact.js';
@@ -59,8 +57,6 @@ export interface SystemicStageDeps {
   readGrantsFn?: (ph: string) => Promise<ReviewsStoreRead>;
   /** Consume subsystem grants (stamp consumption). Defaults to the real store writer. */
   consumeGrantsFn?: (ph: string, consumptions: { family: string; by: string; at: string }[]) => Promise<number>;
-  /** Draft quota contract drift patches (AI-413 phase-2). Defaults to failure-analyzer drafter. */
-  draftQuotaContractDriftFn?: typeof draftQuotaContractDriftPatches;
 }
 
 export interface PreparedSystemic {
@@ -78,8 +74,6 @@ export interface PreparedSystemic {
   /** Families the operator declined (family → declined_ts ISO) — the report
    *  renders "report-only: declined <date>" instead of "not allowlisted". */
   declinedFamilies?: Map<string, string>;
-  /** Quota contract drift patch drafts (AI-413 phase-2). */
-  quotaDriftDrafts?: QuotaDriftDraftOutcome[];
 }
 
 export type StageEntry = {
@@ -112,7 +106,6 @@ export async function prepareSystemicStage(census: AlertCensus, deps: SystemicSt
     readAuditRecordsFn = readAuditRecords,
     fileExists = defaultFileExists(repoRoot),
     readGrantsFn = (ph: string) => readReviewsStore(ph),
-    draftQuotaContractDriftFn = draftQuotaContractDriftPatches,
   } = deps;
 
   const families = census.families
@@ -133,29 +126,6 @@ export async function prepareSystemicStage(census: AlertCensus, deps: SystemicSt
   for (const row of rca.rows.values()) {
     if (row.code_target !== null && !fileExists(row.code_target)) {
       row.code_target = null;
-    }
-  }
-
-  // Quota contract drift self-heal draft step (AI-413 phase-2): runs when the
-  // RCA diagnosed quota-contract-drift as a code defect with an extant code_target.
-  const quotaDriftRow = rca.rows.get(SYSTEMIC_FAMILY.quotaContractDrift);
-  let quotaDriftDrafts: QuotaDriftDraftOutcome[] | undefined = undefined;
-  if (quotaDriftRow && quotaDriftRow.fix_class === 'code' && quotaDriftRow.code_target !== null) {
-    try {
-      const sinceMs = census.detectorWindow ? Date.parse(census.detectorWindow.since) : nowMs - windowHours * 3_600_000;
-      const untilMs = census.detectorWindow ? Date.parse(census.detectorWindow.until) : nowMs;
-      quotaDriftDrafts = await draftQuotaContractDriftFn({
-        paHome: ph,
-        sinceMs: Number.isFinite(sinceMs) ? sinceMs : nowMs - windowHours * 3_600_000,
-        untilMs: Number.isFinite(untilMs) ? untilMs : nowMs,
-        runner,
-      });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      quotaDriftDrafts = [{
-        status: 'failed',
-        error: (redactSecrets(msg) as string).slice(0, 200),
-      }];
     }
   }
 
@@ -223,7 +193,6 @@ export async function prepareSystemicStage(census: AlertCensus, deps: SystemicSt
     stateCorrupt: corrupt,
     grantedFamilies,
     declinedFamilies,
-    ...(quotaDriftDrafts !== undefined ? { quotaDriftDrafts } : {}),
   };
 }
 

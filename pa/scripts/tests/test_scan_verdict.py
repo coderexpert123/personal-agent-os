@@ -254,11 +254,27 @@ class TestScanVerdict(Base):
         os.remove(os.path.join(self.home, "pii-tripwires.txt"))
         r = self.scan()
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("SCAN SETUP-ERROR no private lists", r.stdout)
+        self.assertIn("SCAN SETUP-ERROR no tripwire list", r.stdout)
         self.assertNotIn("SCAN RESULT", r.stdout)
         v = self.verdict_json(r)
         self.assertEqual(v["lists"], {"tripwires": "absent", "identifiers": "absent"})
         self.assertEqual(self.leftover_snapshots(), [])
+
+    def test_a_machine_without_the_tripwire_list_never_says_clean(self):
+        # The list is per machine and holds the names of people. A publisher that had only the identifiers
+        # file read a test naming a person and called it clean.
+        trip = os.path.join(self.home, "pii-tripwires.txt")
+        self.write(os.path.join(self.home, "operator-identifiers.txt"), "ZZOPERATORZZ\n")
+        self.commit({"a.txt": "message Zzfamilyname about dinner\n"})
+        for state in ("only a comment", "absent"):
+            with self.subTest(state):
+                self.write(trip, "# names go here\n\n")
+                if state == "absent":
+                    os.remove(trip)
+                r = self.scan()
+                self.assertEqual(r.returncode, 3, r.stdout)
+                self.assertIn("SCAN SETUP-ERROR no tripwire list", r.stdout)
+                self.assertNotIn("SCAN RESULT CLEAN", r.stdout)
 
     def test_engine_failure_is_incomplete_exit_4(self):
         self.commit(self.plain_files())

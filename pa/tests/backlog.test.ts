@@ -6,7 +6,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { backlogCommand, CANDIDATE_REPORT_CAVEAT } from '../src/commands/backlog.js';
-import { fragmentsDir, listFragments, quarantineFragment, writeFragment } from '../src/lib/backlog-merge.js';
+import { fragmentsDir, listFragments, mergeFragments, parseBacklog, quarantineFragment, writeFragment } from '../src/lib/backlog-merge.js';
 import type { GitRunResult } from '../src/lib/tree-drift.js';
 
 /**
@@ -1420,5 +1420,42 @@ describe('pa backlog migrate', () => {
       ['rev-parse', 'HEAD'],
     ]);
     assert.equal(lock.releases, 1, 'lock released after the commit');
+  });
+});
+
+describe('pa backlog on a PA- profile that still holds AI- entries', () => {
+  let repo: string;
+  afterEach(async () => { if (repo) await rm(repo, { recursive: true, force: true }); });
+
+  it('updates and archives the old AI- entry, leaving the PA- entry with the same number alone', async () => {
+    repo = await mkdtemp(join(tmpdir(), 'backlog-legacy-'));
+    await mkdir(join(repo, 'backlog'), { recursive: true });
+    await writeFile(join(repo, 'pa-profile.json'), JSON.stringify({ backlog_prefix: 'PA' }));
+    await writeFile(join(repo, 'backlog', 'open-bugs-x.md'), [
+      '# Open Items', '', '## Bugs X', '',
+      '#### [AI-157] old entry', 'Bug / P3 / OPEN — old text.', '',
+      '#### [PA-157] new entry', 'Bug / P3 / OPEN — new text.', '',
+    ].join('\n'));
+
+    const res = await runCli(['status', '--target', 'AI-157', '--status-line', 'Bug / P3 / DONE — closed.', '--session', 't'], repo);
+    assert.equal(res.exit, null, res.errs.join('\n'));
+    const list = await listFragments(repo);
+    const stem = list.pending[0];
+    const raw = await readFile(join(fragmentsDir(repo), `${stem}.json`), 'utf8');
+    const before = await readFile(join(repo, 'backlog', 'open-bugs-x.md'), 'utf8');
+    const merged = mergeFragments(before, [{ stem, fragment: raw }], 157, parseBacklog(before, 'PA'), 'PA');
+    assert.deepEqual(merged.failed, []);
+    await writeFile(join(repo, 'backlog', 'open-bugs-x.md'), merged.content);
+
+    const out = await runCliDeps(['archive'], {
+      repoRootFn: async () => repo,
+      acquireLockFn: async () => true,
+      releaseLockFn: async () => {},
+    });
+    assert.equal(out.exit, null, out.errs.join('\n'));
+    assert.deepEqual(JSON.parse(out.logs.at(-1)!).ids, ['AI-157']);
+    const left = await readFile(join(repo, 'backlog', 'open-bugs-x.md'), 'utf8');
+    assert.ok(!left.includes('[AI-157]'));
+    assert.ok(left.includes('#### [PA-157] new entry\nBug / P3 / OPEN — new text.'));
   });
 });

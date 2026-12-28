@@ -21,6 +21,8 @@ set -u
 # writes/builds. Conversation turn workers carry the worker var WITHOUT this one
 # and are denied pa-core edits/builds by the hook.
 export PA_FREE_STACK_LANE=1
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) LANE_OS=windows;; *) LANE_OS=posix;; esac
+. "$(dirname "${BASH_SOURCE[0]}")/lane-run.sh"   # pid_alive, lane_timeout, verdict readers
 # Repo root derives from this script's own location (never a hardcoded machine
 # path); cygpath keeps the same D:/-form the native children expect.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -56,7 +58,7 @@ async_emit() { # $1 = state token, $2 = optional sub-token, $3 = brief, $4 = tas
     # strict grammar reads vi- in this slot, a tt- id would read as a brief name.
     case "${4}" in vi-[0-9a-f]*) note="$1:${4}";; esac
   fi
-  local ts; ts="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+  local ts; ts="$(lane_ts_ms)"
   mkdir -p "$(dirname "$ASYNC_OBS_FILE")"
   printf '{"ts":"%s","kind":"observed","source":"window","provider":"lane","session":"lane:%s","repo":"pa-framework","pid":%s,"dispatchId":"lane-%s","note":"%s","paths":["@dispatch:lane-%s"]}\n' \
     "$ts" "$ASYNC_LANE_ID" "$ASYNC_PID" "$ASYNC_LANE_ID" "$note" "$ASYNC_LANE_ID" >> "$ASYNC_OBS_FILE"
@@ -72,7 +74,7 @@ mkdir -p "$(dirname "$QLOCK")"
 if ! mkdir "$QLOCK" 2>/dev/null; then
   QHOLDER="$(cat "$QLOCK/pid" 2>/dev/null)"
   if [ -z "$QHOLDER" ]; then sleep 1; QHOLDER="$(cat "$QLOCK/pid" 2>/dev/null)"; fi
-  if [ -n "$QHOLDER" ] && [ -d "/proc/$QHOLDER" ]; then
+  if [ -n "$QHOLDER" ] && pid_alive "$QHOLDER"; then
     echo "$(date +%H:%M:%S) REFUSED queue=$1 already running (pid $QHOLDER)" >> "$STATUS"
     exit 4
   fi
@@ -183,40 +185,6 @@ npm_cli_path() { # $1 = cli; PATH first, then the npm global prefix (extensionle
   pre="$(npm config get prefix 2>/dev/null)"; if command -v cygpath >/dev/null 2>&1; then pre="$(cygpath -u "$pre" 2>/dev/null || printf '%s' "$pre")"; fi
   if [ -e "$pre/$1" ]; then printf '%s' "$pre/$1"; else printf '%s' "$pre/$1.cmd"; fi
 }
-lane_timeout() { # $1 = seconds, rest = command; exit 124 on timeout (GNU timeout semantics)
-  # LANE_STOP_LOG + LANE_STOP_RE, when the caller sets both for one call, also end the command
-  # as soon as its log matches (lane_stop_watch); left unset, nothing changes.
-  local tp rc
-  if command -v timeout >/dev/null 2>&1; then timeout "$@" <&0 & tp=$!; lane_stop_watch "$tp"; wait "$tp"; rc=$?; lane_stop_reap; return $rc; fi
-  if command -v gtimeout >/dev/null 2>&1; then gtimeout "$@" <&0 & tp=$!; lane_stop_watch "$tp"; wait "$tp"; rc=$?; lane_stop_reap; return $rc; fi
-  local secs="$1"; shift
-  "$@" &
-  local cpid=$! flag="${TMPDIR:-/tmp}/lane-timeout.$$.$RANDOM" wpid
-  lane_stop_watch "$cpid"
-  ( sleep "$secs"; : > "$flag"; kill -TERM "$cpid" 2>/dev/null; sleep 5; kill -KILL "$cpid" 2>/dev/null ) >/dev/null 2>&1 &
-  wpid=$!
-  wait "$cpid"; rc=$?
-  kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
-  lane_stop_reap
-  if [ -f "$flag" ]; then rm -f "$flag"; return 124; fi
-  return $rc
-}
-lane_stop_watch() { # $1 = pid; TERM (then KILL) it once $LANE_STOP_LOG matches $LANE_STOP_RE
-  LANE_STOP_WPID=""
-  [ -n "${LANE_STOP_LOG:-}" ] && [ -n "${LANE_STOP_RE:-}" ] || return 0
-  ( while kill -0 "$1" 2>/dev/null; do
-      if grep -aqE "$LANE_STOP_RE" "$LANE_STOP_LOG" 2>/dev/null; then
-        kill -TERM "$1" 2>/dev/null; sleep 5; kill -KILL "$1" 2>/dev/null; exit 0
-      fi
-      sleep 2
-    done ) >/dev/null 2>&1 &
-  LANE_STOP_WPID=$!
-}
-lane_stop_reap() { # ends the watcher lane_stop_watch started, if any
-  [ -n "${LANE_STOP_WPID:-}" ] && { kill "$LANE_STOP_WPID" 2>/dev/null; wait "$LANE_STOP_WPID" 2>/dev/null; }
-  LANE_STOP_WPID=""; return 0
-}
-
 # A stopped helper must really stop (2026-12-16): `pa hop --owner-pid` ends the
 # child tree when this runner is killed from outside, and `opencode run
 # --standalone` keeps the work in a private server that dies with the client.
@@ -241,22 +209,39 @@ oc_standalone() { # $1 = opencode cli; prints --standalone when `run --help` adv
 # OpenCode's free-allowance refusal (2026-12-22): `opencode run` retries "Free usage limit reached"
 # out of sight and never exits, so a spent free model looked like a silent hang: the probe waited
 # its full 420 s and benched the model 30 min, not the quota class's 4 h. `--print-logs --log-level
-# ERROR` puts the refusal in the run log within seconds; invoke hands lane_timeout that log and
+# error|ERROR` puts the refusal in the run log within seconds; invoke hands lane_timeout that log and
 # OC_QUOTA_RE, which end the run there. Probed ONCE per run, like --standalone.
-OC_PRINTLOGS=""; OC_QUOTA_RE='[Ff]ree usage limit reached|FreeUsageLimitError'
+OC_PRINTLOGS=""; OC_LOGLEVEL=""; OC_QUOTA_RE='[Ff]ree usage limit reached|FreeUsageLimitError'
 oc_logflags() { # $1 = opencode cli; prints the error-log flags when `run --help` advertises --print-logs
+  # One CLI generation accepts only ERROR, the newer one only lowercase: follow the help text.
   if [ -z "$OC_PRINTLOGS" ]; then
-    if "$1" run --help 2>&1 | grep -q -- '--print-logs'; then OC_PRINTLOGS=1; else OC_PRINTLOGS=0; fi
+    local help; help="$("$1" run --help 2>&1)"
+    if printf '%s' "$help" | grep -q -- '--print-logs'; then OC_PRINTLOGS=1; else OC_PRINTLOGS=0; fi
+    if printf '%s' "$help" | grep -qw 'ERROR'; then OC_LOGLEVEL=ERROR; else OC_LOGLEVEL=error; fi
   fi
-  [ "$OC_PRINTLOGS" = 1 ] && printf '%s' '--print-logs --log-level ERROR'
+  [ "$OC_PRINTLOGS" = 1 ] && printf '%s' "--print-logs --log-level $OC_LOGLEVEL"
   return 0
 }
 
 invoke() { # cli model msg log timeout
+  local t0=$SECONDS
+  invoke_once "$@"; local rc=$?
+  # Safety net: the help text misled us about the level's case. A failed opencode call that names
+  # the flag runs ONCE more without log flags or LANE_STOP_*, and the rest of the run passes none.
+  if [ "$1" = opencode ] && [ "$OC_PRINTLOGS" = 1 ] && [ "$rc" != 0 ] && [ "$rc" != 124 ] && oc_flag_rejected "$4" "$((SECONDS - t0))"; then
+    OC_PRINTLOGS=0
+    invoke_once "$@"; rc=$?
+  fi
+  return $rc
+}
+invoke_once() { # one dispatch of invoke's arguments
   local oc="" kc=""; case "$1" in opencode) oc="$(npm_cli_path opencode)";; kilo) kc="$(npm_cli_path kilo)";; esac
   # --standalone is decided ONCE, here in the shell: a value set inside $( ) is lost, so
   # the calls below would otherwise probe `run --help` again on every single run.
   local ocdb="" ocdb_prev="" ocdb_had=0 LANE_STOP_LOG="" LANE_STOP_RE=""
+  # Windows needs a shell for the npm sh shims and for .cmd wrappers; elsewhere the CLIs run directly.
+  local shim=() wcmd=()
+  if [ "$LANE_OS" = windows ]; then shim=(bash); wcmd=(cmd //c); fi
   if [ "$1" = opencode ]; then
     oc_standalone "$oc" >/dev/null
     oc_logflags "$oc" >/dev/null
@@ -269,6 +254,8 @@ invoke() { # cli model msg log timeout
       command -v cygpath >/dev/null 2>&1 && ocdb="$(cygpath -m "$ocdb" 2>/dev/null || printf '%s' "$ocdb")"
       if [ -n "${OPENCODE_DB+x}" ]; then ocdb_had=1; ocdb_prev="$OPENCODE_DB"; fi
       export OPENCODE_DB="$ocdb"
+      # An empty store does not know its models yet ("Model unavailable"): start it with the list.
+      node --no-warnings "$REPO_ROOT/pa/scripts/free-stack/oc-seed-store.mjs" "$ocdb" >/dev/null 2>&1 || true
     fi
   fi
   # WP-D (cli-fleet): `pa hop` wraps every CLI call (hop ledger row + git-stash shim + dispatch window);
@@ -278,18 +265,18 @@ invoke() { # cli model msg log timeout
     case "$1" in
       # `bash` prefix: the npm-global {opencode,kilo} shims are extensionless sh shims, which pa hop's Node spawn
       # cannot exec directly on Windows (ENOENT, found by test-model-verdicts E2E); argv after the shim is unchanged.
-      opencode) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- bash "$oc" run $(oc_standalone "$oc") --auto $(oc_logflags "$oc") -m "$2" "$3" > "$4" 2>&1;;
-      kilo)     lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- bash "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
-      dclaude)  lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- cmd //c dclaude --swe2 -p "$3" --dangerously-skip-permissions > "$4" 2>&1;;
-      kgzclaude|kgqclaude) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
+      opencode) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- ${shim[@]+"${shim[@]}"} "$oc" run $(oc_standalone "$oc") --auto $(oc_logflags "$oc") -m "$2" "$3" > "$4" 2>&1;;
+      kilo)     lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- ${shim[@]+"${shim[@]}"} "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      dclaude)  lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- ${wcmd[@]+"${wcmd[@]}"} dclaude --swe2 -p "$3" --dangerously-skip-permissions > "$4" 2>&1;;
+      kgzclaude|kgqclaude) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- ${wcmd[@]+"${wcmd[@]}"} "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
     esac
   else
     if [ "${hopnote_logged:-0}" = 0 ]; then echo "$(date +%H:%M:%S) NOTE pa not on PATH — stash guard + dispatch window inactive for this run" >> "$STATUS"; hopnote_logged=1; fi
     case "$1" in
       opencode) lane_timeout "$5" "$oc" run $(oc_standalone "$oc") --auto $(oc_logflags "$oc") -m "$2" "$3" > "$4" 2>&1;;
       kilo)     lane_timeout "$5" "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
-      dclaude)  lane_timeout "$5" cmd //c dclaude --swe2 -p "$3" --dangerously-skip-permissions > "$4" 2>&1;;
-      kgzclaude|kgqclaude) lane_timeout "$5" cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
+      dclaude)  lane_timeout "$5" ${wcmd[@]+"${wcmd[@]}"} dclaude --swe2 -p "$3" --dangerously-skip-permissions > "$4" 2>&1;;
+      kgzclaude|kgqclaude) lane_timeout "$5" ${wcmd[@]+"${wcmd[@]}"} "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
     esac
   fi
   local rc=$?
@@ -374,7 +361,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   fi
   case "$brief" in *verify*|*-r[0-9]*) chain=${VERIFIERS:-};; *) chain=${BUILDERS:-};; esac
   name=$(echo "$brief" | sed -E 's/^[0-9]+[-_]//; s/[-_]/ /g')  # display name for progress events
-  ok=0; bestreset=""; fileskip=0; blockedlogged=0; admitwait_logged=0
+  ok=0; REASONS=""; brief_started=0; bestreset=""; fileskip=0; blockedlogged=0; admitwait_logged=0
   # One reset-aware decision per brief (operator 2026-10-26; replaces the 4x900s loop): pass over
   # $chain once. On exhaustion, if a failed attempt's log advertises a rate-limit reset of <=300
   # seconds, wait exactly that long and retry the chain ONCE (second, final pass). Anything else —
@@ -382,14 +369,20 @@ while IFS= read -r line || [ -n "$line" ]; do
   for attempt in 1 2; do
     for c in $chain; do
       cli=${c%%:*}; model=${c#*:}; tag=$(echo "$cli-$model" | tr '/:' '__')
+      # An absent CLI is named before any slot, probe or verdict (POSIX; Windows keeps the probe flow).
+      if [ "$LANE_OS" != windows ] && ! command -v "$cli" >/dev/null 2>&1; then
+        record_skip "$cli" "$model"; reason_note "$tag" not-installed
+        echo "$(date +%H:%M:%S) SKIP $brief ($cli $model) — not installed on this machine" >> "$STATUS"
+        continue
+      fi
       # z.ai quiet-window guard generalized (no-defaults wave, 2026-10-29): the
       # stable marker is kilo's z.ai provider slug prefix `zai-` (was the exact
       # string zai-coding-plan/glm-5.3-flash). kg CLIs are Kaggle quota — never
       # window-guarded (operator 2026-09-16).
-      case "$model" in *zai-*) if [ "$(date +%u)" -le 5 ]; then hm=$(date +%H%M); if [ "$hm" -ge 1130 ] && [ "$hm" -lt 1530 ]; then record_skip "$cli" "$model"; echo "$(date +%H:%M:%S) SKIP $brief (z.ai: weekday quiet window 11:30-15:30)" >> "$STATUS"; continue; fi; fi;; esac
+      case "$model" in *zai-*) if [ "$(date +%u)" -le 5 ]; then hm=$(date +%H%M); if [ "$hm" -ge 1130 ] && [ "$hm" -lt 1530 ]; then record_skip "$cli" "$model"; reason_note "$tag" quiet; echo "$(date +%H:%M:%S) SKIP $brief (z.ai: weekday quiet window 11:30-15:30)" >> "$STATUS"; continue; fi; fi;; esac
       # QD1 2026-11-11: honor a fresh cross-session dead verdict (quota 4h / no-output strikes)
       if verdict_dead_fresh "$tag" >/dev/null 2>&1; then
-        record_skip "$cli" "$model"
+        record_skip "$cli" "$model"; reason_note "$tag" "$(verdict_class "$tag")"
         echo "$(date +%H:%M:%S) SKIP $brief ($cli $model) — shared verdict: dead (set by another session)" >> "$STATUS"
         continue
       fi
@@ -407,7 +400,7 @@ while IFS= read -r line || [ -n "$line" ]; do
             if [ -n "$ots" ] && [ $((ots + ${PA_MODEL_CAP_STALE_SLOT_MS:-600000} / 1000)) -lt "$now" ]; then rm -rf "$d" 2>/dev/null; fi; fi
           mkdir "$d" 2>/dev/null || continue; echo $$ > "$d/pid"; echo "$now" > "$d/ts"; echo "lane:$ASYNC_LANE_ID" > "$d/writer"; MSLOT="$d"; break; done
         if [ -z "$MSLOT" ]; then
-          record_skip "$cli" "$model"
+          record_skip "$cli" "$model"; reason_note "$tag" busy
           echo "$(date +%H:%M:%S) SKIP $brief ($cli $model) — model cap $MCAP busy ($mtag)" >> "$STATUS"; continue; fi
       fi
       probe="$LOGDIR/probe-$brief-$tag.txt"
@@ -415,10 +408,11 @@ while IFS= read -r line || [ -n "$line" ]; do
       invoke "$cli" "$model" "Reply with exactly: PROBE_OK" "$probe" "$ptime"
       if ! grep -aqx PROBE_OK "$probe" || ratelimited "$probe"; then
         # Governor drop on the CLAIMED tag (lane-v2 keeps no verdicts, so the bridge lives here); only real rate-limit evidence sheds capacity.
-        ratelimited "$probe" && { pa model-cap --penalize "$mtag" >/dev/null 2>&1; true; }
+        ratelimited "$probe" && { quota_exhausted_log "$probe" || pa model-cap --penalize "$mtag" >/dev/null 2>&1; true; }
         notereset "$probe"
         record_skip "$cli" "$model"
-        echo "$(date +%H:%M:%S) SKIP $brief ($cli $model) — probe failed/rate-limited" >> "$STATUS"
+        why="$(fail_class "$probe")"; reason_note "$tag" "$why"
+        echo "$(date +%H:%M:%S) SKIP $brief ($cli $model) — $(skip_words "$why")" >> "$STATUS"
         [ -n "$MSLOT" ] && rm -rf "$MSLOT" 2>/dev/null; continue
       fi
       admit_gate
@@ -436,18 +430,21 @@ while IFS= read -r line || [ -n "$line" ]; do
       echo "$(date +%H:%M:%S) START $brief ($cli $model) attempt=$attempt" >> "$STATUS"
       async_emit running "" "$brief" "${LANE_TASK_ID:-}"
       last_work_cli="$cli"; last_work_model="$model"   # the candidate now holds work (WP-H run-level context)
+      brief_started=1
       touch_file_locks
       case "$brief" in *verify*|*-r[0-9]*) emit_step "Verifying: $name check is underway on the background lane." "$cli" "$model";; *) emit_step "Building: $name is underway on the background build lane." "$cli" "$model";; esac
-      invoke "$cli" "$model" "$(prompt "$brief")" "$log" "${LANE_CANDIDATE_TIMEOUT:-5400}"; rc=$?
+      rpt="$(brief_report "$brief")"; rpt_before="$(report_mark "$rpt")"
+      LANE_IDLE_LOG="$log"; invoke "$cli" "$model" "$(prompt "$brief")" "$log" "${LANE_CANDIDATE_TIMEOUT:-5400}"; rc=$?; LANE_IDLE_LOG=""
       [ -n "$MSLOT" ] && rm -rf "$MSLOT" 2>/dev/null
-      if ratelimited "$log"; then pa model-cap --penalize "$mtag" >/dev/null 2>&1; notereset "$log"; echo "$(date +%H:%M:%S) RATELIMIT $brief ($cli $model) rc=$rc — next candidate" >> "$STATUS"; record_skip "$cli" "$model"; continue; fi
-      if ! tail -n 150 "$log" | grep -qE "^(\*\*)?(VERDICT|Verdict)[:*]|^## VERDICT|^## FINAL|BUILD DONE|BUILD BLOCKED|READY TO BUILD|NOT READY|VERDICT: (PASS|FAIL)"; then echo "$(date +%H:%M:%S) INCOMPLETE $brief ($cli $model) rc=$rc — no final verdict in log; next candidate" >> "$STATUS"; record_skip "$cli" "$model"; if nooutput_strike "$tag" "$log"; then echo "$(date +%H:%M:%S) DEMOTE $brief ($cli $model) — 3 consecutive runs with no final verdict; dead 4h" >> "$STATUS"; fi; continue; fi
+      if ! vsrc="$(brief_verdict "$log" "$rpt" "$rpt_before")"; then
+        if ratelimited "$log"; then quota_exhausted_log "$log" || pa model-cap --penalize "$mtag" >/dev/null 2>&1; notereset "$log"; echo "$(date +%H:%M:%S) RATELIMIT $brief ($cli $model) rc=$rc — next candidate" >> "$STATUS"; record_skip "$cli" "$model"; reason_note "$tag" limit; continue; fi
+        echo "$(date +%H:%M:%S) INCOMPLETE $brief ($cli $model) rc=$rc — no final verdict in log or report; next candidate" >> "$STATUS"; record_skip "$cli" "$model"; reason_note "$tag" no-reply; if nooutput_strike "$tag" "$log"; then echo "$(date +%H:%M:%S) DEMOTE $brief ($cli $model) — 3 consecutive runs with no final verdict; dead 4h" >> "$STATUS"; fi; continue; fi
       pa model-cap --success "$mtag" >/dev/null 2>&1; true
       nooutput_clear "$tag"
       echo "$(date +%H:%M:%S) END   $brief ($cli $model) rc=$rc" >> "$STATUS"; ok=1
       async_emit done "" "$brief" "${LANE_TASK_ID:-}"
       # Audit-fix wave AF-13: the failing-verdict check runs BEFORE the "finished" line, so a failed step never reads "finished".
-      if tail -n 150 "$log" | grep -qE "^\*{0,2}(VERDICT: FAIL|BUILD BLOCKED|NOT READY TO BUILD|NOT SAFE)"; then brief_failing=1; else brief_failing=0; fi
+      if verdict_failing "$vsrc" "$log"; then brief_failing=1; else brief_failing=0; fi
       if [ "$brief_failing" = 0 ]; then case "$brief" in *verify*|*-r[0-9]*) emit_step "Verifying: $name check finished." "$cli" "$model";; *) emit_step "Building: $name finished on the background lane." "$cli" "$model";; esac; fi
       if [ "$brief_failing" = 1 ]; then emit_step "Blocked: $name came back with a failing verdict — the background queue stopped for review." "$cli" "$model"; fi
       if [ "$brief_failing" = 1 ]; then echo "$(date +%H:%M:%S) HALT $brief — a FAIL/BLOCKED verdict; the queue stops here for the orchestrator" >> "$STATUS"; async_emit failed halt "$brief" "${LANE_TASK_ID:-}"; release_brief_claims; release_file_locks; lane_register_done halted || true; exit 3; fi
@@ -473,10 +470,10 @@ while IFS= read -r line || [ -n "$line" ]; do
     sleep 30
     continue
   fi
-  [ $ok = 1 ] || echo "$(date +%H:%M:%S) ESCALATE $brief — free stack exhausted (all candidates rate-limited/down; no reset <= 300s advertised); orchestrator: fall back to the global waterfall" >> "$STATUS"
+  [ $ok = 1 ] || echo "$(date +%H:%M:%S) ESCALATE $brief — free stack exhausted ($(reason_summary); no reset <= 300s advertised); orchestrator: fall back to the global waterfall" >> "$STATUS"
   [ $ok = 1 ] || { async_emit failed escalate "$brief" "${LANE_TASK_ID:-}"; escalated_any=1; }
-  [ $ok = 1 ] || emit_step "Stuck: $name could not get free capacity — every free helper is rate-limited or down. Flagged for a different approach."
-  sleep 30
+  [ $ok = 1 ] || emit_step "$(reason_stuck "$name")"
+  [ "$brief_started" = 0 ] || sleep 30   # nothing started: no worker to pace after
 done < "$1"
 # P2 silent-exit contract (2026-11-12 MV1 incident): the runner may print QUEUE DONE only when
 # EVERY brief it accepted produced its declared REPORT file (a brief declares one backticked

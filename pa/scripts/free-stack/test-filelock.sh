@@ -55,13 +55,14 @@ rm -rf "$LANE_FILELOCK_DIR"; mkdir -p "$LANE_FILELOCK_DIR"; rm -f "$TD/r1" "$TD/
 ( bash -c '. "$0/filelock.sh"; sleep 0.5; acquire_file_locks b1 && echo WIN > "$1/r2"; sleep 2; release_file_locks' "$LANE" "$TD" ) &
 wait
 wins=$(cat "$TD/r1" "$TD/r2" 2>/dev/null | wc -l)
-[ "$wins" = 1 ] || fail "race produced $wins winners (need exactly 1)"
+[ "$wins" -eq 1 ] || fail "race produced $wins winners (need exactly 1)"
 
-# t7: encoding gate -- all four files must decode as UTF-8; the two NEW files
+# t7: encoding gate -- every file must decode as UTF-8; the two NEW files
 # must additionally be pure ASCII with no double-encoded (mojibake) sequences.
 # lane-v2.sh contains PRE-EXISTING double-encoded em dashes in old log strings;
 # they are out of scope and must NOT fail this gate.
-python - "$LANE/lane.sh" "$LANE/lane-v2.sh" "$LANE/filelock.sh" "$LANE/test-filelock.sh" <<'EOF'
+py=python; command -v python >/dev/null 2>&1 || py=python3   # macOS has no bare python
+"$py" - "$LANE/lane.sh" "$LANE/lane-v2.sh" "$LANE/lane-run.sh" "$LANE/filelock.sh" "$LANE/test-filelock.sh" <<'EOF'
 import sys
 for p in sys.argv[1:]:
     b = open(p, 'rb').read()

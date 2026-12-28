@@ -12,9 +12,17 @@
  * between polls and the interval never holds the process open.
  */
 
+/** A computer with several screens: how many, and which one the frame shows
+ *  (0 = all together). */
+export interface ScreencastDisplays {
+  count: number;
+  current: number;
+}
+
 export interface ScreencastFrameMeta {
   width?: number | null;
   height?: number | null;
+  displays?: ScreencastDisplays | null;
 }
 
 export interface ScreencastFrame {
@@ -23,6 +31,7 @@ export interface ScreencastFrame {
   ts: number;
   width: number | null;
   height: number | null;
+  displays: ScreencastDisplays | null;
 }
 
 /** GET /api/v1/live/:taskId payload fields — live:false carries nulls. */
@@ -31,6 +40,8 @@ export interface ScreencastStatusMeta {
   ts: number | null;
   width: number | null;
   height: number | null;
+  /** Present only while live and known. */
+  displays?: ScreencastDisplays;
 }
 
 export interface ScreencastStore {
@@ -94,6 +105,7 @@ export function createScreencastStore(options: ScreencastStoreOptions): Screenca
         ts: now(),
         width: meta.width ?? null,
         height: meta.height ?? null,
+        displays: meta.displays ?? null,
       });
       return true;
     },
@@ -108,6 +120,7 @@ export function createScreencastStore(options: ScreencastStoreOptions): Screenca
         ts: entry?.ts ?? null,
         width: entry?.width ?? null,
         height: entry?.height ?? null,
+        ...(entry?.displays ? { displays: entry.displays } : {}),
       };
     },
     clear(taskId) {

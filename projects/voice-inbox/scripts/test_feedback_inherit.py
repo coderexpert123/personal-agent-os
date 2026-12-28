@@ -22,7 +22,7 @@ import route_task  # noqa: E402
 ROUTE_TASK_PATH = SCRIPTS_DIR / "route_task.py"
 ROUTES_TS_PATH = SCRIPTS_DIR.parent / "src" / "routes.ts"
 RAW_EXPR = '(task["feedback_about"] or "").strip()'
-TS_GUARD = "task.task_id === task.conversation_id"
+TS_GUARD = "feedback: effectiveFeedbackRef("
 
 
 def _helper_span_lines(text: str):
@@ -101,23 +101,16 @@ class SourceGates(unittest.TestCase):
                          f"raw expression outside the helper at lines {outside}")
 
     def test_routes_ts_guards_feedback_by_root_turn(self):
-        # (d2) the reroute buildTargetInjectionTextWithBriefing call passes
-        # `feedback` only for the carrying turn: the root-turn guard must
-        # appear within 15 lines after that call's `feedback:` key.
+        # (d2) the reroute buildTargetInjectionTextWithBriefing call takes
+        # `feedback` from the one reader, which applies the feedback-turn rule.
         lines = ROUTES_TS_PATH.read_text(encoding="utf-8").splitlines()
         call_idx = next(
             i for i, ln in enumerate(lines)
             if "buildTargetInjectionTextWithBriefing(deps.db" in ln
         )
-        fb_idx = next(
-            i for i in range(call_idx, min(call_idx + 40, len(lines)))
-            if lines[i].lstrip().startswith("feedback:")
-        )
-        window = lines[fb_idx + 1: fb_idx + 16]
         self.assertTrue(
-            any(TS_GUARD in ln for ln in window),
-            f"no {TS_GUARD!r} within 15 lines after the reroute feedback: key "
-            f"(routes.ts line {fb_idx + 1})",
+            any(TS_GUARD in ln for ln in lines[call_idx: call_idx + 40]),
+            f"no {TS_GUARD!r} in the reroute call at routes.ts line {call_idx + 1}",
         )
 
 

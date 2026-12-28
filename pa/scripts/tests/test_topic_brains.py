@@ -23,6 +23,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 # Import the module to test
 import topic_brains
+import topic_consolidation
 
 # The stamp fixtures below are +05:30 shapes, so this file pins the configured
 # offset to 330 at load (the WB-54 unset-fallback companion test pops the var
@@ -2437,6 +2438,166 @@ class TrimTests(TopicBrainsFixtureMixin, unittest.TestCase):
             self.assertIn('an old, long entry', self.read(brain))
             self.assertIn(before.split('\n')[-2], self.read(brain))
             self.assertEqual(self.history('0_0'), [])
+
+
+class SharedTailTests(TopicBrainsFixtureMixin, unittest.TestCase):
+    """What finalize does to every lane brain: title, pointer lines, INDEX."""
+
+    ROOT = str(Path(topic_brains.__file__).resolve().parents[2]).replace('\\', '/')
+    OLD = ('# topic-3\n> Summary: now\n\n'
+           'Other topics: D:/example/old/INDEX.md\n'
+           "Central brain: D:/example/gone/CLAUDE.md — framework truths and routing; this file holds only this topic's knowledge.\n\n"
+           '## Later section\n- kept\n')
+
+    def setUp(self):
+        import tempfile
+        self.pa_home = tempfile.mkdtemp(prefix='tb-tail-')
+        os.makedirs(os.path.join(self.pa_home, 'topic-brains'))
+
+    def read(self, path):
+        with open(path, 'rb') as f:
+            return f.read().decode('utf-8')
+
+    def finalize(self):
+        self.assertEqual(topic_brains.finalize(self.pa_home), 0)
+
+    def trims(self):
+        with open(os.path.join(self.pa_home, 'topic-brains', '.workplan.json'), encoding='utf-8') as f:
+            return json.load(f)['trims']
+
+    def test_pointer_lines_from_another_machine_are_replaced_in_place(self):
+        brain = self.write_brain('0_3', self.OLD)
+        self.finalize()
+        new = self.read(brain)
+        self.assertNotIn('D:/example/gone', new)
+        self.assertNotIn('D:/example/old', new)
+        self.assertEqual(new.count('Central brain:'), 1)
+        self.assertIn(f'Central brain: {self.ROOT}/CLAUDE.md', new)
+        self.assertIn(f'Other topics: {self.pa_home}/topic-brains/INDEX.md\n'.replace('\\', '/'), new)
+        self.assertLess(new.index('Central brain:'), new.index('## Later section'))
+
+    def test_a_brain_with_no_tail_gets_both_lines(self):
+        brain = self.write_brain('0_3', '# topic-3\n- one\n')
+        self.finalize()
+        tail = self.read(brain).rstrip('\n').split('\n')[-2:]
+        self.assertTrue(tail[0].startswith('Other topics: '), tail)
+        self.assertTrue(tail[1].startswith('Central brain: '), tail)
+
+    def test_a_current_brain_is_not_rewritten(self):
+        brain = self.write_brain('0_3', self.OLD)
+        self.finalize()
+        before = os.stat(brain).st_ino
+        self.finalize()
+        self.assertEqual(os.stat(brain).st_ino, before)
+
+    def test_a_byte_order_mark_and_crlf_are_cleaned_once(self):
+        brain = self.write_brain('0_3', self.OLD)
+        self.finalize()
+        clean = self.read(brain)
+        with open(brain, 'wb') as f:
+            f.write(b'\xef\xbb\xbf' + clean.replace('\n', '\r\n').encode('utf-8'))
+        self.finalize()
+        self.assertEqual(self.read(brain), clean)
+
+    def test_a_note_written_during_the_refresh_survives(self):
+        brain = self.write_brain('0_3', self.OLD)
+        real = topic_brains.with_pointer_tail
+
+        def upkeep_turn_writes_meanwhile(*args):
+            with open(brain, 'a', encoding='utf-8') as f:
+                f.write('- saved by an upkeep turn\n')
+            return real(*args)
+        with patch.object(topic_brains, 'with_pointer_tail', upkeep_turn_writes_meanwhile):
+            self.finalize()
+        self.assertIn('saved by an upkeep turn', self.read(brain))
+
+    def test_brains_stay_lf_where_text_mode_would_write_crlf(self):
+        import _pyio  # the pure-Python io follows os.linesep, as Windows does
+        brain = self.write_brain('0_3', self.OLD)
+        with patch.object(topic_brains, 'open', _pyio.open, create=True), \
+                patch('os.linesep', '\r\n'):
+            self.finalize()
+        self.assertNotIn('\r', self.read(brain))
+
+    RETIRED = ('# Culture\n\n## Now\n- concerts\n\n## Retired topic history (absorbed 2026-12-06)\n\n'
+               '### Culture\n\n#### Absorbed from old (2026-09-26)\n\n##### old\n\n'
+               '> Summary: an older unrelated subject\n' + '- old line about that subject\n' * 30)
+
+    def test_index_never_describes_a_topic_by_an_absorbed_one(self):
+        self.write_brain('0_3', self.RETIRED)
+        self.write_brain('0_4', '# Assets\n\n## Retired topic history (absorbed 2026-12-06)\n\n'
+                                '### Assets\n\n> Summary: vehicles and policies\n')
+        self.finalize()
+        index = self.read(os.path.join(self.pa_home, 'topic-brains', 'INDEX.md'))
+        self.assertIn('(no summary)', index)
+        self.assertNotIn('older unrelated subject', index)
+        self.assertIn('vehicles and policies', index)  # its own retired summary still counts
+
+    def test_index_ignores_the_summary_a_topic_merge_brought_in(self):
+        self.write_brain('0_3', '# Garden\n\n## Now\n- roses\n')
+        self.assertTrue(topic_consolidation.append_absorbed_section(
+            topic_consolidation.resolve_paths(self.pa_home), '0_3', 'Garden', 'Drip', '2026-12-28',
+            '# Drip\n\n> Summary: a drip timer only\n'))
+        self.finalize()
+        self.assertNotIn('a drip timer only',
+                         self.read(os.path.join(self.pa_home, 'topic-brains', 'INDEX.md')))
+
+    def test_oversized_notes_do_not_crowd_out_the_folding(self):
+        for n in range(1, 8):
+            self.write_brain(f'0_{n}', '# Busy\n' + '- line\n' * (1500 + n))
+        self.write_brain('0_9', self.RETIRED)
+        self.assertEqual(topic_brains.plan(self.pa_home), 0)
+        self.assertEqual(self.trims()[-1]['topicKey'], '0_9')
+        self.assertEqual(len(self.trims()), topic_brains.MAX_TRIMS_PER_RUN + 1)
+
+    def test_an_unfinished_fold_draft_is_refused(self):
+        brain = self.write_brain('0_3', '# Mail\n\n## Retired topic history (absorbed 2026-12-06)\n\n'
+                                        '### Mail\n\n> Summary: mail rules\n' + '- a rule still in force\n' * 200)
+        for draft in ('# Mail\n', '# Mail\n> Summary: mail rules\n',
+                      '# Mail\n\n' + '- a rule still in force\n' * 30):
+            with self.subTest(draft[:30]):
+                self.assertEqual(topic_brains.plan(self.pa_home), 0)
+                with open(self.trims()[0]['draftPath'], 'w', encoding='utf-8') as f:
+                    f.write(draft)
+                self.finalize()
+                self.assertIn('## Retired topic history', self.read(brain))
+
+    def test_nightly_trim_folds_retired_history_even_under_budget(self):
+        brain = self.write_brain('0_3', self.RETIRED, STAMP_LITERAL)
+        kept = '# Culture\n> Summary: concerts\n\n## Now\n' + '- a durable line about concerts\n' * 14
+        for draft, folded in ((kept + '\n## Retired topic history (absorbed 2026-12-06)\n- x\n', False),
+                              (kept, True)):
+            self.assertEqual(topic_brains.plan(self.pa_home), 0)
+            with open(os.path.join(self.pa_home, 'topic-brains', '.workplan.json'), encoding='utf-8') as f:
+                trims = json.load(f)['trims']
+            self.assertEqual([t['topicKey'] for t in trims], ['0_3'])
+            with open(trims[0]['draftPath'], 'w', encoding='utf-8') as f:
+                f.write(draft)
+            self.finalize()
+            self.assertEqual('Retired topic history' not in self.read(brain), folded)
+
+    def test_a_note_with_nothing_but_retired_history_can_still_be_folded(self):
+        brain = self.write_brain('0_3', '# Debugging\n\n## Retired topic history (absorbed 2026-12-06)\n\n'
+                                        + 'Nothing recorded for the old topic.\n' * 12, STAMP_LITERAL)
+        self.assertEqual(topic_brains.plan(self.pa_home), 0)
+        with open(os.path.join(self.pa_home, 'topic-brains', '.workplan.json'), encoding='utf-8') as f:
+            trim = json.load(f)['trims'][0]
+        with open(trim['draftPath'], 'w', encoding='utf-8') as f:
+            f.write('# Debugging\n> Summary: nothing recorded yet\n')
+        self.finalize()
+        self.assertNotIn('Retired topic history', self.read(brain))
+        self.assertIn('nothing recorded yet', self.read(brain))
+
+    def test_a_rupee_sign_prints_on_a_cp1252_pipe(self):
+        import subprocess
+        self.write_brain('0_3', '# Money\n')
+        os.makedirs(os.path.join(self.pa_home, 'topic-brains', '.results'))
+        with open(os.path.join(self.pa_home, 'topic-brains', '.results', '0_3.json'), 'w', encoding='utf-8') as f:
+            json.dump({'topicKey': '0_3', 'updated': True, 'summary': 'budget \u20b9'}, f)
+        done = subprocess.run([sys.executable, topic_brains.__file__, 'finalize'], capture_output=True,
+                              env={**os.environ, 'PA_HOME': self.pa_home, 'PYTHONIOENCODING': 'cp1252'})
+        self.assertEqual(done.returncode, 0, done.stderr.decode('utf-8', 'replace'))
+        self.assertIn('budget \u20b9', done.stdout.decode('utf-8'))
 
 
 if __name__ == '__main__':

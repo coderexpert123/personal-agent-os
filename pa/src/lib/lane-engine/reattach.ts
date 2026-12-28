@@ -6,8 +6,10 @@
  * the executor's `reattach` argument, so settling, delivery and queued input are
  * the same code as without a restart.
  */
-import { getProcessSnapshot, killProcessTree, type ProcessRecord } from '../../process-tree.js';
-import { isProcessAlive, listWorkerPids, removeWorkerPid, type WorkerPidEntry } from '../../worker-pids.js';
+import { getProcessSnapshot, type ProcessRecord } from '../../process-tree.js';
+import { isPlausibleWorkerWrapperPid, isProcessAlive, listWorkerPids, removeWorkerPid, verifiedEntryDescendants, type WorkerPidEntry } from '../../worker-pids.js';
+import { keepSurvivorsOnRow, killEntryPids } from '../worker-stop-core.js';
+import { logger } from '../log.js';
 import { readDurableExit, removeDurableRunFiles, type DurableRun } from '../durable-run.js';
 import { loadConfig } from '../../config.js';
 import { loadSecrets } from '../../secrets.js';
@@ -18,19 +20,13 @@ import type { RunOptions } from '../../types.js';
 
 export type ReattachableRun = WorkerPidEntry & { durable: DurableRun };
 
-/** The run's process is registered right after it starts; a process created well
- *  outside that moment only reuses the number (a reboot hands them out again). */
+/** How far before its record's last phase a lane's run may have started. */
 const CREATED_BEFORE_MS = 5_000;
-const CREATED_AFTER_MS = 60_000;
 
 /** Is the run's own process still there? An unreadable process list, or one
  *  without start times, falls back to the plain pid check. */
 function isRunProcessAlive(entry: WorkerPidEntry, snapshot: ReadonlyMap<number, ProcessRecord> | null): boolean {
-  if (!isProcessAlive(entry.pid)) return false;
-  const created = snapshot?.get(entry.pid)?.createdMs;
-  const started = Date.parse(entry.startedAt);
-  if (created === undefined || !Number.isFinite(started)) return true;
-  return created >= started - CREATED_BEFORE_MS && created <= started + CREATED_AFTER_MS;
+  return isProcessAlive(entry.pid) && isPlausibleWorkerWrapperPid(entry, snapshot?.get(entry.pid));
 }
 
 /** The lane runs whose host is gone: still working, or finished with their
@@ -94,7 +90,21 @@ export async function followReattachedRun(run: ReattachableRun, opts: RunOptions
  *  no host was running) and remove what it left. */
 export async function stopReattachableRun(run: ReattachableRun): Promise<void> {
   // A finished run's pid may already belong to something else.
-  if (readDurableExit(run.durable) === undefined) await killProcessTree(run.pid);
+  if (readDurableExit(run.durable) === undefined) {
+    // Nor is it the run's when another process holds it now. A dead pid still
+    // gets the kill: off Windows that reaches what is left of its group.
+    // Fresh: the cached list can predate the process that holds the pid now.
+    const snapshot = await getProcessSnapshot(undefined, true).catch(() => null);
+    const wrapper = isPlausibleWorkerWrapperPid(run, snapshot?.get(run.pid)) ? [run.pid] : [];
+    const below = snapshot === null ? [] : verifiedEntryDescendants(run, (run.descendants ?? []).filter(isProcessAlive), snapshot);
+    const { left } = await killEntryPids(run, [...wrapper, ...below], snapshot ?? undefined);
+    if (left.length > 0) {
+      // Row and run files stay: the next start or the orphan sweep tries again.
+      await keepSurvivorsOnRow(run.pid, left);
+      logger.error('worker-stop', 'worker survived its stop — registry row kept', { resource: run.skill, pid: run.pid, survivors: left });
+      return;
+    }
+  }
   await removeWorkerPid(run.pid);
   removeDurableRunFiles(run.durable);
 }

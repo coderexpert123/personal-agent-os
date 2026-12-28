@@ -9,19 +9,19 @@
  * bot's `worker-stop.ts` re-exports this core.
  *
  * AI-328 fix (2026-10-23, wp-risk4 R2): before killing, pids are verified
- * against the process snapshot using `partitionVerifiedTreeMembers` so a
- * reused pid (created before the worker's startedAt) is never killed.
+ * against the process snapshot using `verifiedEntryPids` so a reused pid is
+ * never killed.
  */
-import { listWorkerPids, removeWorkerPid, isProcessAlive } from '../worker-pids.js';
-import { killProcessTree, getProcessSnapshot, partitionVerifiedTreeMembers } from '../process-tree.js';
+import { listWorkerPids, removeWorkerPid, isProcessAlive, verifiedEntryPids, updateWorkerPidDescendants } from '../worker-pids.js';
+import { killProcessTreeAndConfirm, getProcessSnapshot, snapshotWithin } from '../process-tree.js';
 import { logger } from './log.js';
 import type { WorkerPidEntry } from '../worker-pids.js';
-import type { ProcessRecord } from '../process-tree.js';
+import type { ConfirmedKillOptions, KillSurvivor, ProcessRecord } from '../process-tree.js';
 
 export interface StopDeps {
   list: typeof listWorkerPids;
   alive: (pid: number) => boolean;
-  kill: (pid: number) => void;
+  kill: (pid: number, opts?: ConfirmedKillOptions) => Promise<KillSurvivor[]>;
   removeEntry: (pid: number) => Promise<void>;
   /** AI-328 verification source. The default deps use the shared process
    *  snapshot. A caller-built deps object WITHOUT this field skips the
@@ -29,22 +29,62 @@ export interface StopDeps {
    *  carry fake pids that a real OS snapshot can never contain. Every
    *  production caller passes the default deps. */
   snapshot?: () => Promise<ReadonlyMap<number, ProcessRecord>>;
+  /** Asked once when `snapshot` comes back empty or throws. */
+  freshSnapshot?: () => Promise<ReadonlyMap<number, ProcessRecord>>;
 }
 
 const defaultDeps: StopDeps = {
   list: listWorkerPids,
   alive: isProcessAlive,
-  kill: killProcessTree,
+  kill: killProcessTreeAndConfirm,
   removeEntry: removeWorkerPid,
-  snapshot: getProcessSnapshot,
+  // Fresh: the cached list can predate the process that holds the pid now.
+  snapshot: () => getProcessSnapshot(undefined, true),
+  freshSnapshot: () => getProcessSnapshot(undefined, true),
 };
+
+/** Kill each pid as its own tree root and wait until it is dead. One root per
+ *  pid: an orphan re-parented to pid 1 is rejected as a tracked member.
+ *  `stopped` counts the pids proven dead, `left` is what is still alive. */
+export async function killEntryPids(
+  entry: WorkerPidEntry,
+  pids: readonly number[],
+  snapshot: ReadonlyMap<number, ProcessRecord> | undefined,
+  kill: StopDeps['kill'] = killProcessTreeAndConfirm,
+): Promise<{ stopped: number; left: KillSurvivor[] }> {
+  let list = snapshot;
+  let own = pids;
+  // The kill trusts the numbers it is given. A caller without a process list
+  // could not check whose they are now, so check here before the first signal.
+  // A stand-in kill has made-up numbers that no real list contains.
+  if (pids.length > 0 && (list === undefined || list.size === 0) && kill === killProcessTreeAndConfirm) {
+    list = await snapshotWithin(() => getProcessSnapshot(undefined, true));
+    if (list.size > 0) own = verifiedEntryPids(entry, pids, list);
+  }
+  const startedMs = Date.parse(entry.startedAt);
+  const results = await Promise.all(own.map((pid) => kill(pid, {
+    ...(Number.isNaN(startedMs) ? {} : { notBeforeMs: startedMs - 5_000 }),
+    ...(list !== undefined && list.size > 0 ? { snapshot: list } : {}),
+  }).catch((): KillSurvivor[] => [{ pid }])));
+  const left = [...new Map(results.flat().map((s) => [s.pid, s])).values()];
+  return { stopped: own.filter((pid) => !left.some((s) => s.pid === pid)).length, left };
+}
+
+/** Keep the registry row of a run with survivors, listing them, so the
+ *  duplicate guard and the orphan sweep still find them. */
+export async function keepSurvivorsOnRow(wrapperPid: number, survivors: readonly KillSurvivor[]): Promise<void> {
+  const below = survivors.filter((s) => s.pid !== wrapperPid);
+  await updateWorkerPidDescendants(wrapperPid, below.map((s) => s.pid), Object.fromEntries(
+    below.flatMap((s) => s.createdMs === undefined ? [] : [[String(s.pid), s.createdMs]])));
+}
 
 /**
  * Kill every live worker (wrapper + descendants) registered under EXACTLY this
  * worker-pids `skill` key. Exact equality, never a prefix: `topic-<key>`,
  * `topic-<key>-th<n>`, `pwa-<key>-th<n>`, task-lane resources and every
  * unrelated dispatch are structurally unreachable from one another. Returns
- * the number of PIDs killed; 0 means nothing was registered.
+ * the number of PIDs proven dead; 0 means none was. A run with a survivor
+ * keeps its registry row.
  *
  * `expectedDispatchId`, when given, additionally requires the registered
  * entry's `dispatchId` to match (WP-5 D12): a `skill` names a LANE, and a bare
@@ -53,9 +93,8 @@ const defaultDeps: StopDeps = {
  * holds that exact dispatch before this kills anything. Omitting it keeps
  * today's behaviour (a thread resource is already one-per-dispatch).
  *
- * Before killing, each pid is verified via `partitionVerifiedTreeMembers`
- * (createdMs ≥ startedAt − 5s AND no live ancestor outside the tracked family)
- * to prevent pid-reuse mis-attribution (AI-328).
+ * Before killing, each pid is verified via `verifiedEntryPids` to prevent
+ * pid-reuse mis-attribution (AI-328).
  */
 export async function stopWorkerByResource(
   resource: string,
@@ -90,25 +129,16 @@ export async function stopWorkerByResource(
       } catch {
         snapshot = undefined;
       }
+      if ((snapshot === undefined || snapshot.size === 0) && deps.freshSnapshot !== undefined) {
+        snapshot = await deps.freshSnapshot().catch(() => undefined);
+      }
     }
     let killable = alivePids;
     if (snapshot !== undefined && snapshot.size > 0 && alivePids.length > 0) {
-      // The family is EVERY registered pid, dead ones included: a live
-      // grandchild whose intermediate parent already exited must still verify
-      // (its walk ends at a dead in-family ancestor). An alive-only family
-      // rejects it as foreign and leaves the orphan running.
-      const trackedPids = new Set(pids);
-      const notBeforeMs = Date.parse(entry.startedAt) - 5_000;
-      const { verified } = partitionVerifiedTreeMembers(
-        alivePids,
-        entry.pid,
-        trackedPids,
-        snapshot,
-        notBeforeMs
-      );
+      const verified = verifiedEntryPids(entry, alivePids, snapshot);
       killable = verified;
       if (verified.length < alivePids.length) {
-        logger.warn('worker-stop', 'Skipping stale-PPID phantoms in stopWorkerByResource (predate worker start or foreign ancestor)', {
+        logger.warn('worker-stop', 'Skipping pids that are not this worker in stopWorkerByResource', {
           resource,
           entryPid: entry.pid,
           worker: entry.worker,
@@ -118,13 +148,14 @@ export async function stopWorkerByResource(
         });
       }
     }
-    for (const pid of killable) {
-      try {
-        deps.kill(pid);
-        killed++;
-      } catch { /* already gone */ }
+    const { stopped, left } = await killEntryPids(entry, killable, snapshot, deps.kill);
+    killed += stopped;
+    if (left.length === 0) {
+      await deps.removeEntry(entry.pid).catch(() => {});
+    } else {
+      await keepSurvivorsOnRow(entry.pid, left);
+      logger.error('worker-stop', 'worker survived its stop — registry row kept', { resource, pid: entry.pid, survivors: left });
     }
-    await deps.removeEntry(entry.pid).catch(() => {});
   }
   if (killed > 0) {
     logger.info('worker-stop', `killed ${killed} pid(s) for ${resource}`, { resource });

@@ -38,15 +38,20 @@ final class PhoneScreenReader {
   private int texts = 0;
   private final StringBuilder out = new StringBuilder(16_384);
 
-  private final Rect banner;
+  /** The windows of ours that lie over the app: the banner and live mode's floating notes. */
+  private final int[][] ours;
   /** The keyboard's own area while it is up (empty otherwise), and the window read. */
   private final Rect keyboard;
   private final Rect screen = new Rect();
   /** For a job on the phone (PhoneJobRunner): every node read, by its i="..." number. */
   private final java.util.List<AccessibilityNodeInfo> keep;
 
-  private PhoneScreenReader(Rect banner, Rect keyboard, java.util.List<AccessibilityNodeInfo> keep) {
-    this.banner = banner;
+  private PhoneScreenReader(java.util.List<Rect> over, Rect keyboard, java.util.List<AccessibilityNodeInfo> keep) {
+    ours = new int[over.size()][];
+    for (int i = 0; i < ours.length; i++) {
+      Rect a = over.get(i);
+      ours[i] = new int[]{a.left, a.top, a.right, a.bottom};
+    }
     this.keyboard = keyboard;
     this.keep = keep;
   }
@@ -75,13 +80,13 @@ final class PhoneScreenReader {
    * and kept in nodes so the job can act on it; front gets the app's package.
    * null when there is no window to read.
    */
-  static String readForJob(DictationAccessibilityService service, Rect banner,
+  static String readForJob(DictationAccessibilityService service, java.util.List<Rect> over,
       java.util.List<AccessibilityNodeInfo> nodes, String[] front) {
-    return readForJob(service, banner, nodes, front, SETTLE_LIMIT_MS);
+    return readForJob(service, over, nodes, front, SETTLE_LIMIT_MS);
   }
 
   /** most: how long a screen that keeps moving may take to rest. 0 takes it as it is. */
-  static String readForJob(DictationAccessibilityService service, Rect banner,
+  static String readForJob(DictationAccessibilityService service, java.util.List<Rect> over,
       java.util.List<AccessibilityNodeInfo> nodes, String[] front, long most) {
     if (service == null) return null;
     long limit = SystemClock.elapsedRealtime() + most;
@@ -95,19 +100,19 @@ final class PhoneScreenReader {
         if (root != null) {
           if (Build.VERSION.SDK_INT < 33) root.refresh();
           front[0] = root.getPackageName() == null ? "" : root.getPackageName().toString();
-          PhoneScreenReader one = new PhoneScreenReader(banner, keyboardArea(service), kept);
+          PhoneScreenReader one = new PhoneScreenReader(over, keyboardArea(service), kept);
           root.getBoundsInScreen(one.screen);
           one.out.append("<hierarchy>");
           one.node(root, 0);
           now = one.out.append("</hierarchy>").toString();
         }
-        boolean over = SystemClock.elapsedRealtime() >= limit;
+        boolean late = SystemClock.elapsedRealtime() >= limit;
         // The numbers differ between looks only through the nodes themselves.
-        if (!now.isEmpty() && (now.equals(last) || over)) {
+        if (!now.isEmpty() && (now.equals(last) || late)) {
           nodes.addAll(kept);
           return now;
         }
-        if (over) return null;
+        if (late) return null;
         last = now;
         SystemClock.sleep(SETTLE_GAP_MS);
       }
@@ -118,7 +123,7 @@ final class PhoneScreenReader {
   }
 
   /** Blocks for up to two seconds or so: never call it on the main thread. */
-  static String read(DictationAccessibilityService service, Rect banner) {
+  static String read(DictationAccessibilityService service, java.util.List<Rect> over) {
     if (service == null) return "tree-none:no-service";
     long limit = SystemClock.elapsedRealtime() + SETTLE_LIMIT_MS;
     String last = "";
@@ -131,7 +136,7 @@ final class PhoneScreenReader {
         String now = "";
         if (root != null) {
           if (Build.VERSION.SDK_INT < 33) root.refresh();
-          PhoneScreenReader one = new PhoneScreenReader(banner, keyboardArea(service), null);
+          PhoneScreenReader one = new PhoneScreenReader(over, keyboardArea(service), null);
           root.getBoundsInScreen(one.screen);
           one.out.append("<hierarchy>");
           one.node(root, 0);
@@ -139,9 +144,9 @@ final class PhoneScreenReader {
           now = one.out.append("</hierarchy>").toString();
           texts = one.texts;
         }
-        boolean over = SystemClock.elapsedRealtime() >= limit;
-        if (!now.isEmpty() && (now.equals(last) || over)) return "tree:" + texts + ":" + pack(now);
-        if (over) return "tree-none:no-window";
+        boolean late = SystemClock.elapsedRealtime() >= limit;
+        if (!now.isEmpty() && (now.equals(last) || late)) return "tree:" + texts + ":" + pack(now);
+        if (late) return "tree-none:no-window";
         last = now;
         SystemClock.sleep(SETTLE_GAP_MS);
       }
@@ -162,9 +167,9 @@ final class PhoneScreenReader {
     // 18 Dec 2026): with the keyboard up, a node outside its keys still counts.
     // A bar only partly under the banner still holds buttons that are wholly under it: YouTube's
     // Search sat in a top bar whose middle was above the banner, and went unread (18 Dec 2026).
+    // The floating notes of live mode are ours too (27 Dec 2026): what lies under any of them is still there.
     if (!n.isVisibleToUser() && (r.isEmpty() || !(PhoneSteps.underBanner(
-            new int[]{r.left, r.top, r.right, r.bottom},
-            new int[]{banner.left, banner.top, banner.right, banner.bottom}, n.getChildCount() > 0)
+            new int[]{r.left, r.top, r.right, r.bottom}, ours, n.getChildCount() > 0)
         || (!keyboard.isEmpty() && screen.contains(r.centerX(), r.centerY())
             && !keyboard.contains(r.centerX(), r.centerY()))))) return;
     nodes++;

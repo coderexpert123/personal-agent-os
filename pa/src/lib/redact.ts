@@ -70,7 +70,8 @@ function isOrdinarySetting(name: string, value: string): boolean {
 }
 
 /** Per-file JSON keys whose values are ordinary settings, not credentials.
- *  Every other file and key stays a credential. */
+ *  They are never loaded, so never masked. Every other file and key stays a
+ *  credential. */
 const ORDINARY_JSON_KEYS: Record<string, ReadonlySet<string>> = {
   'relogin-runs': new Set([
     'provider', 'source', 'status', 'started_at', 'ended_at', 'link_rotated_at',
@@ -325,8 +326,10 @@ function addPatternsFromJsonFile(patterns: SecretPattern[], filePath: string, na
     for (const { key, value } of leaves) {
       if (value.length >= 8) {
         const escapedValue = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const ordinary = allowlist !== undefined && key !== undefined && allowlist.has(key);
-        patterns.push({ name, value, pattern: new RegExp(escapedValue, 'g'), ordinary });
+        // A field marked ordinary is a plain word (often the app's own name):
+        // masking it blanked that word in every log line and message.
+        if (allowlist !== undefined && key !== undefined && allowlist.has(key)) continue;
+        patterns.push({ name, value, pattern: new RegExp(escapedValue, 'g'), ordinary: false });
       }
     }
   } catch {

@@ -95,6 +95,25 @@ describe('POST /api/v1/pair (W5 D6)', () => {
     }
   });
 
+  it('any proxy header ⇒ the same 404 (tailscale serve passes a loopback Host through)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vi-pair-route-'));
+    const { deps, close } = makeDeps(dir, {
+      pairGateFn: () => true,
+      mintPairFn: () => ({ code: 'ABCDE234', expires_at: 'x' }),
+    });
+    try {
+      const handle = createRouter(deps);
+      for (const name of ['x-forwarded-for', 'x-forwarded-host', 'forwarded', 'tailscale-user-login', 'tailscale-headers-info']) {
+        const res = await handle(req({ headers: { host: '127.0.0.1:8787', [name]: '203.0.113.9' } }));
+        assert.equal(res.status, 404, name);
+        assert.deepEqual(res.body, { ok: false, error: 'not found' });
+      }
+    } finally {
+      close();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
   it('gate-off ⇒ 404 byte-identical to the unmounted-route fall-through', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'vi-pair-route-'));
     const { deps, close } = makeDeps(dir, { pairGateFn: () => false });

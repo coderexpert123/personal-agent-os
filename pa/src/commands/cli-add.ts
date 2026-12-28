@@ -13,6 +13,7 @@ import { writeFileAtomic } from '../lib/atomic-write.js';
 import {
   applyAdditive, list, restore, KeyCollisionError, type CoexistenceCli,
 } from '../lib/coexistence.js';
+import { vendorCommandEnv } from '../lib/vendor-env.js';
 
 /**
  * `pa cli add <name> [--answers <file>] [--probe-only]` + `pa cli remove <name>`
@@ -119,7 +120,7 @@ const defaultDeps: CliAddDeps = {
 
 function runCaptureShell(cmd: string, timeoutMs: number): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return import('child_process').then(({ exec }) => new Promise((resolve) => {
-    exec(cmd, { timeout: timeoutMs, windowsHide: true, encoding: 'utf8' }, (err, stdout, stderr) => {
+    exec(cmd, { timeout: timeoutMs, windowsHide: true, encoding: 'utf8', env: vendorCommandEnv('cli-add') }, (err, stdout, stderr) => {
       resolve({ ok: !err, stdout: typeof stdout === 'string' ? stdout : '', stderr: typeof stderr === 'string' ? stderr : '' });
     });
   }));

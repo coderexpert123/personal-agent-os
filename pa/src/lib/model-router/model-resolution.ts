@@ -20,8 +20,10 @@
  * effort score inside the band. The score is `effortScore` (the per-conversation held
  * effort) when given, else the raw `needs.score`, so a short follow-up in a
  * busy inbox keeps the held level. Banded candidates win over the score-3 /
- * fast / strong branches; with no exact band the nearest banded level wins, and
- * with no band on any candidate those branches run as before.
+ * fast / strong branches; with no exact band the nearest banded level wins.
+ * With no band on any candidate, the catalog default takes score 3, then the
+ * cheapest model whose measured score is good enough (run-options.ts); the
+ * fast / strong branches are left for a pool without scores.
  */
 
 import type { CapabilityTier, EffortScore, ModelRouterEffortProjection } from '../../types.js';
@@ -40,10 +42,14 @@ import { SUFFIX_EFFORT_WORKERS, pickSuffixEffort, splitSuffixEffort } from './su
 import { SHIPPED_RECOMMENDED_EFFORT, isRecommendedLevel, projectEffort } from './effort-projection.js';
 import type { RecommendedLevel } from './effort-projection.js';
 import { readResearchedEffort, readResearchedGuides } from './profiles.js';
-import { SHIPPED_MODEL_GUIDES } from './model-guides.js';
+import { modelGuide } from './model-guides.js';
 import type { ModelGuide } from './model-guides.js';
-import { readScoreBook } from './model-scores.js';
+import { DIFFICULTY_BAR, readScoreBook } from './model-scores.js';
 import type { ScoreBook } from './model-scores.js';
+import { cheapestThatClears, modelsOf, runOptions } from './run-options.js';
+import type { RunModel } from './run-options.js';
+
+export { modelGuide };
 
 export interface ModelResolutionDeps {
   catalog: ModelCatalogFile | null;
@@ -116,23 +122,6 @@ export function recommendedEffort(id: string | undefined, deps: ModelResolutionD
   return undefined;
 }
 
-/** What a model and each of its effort levels are for: the shipped seed, then
- *  the researched layer, then the overlay, merged level by level (an empty text
- *  removes a level). undefined = no guide, so the score rules keep the model. */
-export function modelGuide(id: string, deps: ModelResolutionDeps | undefined): ModelGuide | undefined {
-  const efforts: Record<string, string> = {};
-  const texts: { about?: string; benchmarks?: string; reviews?: string } = {};
-  let price: number | undefined;
-  for (const g of [SHIPPED_MODEL_GUIDES[id], deps?.researchedGuides?.[id], deps?.runtime?.models?.[id]?.guide]) {
-    if (!g || typeof g !== 'object') continue;
-    for (const k of ['about', 'benchmarks', 'reviews'] as const) if (typeof g[k] === 'string' && g[k].trim() !== '') texts[k] = g[k];
-    if (typeof g.price === 'number' && Number.isFinite(g.price)) price = g.price;
-    for (const [level, what] of Object.entries(g.efforts ?? {})) if (typeof what === 'string') efforts[level] = what;
-  }
-  for (const level of Object.keys(efforts)) if (efforts[level].trim() === '') delete efforts[level];
-  return Object.keys(efforts).length > 0 ? { ...texts, ...(price !== undefined ? { price } : {}), efforts } : undefined;
-}
-
 function isSpeedOnly(p: ShippedModelProfile | undefined): boolean {
   const keys = Object.keys(p?.strengths ?? {});
   return keys.length === 1 && keys[0] === 'speed';
@@ -148,19 +137,16 @@ export function modelScoreBand(id: string, deps: ModelResolutionDeps): [number, 
   return undefined;
 }
 
-/** The candidate whose valid scoreBand is nearest `score` (the ONE copy of the
- *  distance rule): 0 inside [lo, hi], else min(|s-lo|, |s-hi|); ties go to the
- *  higher hi, then pool order. Ids in `exclude` and ids with no valid band are
- *  skipped; undefined when none qualifies. */
-export function nearestBandModel(
+/** The candidate whose valid scoreBand is nearest `score`: 0 inside [lo, hi],
+ *  else min(|s-lo|, |s-hi|); ties go to the higher hi, then pool order. Ids
+ *  with no valid band are skipped; undefined when none qualifies. */
+function nearestBandModel(
   candidates: readonly string[],
   score: number,
   deps: ModelResolutionDeps,
-  exclude?: ReadonlySet<string>,
 ): string | undefined {
   let best: { id: string; dist: number; hi: number } | undefined;
   for (const id of candidates) {
-    if (exclude?.has(id)) continue;
     const b = modelScoreBand(id, deps);
     if (!b) continue;
     const dist = b[0] <= score && score <= b[1] ? 0 : Math.min(Math.abs(score - b[0]), Math.abs(score - b[1]));
@@ -169,23 +155,14 @@ export function nearestBandModel(
   return best?.id;
 }
 
-/** Resolve the model for ONE worker hop against the spec's fixed rules. */
-export function resolveHopModel(
-  worker: string,
-  needs: { tier: CapabilityTier; score: EffortScore } | undefined,
-  deps: ModelResolutionDeps,
-  effortScore?: EffortScore,
-): ModelResolution {
+/** R1 and R2: the models one worker can take right now, aliases last.
+ *  `allDisabled` = the catalog knows the worker and none is left. No catalog
+ *  entry, or any fault, gives an empty list that is not "all disabled". Never
+ *  throws. */
+export function hopPool(worker: string, deps: ModelResolutionDeps): { candidates: string[]; allDisabled: boolean } {
   try {
-    const catalog = deps?.catalog;
-    const entry = catalog?.workers?.[worker];
-    // R0 (fail-open floor): no catalog entry for the worker, or catalog null.
-    // The caller then falls back to the table row's model:{} (today's behavior,
-    // byte-identical). The table column + static args pins are floors, consulted
-    // ONLY in this arm.
-    if (!catalog || !entry) {
-      return { model: undefined, candidates: [], source: 'none', allDisabled: false };
-    }
+    const entry = deps?.catalog?.workers?.[worker];
+    if (!entry) return { candidates: [], allDisabled: false };
     // R1 (candidate pool): live ∩ prefs-enabled, aliases stable-partitioned to
     // the tail of the pool. Retired ids never enter (not in `live` by contract).
     // Bench-aware drop (devin quota hotfix, operator-directed 2026-11-12): a
@@ -228,9 +205,38 @@ export function resolveHopModel(
     ];
     // R2 (all-disabled): candidate pool empty => the worker is ineligible for
     // new routing (an operator who disabled every model meant the CLI off).
-    if (candidates.length === 0) {
-      return { model: undefined, candidates: [], source: 'none', allDisabled: true };
+    return { candidates, allDisabled: candidates.length === 0 };
+  } catch {
+    return { candidates: [], allDisabled: false };
+  }
+}
+
+/** Resolve the model for ONE worker hop against the spec's fixed rules.
+ *  Models in `exclude` (already tried) leave the pool first. */
+export function resolveHopModel(
+  worker: string,
+  needs: { tier: CapabilityTier; score: EffortScore } | undefined,
+  deps: ModelResolutionDeps,
+  effortScore?: EffortScore,
+  exclude?: ReadonlySet<string>,
+): ModelResolution {
+  try {
+    const catalog = deps?.catalog;
+    const entry = catalog?.workers?.[worker];
+    // R0 (fail-open floor): no catalog entry for the worker, or catalog null.
+    // The caller then falls back to the table row's model:{} (today's behavior,
+    // byte-identical). The table column + static args pins are floors, consulted
+    // ONLY in this arm.
+    if (!catalog || !entry) {
+      return { model: undefined, candidates: [], source: 'none', allDisabled: false };
     }
+    const none: ModelResolution = { model: undefined, candidates: [], source: 'none', allDisabled: false };
+    const pooled = hopPool(worker, deps);
+    // R2 (all-disabled): candidate pool empty => the worker is ineligible for
+    // new routing (an operator who disabled every model meant the CLI off).
+    if (pooled.allDisabled) return { ...none, allDisabled: true };
+    const candidates = pooled.candidates.filter((id) => !exclude?.has(id));
+    if (candidates.length === 0) return none;
     // R3 (tier rule): capabilities = runtime overlay ?? shipped seed (per-model
     // REPLACE, the WP-17 precedence).
     const profileOf = (id: string): ShippedModelProfile | undefined =>
@@ -255,6 +261,10 @@ export function resolveHopModel(
     const costAwarePick = (ids: readonly string[]): string | undefined => {
       if (ids.length === 0) return undefined;
       const rank = (id: string): number => {
+        // The catalog's live price first; the stored profile price can be stale.
+        const d = entry.details?.[id];
+        if (d?.free === true) return 0;
+        if (typeof d?.inputPerM === 'number' && typeof d.outputPerM === 'number') return d.inputPerM + 2 * d.outputPerM;
         const c = profileOf(id)?.cost;
         if (c === undefined) return Number.POSITIVE_INFINITY;
         if (c.kind === 'flat') return 0;
@@ -265,7 +275,29 @@ export function resolveHopModel(
         .map((i) => ids[i])[0];
     };
 
+    // The run-level picker's rule on measured scores: the cheapest that clears
+    // the difficulty, else the strongest (run-options.ts).
+    // The effort score sets the level of the run, so hard work judges a model
+    // there: a light one good enough only at its top level must not win. Easy
+    // work keeps the light model, also a little under the bar.
+    const atRunLevel = (m: RunModel): RunModel => {
+      if ((needs?.score ?? effortScore ?? 3) < 3) return m;
+      const run = projectEffort(effortScore ?? needs?.score ?? 3, worker, undefined, recommendedEffort(m.levels[0].model, deps));
+      return run.applied && run.tunable === 'effort' ? { ...m, levels: [{ ...m.levels[0], level: run.value }] } : m;
+    };
+    const scoredPick = (difficulty: EffortScore): string | undefined => {
+      if (!deps.scores?.scores) return undefined;
+      for (const lastResort of [false, true]) {
+        const options = runOptions(worker, modelsOf(worker, candidates, deps, { lastResort }).map(atRunLevel), { deps, difficulty })
+          .filter((o) => o.score !== undefined);
+        const best = cheapestThatClears(options, DIFFICULTY_BAR[difficulty - 1]);
+        if (best) return best.hop.model;
+      }
+      return undefined;
+    };
+
     let model: string | undefined;
+    let scored: string | undefined;
     let source: ModelResolution['source'];
     const bandScore = effortScore ?? needs?.score;
     const banded = typeof bandScore === 'number'
@@ -286,18 +318,19 @@ export function resolveHopModel(
     } else if (nearest !== undefined) {
       model = nearest;
       source = 'tier-rule';
+    } else if ((needs === undefined || needs.score === 3) && entry.default !== undefined && candidates.includes(entry.default)) {
+      model = entry.default;
+      source = 'catalog-default';
+    } else if ((scored = scoredPick(needs?.score ?? effortScore ?? 3)) !== undefined) {
+      model = scored;
+      source = 'tier-rule';
+      // The rules below are reached only when nothing in the pool has a score: a
+      // new install has no score file until its daily job has run.
     } else if (needs === undefined || needs.score === 3) {
-      // score 3 or unspecified: catalog default when it survived the pool, else
-      // the first candidate that has a capability profile, else candidates[0].
-      const def = entry.default;
-      if (def !== undefined && candidates.includes(def)) {
-        model = def;
-        source = 'catalog-default';
-      } else {
-        model = costAwarePick(candidates.filter((id) => profileOf(id) !== undefined)) ??
-          candidates.find((id) => profileOf(id) !== undefined) ?? candidates[0];
-        source = 'candidates-first';
-      }
+      // The first candidate that has a capability profile, else candidates[0].
+      model = costAwarePick(candidates.filter((id) => profileOf(id) !== undefined)) ??
+        candidates.find((id) => profileOf(id) !== undefined) ?? candidates[0];
+      source = 'candidates-first';
     } else if (needs.score <= 2) {
       model = costAwarePick(candidates.filter((id) => fastEnough(id))) ??
         candidates.find((id) => fastEnough(id)) ?? candidates[0];

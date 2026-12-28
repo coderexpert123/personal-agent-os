@@ -63,7 +63,7 @@ describe('parseRecallArgs', () => {
   it('parses every flag', () => {
     const opts = parseRecallArgs([
       'q',
-      '--thread', '7822',
+      '--thread', '4210',
       '--source', 'trace',
       '--role', 'user',
       '--since', '2026-01-01',
@@ -75,7 +75,7 @@ describe('parseRecallArgs', () => {
     ]);
     assert.deepEqual(opts, {
       query: 'q',
-      thread: 7822,
+      thread: 4210,
       source: 'trace',
       role: 'user',
       since: '2026-01-01',
@@ -165,7 +165,7 @@ describe('runRecallEngine', () => {
       JSON.stringify({
         role: 'user',
         timestamp: '2026-08-20T16:32:00.000Z',
-        thread_id: 7822,
+        thread_id: 4210,
         text: 'the next distinctivewombat fast is on Thursday',
       }) + '\n',
       'utf8',

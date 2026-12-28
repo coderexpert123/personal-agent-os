@@ -1,9 +1,12 @@
 package com.personalagentos.voiceinbox;
 
 import android.content.Context;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
+import android.graphics.RectF;
+import android.text.Layout;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.Gravity;
@@ -34,6 +37,10 @@ final class LiveCaption {
   private final TextView outline;
   private final TextView letters;
   private String shown = "";
+  private final WindowManager.LayoutParams params;
+  private final float density;
+  /** The one that is up, for the floating notes, which must not lie over its words. */
+  private static LiveCaption up;
 
   /** null when the window could not be put up; live mode works on without words. */
   static LiveCaption over(DictationAccessibilityService service) {
@@ -48,7 +55,9 @@ final class LiveCaption {
   private LiveCaption(DictationAccessibilityService service) {
     host = service;
     float d = service.getResources().getDisplayMetrics().density;
-    box = new FrameLayout(service);
+    density = d;
+    box = new Box(service);
+    box.setWillNotDraw(false);
     box.setPadding(Math.round(28 * d), 0, Math.round(28 * d), 0);
     box.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
     outline = line(service, Color.BLACK);
@@ -59,7 +68,7 @@ final class LiveCaption {
     box.addView(outline);
     box.addView(letters);
     box.setAlpha(0f);
-    WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+    params = new WindowManager.LayoutParams(
         WindowManager.LayoutParams.MATCH_PARENT,
         WindowManager.LayoutParams.WRAP_CONTENT,
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -71,6 +80,61 @@ final class LiveCaption {
     params.gravity = Gravity.BOTTOM | Gravity.FILL_HORIZONTAL;
     params.y = Math.round(84 * d);
     service.getSystemService(WindowManager.class).addView(box, params);
+    up = this;
+  }
+
+  /**
+   * Above what was put up since: a question drawn behind a note could not be read (the phone, 27 Dec 2026). It takes no
+   * touches, so nothing under it is lost. Main thread.
+   */
+  static void raise() {
+    if (up == null) return;
+    try {
+      WindowManager windows = up.host.getSystemService(WindowManager.class);
+      windows.removeViewImmediate(up.box);
+      windows.addView(up.box, up.params);
+    } catch (RuntimeException e) {
+      Log.w(TAG, "live mode words raise: " + e.getClass().getSimpleName());
+    }
+  }
+
+  /** A note moved: the words may now lie over it, or no longer. Main thread. */
+  static void redraw() {
+    if (up != null) up.box.invalidate();
+  }
+
+  /** Draws a faint dark ground behind the words while a note lies under them, so the two texts do not mix. */
+  private final class Box extends FrameLayout {
+    private final Paint ground = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF behind = new RectF();
+    private final int[] at = new int[2];
+
+    Box(Context context) {
+      super(context);
+      ground.setColor(0xE6060B1A);
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+      LivePanelDeck deck = LivePanelDeck.peek();
+      Layout words = letters.getLayout();
+      if (deck == null || words == null || shown.isEmpty()) return;
+      float left = words.getWidth(), right = 0;
+      int lines = Math.min(words.getLineCount(), LINES);
+      for (int i = 0; i < lines; i++) {
+        left = Math.min(left, words.getLineLeft(i));
+        right = Math.max(right, words.getLineRight(i));
+      }
+      if (right <= left) return;
+      float pad = 8 * density;
+      behind.set(letters.getLeft() + left - pad, letters.getTop() - pad / 2, letters.getLeft() + right + pad,
+          letters.getTop() + words.getLineBottom(lines - 1) + pad / 2);
+      getLocationOnScreen(at);
+      if (deck.under(new int[]{at[0] + Math.round(behind.left), at[1] + Math.round(behind.top),
+          Math.round(behind.width()), Math.round(behind.height())})) {
+        canvas.drawRoundRect(behind, 12 * density, 12 * density, ground);
+      }
+    }
   }
 
   private static TextView line(Context host, int color) {
@@ -95,10 +159,19 @@ final class LiveCaption {
     }
     outline.setText(text);
     letters.setText(text);
+    box.invalidate();
+    // The words are laid out only after this: drawn once more then, the ground has their size.
+    box.post(new Runnable() {
+      @Override
+      public void run() {
+        box.invalidate();
+      }
+    });
     box.animate().alpha(SEE_THROUGH).setDuration(120);
   }
 
   void remove() {
+    if (up == this) up = null;
     try {
       host.getSystemService(WindowManager.class).removeViewImmediate(box);
     } catch (RuntimeException e) {

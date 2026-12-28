@@ -71,22 +71,6 @@ If stale locks keep reappearing, grep `~/.pa/app.log.jsonl` for repeated crashes
 Get-Content ~/.pa/app.log.jsonl | ConvertFrom-Json | Where-Object { $_.level -eq 'error' } | Select-Object -Last 20
 ```
 
-### `conversation-log` FAIL — "> 5MB"
-
-The conversation archive at `~/.pa/conversation-history.jsonl` has grown. Archive it:
-
-```bash
-# macOS / Linux
-mv ~/.pa/conversation-history.jsonl ~/.pa/archive/conv-$(date +%Y-%m-%d).jsonl
-touch ~/.pa/conversation-history.jsonl
-```
-
-```powershell
-# Windows PowerShell
-Move-Item ~/.pa/conversation-history.jsonl ~/.pa/archive/conv-$(Get-Date -Format yyyy-MM-dd).jsonl
-New-Item -ItemType File ~/.pa/conversation-history.jsonl
-```
-
 ### `workers` WARN — "all unavailable"
 
 None of your AI tools could be found. The app still opens, but it cannot answer. To fix it:

@@ -297,12 +297,22 @@ def set_conversation_meta(conn, conversation_id: str, tenant_id: str, ts: str,
     params: list[object] = []
     if title is not None:
         value = title.strip()[:TITLE_MAX]
-        suppressed = bool(stored_title) and not force and (
+        # A provisional feedback name ("Feedback: …" never stamped) takes one
+        # curated "Feedback: …" name past every gate; the write stamps it.
+        names_feedback = (not title_if_absent and "title_updated_at" in cols
+                          and not values.get("title_updated_at")
+                          and stored_title.startswith("Feedback: ")
+                          and value.startswith("Feedback: ") and value.strip() != stored_title)
+        # The placeholder sent back is not a name, not even under force.
+        echo = (value.strip() == stored_title and stored_title.startswith("Feedback: ")
+                and "title_updated_at" in cols and not values.get("title_updated_at"))
+        suppressed = bool(stored_title) and (echo or not force) and not names_feedback and (
             title_if_absent
             or summary_containment(summary_tokens(value), summary_tokens(stored_title))
             >= TITLE_STICKY_MIN_OVERLAP
             or title_age_h < TITLE_STICKY_MIN_AGE_HOURS)
-        if not suppressed and bool(stored_title) and not force and not title_if_absent:
+        if (not suppressed and bool(stored_title) and not force and not title_if_absent
+                and not names_feedback):
             title_overlap = summary_containment(summary_tokens(value), summary_tokens(stored_title))
             if (task_count >= FLIP_GUARD_MIN_CONVERSATION_TASKS
                     and title_overlap < TITLE_FLIP_MAX_OVERLAP):

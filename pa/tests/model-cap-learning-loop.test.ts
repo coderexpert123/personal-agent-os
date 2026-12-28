@@ -8,6 +8,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { createTempPaHome, createTempConfig, cleanup } from './helpers.js';
 import { runWithFailover, executeWorker, clearRateLimitCache } from '../src/workers.js';
+import { recordRateLimit } from '../src/rate-limits.js';
 import { readModelConcurrency, effectiveCap, type ModelConcurrencyState } from '../src/lib/model-concurrency.js';
 import { flushLog } from '../src/lib/log.js';
 import type { WorkerConfig } from '../src/types.js';
@@ -93,6 +94,15 @@ describe('governor learning loop: penalize lands on the tag the dispatch claimed
     await runWithFailover('unused', { timeout: 15 });
     const s = await waitState((st) => st.groups['capw-default'] !== undefined);
     assert.equal(effectiveCap(s, 'capw-default'), 1);
+  });
+
+  it('LL5: a spent quota leaves the parallel limit alone; an unexplained refusal halves it', async () => {
+    await recordRateLimit('capw', 60, 'x', 'quota-daily', 'capw-m-x');
+    await new Promise((r) => setTimeout(r, 300));
+    await recordRateLimit('capw', 60, 'x', undefined, 'capw-m-y');
+    const s = await waitState((st) => st.groups['capw-m-y'] !== undefined);
+    assert.equal(effectiveCap(s, 'capw-m-y'), 1, 'positive signal: the hook ran');
+    assert.equal(effectiveCap(s, 'capw-m-x'), 3, 'a daily quota says nothing about parallel runs');
   });
 
   it('LL4: an auth-error bench (same rate-limit store) never sheds governor capacity', async () => {

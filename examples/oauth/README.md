@@ -8,7 +8,7 @@ The framework ships scripts that depend on Google OAuth at `~/.pa/google_auth.py
 
 | File | Purpose |
 |---|---|
-| `google_auth.py` | Shared module — exposes `get_credentials()`, `get_gmail_service()`, `get_drive_service()`, `get_docs_service()`. Auto-refreshes tokens with retry on transient errors. |
+| `google_auth.py` | Shared module — exposes `get_credentials()`, `get_gmail_service()`, `get_drive_service()`, `get_docs_service()`. Auto-refreshes tokens with retry on transient errors. Its credentials can read mail but never send or draft it; `pa/scripts/mail_gate.py` does that. |
 | `reauth_google.py` | One-time browser-based desktop authentication. Run when token is missing or revoked. |
 | `requirements.txt` | Python dependencies (`google-auth`, `google-auth-oauthlib`, `google-api-python-client`). |
 
@@ -70,13 +70,15 @@ Or just try running a sample skill that uses OAuth (e.g., `daily-mail-brief`).
 
 ## Scopes
 
-`google_auth.py`'s `ALL_SCOPES` list covers 7 scopes (Chat read, Drive, Gmail send/read/compose, Docs). To narrow:
+`google_auth.py`'s `ALL_SCOPES` list covers 9 scopes (Chat read, Contacts, Drive, Photos read, Gmail send/read/compose, Docs). To narrow:
 
 1. Edit `~/.pa/google_auth.py` — remove unwanted entries from `ALL_SCOPES`.
 2. Delete `~/.pa/google-token.json` to force re-auth.
 3. Re-run `python3 ~/.pa/reauth_google.py` (Windows: `python ~/.pa/reauth_google.py`).
 
 The new token will be limited to your edited scope set. A token granted a subset of scopes still works for consumers that only need that subset, because `get_credentials()` loads the token with its own granted scopes rather than `ALL_SCOPES`.
+
+You approve sending once, at sign-in, but `get_credentials()` asks Google for a token without `gmail.send` and `gmail.compose`, and saves that narrower token. A script that tries to send with it gets a clear refusal. Mail goes out through `pa/scripts/mail_gate.py`, which asks for the send right only for its own request, checks the recipients and records the send. Signing in again does not change this. If Google cannot narrow the token at that moment, the old one still reads, but Gmail batch requests are refused until a refresh works. A token that holds only mail-write rights is refused with a message that says so.
 
 ## Blocked-skill re-auth (PWA sign-in card)
 

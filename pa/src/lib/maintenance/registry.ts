@@ -21,6 +21,7 @@ import { alertCensusJob } from './jobs/alert-census.js';
 import { clobberSentinelJob } from './jobs/clobber-sentinel.js';
 import { redteamRecurringJob } from './jobs/redteam-recurring.js';
 import { dictationAppProfileReviewJob } from './jobs/dictation-app-profile-review.js';
+import { liveModeReviewJob } from './jobs/live-mode-review.js';
 import { reviewConflictButtonsJob } from './jobs/review-conflict-buttons.js';
 import { recallIndexJob } from './jobs/recall-index.js';
 import { skillEngagementAuditJob } from './jobs/skill-engagement-audit.js';
@@ -55,6 +56,7 @@ import { modelProfileResearchJob } from './jobs/model-profile-research.js';
 import { modelArrivalAutopilotJob } from './jobs/model-arrival-autopilot.js';
 import { cliModelCatalogJob } from './jobs/cli-model-catalog.js';
 import { claudeCliRefreshJob } from './jobs/claude-cli-refresh.js';
+import { claudeSigninCheckJob } from './jobs/claude-signin-check.js';
 import { selfImproverMonthlyDigestJob } from './jobs/self-improver-monthly-digest.js';
 import { laneProgressWatchJob } from './jobs/lane-progress-watch.js';
 import { reminderResumeDrainJob } from './jobs/reminder-resume-drain.js';
@@ -216,6 +218,7 @@ export const MAINTENANCE_JOBS: readonly MaintenanceJob[] = [
   modelArrivalAutopilotJob,
   cliModelCatalogJob,
   claudeCliRefreshJob,
+  claudeSigninCheckJob,
   selfImproverMonthlyDigestJob,
    laneProgressWatchJob,
     laneSilenceWatchdogJob,
@@ -227,6 +230,7 @@ export const MAINTENANCE_JOBS: readonly MaintenanceJob[] = [
     asyncWorkReconcilerJob,
     pushFlowResumeJob,
     dictationAppProfileReviewJob,
+    liveModeReviewJob,
     dictationPruneJob,
     nameCorpusRefreshJob,
     knowledgePublishJob,

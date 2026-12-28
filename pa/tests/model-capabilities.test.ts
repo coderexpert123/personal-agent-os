@@ -1,12 +1,10 @@
-// model-capabilities — the runtime capabilities overlay reader + the
-// uncapabilityed-live-id flagger (model-capability-SOT WP-2, 2026-10-27).
+// model-capabilities — the runtime capabilities overlay reader (model-capability-SOT
+// WP-2, 2026-10-27).
 //
 // `~/.pa/model-capabilities.json` is the operator-authored per-model REPLACE
 // overlay over the shipped seed. readModelCapabilitiesFile is a tolerant SYNC
 // reader (missing/corrupt/wrong-version/wrong-shape ⇒ null, never throws,
-// fresh read per call); uncapabilityedLiveIds is pure (catalog + runtime +
-// seedModels in, live ids present in neither out — these are the ids that
-// degrade safely and need operator authoring).
+// fresh read per call).
 //
 // House style: dynamic-import idiom, temp PA_HOME via createTempPaHome, file
 // fixtures written into the temp home — the reader never touches live ~/.pa.
@@ -88,36 +86,5 @@ describe('readModelCapabilitiesFile', () => {
     writeCapFile(JSON.stringify({ version: 1, models: { 'glm-5.3': { ...VALID_ENTRY, strengths: { reasoning: 0.7 } } } }));
     assert.equal(mod.readModelCapabilitiesFile().models['glm-5.3'].strengths.reasoning, 0.7,
       'second call re-reads the file — data edit takes effect with no code change');
-  });
-});
-
-describe('uncapabilityedLiveIds', () => {
-  const SEED = { 'glm-5.3': { note: 'seed entry shape irrelevant — keyed by id' } };
-
-  it('flags the live id present in neither runtime nor seed', async () => {
-    const mod = await loadCapMod();
-    const catalog = {
-      version: 1, generatedAt: '2026-01-07T00:00:00Z',
-      workers: { zclaude: { live: ['glm-5.3', 'glm-5.4-new'], source: 'fixture', probed: false } },
-      deprecated: {},
-    };
-    const runtime = { version: 1, models: { 'glm-5.3': VALID_ENTRY } };
-    assert.deepEqual(mod.uncapabilityedLiveIds(catalog, runtime, SEED), ['glm-5.4-new']);
-  });
-
-  it('null catalog returns []', async () => {
-    const mod = await loadCapMod();
-    const runtime = { version: 1, models: { 'glm-5.3': VALID_ENTRY } };
-    assert.deepEqual(mod.uncapabilityedLiveIds(null, runtime, SEED), []);
-  });
-
-  it('null runtime falls back to the seed (a seed-covered live id is NOT flagged)', async () => {
-    const mod = await loadCapMod();
-    const catalog = {
-      version: 1, generatedAt: '2026-01-07T00:00:00Z',
-      workers: { zclaude: { live: ['glm-5.3'], source: 'fixture', probed: false } },
-      deprecated: {},
-    };
-    assert.deepEqual(mod.uncapabilityedLiveIds(catalog, null, SEED), []);
   });
 });

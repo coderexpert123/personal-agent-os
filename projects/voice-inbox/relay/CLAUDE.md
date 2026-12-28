@@ -10,6 +10,8 @@ Auto-loads on reads under `relay/`. Parent brain: `projects/voice-inbox/CLAUDE.m
 - **D7**: relay-stamped requests get exactly `403 {"ok":false,"error":"private network required"}` (`PRIVATE_NETWORK_REQUIRED`, `src/routes.ts`) on settings passwords/TOTP — role gate FIRST, stamp gate second; the client copy says passwords and login codes open only over the private connection (a stamp a direct client adds restricts only that client).
 - **Pass door**: `POST /api/v1/auth/pass` is the third door into the allowlist→tenant→session seam; its check order lives in the cloud-gateway SPEC (contract 6, `plans/2026-11-17-cloud-gateway-briefs/SPEC.md` — archived; not in this repo); every refusal is the identical 401 `pass refused` logged once with its reason code; `bootSec` closes replay across restarts.
 - **Owner link**: lives ONLY in the gateway enrol index (`gateway_setup.mjs enrol --owner`, personal home only) — never in vi config or the descriptor (a leftover `owner:` line is inert).
+- **New family member**: make the account and instance, then `sudo <PA python> pa/scripts/family_member.py {check|apply}` sets the account up; restart its service. Google connect uses one `<gateway>/connect` address, never the sign-in `/callback`.
+- **Gateway code update**: plain `wrangler deploy --config wrangler.gateway.toml`. `gateway_setup.mjs deploy` on a PA home without the saved gateway keys mints a new signing key and locks every instance out.
 
 ## § Relay tests
 

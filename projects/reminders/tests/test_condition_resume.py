@@ -6,6 +6,7 @@ condition, then run an action" wrapper around add_reminder.py's
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -1585,8 +1586,7 @@ def test_wpj_pattern_lists_are_the_byte_equal_ts_twin():
 
 def test_wpj_ambiguous_excerpt_is_redacted_like_the_ts_twin(temp_pa_home, monkeypatch, capsys):
     """F2 (2026-11-05 wave recheck): the ambiguous-deferral excerpt lands in
-    rules-violations.jsonl — operator-facing egress (the weekly digest reads
-    it). The TS twin (pa/src/lib/build-tier-deferral.ts logAmbiguousDeferral)
+    rules-violations.jsonl, a file the operator may open. The TS twin (pa/src/lib/build-tier-deferral.ts logAmbiguousDeferral)
     redacts the excerpt through redactSecrets; the python twin must apply the
     same masking (literal secrets.env values + stored auth tokens + the
     generic token shapes), never the raw text."""
@@ -2662,3 +2662,15 @@ def test_resolve_tenant_fallback_never_picks_a_lone_member_row(temp_pa_home, mon
         _resolve_via_arm(monkeypatch, capsys, temp_pa_home, member=True)
     err = capsys.readouterr().err
     assert "operator-role" not in err and "tenants" not in err
+
+
+def test_the_armed_event_time_has_the_ledger_shape(temp_pa_home, monkeypatch, capsys):
+    monkeypatch.delenv("PA_WORKER_TENANT_ROLE", raising=False)
+    monkeypatch.delenv("PA_VOICE_INBOX_TENANT", raising=False)
+    monkeypatch.delenv("PA_OPERATOR_USER_ID", raising=False)
+    _make_ledger(temp_pa_home, task_id="vi-aaaaaaaaaaaa")
+    condition_resume.cmd_arm(condition_resume.build_parser().parse_args([
+        "arm", "--conversation-id", "vi-aaaaaaaaaaaa",
+        "--label", "test-label", "--condition", "cond", "--action", "act"]))
+    [event] = _events(temp_pa_home, "vi-aaaaaaaaaaaa")
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", event["ts"]), event["ts"]

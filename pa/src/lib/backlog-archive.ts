@@ -105,6 +105,8 @@ export function istDateOf(nowMs: number): string {
 }
 
 export interface ArchivedItem {
+  /** The heading's id prefix (see BacklogEntry). */
+  prefix: string;
   /** Numeric nnn of the `[AI-nnn]` heading id. */
   id: number;
   title: string;
@@ -143,6 +145,7 @@ export function planBacklogArchive(content: string, prefix?: string): ArchivePla
       const m = DONE_STATUS_LINE_RE.exec(firstPara);
       if (!m) continue;
       moved.push({
+        prefix: e.prefix,
         id: e.id,
         title: e.title,
         block: model.lines.slice(e.headingLine, e.paraEnd + 1).join(eol),

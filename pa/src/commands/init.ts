@@ -100,7 +100,7 @@ workers:
   #   priority: 3
   #
   # Optional defense-in-depth: limit which secrets a worker receives.
-  # If absent, the worker gets ALL secrets from secrets.env (current behavior).
+  # If absent or empty, the worker gets NO secret from secrets.env.
   # If present, ONLY the named secrets are injected into the worker's environment.
   # Secret names must match pattern [A-Z0-9_]+ (uppercase alphanumeric + underscore).
   # LLM workers (claude, codex, opencode): this field controls which secrets
@@ -419,6 +419,15 @@ export async function initCommand(opts?: {
   // default path stays byte-for-byte what it was.
   const wantProvision =
     opts?.provision === true || process.argv.slice(2).includes('--provision');
+  // Read and checked before the scaffold, so a bad file changes nothing.
+  const answersAt = process.argv.indexOf('--answers');
+  let answered: ProvisionIo | undefined;
+  if (answersAt >= 0) {
+    const file = process.argv[answersAt + 1];
+    if (!file || !wantProvision) throw new Error('usage: pa init --provision --answers <file>');
+    const { answersIo } = await import('../lib/provision.js');
+    answered = answersIo(await readFile(file, 'utf8'), (line) => console.log(line));
+  }
   const home = paHome();
   console.log(`Initializing PA at ${home}...`);
 
@@ -522,9 +531,9 @@ export async function initCommand(opts?: {
     const result = await runProvisionLadder({
       discovery: opts?.provisionDiscovery ?? (await discover()),
       io:
-        opts?.provisionIo ?? {
+        opts?.provisionIo ?? answered ?? {
           print: (line) => console.log(line),
-          ask: async (question) => {
+          ask: async (question: string) => {
             const rl = await import('readline/promises');
             const iface = rl.createInterface({ input: process.stdin, output: process.stdout });
             try {

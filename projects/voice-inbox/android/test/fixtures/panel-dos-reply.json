@@ -1,0 +1,23 @@
+{
+ "show": "Here's your Goa packing list, saving it now.",
+ "panel_do": {
+  "do": "show",
+  "ids": [
+   "p4"
+  ]
+ },
+ "panel_dos": [
+  {
+   "do": "show",
+   "ids": [
+    "p4"
+   ]
+  },
+  {
+   "do": "save",
+   "ids": [
+    "p4"
+   ]
+  }
+ ]
+}

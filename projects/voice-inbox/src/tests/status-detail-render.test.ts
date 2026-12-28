@@ -122,7 +122,7 @@ describe('WP-11: status_detail rendering (public/app.js)', () => {
     const out = turnSummaryText(task);
     assert.ok(out.startsWith('Handed off — waiting to start'));
     assert.ok(out.includes(' · '));
-    assert.ok(!out.includes('Routed'));
+    assert.ok(!out.includes('Starting'));
     assert.ok(!out.includes('Sent'));
   });
 

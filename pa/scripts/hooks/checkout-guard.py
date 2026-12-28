@@ -21,8 +21,11 @@ Contract notes, mirroring reservation-guard.py where the shapes match:
   * Warn is delivered via `hookSpecificOutput.additionalContext` (plain
     stdout is invisible to the model on PreToolUse); block via exit code 2
     with the reason on stderr. Exit 2 is the documented PreToolUse block.
-  * Repo containment is a pure string comparison against REPO_ROOT computed
-    once from `__file__` (V9b) — a worktree checkout carries its own copy.
+  * REPO_ROOT is computed once from `__file__` (V9b): the guard covers the
+    checkout this file is in, which is the one `pa bus hooks install` was run
+    from. A git command run in any other working copy is ignored, also when the
+    session itself sits in this checkout; when the target directory cannot be
+    known before the command runs, the guard warns and never blocks.
   * Python stdlib only. Fast by construction: the common case (a Bash
     command that is not a mutating git command) costs one regex scan and
     touches NO files. `git status` is spawned in EXACTLY one case — a pathed
@@ -67,6 +70,12 @@ try:
 except Exception:  # pragma: no cover — awareness must never break the guard
     _observations = None
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import _bus_common
+except Exception:  # this runs before every command on the machine: a damaged
+    _bus_common = None  # checkout must stay silent (main() then passes)
+
 # pa/scripts/hooks/checkout-guard.py -> parents[3] = repo root (same layout
 # as reservation-guard.py).
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -74,7 +83,13 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 MAX_CONTEXT_CHARS = 1200
 GIT_STATUS_TIMEOUT_S = 3
 
-MUTATION_RE = re.compile(r'(?:^|[;&|(]\s*|\b(?:then|do|else)\s+)git\s+(checkout|restore|clean)(?=\s|$)')
+_ARG = r'(?:"[^"]*"|\'[^\']*\'|[^\s;&|()]+)'
+MUTATION_RE = re.compile(r'(?:^|[;&|(]\s*|\b(?:then|do|else)\s+)git\s+(?:-C\s+(?P<dir>' + _ARG + r')\s+)?'
+                         r'(?P<verb>checkout|restore|clean)(?=\s|$)')
+# A `cd` whose target can be read, or something that matters to its reach: a
+# quoted text, a bracket, or any other directory change (pushd, `if cd x`, bare cd).
+_CD_SCAN_RE = re.compile(r'(?:^|(?<=[;&|(\n])|\b(?:then|do|else)\s)\s*cd\s+(?P<dir>' + _ARG + r')'
+                         r'|"[^"]*"|\'[^\']*\'|[()]|(?P<unread>(?<![\w./-])(?:cd|pushd|popd)(?![\w./-]))')
 _SEGMENT_CUT_RE = re.compile(r'&&|\|\||[;|\n]')
 
 # Flags that consume the NEXT token as a value (per verb) — everything else
@@ -108,7 +123,7 @@ OBSERVED_TEMPLATE = (
 
 UNVERIFIED_TEMPLATE = (
     '[pa checkout-guard] `git {verb}` targets {paths} covered by a live claim '
-    '({id}, session "{session}"), but the dirty-state check could not run. Verify by hand '
+    '({id}, session "{session}"), but it could not be checked whether they are dirty here. Verify by hand '
     'with `git status --porcelain` before proceeding. Warning only — never blocks.'
 )
 
@@ -119,7 +134,8 @@ SELF_ADDRESS_PROVIDER = None   # None -> _observations.self_address(payload)
 
 
 def _pa_home() -> Path:
-    return Path(os.environ.get('PA_HOME') or (Path.home() / '.pa'))
+    # Same order as the launcher that starts this hook (PA_HOME, ~/.pa-home, ~/.pa).
+    return _bus_common.pa_home()
 
 
 def _iso_now() -> str:
@@ -130,6 +146,22 @@ def _iso_now() -> str:
 # ---------------------------------------------------------------------------
 # Pure parsing
 # ---------------------------------------------------------------------------
+
+def _cds_in_effect(before: str) -> list:
+    """The directory changes still in force at the end of `before`. One made
+    inside `( )` or `$( )` ends with the bracket. None = moved, not known where."""
+    levels = [[]]
+    for m in _CD_SCAN_RE.finditer(before):
+        if m.group('dir'):
+            levels[-1].append(m.group('dir'))
+        elif m.group('unread'):
+            levels[-1].append(None)
+        elif m.group() == '(':
+            levels.append([])
+        elif m.group() == ')' and len(levels) > 1:
+            levels.pop()
+    return [d for level in levels for d in level]
+
 
 def parse_git_mutations(command: str) -> list:
     """Segments of `command` that run git checkout/restore/clean.
@@ -143,7 +175,10 @@ def parse_git_mutations(command: str) -> list:
     """
     segments = []
     for m in MUTATION_RE.finditer(command):
-        verb = m.group(1)
+        verb = m.group('verb')
+        # Every directory change in front of the git call, then its own -C.
+        cds = _cds_in_effect(command[:m.start('verb')])
+        git_dir = [m.group('dir')] if m.group('dir') else []
         region = command[m.end():]
         cut = _SEGMENT_CUT_RE.search(region)
         if cut:
@@ -179,6 +214,8 @@ def parse_git_mutations(command: str) -> list:
             'path_tokens': path_tokens,
             'whole_tree': len(path_tokens) == 0,
             'dry_run': dry_run,
+            'cds': [d and d.strip('"\'') for d in cds],
+            'git_dir': [d.strip('"\'') for d in git_dir],
         })
     return segments
 
@@ -247,6 +284,52 @@ def _resolve_rel(token: str, cwd: str):
     return (str(p)[len(str(REPO_ROOT)):].lstrip('/\\') or '.').replace('\\', '/')
 
 
+def _segment_base(seg: dict, cwd: str):
+    """(directory the segment's git call runs in, whether that is certain), or
+    (None, True) when it is outside this checkout. A directory that does not
+    exist yet, is named by a variable or was changed in a way not read here
+    cannot be known: the session's own directory then stands in, uncertain,
+    which may warn but never block."""
+    here = cwd or os.getcwd()
+    base, known = Path(here), True
+    for d in seg['cds'] + seg['git_dir']:
+        if d is None:
+            known = False
+            continue
+        step = Path(os.path.expandvars(os.path.expanduser(d)))
+        base, known = base / step, known or step.is_absolute()
+    if known and base.is_dir():
+        return (str(base) if _in_this_repo(str(base)) else None), True
+    return (here if _in_this_repo(here) else None), False
+
+
+def _in_this_repo(directory: str) -> bool:
+    """The guard is wired for every session on the machine; a git command that
+    runs outside this checkout, or in another copy nested in it, is none of its
+    business."""
+    try:
+        p = Path(directory).resolve()
+        root = REPO_ROOT.resolve()
+        for d in (p, *p.parents):
+            if os.path.normcase(str(d)) == os.path.normcase(str(root)):
+                return True
+            if (d / '.git').exists():
+                return False
+    except Exception:
+        pass
+    return False
+
+
+def mutations_here(command: str, cwd: str) -> list:
+    """The command's non-dry-run git mutations that run in this checkout."""
+    out = []
+    for seg in parse_git_mutations(command):
+        base, certain = _segment_base(seg, cwd)
+        if not seg['dry_run'] and base is not None:
+            out.append({**seg, 'base': base, 'certain': certain})
+    return out
+
+
 def _is_own_claim(r: dict, self_bus: str, self_dispatch) -> bool:
     if self_bus and r.get('bus') == self_bus:
         return True
@@ -306,21 +389,16 @@ def evaluate(command: str, *, cwd: str, status_entries, claims, observed_lines,
     if now is None:
         now = datetime.now(timezone.utc)
 
-    segments = parse_git_mutations(command)
+    segments = mutations_here(command, cwd)
     if not segments:
-        return {'action': 'pass', 'text': ''}
-    if all(s['dry_run'] for s in segments):
         return {'action': 'pass', 'text': ''}
 
     live_claims = _live_foreign_claims(claims or [], now, self_bus, self_dispatch)
 
     for seg in segments:
-        if seg['dry_run']:
-            continue
-
         rels = []
         for tok in seg['path_tokens']:
-            rel = _resolve_rel(tok, cwd)
+            rel = _resolve_rel(tok, seg['base'])
             if rel and rel != '.':
                 rels.append(rel)
 
@@ -351,7 +429,7 @@ def evaluate(command: str, *, cwd: str, status_entries, claims, observed_lines,
         if not claims_over and not obs_over:
             continue
 
-        if status_entries is None:
+        if status_entries is None or not seg['certain']:
             dirty = None
         else:
             dirty = dirty_for_verb(seg['verb'], status_entries)
@@ -471,14 +549,14 @@ def _run() -> int:
     if not isinstance(command, str) or not command:
         return 0
 
-    segments = parse_git_mutations(command)
-    if not segments or all(s['dry_run'] for s in segments):
+    cwd = payload.get('cwd') or os.getcwd()
+    segments = mutations_here(command, cwd)
+    if not segments:
         return 0
 
     now = datetime.now(timezone.utc)
     pa_home = _pa_home()
     session_id = str(payload.get('session_id') or '')
-    cwd = payload.get('cwd') or os.getcwd()
     self_bus = _self_address(payload)
     self_dispatch = os.environ.get('PA_WORKER_DISPATCH_ID')
 
@@ -487,12 +565,10 @@ def _run() -> int:
     # pathless checkout/restore/clean reverts or cleans the WHOLE tree; a
     # `git checkout <branch>` whose name matches no file is the same form).
     def _segment_rels(seg):
-        return [rel for rel in (_resolve_rel(tok, cwd) for tok in seg['path_tokens'])
+        return [rel for rel in (_resolve_rel(tok, seg['base']) for tok in seg['path_tokens'])
                 if rel and rel != '.']
 
     for seg in segments:
-        if seg['dry_run']:
-            continue
         if seg['whole_tree'] or not _segment_rels(seg):
             decision = {'action': 'warn',
                         'text': WHOLE_TREE_TEMPLATE.format(verb=seg['verb'])}
@@ -525,8 +601,6 @@ def _run() -> int:
     # Pre-check overlap on the resolved targets before paying for git.
     resolved = []
     for seg in segments:
-        if seg['dry_run']:
-            continue
         resolved.extend(_segment_rels(seg))
     resolved = list(dict.fromkeys(resolved))
 
@@ -558,7 +632,7 @@ def _run() -> int:
         return 0
 
     if decision['action'] == 'block':
-        seg = next(s for s in segments if not s['dry_run'])
+        seg = segments[0]
         claims_over = [r for r in live_claims
                        if any(isinstance(rp, str) and not rp.startswith('@')
                               and any(_overlaps(rp, rel) for rel in resolved)
@@ -567,7 +641,7 @@ def _run() -> int:
         sys.stderr.write(decision['text'][:MAX_CONTEXT_CHARS] + '\n')
         return 2
 
-    seg = next(s for s in segments if not s['dry_run'])
+    seg = segments[0]
     _emit_warn(decision['text'])
     _append_log(pa_home, decision, seg, ', '.join(resolved), session_id, [])
     return 0

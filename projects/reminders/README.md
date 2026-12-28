@@ -32,7 +32,7 @@ A tap re-creates the reminder through the unchanged `add_reminder.py` atomic wri
 
 ### Add a reminder
 ```bash
-python projects/reminders/add_reminder.py <due_at_iso> <message> <chat_id> [thread_id] [--resume-action-json <json>] [--no-keyboard]
+python projects/reminders/add_reminder.py <due_at_iso> <message> <chat_id> [thread_id] [--no-keyboard]
 ```
 - Example:
   ```bash
@@ -40,28 +40,14 @@ python projects/reminders/add_reminder.py <due_at_iso> <message> <chat_id> [thre
   ```
 - `--no-keyboard` stores `requires_user_decision: false` on the record, suppressing the Done / 1 h / Tomorrow buttons for system-executed work.
 
-### Add an executable reminder (AI-185)
-The `topic_resume` payload (resume a Telegram chat/topic) is retired: its Telegram target no longer exists and `add_reminder.py` refuses it. An executable reminder has two app targets: a `voice_inbox_resume` payload for an existing conversation (below), or `condition_resume.py arm --new-card ...` to mint the conversation card and the reminder in one command. `condition_resume.py arm --chat-id/--thread-id` is refused the same way, and a legacy Telegram-targeted check-in cannot rearm (resolve it with `condition_resume.py resolve --id <id> --outcome cancelled`).
-
-The payload is validated at mint time (closed shape, see the next section) and stored on the record as `resume_action`; `message` remains the human label. At fire time the payload is appended to `~/.pa/pending-reminder-resume.json` for the `reminder-resume-drain` job to inject as a system turn, and no notice is sent (the drain delivers). If the queue append fails, delivery is never lost: the reminder falls back to the plain card (no keyboard).
-
-### Add an executable reminder scoped to a voice-inbox conversation (AI-conversation-context reminder fix, 2026-09-12)
+### Add an executable reminder (follow-up)
 ```bash
-python projects/reminders/add_reminder.py <due_at_iso> <message> <chat_id> [thread_id] \
-  --resume-action-json '{"type": "voice_inbox_resume", "conversation_id": "vi-<12 hex>", "prompt": "<single-line instruction>"}'
+python projects/reminders/condition_resume.py arm --conversation-id vi-<12 hex> \
+  --condition "<what must be true>" --action "<what to do>" --due-at-iso <time>
 ```
-The only resume payload (the former `topic_resume` is retired), for a reminder about a pending decision that originated in a
-voice-inbox UI conversation; it survives that conversation's routing moving between topics. Validated at mint time here (closed shape: exactly the
-keys `type` + `conversation_id` + `prompt`; `conversation_id` must match `vi-<12 hex>`;
-`prompt` single line, <=500 chars, must not start with `/` — byte-identical error strings
-to the fire-time mirror in the bot's `oauth.ts` `validateVoiceInboxResumeAction`). At fire
-time the drain type-branches on `resume_action.type` BEFORE the chat_id/`allowedChatIds`
-check below (a retired Telegram-delivery check) and shells out
-to `projects/voice-inbox/scripts/create_conversation_task.py --conversation-id <id> --text
-<prompt>`, which looks up the conversation's CURRENT topic at fire time and appends a new
-task into that same `conversation_id`. Any reminder about a pending decision must carry
-one of these two resume payloads, scoped to wherever the request originated — a
-plain-text-only reminder for that case is a mistake, not a valid shortcut.
+This is the one way to arm a follow-up, also a time-only one: it has a condition, an id and a withdrawal. `arm --new-card ...` mints the conversation card and the reminder in one command. `add_reminder.py --resume-action-json` is retired and refused. `arm --chat-id/--thread-id` and the `topic_resume` payload are refused too: the Telegram target no longer exists, and a legacy Telegram-targeted check-in cannot rearm (resolve it with `condition_resume.py resolve --id <id> --outcome cancelled`).
+
+The reminder stores a `resume_action` (type `voice_inbox_resume`: `conversation_id` matching `vi-<12 hex>`, and a single-line `prompt` of at most 500 characters that does not start with `/`), validated when it is stored. `message` remains the human label. At fire time the payload is appended to `~/.pa/pending-reminder-resume.json` for the `reminder-resume-drain` job, which shells out to `projects/voice-inbox/scripts/create_conversation_task.py --conversation-id <id> --text <prompt>`; no notice is sent. If the queue append fails, delivery is never lost: the reminder falls back to the plain card (no keyboard). A reminder about a pending decision must be armed this way: a plain-text-only reminder for that case is a mistake.
 
 **Optional `trigger_summary` (WP-L readable triggers, 2026-11-06)**: a `voice_inbox_resume`
 action may carry one extra key — a single-line, <=300-char, non-command human sentence for
@@ -80,7 +66,7 @@ python projects/reminders/process_reminders.py
 
 ### Build-tier deferral gate (WP-J, 2026-11-05)
 
-On a build-tier serving turn (`PA_WORKER_CLI` provenance present and `PA_ROUTING_TIER` in `{rich_toolchain, deep_reasoning}`), `condition_resume.py arm` refuses a pure relative-timer condition ("check again in an hour") with exit 1 and guidance to bind the lane instead. Claim-based or credential conditions, provider resets, and business-time schedules (any named schedule, or an explicit `--due-at-iso`) arm unchanged. An ambiguous condition shape fails open but logs one `build-tier-deferral` row to `~/.pa/rules-violations.jsonl` for the weekly digest. Interactive and orchestrator arms carry none of that worker-turn env and are never touched. The shape classifier is deterministic regex only; its three pattern lists are the byte-equal twin of `pa/src/lib/build-tier-deferral.ts`, pinned list-equal by the suite — edit both together.
+On a build-tier serving turn (`PA_WORKER_CLI` provenance present and `PA_ROUTING_TIER` in `{rich_toolchain, deep_reasoning}`), `condition_resume.py arm` refuses a pure relative-timer condition ("check again in an hour") with exit 1 and guidance to bind the lane instead. Claim-based or credential conditions, provider resets, and business-time schedules (any named schedule, or an explicit `--due-at-iso`) arm unchanged. An ambiguous condition shape fails open but logs one `build-tier-deferral` row to `~/.pa/rules-violations.jsonl` (no report reads it; open it by hand). Interactive and orchestrator arms carry none of that worker-turn env and are never touched. The shape classifier is deterministic regex only; its three pattern lists are the byte-equal twin of `pa/src/lib/build-tier-deferral.ts`, pinned list-equal by the suite — edit both together.
 
 ### Member tenant filter (WP-8, member-tenant-leak wave, 2026-11-18)
 

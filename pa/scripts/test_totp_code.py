@@ -36,8 +36,13 @@ class ComputeTotpTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.mod.compute_totp("NOT-BASE32!", 0)
 
+    def test_accepts_16_character_key(self):
+        # 10-byte key; code computed independently with a python hmac one-liner.
+        for key in ("JBSWY3DPEHPK3PXP", "jbsw y3dp-ehpk 3pxp", "JBSW-Y3DP-EHPK-3PXP"):
+            self.assertEqual(self.mod.compute_totp(key, 1111111109), "071271")
+
     def test_rejects_short_secret(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "shorter than 10 bytes"):
             self.mod.compute_totp("GEZDGNBV", 0)
 
     def test_seconds_remaining(self):

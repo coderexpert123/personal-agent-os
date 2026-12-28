@@ -14,7 +14,7 @@ import type Database from 'better-sqlite3';
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { openSqliteDb } from './sqlite-driver.js';
-import { isD13Correction } from './systemic-ledger-detectors.js';
+import { isD13Correction, latestAnswerBefore } from './systemic-ledger-detectors.js';
 import {
   MAJOR_RULE,
   SYSTEMIC_FAMILY,
@@ -120,6 +120,7 @@ function ledgerFindings(db: Database.Database, untilMs: number): { findings: Fin
   const rate = { now: { n: 0, c: 0 }, before: { n: 0, c: 0 } };
   const corrected: Hit[] = [];
   for (const rows of byConv.values()) {
+    const answers = rows.filter((r) => r.state === 'done');
     for (const a of rows) {
       const done = Date.parse(a.updated_at);
       if (a.state !== 'done' || !a.worker_model || !Number.isFinite(done)) continue;
@@ -128,7 +129,7 @@ function ledgerFindings(db: Database.Database, untilMs: number): { findings: Fin
       const next = rows.find((f) => Date.parse(f.created_at) > done);
       if (!next || Date.parse(next.created_at) > done + FOLLOWUP_MS || !isD13Correction(next.request_text ?? '')) continue;
       // Only the latest answer before the message owns the correction.
-      if (rows.some((b) => b !== a && b.state === 'done' && Date.parse(b.updated_at) > done && Date.parse(b.updated_at) < Date.parse(next.created_at))) continue;
+      if (latestAnswerBefore(answers, Date.parse(next.created_at)) !== a) continue;
       bucket.c += 1;
       if (bucket === rate.now) corrected.push({ ref: a.task_id, at: next.created_at, excerpt: `then: ${(next.request_text ?? '').slice(0, 140)}` });
     }

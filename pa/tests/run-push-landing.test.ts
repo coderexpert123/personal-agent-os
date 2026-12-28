@@ -23,7 +23,6 @@ import type { CardInput, DeliveryCallOpts } from '../src/lib/operator-output.js'
 // skill are byte-identical to pre-gate behavior.
 
 process.env.PA_NOTIFY_DISABLED = '1';
-
 let tempDir: string;
 let scriptDir: string;
 
@@ -169,6 +168,33 @@ describe('runCommand — push landing gate (2026-11-23 incident)', () => {
     const entries = await readLogEntries(tempDir);
     assert.equal(entries.find((e) => e.pushLanding !== undefined), undefined,
       'a landed push must not log any pushLanding row');
+  });
+
+  it('T1b landed: another session commits while the run waits on CI - the push still counts', async () => {
+    const fixture = makeLandingFixture();
+    advanceLocal(fixture); // the work this run is asked to push
+    process.env.PA_RUN_PUSH_LANDING_REPO = fixture.repo;
+    // The worker really pushes, then HEAD moves on before the run ends.
+    const script = await writeScript('push-then-move.js', `
+      const { execFileSync } = require('child_process');
+      const git = (...a) => execFileSync('git', a, { cwd: ${JSON.stringify(fixture.repo)}, stdio: 'ignore' });
+      git('push', 'origin', 'main');
+      require('fs').writeFileSync(${JSON.stringify(join(fixture.repo, 'c.txt'))}, 'c');
+      git('add', '-A');
+      git('commit', '-m', 'another session');
+      process.stdout.write(${JSON.stringify(PUSH_OK_OUTPUT)});
+    `);
+    await createTempConfig(tempDir, [
+      { name: 'w1', command: 'node', args: [script], check: 'echo ok', priority: 1, rate_limit_patterns: [] },
+    ], { channels: { default_mint_channel: 'pwa', pwa: { enabled: true, default_conversation: '0_1' } } });
+    await createPushSkill('push');
+
+    const card = cardSpy();
+    __runDeliveryTestOpts.opts = { cardFn: card.fn, readSecretsFn: async () => ({}), paHomeDir: tempDir };
+
+    const result = await withDeliveryEnabled(() => runCommand('push'));
+
+    assert.equal(result.success, true, result.error);
   });
 
   it('T2 not-landed (the incident, fixed): origin behind local — settled success downgraded, no success card', async () => {
@@ -452,6 +478,27 @@ describe('runCommand — push landing with a ref map (WP-18)', () => {
     const { result } = await runPush(f, HANDOVER(), REFMAP_CONFIG);
     assert.equal(result.success, false);
     assert.ok((result.error ?? '').includes('push landing unverifiable'), result.error);
+  });
+
+  it('a main-code clone missing one map remote still needs the approval, never the plain upload check', async () => {
+    const f = makeFlowFixture();
+    git(['remote', 'rename', 'private', 'origin'], f.repo);
+    git(['push', 'origin', 'mac'], f.repo); // origin level with HEAD, but no approval line
+    const { result } = await runPush(f, ['FLOW HANDOVER running'], REFMAP_CONFIG);
+    assert.equal(result.success, false);
+    assert.ok((result.error ?? '').includes('push not-landed'), result.error);
+  });
+
+  it('a repo without the map remotes (the data repo) is checked against its own origin', async () => {
+    const fixture = makeLandingFixture(); // only `origin`: the ref map does not describe this repo
+    advanceLocal(fixture);
+    const f = { repo: fixture.repo } as FlowFixture;
+    const behind = await runPush(f, [PUSH_OK_OUTPUT], REFMAP_CONFIG);
+    assert.equal(behind.result.success, false);
+    assert.ok((behind.result.error ?? '').includes('origin/main'), behind.result.error);
+    git(['push', 'origin', 'main'], fixture.repo); // a plain manual upload, no APPROVAL line
+    const level = await runPush(f, [PUSH_OK_OUTPUT], REFMAP_CONFIG);
+    assert.equal(level.result.success, true, level.result.error);
   });
 
   it('degenerate unchanged: a degenerate map with its own remote/branch keeps the tip-equality check', async () => {

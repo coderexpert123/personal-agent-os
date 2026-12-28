@@ -303,6 +303,7 @@ async function makeSurface(fx: Fixture, fake: FakeHarness): Promise<SurfaceHarne
     // checks (the resume arm's prompt/args fork is under test, not the file
     // probe — pinned separately by pa's session-resume tests).
     isLaneSessionValid: (async () => true) as PaSurface['isLaneSessionValid'],
+    laneSessionHasAnswer: (async () => true) as PaSurface['laneSessionHasAnswer'],
     laneResumeArgsFor: ((session: { session_id: string }, workerName: string) =>
       workerName === 'claude' ? ['--resume', session.session_id] : undefined) as PaSurface['laneResumeArgsFor'],
   };

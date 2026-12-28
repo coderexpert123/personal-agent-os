@@ -16,7 +16,6 @@ import { mkdirSync, rmSync, existsSync, readFileSync, mkdtempSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { runPwaMetaActions, type LaneDispatch, type LaneExecutorDeps } from '../lane-executor.js';
-import { runPromiseCritic } from '../../../../pa/dist/src/lib/promise-critic.js';
 import { parsePaMeta, PA_META_PROTECTED_SKILLS } from '../../../../pa/dist/src/lib/pa-meta.js';
 import { validateWatchInput, logAmbiguousDeferral } from '../../../../pa/dist/src/lib/watch-jobs.js';
 import { resetRedactCache } from '../../../../pa/dist/src/lib/redact.js';
@@ -75,7 +74,6 @@ function makeDeps(watches: Array<Record<string, unknown>>): LaneExecutorDeps {
         return { ok: true as const, watch: { id: 'w-test' } };
       },
       appendKbNote: async () => true,
-      runPromiseCritic,
     },
     paHomeDir: TURN_LOG_HOME,
     repoRoot: TURN_LOG_HOME,

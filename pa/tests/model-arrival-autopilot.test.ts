@@ -11,7 +11,6 @@ import { join } from 'path';
 import { findJob } from '../src/lib/maintenance/registry.js';
 import type { MaintenanceJobContext } from '../src/lib/maintenance/types.js';
 import { runArrivalAutopilot } from '../src/lib/maintenance/jobs/model-arrival-autopilot.js';
-import type { ModelCapabilitiesFile } from '../src/lib/model-capabilities.js';
 import { createTempPaHome, cleanup } from './helpers.js';
 
 const NOW = new Date('2026-01-07T07:00:00Z').getTime();
@@ -89,33 +88,21 @@ describe('model-arrival-autopilot registration', () => {
 // a. provisioning + born-enabled toggle
 // ---------------------------------------------------------------------------
 
-describe('step 1 + 2 — new live model', () => {
-  it('writes a level-matched family-prior baseline and a true toggle key', async () => {
+describe('step 1 — new live model', () => {
+  it('writes a true toggle key and no capability scores', async () => {
     await writeFile(
       join(home, 'config.yaml'),
       `model_router:\n  table: []\nworkers:\n${workerYaml('agy')}`,
       'utf8',
     );
-    // gemini-3.8-flash-low is the -low kin one generation back; the -medium
-    // sibling and the same-generation argon -low alias must NOT be the prior.
     await writeCatalog({ agy: worker(['gemini-4-hydrogen-low']) });
 
     const result = await runArrivalAutopilot(ctx());
-    assert.equal(result.touched, 2);
-
-    const overlay = await readJson(join(home, 'model-capabilities.json'));
-    const entry = overlay.models['gemini-4-hydrogen-low'];
-    assert.ok(entry, 'new id provisioned into the overlay');
-    assert.deepEqual(entry.strengths, { speed: 1 }, 'exact -low family prior');
-    assert.equal(entry.latency, 'fast');
-    assert.equal(entry.quotaBurn, 'light');
-    assert.deepEqual(entry.cost, { kind: 'flat', basis: 'quota' });
-    assert.equal(entry.asOf, DATE, 'asOf is the run date from ctx.now');
-    assert.deepEqual(entry.aliases, [], 'a baseline never inherits another model\'s aliases');
+    assert.equal(result.touched, 1);
+    assert.equal(existsSync(join(home, 'model-capabilities.json')), false, 'no job writes the capabilities file');
 
     const prefs = await readJson(join(home, 'model-prefs.json'));
     assert.equal(prefs.model['agy/gemini-4-hydrogen-low'], true, 'born enabled');
-    assert.deepEqual((result.detail as any).provisioned, ['gemini-4-hydrogen-low']);
     assert.deepEqual((result.detail as any).createdToggles, ['agy/gemini-4-hydrogen-low']);
   });
 });
@@ -124,7 +111,7 @@ describe('step 1 + 2 — new live model', () => {
 // b. an explicit false is control, not a gate
 // ---------------------------------------------------------------------------
 
-describe('step 2 — explicit operator toggle', () => {
+describe('step 1 — explicit operator toggle', () => {
   it('leaves an existing false key false', async () => {
     await writeFile(
       join(home, 'config.yaml'),
@@ -141,10 +128,6 @@ describe('step 2 — explicit operator toggle', () => {
     await runArrivalAutopilot(ctx());
     const prefs = await readJson(join(home, 'model-prefs.json'));
     assert.equal(prefs.model['agy/already-here'], false, 'operator decision untouched');
-    assert.deepEqual((await readJson(join(home, 'model-capabilities.json'))).models['already-here'].strengths, {
-      speed: 0.5,
-      tool_use: 0.4,
-    }, 'conservative fallback when no kin and no worker default');
   });
 });
 
@@ -169,7 +152,7 @@ const TABLE_FIXTURE = `model_router:
 workers:
 ${workerYaml('gemworker')}${workerYaml('other')}`;
 
-describe('step 3 — table self-heal', () => {
+describe('step 2 — table self-heal', () => {
   it('rewrites a retired row to its live successor and preserves every other byte', async () => {
     await writeFile(join(home, 'config.yaml'), TABLE_FIXTURE, 'utf8');
     await writeCatalog(
@@ -211,7 +194,7 @@ const UNHEALABLE_FIXTURE = `model_router:
 workers:
 ${workerYaml('nowhere')}`;
 
-describe('step 3 — unhealable row', () => {
+describe('step 2 — unhealable row', () => {
   it('leaves the row untouched and reports it as an alert line (no prompt)', async () => {
     await writeFile(join(home, 'config.yaml'), UNHEALABLE_FIXTURE, 'utf8');
     await writeCatalog(
@@ -247,116 +230,15 @@ ${workerYaml('agy')}`;
 
     const result = await runArrivalAutopilot(ctx());
     assert.notDeepEqual(result.detail, { skipped: 'disabled' });
-    assert.ok(result.touched > 0, 'the job provisioned the new model despite the retired key');
-    assert.ok(existsSync(join(home, 'model-capabilities.json')), 'the overlay was written');
+    assert.ok(result.touched > 0, 'the job switched the new model on despite the retired key');
     assert.notEqual(await readFile(prefsPath, 'utf8'), prefsBefore, 'prefs were written');
   });
 });
 
 // ---------------------------------------------------------------------------
-// f. cost-aware baseline provisioning (directive 2026-11-28,
-//    vi-8c1531333eda) — brief 01 lands catalog details; this wave carries
-//    them into the provisioned capability entry's cost basis.
-// ---------------------------------------------------------------------------
-
-describe('step 1 — cost-aware baseline', () => {
-  it('overlays absolute plan credits + relativeCost for a glm-5.4[1m] detail', async () => {
-    await writeFile(
-      join(home, 'config.yaml'),
-      `model_router:\n  table: []\nworkers:\n${workerYaml('zai')}`,
-      'utf8',
-    );
-    await writeCatalog({
-      zai: workerWithDetails(['glm-5.4[1m]'], {
-        'glm-5.4[1m]': { credits: { input: 4.6, cachedInput: 1.1, output: 16 }, relativeCost: 1.0 },
-      }),
-    });
-
-    await runArrivalAutopilot(ctx());
-    const entry = (await readJson(join(home, 'model-capabilities.json'))).models['glm-5.4[1m]'];
-    assert.ok(entry, 'new id provisioned');
-    assert.deepEqual(entry.cost, {
-      kind: 'flat',
-      basis: 'quota',
-      credits: { input: 4.6, cachedInput: 1.1, output: 16 },
-      relativeCost: 1,
-    }, 'catalog credits + relativeCost win over the kin profile cost');
-    assert.deepEqual(entry.strengths, { reasoning: 0.8, agentic: 0.8, tool_use: 0.7, speed: 0.5 }, 'non-cost fields keep today\'s derivation');
-  });
-
-  it('overlays per-token rates including cachedInputPerM for a devin-style detail', async () => {
-    await writeFile(
-      join(home, 'config.yaml'),
-      `model_router:\n  table: []\nworkers:\n${workerYaml('devin')}`,
-      'utf8',
-    );
-    await writeCatalog({
-      devin: workerWithDetails(['devin-4.5-sonnet'], {
-        'devin-4.5-sonnet': { inputPerM: 3, outputPerM: 15, cachedInputPerM: 0.3 },
-      }),
-    });
-
-    await runArrivalAutopilot(ctx());
-    const entry = (await readJson(join(home, 'model-capabilities.json'))).models['devin-4.5-sonnet'];
-    assert.ok(entry, 'new id provisioned');
-    assert.deepEqual(entry.cost, {
-      kind: 'per-token',
-      inputPerM: 3,
-      outputPerM: 15,
-      cachedInputPerM: 0.3,
-    }, 'all three finite per-token numbers carried over');
-  });
-
-  it('keeps today\'s cost shape for an id with no catalog pricing', async () => {
-    await writeFile(
-      join(home, 'config.yaml'),
-      `model_router:\n  table: []\nworkers:\n${workerYaml('agy')}`,
-      'utf8',
-    );
-    await writeCatalog({ agy: worker(['gemini-4-hydrogen-low']) });
-
-    await runArrivalAutopilot(ctx());
-    const entry = (await readJson(join(home, 'model-capabilities.json'))).models['gemini-4-hydrogen-low'];
-    assert.deepEqual(entry.cost, { kind: 'flat', basis: 'quota' }, 'no details -> unchanged cost shape');
-  });
-
-  it('never touches an id already in the runtime overlay even when the catalog has pricing', async () => {
-    const original = `${JSON.stringify({
-      version: 1,
-      models: {
-        'glm-5.4[1m]': {
-          aliases: [],
-          strengths: { reasoning: 0.99 },
-          latency: 'slow',
-          quotaBurn: 'light',
-          cost: { kind: 'flat', basis: 'subscription' },
-          asOf: '2026-01-01',
-        },
-      },
-    }, null, 2)}\n`;
-    await writeFile(join(home, 'model-capabilities.json'), original, 'utf8');
-    await writeFile(
-      join(home, 'config.yaml'),
-      `model_router:\n  table: []\nworkers:\n${workerYaml('zai')}`,
-      'utf8',
-    );
-    await writeCatalog({
-      zai: workerWithDetails(['glm-5.4[1m]'], {
-        'glm-5.4[1m]': { credits: { input: 4.6, cachedInput: 1.1, output: 16 }, relativeCost: 1 },
-      }),
-    });
-
-    await runArrivalAutopilot(ctx());
-    assert.equal(await readFile(join(home, 'model-capabilities.json'), 'utf8'), original, 'overlay entry byte-unchanged');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// brief 11 (verification 2026-11-28, vi-8c1531333eda) — regressions for the
-// three CONFIRMED defects: a corrupt-but-readable overlay threw out of `run`,
-// findSuccessor could guess a successor across product lines/levels, and a
-// CRLF config got an LF-only provenance comment. Written against the unfixed
-// source first (RED), then the fix lands (GREEN).
+// brief 11 (verification 2026-11-28, vi-8c1531333eda) — regressions for two
+// CONFIRMED defects: findSuccessor could guess a successor across product
+// lines/levels, and a CRLF config got an LF-only provenance comment.
 // ---------------------------------------------------------------------------
 
 function retiredRowConfig(model: string, workerName: string): string {
@@ -368,69 +250,6 @@ function retiredIn(workerName: string, model: string): Record<string, unknown> {
 }
 
 describe('brief 11 — verifier-confirmed autopilot defects', () => {
-  it('1. a kin entry without cost resolves and provisions the conservative flat/quota cost', async () => {
-    await writeFile(
-      join(home, 'model-capabilities.json'),
-      `${JSON.stringify({
-        version: 1,
-        models: {
-          'gemini-4-hydrogen-high': {
-            aliases: [],
-            strengths: { reasoning: 0.9 },
-            latency: 'medium',
-            quotaBurn: 'heavy',
-            asOf: '2026-01-01',
-          },
-        },
-      }, null, 2)}\n`,
-      'utf8',
-    );
-    await writeFile(
-      join(home, 'config.yaml'),
-      `model_router:\n  table: []\nworkers:\n${workerYaml('zai')}`,
-      'utf8',
-    );
-    await writeCatalog({ zai: worker(['gemini-5-hydrogen-high']) });
-
-    const result = await runArrivalAutopilot(ctx()); // must resolve, never throw
-    const entry = (await readJson(join(home, 'model-capabilities.json'))).models['gemini-5-hydrogen-high'];
-    assert.ok(entry, 'new id provisioned from the cost-less kin');
-    assert.deepEqual(entry.cost, { kind: 'flat', basis: 'quota' }, 'invalid kin cost is never copied');
-    assert.deepEqual((result.detail as any).provisioned, ['gemini-5-hydrogen-high']);
-  });
-
-  it('2. aliases: 5 and a non-object overlay entry do not abort other ids', async () => {
-    await writeFile(
-      join(home, 'model-capabilities.json'),
-      `${JSON.stringify({
-        version: 1,
-        models: {
-          'gemini-4-hydrogen-high': {
-            aliases: 5,
-            strengths: { reasoning: 0.9 },
-            latency: 'medium',
-            quotaBurn: 'heavy',
-            cost: { kind: 'flat', basis: 'quota' },
-            asOf: '2026-01-01',
-          },
-          junk: 7,
-        },
-      }, null, 2)}\n`,
-      'utf8',
-    );
-    await writeFile(
-      join(home, 'config.yaml'),
-      `model_router:\n  table: []\nworkers:\n${workerYaml('agy')}`,
-      'utf8',
-    );
-    await writeCatalog({ agy: worker(['gemini-5-hydrogen-low']) });
-
-    const result = await runArrivalAutopilot(ctx()); // must resolve, never throw
-    const overlay = await readJson(join(home, 'model-capabilities.json'));
-    assert.ok(overlay.models['gemini-5-hydrogen-low'], 'a valid kin still provisions its new id');
-    assert.deepEqual((result.detail as any).provisioned, ['gemini-5-hydrogen-low']);
-  });
-
   it('3. two same-level next-generation product lines are unhealable, not guessed', async () => {
     const config = retiredRowConfig('gemini-3.8-flash-low', 'agy');
     await writeFile(join(home, 'config.yaml'), config, 'utf8');
@@ -482,47 +301,6 @@ describe('brief 11 — verifier-confirmed autopilot defects', () => {
     ]);
   });
 
-  it('7. a throwing per-id build is named in detail.errors and other ids still land', async () => {
-    await writeFile(
-      join(home, 'config.yaml'),
-      `model_router:\n  table: []\nworkers:\n${workerYaml('agy')}`,
-      'utf8',
-    );
-    // A catalog detail with a throwing getter makes baselineProfile throw for
-    // exactly one id (the one being built), with no production test seam.
-    const catalog: any = {
-      version: 1,
-      generatedAt: new Date(NOW).toISOString(),
-      workers: {
-        agy: { live: ['explode-me', 'gemini-4-hydrogen-low'], source: 'test fixture', probed: false, details: {} },
-      },
-      deprecated: {},
-    };
-    Object.defineProperty(catalog.workers.agy.details, 'explode-me', {
-      enumerable: true,
-      get(): never {
-        throw new Error('fixture build exploded');
-      },
-    });
-
-    // PA-6 pairing rule: a read seam without its writer now fails closed, so
-    // the writer is an in-memory collector and the assertions read ITS file.
-    let writtenOverlay: ModelCapabilitiesFile | undefined;
-    const result = await runArrivalAutopilot(ctx(), {
-      readCatalogFn: () => catalog,
-      writeCapabilitiesFn: async (file) => {
-        writtenOverlay = file;
-      },
-    });
-    const overlay = { models: writtenOverlay?.models ?? {} };
-    assert.ok(overlay.models['gemini-4-hydrogen-low'], 'the other id is provisioned and written');
-    assert.equal(overlay.models['explode-me'], undefined, 'the throwing id is skipped');
-    assert.deepEqual((result.detail as any).provisioned, ['gemini-4-hydrogen-low']);
-    assert.ok(
-      (result.detail as any).errors.includes('explode-me: fixture build exploded'),
-      'detail.errors names the failing id',
-    );
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -586,43 +364,38 @@ describe('brief 13 — explicit catalog default is the only fallback', () => {
 // brief A3 (backlog PA-6, incident 2026-11-28 14:55:43Z) — the run must
 // FAIL CLOSED when any read seam of a writer pair is injected without its
 // writer (the omitted writer defaults to the LIVE install's file, which is
-// how a verifier probe replaced the real capability overlay), and a throwing
-// capability write must be REPORTED, never thrown. Written against the
+// how a verifier probe replaced the real capability overlay). Written against the
 // unfixed source first (RED), then the fix lands (GREEN). Sentinels prove
 // zero writes byte-for-byte.
 // ---------------------------------------------------------------------------
 
-const CAPS_SENTINEL = '{\n  "version": 1,\n  "models": {}\n}\n';
 const PREFS_SENTINEL = '{"cli":{},"model":{}}';
 const PLAIN_CONFIG_SENTINEL = `model_router:\n  table: []\nworkers:\n${workerYaml('agy')}`;
 
 async function writeSentinels(config: string = PLAIN_CONFIG_SENTINEL): Promise<void> {
-  await writeFile(join(home, 'model-capabilities.json'), CAPS_SENTINEL, 'utf8');
   await writeFile(join(home, 'model-prefs.json'), PREFS_SENTINEL, 'utf8');
   await writeFile(join(home, 'config.yaml'), config, 'utf8');
 }
 
 async function sentinelsUntouched(config: string = PLAIN_CONFIG_SENTINEL): Promise<void> {
-  assert.equal(await readFile(join(home, 'model-capabilities.json'), 'utf8'), CAPS_SENTINEL, 'capabilities sentinel untouched');
   assert.equal(await readFile(join(home, 'model-prefs.json'), 'utf8'), PREFS_SENTINEL, 'prefs sentinel untouched');
   assert.equal(await readFile(join(home, 'config.yaml'), 'utf8'), config, 'config sentinel untouched');
 }
 
 describe('brief A3 — partial deps fail closed (PA-6)', () => {
-  it('T-partial-caps. read seams without writeCapabilitiesFn: zero writes, partial-deps detail', async () => {
+  it('T-partial-catalog. readCatalogFn without writePrefsFn: zero writes, partial-deps detail', async () => {
     await writeSentinels();
     const catalog = JSON.parse(catalogJson({ agy: worker(['brand-new-live-id']) }));
 
     const result = await runArrivalAutopilot(ctx(), {
       readCatalogFn: () => catalog,
-      readCapabilitiesFn: () => ({ version: 1, models: {} }),
-      // writeCapabilitiesFn deliberately NOT injected
+      // writePrefsFn deliberately NOT injected
     });
 
     assert.equal(result.touched, 0);
     const detail = result.detail as any;
     assert.equal(detail.skipped, 'partial-deps');
-    assert.deepEqual(detail.partialDeps, ['readCatalogFn, readCapabilitiesFn without writeCapabilitiesFn']);
+    assert.deepEqual(detail.partialDeps, ['readCatalogFn without writePrefsFn']);
     assert.ok(detail.alert.startsWith('partial deps:'), 'alert names the partial deps');
     await sentinelsUntouched();
   });
@@ -633,8 +406,6 @@ describe('brief A3 — partial deps fail closed (PA-6)', () => {
 
     const result = await runArrivalAutopilot(ctx(), {
       readCatalogFn: () => catalog,
-      readCapabilitiesFn: () => ({ version: 1, models: {} }),
-      writeCapabilitiesFn: async () => {},
       loadPrefsFn: () => ({ cli: {}, model: {} }),
       readConfigRawFn: async () => PLAIN_CONFIG_SENTINEL,
       loadConfigFn: async () => ({ model_router: { table: [] } }) as any,
@@ -645,7 +416,7 @@ describe('brief A3 — partial deps fail closed (PA-6)', () => {
     assert.equal(result.touched, 0);
     const detail = result.detail as any;
     assert.equal(detail.skipped, 'partial-deps');
-    assert.deepEqual(detail.partialDeps, ['loadPrefsFn without writePrefsFn']);
+    assert.deepEqual(detail.partialDeps, ['readCatalogFn, loadPrefsFn without writePrefsFn']);
     await sentinelsUntouched();
   });
 
@@ -661,8 +432,6 @@ describe('brief A3 — partial deps fail closed (PA-6)', () => {
 
     const result = await runArrivalAutopilot(ctx(), {
       readCatalogFn: () => catalog,
-      readCapabilitiesFn: () => ({ version: 1, models: {} }),
-      writeCapabilitiesFn: async () => {},
       loadPrefsFn: () => ({ cli: {}, model: {} }),
       writePrefsFn: async () => {},
       readConfigRawFn: async () => config,
@@ -679,49 +448,5 @@ describe('brief A3 — partial deps fail closed (PA-6)', () => {
     assert.equal(detail.skipped, 'partial-deps');
     assert.deepEqual(detail.partialDeps, ['readConfigRawFn, loadConfigFn without writeConfigRawFn']);
     await sentinelsUntouched(config);
-  });
-
-  it('T-caps-write-fails. a throwing capability write resolves, is reported, steps 2 and 3 still run', async () => {
-    const config = retiredRowConfig('gemini-3.8-flash-low', 'gemworker');
-    await writeSentinels(config);
-    const catalog = JSON.parse(catalogJson(
-      { gemworker: worker(['gemini-4-hydrogen-low']) },
-      retiredIn('gemworker', 'gemini-3.8-flash-low'),
-    ));
-    const writtenPrefs: any[] = [];
-    const writtenConfigs: string[] = [];
-
-    // Must RESOLVE — a throwing writer escapes `run` today.
-    const result = await runArrivalAutopilot(ctx(), {
-      readCatalogFn: () => catalog,
-      readCapabilitiesFn: () => ({ version: 1, models: {} }),
-      writeCapabilitiesFn: async () => {
-        throw new Error('caps boom');
-      },
-      loadPrefsFn: () => ({ cli: {}, model: {} }),
-      writePrefsFn: async (prefs) => {
-        writtenPrefs.push(prefs);
-      },
-      readConfigRawFn: async () => config,
-      loadConfigFn: async () => ({
-        model_router: {
-          table: [{ worker: 'gemworker', model: 'gemini-3.8-flash-low', max_tier: 'standard', max_score: 3 }],
-        },
-      }) as any,
-      writeConfigRawFn: async (text) => {
-        writtenConfigs.push(text);
-      },
-    });
-
-    const detail = result.detail as any;
-    assert.deepEqual(detail.provisioned, [], 'unpersisted ids are not claimed as provisioned');
-    const stepErrors = detail.stepErrors as string[];
-    assert.equal(stepErrors.length, 1);
-    assert.match(stepErrors[0], /^capabilities: caps boom; not persisted: /);
-    assert.ok(stepErrors[0].includes('gemini-4-hydrogen-low'), 'the unpersisted id is named');
-    assert.ok((detail.alert as string).includes(stepErrors[0]), 'the alert line carries the failed write');
-    assert.equal(writtenPrefs.length, 1, 'the prefs writer was still called when it had work');
-    assert.equal(writtenConfigs.length, 1, 'the config writer was still called when it had work');
-    assert.deepEqual(detail.healed, ['gemworker/gemini-3.8-flash-low -> gemini-4-hydrogen-low']);
   });
 });

@@ -20,10 +20,10 @@
  */
 
 import type Database from 'better-sqlite3';
-import { getConversationMeta, listConversationTasks, tenantRoleCached } from './ledger.js';
+import { feedbackMarkOf, feedbackShapeStampOf, getConversationMeta, getTask, listConversationTasks, tenantRoleCached, turnOriginsByTaskId, SYSTEM_TURN_ORIGIN } from './ledger.js';
 import { promptDigestFor } from './thread-notes-store.js';
 import { linkedTodoPromptNote } from './todos.js';
-import { buildTargetInjectionText, isFeedbackShapedText, FEEDBACK_TURN_CONTRACT, FORK_TURN_CONTRACT, WORK_CONTRACT, type DeviceMetaInput, type FeedbackRef, type ForkRef } from './bridge-writer.js';
+import { buildTargetInjectionText, isFeedbackShapedText, FEEDBACK_TURN_CONTRACT, FORK_TURN_CONTRACT, MACHINE_TURN_FRAMING, WORK_CONTRACT, type DeviceMetaInput, type FeedbackRef, type ForkRef } from './bridge-writer.js';
 
 // --- Constants (§3.1) --------------------------------------------------------
 
@@ -370,6 +370,66 @@ export function briefingForReleasedSteer(db: Database.Database, entry: ReleasedS
   });
 }
 
+// §3 of the feedback spec (2026-09-13): level resolution. A feedback task
+// whose `feedback_about` names a mid-conversation task renders task-level
+// framing; a conversation root (or an unknown id) renders conversation-level.
+// Title comes from conversation_meta of the resolved conversation.
+export function resolveFeedbackRef(db: Database.Database, tenantId: string, about: string): FeedbackRef {
+  const refTask = getTask(db, tenantId, about);
+  if (refTask && refTask.conversation_id !== about) {
+    const meta = getConversationMeta(db, tenantId, refTask.conversation_id);
+    return { about, title: meta?.title ?? null, level: 'task', conversationId: refTask.conversation_id };
+  }
+  const meta = getConversationMeta(db, tenantId, about);
+  return { about, title: meta?.title ?? null, level: 'conversation', conversationId: about };
+}
+
+/** The feedback ref an injection text for this task must carry, or undefined
+ *  when the task is not a feedback turn. Every render of an existing task row
+ *  takes its `feedback` from here. */
+export function effectiveFeedbackRef(db: Database.Database, tenantId: string, taskId: string): FeedbackRef | undefined {
+  const about = feedbackMarkOf(db, tenantId, taskId);
+  return about === '' ? undefined : resolveFeedbackRef(db, tenantId, about);
+}
+
+/** A feedback turn renders the contract twice; its text ceiling rises by those
+ *  bytes so the briefing keeps the room it had (python twin:
+ *  route_text_max_for_framing). */
+export function feedbackRouteTextMax(): number {
+  return ROUTE_TEXT_MAX + 2 * FEEDBACK_TURN_CONTRACT.length - WORK_CONTRACT.length;
+}
+
+/**
+ * The unmarked feedback-shape verdict for one stored turn: a turn the system
+ * wrote (`task.received` origin "system") is never feedback, whatever its
+ * wording; a mixed bundle carrier follows its `feedback_shaped` stamp. An
+ * unreadable event leaves the wording to decide.
+ */
+export function detectFeedbackShape(
+  db: Database.Database,
+  tenantId: string,
+  taskId: string,
+  requestText: string
+): boolean {
+  try {
+    if (isSystemTurn(db, tenantId, taskId)) return false;
+    const stamp = feedbackShapeStampOf(db, tenantId, taskId);
+    if (stamp !== undefined) return stamp;
+  } catch {
+    // fail open to the wording
+  }
+  return isFeedbackShapedText(requestText);
+}
+
+/** True when the system wrote this turn's text; unreadable reads as false. */
+export function isSystemTurn(db: Database.Database, tenantId: string, taskId: string): boolean {
+  try {
+    return turnOriginsByTaskId(db, tenantId, [taskId]).get(taskId) === SYSTEM_TURN_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * `buildTargetInjectionText` (bridge-writer.ts) plus its conversation
  * briefing, computed by rendering the base text once (§3.4's two-pass
@@ -415,6 +475,7 @@ export function buildTargetInjectionTextWithBriefing(
   }
 ): string {
   const role = input.role ?? 'operator';
+  const systemTurn = isSystemTurn(db, tenantId, input.taskId);
   const baseInput = {
     taskId: input.taskId,
     requestText: input.requestText,
@@ -428,7 +489,8 @@ export function buildTargetInjectionTextWithBriefing(
     // 2026-10-25 feedback-turn contract: detection is pre-computed on the
     // UNCLAMPED request — a clamped render may lose the shape words, and
     // route_task.py always detects on the stored task text.
-    feedbackShaped: isFeedbackShapedText(input.requestText),
+    feedbackShaped: detectFeedbackShape(db, tenantId, input.taskId, input.requestText),
+    systemTurn,
   };
   const ledgerPath = ledgerPathOf(db);
   const floor = conversationBriefingFloor(input.conversationId, ledgerPath, role, tenantId);
@@ -444,7 +506,9 @@ export function buildTargetInjectionTextWithBriefing(
   const textMax = input.fork !== undefined
     ? ROUTE_TEXT_MAX + FORK_TURN_CONTRACT.length
     : (input.feedback !== undefined || baseInput.feedbackShaped)
-    ? ROUTE_TEXT_MAX + 2 * FEEDBACK_TURN_CONTRACT.length - WORK_CONTRACT.length
+    ? feedbackRouteTextMax()
+    : systemTurn
+    ? ROUTE_TEXT_MAX + MACHINE_TURN_FRAMING.length
     : ROUTE_TEXT_MAX;
   const rendered = render(input.requestText, '');
   let budget = briefingBudget(rendered.length, CONVERSATION_BRIEFING_MAX, textMax);

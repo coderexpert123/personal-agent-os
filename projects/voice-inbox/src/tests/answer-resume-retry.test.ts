@@ -10,8 +10,7 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { format } from 'node:util';
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import lockfile from 'proper-lockfile';
@@ -91,14 +90,26 @@ function steerLinesFor(fx: Fixture, taskId: string): Record<string, unknown>[] {
   return readQueueLines(fx.routeQueuePath).filter((l) => l.kind === 'steer' && l.task_id === taskId);
 }
 
-/** Capture console.error for the duration of a call; restored by the returned fn. */
-function captureConsoleError(): { lines: string[]; restore: () => void } {
-  const lines: string[] = [];
-  const original = console.error;
-  console.error = (...args: unknown[]) => {
-    lines.push(format(...args));
+/** pa's app log inside a temporary PA_HOME: the lines the broker would write. */
+async function captureAppLog(fx: Fixture): Promise<{ read: () => Promise<Record<string, unknown>[]>; restore: () => void }> {
+  const paLog = await import('../../../../pa/dist/src/lib/log.js');
+  const prior = process.env.PA_HOME;
+  process.env.PA_HOME = join(fx.dir, 'pa-home');
+  mkdirSync(process.env.PA_HOME, { recursive: true });
+  return {
+    read: async () => {
+      await paLog.flushLog();
+      const path = join(fx.dir, 'pa-home', 'app.log.jsonl');
+      if (!existsSync(path)) return [];
+      return readFileSync(path, 'utf8').split('\n').filter(Boolean)
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .filter((e) => e.module === 'auth-broker');
+    },
+    restore: () => {
+      if (prior === undefined) delete process.env.PA_HOME;
+      else process.env.PA_HOME = prior;
+    },
   };
-  return { lines, restore: () => { console.error = original; } };
 }
 
 /** Create the queue file, then hold it with the REAL proper-lockfile the way
@@ -146,7 +157,7 @@ describe('answerAndResume — route-queue lock busy (AF-06)', () => {
   it('AR2: a lock held through both attempts — recorded, not duplicated, and said', async () => {
     const fx = makeFixture();
     const lock = await holdQueueLock(fx.routeQueuePath);
-    const captured = captureConsoleError();
+    const captured = await captureAppLog(fx);
     try {
       const { taskId, requestId } = makeRunningTaskWithRequest(fx);
       const result = await answerAndResume(
@@ -163,14 +174,11 @@ describe('answerAndResume — route-queue lock busy (AF-06)', () => {
       const requestRow = getInputRequest(fx.db, fx.tenantId, taskId, requestId);
       assert.equal(requestRow?.status, 'answered');
       assert.equal(steerLinesFor(fx, taskId).length, 0, 'no steer line may be written');
-      const expected =
-        `[answer-resume] answer recorded but the resume was not queued: task ${taskId} request ${requestId} (ELOCKED)`;
-      const matches = captured.lines.filter((l) => l.startsWith(expected));
-      assert.equal(
-        matches.length,
-        1,
-        `exactly one error line expected, got ${matches.length}: ${JSON.stringify(captured.lines)}`
-      );
+      const entries = await captured.read();
+      assert.equal(entries.length, 1, `exactly one log line expected, got ${JSON.stringify(entries)}`);
+      assert.equal(entries[0].message, 'answer recorded but the waiting task was not resumed');
+      assert.ok(JSON.stringify(entries[0]).includes(`"taskId":"${taskId}"`));
+      assert.ok(JSON.stringify(entries[0]).includes('"cause":"ELOCKED"'));
     } finally {
       captured.restore();
       await lock.release();
@@ -180,7 +188,7 @@ describe('answerAndResume — route-queue lock busy (AF-06)', () => {
 
   it('AR3: a non-lock failure is not retried', async () => {
     const fx = makeFixture();
-    const captured = captureConsoleError();
+    const captured = await captureAppLog(fx);
     try {
       const { taskId, requestId } = makeRunningTaskWithRequest(fx);
       // The queue path IS a directory: the append fails with EISDIR — a code
@@ -199,13 +207,10 @@ describe('answerAndResume — route-queue lock busy (AF-06)', () => {
       assert.equal(result.steer_queued, false);
       assert.equal(result.steer_skipped_reason, 'append-failed');
       assert.ok(elapsed < 1_500, `a non-lock failure must not wait the retry delay; took ${elapsed}ms`);
-      assert.equal(captured.lines.length, 1, `exactly one error line expected, got ${captured.lines.length}`);
-      assert.ok(
-        captured.lines[0].startsWith(
-          `[answer-resume] answer recorded but the resume was not queued: task ${taskId} request ${requestId} (`
-        ),
-        `unexpected error line: ${captured.lines[0]}`
-      );
+      const entries = await captured.read();
+      assert.equal(entries.length, 1, `exactly one log line expected, got ${JSON.stringify(entries)}`);
+      assert.equal(entries[0].level, 'warn');
+      assert.ok(JSON.stringify(entries[0]).includes(`"requestId":"${requestId}"`));
     } finally {
       captured.restore();
       fx.cleanup();

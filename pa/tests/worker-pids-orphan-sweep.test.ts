@@ -6,6 +6,10 @@ import { createTempPaHome, cleanup } from './helpers.js';
 import { flushLog } from '../src/lib/log.js';
 import { spawn } from 'node:child_process';
 import { isProcessAlive, cleanupOrphanedWorkers } from '../src/worker-pids.js';
+import { beforeEach, afterEach } from 'node:test';
+import { spawnFamily, spawnSleeper, killPids, pidGone } from './helpers.js';
+import { addWorkerPid, listWorkerPids, type WorkerPidEntry } from '../src/worker-pids.js';
+import { getProcessSnapshot } from '../src/process-tree.js';
 
 async function readLogRows(dir: string): Promise<Array<{ module?: string; message?: string; level?: string; [k: string]: unknown }>> {
   await flushLog();
@@ -132,5 +136,90 @@ describe('worker-pids: DDS-b orphan sweep', () => {
 
   it('cleanup: every test kills what it spawns', async () => {
     // Verification that afterAll cleanup runs — reviewed manually.
+  });
+});
+
+describe('worker-pids: the orphan sweep never kills a reused pid (real processes)', () => {
+  const DEAD = 999_999;
+  let home: string;
+  const spawned: number[] = [];
+  beforeEach(async () => { home = await createTempPaHome(); });
+  afterEach(async () => { killPids(spawned); await cleanup(home); });
+
+  const register = (pid: number, startedMs: number, over: Partial<WorkerPidEntry> = {}): Promise<void> =>
+    addWorkerPid({ pid, spawnedBy: DEAD, worker: 'claude', skill: `sweep-${pid}`, startedAt: new Date(startedMs).toISOString(), ...over });
+  const tenMinutesAgo = (): number => Date.now() - 10 * 60_000;
+
+  it('a process holding a recorded descendant pid survives', async () => {
+    const other = spawnSleeper();
+    spawned.push(other);
+    await register(DEAD, tenMinutesAgo(), { descendants: [other] });
+    // The sleeper was started by this test, a live process outside the entry.
+    assert.equal(await cleanupOrphanedWorkers(), 0);
+    assert.equal(await pidGone(other, 1_500), false);
+  });
+
+  it('a process holding entry.pid survives, and so does its own child', async () => {
+    const { parent, child } = await spawnFamily(true);
+    spawned.push(parent, child);
+    await register(parent, tenMinutesAgo());
+    assert.equal(await cleanupOrphanedWorkers(), 0);
+    assert.equal(await pidGone(child, 1_500), false);
+    assert.equal(isProcessAlive(parent), true);
+    assert.deepEqual(await listWorkerPids(), []);
+  });
+
+  it('control: the genuine orphan is killed', async () => {
+    const startedMs = Date.now();
+    const { parent, child } = await spawnFamily(false);
+    spawned.push(child);
+    await register(parent, startedMs, { descendants: [child] });
+    assert.equal(await cleanupOrphanedWorkers(), 1);
+    assert.equal(await pidGone(child), true);
+  });
+
+  it('survivors and an empty snapshot: nothing is killed and the entry is kept for the next sweep', async () => {
+    const startedMs = Date.now();
+    const { parent, child } = await spawnFamily(false);
+    spawned.push(child);
+    await register(parent, startedMs, { descendants: [child] });
+    assert.equal(await cleanupOrphanedWorkers(undefined, { snapshot: new Map() }), 0);
+    assert.equal(await pidGone(child, 1_500), false);
+    assert.equal((await listWorkerPids()).length, 1);
+  });
+});
+
+describe('worker-pids: the sweep and a dead middle process (real processes)', () => {
+  const DEAD = 999_999;
+  let home: string;
+  const spawned: number[] = [];
+  beforeEach(async () => { home = await createTempPaHome(); });
+  afterEach(async () => { killPids(spawned); await cleanup(home); });
+
+  it('a stranger holding the dead middle pid does not save the real worker from the sweep', async () => {
+    const startedMs = Date.now();
+    const { parent: middle, child } = await spawnFamily(false);
+    spawned.push(child);
+    await addWorkerPid({ pid: DEAD, spawnedBy: DEAD, worker: 'claude', skill: 'sweep-middle', startedAt: new Date(startedMs).toISOString(), descendants: [middle, child] });
+    // The real snapshot, edited: the middle's number now belongs to a younger
+    // process whose parent is outside the entry.
+    const snapshot = new Map(await getProcessSnapshot(undefined, true));
+    const worker = snapshot.get(child)!;
+    snapshot.set(child, { ...worker, parentPid: middle });
+    snapshot.set(middle, { parentPid: process.pid, cmdline: 'stranger', createdMs: worker.createdMs! + 60_000 });
+    assert.equal(await cleanupOrphanedWorkers(undefined, { snapshot }), 1);
+    assert.equal(await pidGone(child), true);
+  });
+
+  it('an entry kept for want of a snapshot keeps its durable run files', async () => {
+    const worker = spawnSleeper();
+    spawned.push(worker);
+    const paths = { stdoutPath: join(home, 'r.out'), stdoutOffset: 0, stderrPath: join(home, 'r.err'), exitPath: join(home, 'r.exit'), promptPath: join(home, 'r.prompt'), spawnedAtMs: Date.now() };
+    for (const p of [paths.stderrPath, paths.exitPath, paths.promptPath]) await writeFile(p, '0', 'utf8');
+    await addWorkerPid({ pid: DEAD, spawnedBy: DEAD, worker: 'claude', skill: 'sweep-durable', startedAt: new Date().toISOString(), descendants: [worker], durable: paths });
+    // Past every durable bound, with a live descendant and no snapshot.
+    assert.equal(await cleanupOrphanedWorkers(undefined, { now: Date.now() + 11 * 60_000, snapshot: new Map() }), 0);
+    for (const p of [paths.stderrPath, paths.exitPath, paths.promptPath]) await access(p);
+    assert.equal((await listWorkerPids()).length, 1);
   });
 });

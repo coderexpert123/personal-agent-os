@@ -10,6 +10,7 @@ only mode, and a send request is refused with a JSON error.
 import argparse
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -57,6 +58,21 @@ def validate_topic_resume(action: dict) -> "str | None":
     if prompt.lstrip().startswith("/"):
         return 'topic_resume.prompt must not start with "/"'
     return None
+
+
+# The same shape the gateway accepts (relay/gateway-protocol.js INSTANCE_ID_RE).
+INSTANCE_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{2,31}")
+
+
+def gateway_config(pa_home: Path) -> dict:
+    """voice_inbox.gateway from config.yaml; {} when absent or unreadable."""
+    try:
+        import yaml
+        config = yaml.safe_load((pa_home / "config.yaml").read_text(encoding="utf-8"))
+        gateway = config["voice_inbox"]["gateway"]
+        return gateway if isinstance(gateway, dict) else {}
+    except Exception:
+        return {}
 
 
 def main():
@@ -128,6 +144,15 @@ def main():
                 print(json.dumps({"error": resume_error}))
                 sys.exit(1)
 
+        # The gateway has two redirect URIs that must never be shared: /callback
+        # is its own sign-in, /connect forwards a code to an instance.
+        gateway = gateway_config(pa_home)
+        gateway_url = gateway.get("url")
+        gateway_base = gateway_url.rstrip("/") if isinstance(gateway_url, str) else None
+        if gateway_base is not None and args.redirect_uri == gateway_base + "/callback":
+            print(json.dumps({"error": f"{args.redirect_uri} is the gateway's sign-in address; use {gateway_base}/connect"}))
+            sys.exit(1)
+
         # Load existing + prune expired, for both the reuse and mint paths.
         all_pending = []
         if state_file.exists():
@@ -139,7 +164,8 @@ def main():
         all_pending = [p for p in all_pending if p.get('expires_at', 0) > now]
 
         if args.reuse_pending:
-            reusable = next((p for p in all_pending if p.get('scopes') == scopes), None)
+            reusable = next((p for p in all_pending
+                             if p.get('scopes') == scopes and p.get('redirect_uri') == args.redirect_uri), None)
             if reusable is not None:
                 # AI-181: a re-mint carrying a NEW resume payload must not
                 # silently keep the stale one — the second worker's
@@ -170,11 +196,25 @@ def main():
                 }))
                 return
 
+        # The one redirect URI registered for every instance is the gateway's:
+        # the state then names the instance the gateway must forward back to.
+        state_arg = {}
+        if gateway_base is not None and args.redirect_uri == gateway_base + "/connect":
+            instance_id = gateway.get("instance_id")
+            if not isinstance(instance_id, str) or not INSTANCE_ID_RE.fullmatch(instance_id):
+                print(json.dumps({"error": "config.yaml voice_inbox.gateway.instance_id is missing or invalid"}))
+                sys.exit(1)
+            state_arg = {"state": f"inst.{instance_id}.{secrets.token_urlsafe(24)}"}
+
         flow = Flow.from_client_secrets_file(
             str(secrets_file),
             scopes=scopes,
             redirect_uri=args.redirect_uri
         )
+        if state_arg:
+            # The gateway sees this code and holds a client secret: PKCE is what
+            # stops it exchanging the code, so never leave it to a library default.
+            flow.autogenerate_code_verifier = True
 
         # prompt='consent' is LOAD-BEARING, not cosmetic (2026-08-25 incident).
         # Google issues a refresh token only on the FIRST authorization for a given
@@ -186,7 +226,8 @@ def main():
         auth_url, state = flow.authorization_url(
             access_type='offline',
             include_granted_scopes='true',
-            prompt='consent'
+            prompt='consent',
+            **state_arg
         )
 
         pending = {

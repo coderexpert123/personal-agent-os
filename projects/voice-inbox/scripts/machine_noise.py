@@ -30,7 +30,7 @@ writer gate deliberately does NOT use it (an operator decision card from a
 review skill must never be refused).
 
 Never blocked: 'attention-card' (taps, approvals and pages the operator must
-act on) and every skill not named here — mail briefs, Ekadashi, fitness,
+act on) and every skill not named here — mail briefs, reading guides, fitness,
 invoices, travel, doctor, decision cards, the operator's own answers.
 
 Related, not a duplicate: ledger.ts HOUSEKEEPING_CARD_SKILLS is the app's
@@ -55,17 +55,26 @@ NOISE_TITLE_PREFIX = "pa run: "
 # `fitness-sync` was listed here until 2026-12-06: its daily receipt ("coros — 1 new") is
 # noise now (the operator called it useless). The sync itself still runs — the weekly Form
 # check reads the workouts it pulls — only its card is no longer made.
+# A monthly invoice skill is named after a private client, so its name never stands here: every
+# skill that ends in RECEIPT_KEEP_SUFFIX keeps its card.
+RECEIPT_KEEP_SUFFIX = "-invoice"
 RECEIPT_KEEP_SKILLS = (
     "credit-card-autopay-watchdog",  # the operator's card-bill-vs-balance check
     "credit-card-bills",             # the monthly credit card bill breakdown
     "portfolio-reports",             # the monthly portfolio report
-    "hemir-invoice",                 # the monthly invoice approval
     "monthly-account-transfers",     # the monthly account-transfer report
     "itr-foreign-assets-check",      # the yearly tax-docs check
     "brain-recheck",                 # on demand only: the operator asks for the audit by name
     "worker-dispatch-disk-cascade-diagnostic",  # on demand only
     "add-dir-worker-scope-migration",           # on demand only
     "pii-audit",                     # on demand only
+    # The family features (projects/family-features): scheduled cards for a family member.
+    # They post under their own title; this keeps the card when that path fails.
+    "mail-summary",
+    "bill-reminders",
+    "fasting-days",
+    "travel-deals",
+    "investment-summary",
     "daily-digest",                  # on demand only (its cron is retired)
     "weekly-ops-digest",             # on demand only (its cron is retired)
 )
@@ -115,11 +124,10 @@ NOISE_TITLE_FAMILIES = (
 
 # (skill, title prefix) pairs the operator DOES want, on a machine channel.
 OPERATOR_KEEP = (
-    ("pa-notify", "Reminder"),                      # reminders the operator set (Ekadashi …)
+    ("pa-notify", "Reminder"),                      # reminders the operator set (a bill, a class …)
     ("pa-notify", "Human-gated blocker alerts"),    # a background job is waiting on the operator
     ("pa-notify", "daily-mail-brief:"),             # the operator's own mail brief failed
     ("pa-notify", "Answer from the app conversation"),
-    ("pa-notify", "BeepKart Follow-up:"),         # a business follow-up e-mail arrived
     ("pa-notify", "The inbox app may lose answers"),  # the inbox database split guard (error)
     # The release flow's pages (pa/src/lib/flow/detectors.ts FLOW_SUBJECTS, page.ts):
     # a nightly run that died or stalled is unsupervised unless these reach the
@@ -137,6 +145,7 @@ OPERATOR_KEEP = (
 # refuses a personal name in the family instance's alert) or where the marker
 # sits mid-title. `None` as the skill means "any channel".
 OPERATOR_KEEP_CONTAINS = (
+    ("pa-notify", " Follow-up:"),  # "<company> Follow-up: ...": a business follow-up e-mail arrived
     ("pa-notify", "assistant is down"),        # the family instance is down
     (None, "Your background check finished"),  # the result of a watch the operator armed
 )
@@ -164,7 +173,7 @@ def classify(skill: str | None, title: str | None) -> str | None:
         if (keep_skill is None or skill == keep_skill) and needle in title:
             return None
     if title.startswith(NOISE_TITLE_PREFIX):
-        return None if skill in RECEIPT_KEEP_SKILLS else RULE_RECEIPT
+        return None if skill in RECEIPT_KEEP_SKILLS or skill.endswith(RECEIPT_KEEP_SUFFIX) else RULE_RECEIPT
     if skill in NOISE_SKILLS:
         return RULE_SKILL
     for noise_skill, prefix in NOISE_TITLE_FAMILIES:

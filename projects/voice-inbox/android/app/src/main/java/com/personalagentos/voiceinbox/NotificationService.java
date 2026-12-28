@@ -248,6 +248,12 @@ public class NotificationService extends Service {
     // Reconcile does prefs reads + network probes: never inline on the main
     // thread — post it onto the handler thread.
     handler.post(reconcileRunnable);
+    // Seeds who may control the phone with the profile in use now.
+    handler.post(new Runnable() {
+      @Override public void run() {
+        PhoneRemote.allowedProfiles(NotificationService.this);
+      }
+    });
   }
 
   @Override
@@ -449,7 +455,7 @@ public class NotificationService extends Service {
       if (body == null) return bumpBackoff();
       // A phone step waiting on this profile's server (adb's backup): the
       // 'changed' nudge that announced it brought us here. Returns at once.
-      PhoneRemote.check(NotificationService.this, origin, token);
+      PhoneRemote.check(NotificationService.this, origin, token, profile.key());
       List<NotificationPlanner.Conv> conversations;
       try {
         conversations = parseConversations(body);
@@ -810,11 +816,13 @@ public class NotificationService extends Service {
         .setContentText(getString(R.string.service_notification_text))
         .setContentIntent(openAppIntent(null, null, SERVICE_NOTIFICATION_ID))
         .setOngoing(true)
-        .setShowWhen(false)
-        .addAction(new Notification.Action.Builder(null, getString(R.string.live_mode_label),
-            PendingIntent.getActivity(this, SERVICE_NOTIFICATION_ID, new Intent(this, LiveModeActivity.class)
-                .setAction(LiveModeService.ACTION_TOGGLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build());
+        .setShowWhen(false);
+    if (AppParts.phoneControl(this)) {
+      b.addAction(new Notification.Action.Builder(null, getString(R.string.live_mode_label),
+          PendingIntent.getActivity(this, SERVICE_NOTIFICATION_ID, new Intent(this, LiveModeActivity.class)
+              .setAction(LiveModeService.ACTION_TOGGLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+              PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build());
+    }
     if (Build.VERSION.SDK_INT >= 31) {
       // Show the foreground notification immediately instead of the default
       // 10 s deferral — this service IS the connection.

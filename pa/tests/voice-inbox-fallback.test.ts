@@ -7,6 +7,8 @@ import { readFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import Database from 'better-sqlite3';
+import { detectD1 } from '../src/lib/systemic-ledger-detectors.js';
+import { detectorCtx } from './systemic-fixture.js';
 import { createTempPaHome, cleanup } from './helpers.js';
 import { repoRootFromModule } from '../src/lib/git-root.js';
 import { busRepoSlug } from '../src/lib/observations.js';
@@ -40,7 +42,7 @@ import {
   type VoiceInboxModules,
 } from '../src/lib/maintenance/jobs/voice-inbox-fallback.js';
 import * as fallbackJob from '../src/lib/maintenance/jobs/voice-inbox-fallback.js';
-import { type VoiceInboxBriefingModule } from '../src/lib/voice-inbox-transcribe.js';
+import { type VoiceInboxBriefingModule, defaultLoadVoiceInboxModules } from '../src/lib/voice-inbox-transcribe.js';
 import {
   transcribeVoiceInboxTask,
   acquireTranscribeClaim,
@@ -62,6 +64,10 @@ import {
 } from '../src/lib/topic-lane-health.js';
 import { _setDefaultProbeForTest } from '../src/lib/voice-inbox-transcribe.js';
 import { readTopicRegistry, resolveConversationChannel, type TopicRegistryEntry } from '../src/lib/topic-registry.js';
+import { spawnFamily as spawnRealFamily, killPids, pidGone } from './helpers.js';
+import { listWorkerPids } from '../src/worker-pids.js';
+import { processTableStdout } from './helpers.js';
+import { getProcessSnapshot, _setRawExecForTest } from '../src/process-tree.js';
 
 // Interpreter preflight is covered by voice-inbox-transcribe-preflight.test.ts; keep this suite from
 // spawning a real python per transcription attempt.
@@ -214,6 +220,12 @@ CREATE TABLE IF NOT EXISTS input_requests (
   answered_at    TEXT
 );
 CREATE INDEX IF NOT EXISTS inputs_task_status ON input_requests(task_id, status);
+CREATE TABLE IF NOT EXISTS session_revocations (
+  tenant_id  TEXT NOT NULL,
+  token_hash TEXT,
+  revoked_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS session_revocations_tenant ON session_revocations(tenant_id);
 CREATE TABLE IF NOT EXISTS events (
   event_id     INTEGER PRIMARY KEY AUTOINCREMENT,
   tenant_id    TEXT NOT NULL,
@@ -4473,6 +4485,46 @@ describe('voice-inbox-fallback — supervised-dispatch skip (AI-221 heartbeat)',
     assert.match(String(deadPayload.reason), /never gate the decision in chat$/);
   });
 
+  it('the nightly self-check recognises every re-send the job itself writes (route never picked up)', async () => {
+    const now = Date.now();
+    writeConfigYaml();
+    writeTopicsJson();
+    await buildStaleRunningTask('vi-000000000066', 't-census-killed', 'dispatch-bbbbbbbbbbbb', now);
+    await buildStaleRunningTask('vi-000000000067', 't-census-dead', 'dispatch-aaaaaaaaaaaa', now);
+    await buildStaleRunningTask('vi-000000000068', 't-census-waiting', 'dispatch-aaaaaaaaaaaa', now);
+    await buildFixtureLedger([
+      {
+        task_id: 'vi-000000000069', tenant_id: 't-census-routed', source: 'text', transcript: null,
+        request_text: 'summarize the meeting notes', state: 'routed', routed_to: OTHER_TOPIC,
+        created_at: iso(DEFAULT_ROUTED_STALE_MS + 60 * 60_000, now), updated_at: iso(DEFAULT_ROUTED_STALE_MS + 60_000, now),
+      },
+    ]);
+    const db = new Database(voiceInboxLedgerPath(), { fileMustExist: true });
+    db.prepare("UPDATE tasks SET state = 'awaiting_input' WHERE task_id = 'vi-000000000068'").run();
+    db.close();
+    const alive = [12345];
+    const kr = killRecorder(alive);
+
+    await runVoiceInboxFallback(
+      { now, everyMs: 300_000 },
+      {
+        listWorkerPidsFn: async () => [fakePidEntry('dispatch-bbbbbbbbbbbb', { heartbeatAt: now - 20 * MINUTE })],
+        ...cannedOsReads(alive),
+        ...kr,
+        loadVoiceInboxModules: async () => fakeVoiceInboxModules(),
+        notifyFn: async () => ({ sent: true, suppressed: false }),
+      }
+    );
+
+    const out = await detectD1(detectorCtx(tempDir, Date.now() + 1000)).finish();
+    const stats = out.findings[0]?.stats;
+    assert.deepEqual(
+      [stats?.runKilled, stats?.noLiveWorker, stats?.awaitingNoWorker, stats?.noPickup],
+      [1, 1, 1, 1],
+      JSON.stringify(out)
+    );
+  });
+
   it('freshestSupervisionAgeMs: freshest entry wins, other dispatch ids ignored, nothing eligible → undefined', () => {
     const now = 1_000_000_000;
     const entries = [
@@ -6713,6 +6765,47 @@ describe('voice-inbox-fallback — device metadata rides the replayed injection 
       );
     }
   });
+
+  /** Stamps the task's task.received event the way the producer does:
+   *  create_conversation_task.py writes `origin` only for system turns. */
+  function stampReceived(taskId: string, tenantId: string, origin: 'system' | 'operator'): void {
+    const db = new Database(voiceInboxLedgerPath(), { fileMustExist: true });
+    try {
+      db.prepare(
+        `INSERT INTO events (tenant_id, task_id, ref_id, kind, summary, payload_json, ts)
+         VALUES (?, ?, ?, 'task.received', NULL, ?, ?)`
+      ).run(tenantId, taskId, `s-${randomBytes(6).toString('hex')}`,
+        JSON.stringify({ source: 'text', chars: 1, ...(origin === 'system' ? { origin } : {}) }),
+        new Date().toISOString());
+    } finally {
+      db.close();
+    }
+  }
+
+  for (const origin of ['system', 'operator'] as const) {
+    it(`SO-${origin}: both replay arms ${origin === 'system' ? 'switch the feedback shape off' : 'leave detection to the builder'}`, async () => {
+      const now = Date.now();
+      const recorder = { inputs: [] as BuilderInput[] };
+      writeConfigYaml();
+      writeTopicsJson();
+      await buildFixtureLedger([
+        staleRoutedFixture('vi-0000000000a8', 't-origin-stale', now, null),
+        deadDispatchFixture('vi-0000000000a9', 't-origin-dead', now, null),
+      ]);
+      setDispatchId('vi-0000000000a9', 'dispatch-cccccccccccc');
+      stampReceived('vi-0000000000a8', 't-origin-stale', origin);
+      stampReceived('vi-0000000000a9', 't-origin-dead', origin);
+
+      const result = await runVoiceInboxFallback({ now, everyMs: 300_000 }, deadDispatchDeps(recorder));
+
+      assert.equal(result.touched, 2);
+      assert.equal(recorder.inputs.length, 4, 'both arms render twice');
+      for (const input of recorder.inputs) {
+        assert.equal((input as { feedbackShaped?: boolean }).feedbackShaped,
+          origin === 'system' ? false : undefined, input.taskId);
+      }
+    });
+  }
 
   it('DF4: the four column names pa threads are the ones the producer renders (sync-twins-style pin)', () => {
     const producerPath = join(
@@ -9210,5 +9303,337 @@ describe('voice-inbox-fallback — retired-area forwarding + park text (2026-12-
       ];
       assert.equal(fallbackJob.successorForDeadTopic(RETIRED, entries), undefined);
     });
+  });
+});
+
+describe('voice-inbox-fallback: kill-before-replay never kills a reused pid (real registry and processes)', () => {
+  const spawned: number[] = [];
+  afterEach(() => killPids(spawned));
+
+  const signalZero = async (pids: number[]): Promise<Map<number, boolean>> =>
+    new Map(pids.map((pid) => {
+      try { process.kill(pid, 0); return [pid, true]; } catch { return [pid, false]; }
+    }));
+
+  interface Shape {
+    /** A durable run with no host for 11 minutes. */
+    durable?: boolean;
+    /** A queued lane record older than the dispatch covers the task. */
+    queuedCover?: boolean;
+    /** A cached process list, older than these processes, is in place. */
+    staleCache?: { freeze: () => void };
+  }
+
+  async function run(taskId: string, dispatchId: string, staleMs: number, entryStartedMs: number, shape: Shape = {}) {
+    _resetSnapshotCacheForTest();
+    const now = Date.now();
+    writeConfigYaml();
+    writeTopicsJson();
+    await buildFixtureLedger([{
+      task_id: taskId, tenant_id: `t-${taskId}`, source: 'text', transcript: null,
+      request_text: 'finish setting up the printer', state: 'running', routed_to: OTHER_TOPIC,
+      created_at: iso(staleMs + 60 * 60_000, now), updated_at: iso(staleMs, now),
+    }]);
+    const db = new Database(voiceInboxLedgerPath(), { fileMustExist: true });
+    try {
+      db.prepare('UPDATE tasks SET worker_dispatch_id = ? WHERE task_id = ?').run(dispatchId, taskId);
+    } finally {
+      db.close();
+    }
+    const { parent, child } = await spawnRealFamily(true);
+    spawned.push(parent, child);
+    await addWorkerPid({
+      pid: parent, spawnedBy: 999_999, worker: 'agy', skill: 'topic--1009999999999_555', dispatchId,
+      startedAt: new Date(entryStartedMs).toISOString(), descendants: [child],
+      ...(shape.durable ? { durable: { stdoutPath: '', stdoutOffset: 0, stderrPath: '', exitPath: '', promptPath: '', spawnedAtMs: entryStartedMs } } : {}),
+    });
+    if (shape.queuedCover) {
+      const store = topicThreadsStorePath(OTHER_TOPIC);
+      mkdirSync(dirname(store), { recursive: true });
+      writeFileSync(store, JSON.stringify({ 't-1': { id: 't-1', status: 'queued', voiceTaskIds: [taskId], updatedAt: iso(staleMs + 60_000, now) } }), 'utf8');
+    }
+    if (shape.staleCache) {
+      let queries = 0;
+      _setRawExecForTest(async () => ({
+        stdout: processTableStdout(queries++ === 0
+          ? [{ pid: 1, parentPid: 0, createdMs: 1 }]
+          : [{ pid: parent, parentPid: 1, createdMs: now }, { pid: child, parentPid: parent, createdMs: now }]),
+        stderr: '',
+      }));
+      shape.staleCache.freeze();
+      await getProcessSnapshot();
+    }
+    // A silent run: no executor heartbeat for 20 minutes.
+    const old = new Date(now - (shape.durable ? 11 : 20) * 60_000);
+    utimesSync(join(tempDir, 'worker-pids', `${parent}.json`), old, old);
+    const killed: number[] = [];
+    await runVoiceInboxFallback(
+      { now, everyMs: 300_000 },
+      {
+        // Off Windows a killed process counts as alive until it is reaped.
+        areProcessesAliveFn: async (pids: number[]) => {
+          for (const pid of killed) await pidGone(pid, 5_000);
+          return signalZero(pids);
+        },
+        findProcessesByCommandLineFn: async () => [],
+        liveDispatchIdsFn: async () => new Set<string>(),
+        killProcessFn: (pid: number) => { killed.push(pid); try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } },
+        loadVoiceInboxModules: async () => fakeVoiceInboxModules(),
+        notifyFn: async () => ({ sent: true, suppressed: false }),
+      }
+    );
+    return { parent, child, killed, row: readTaskRow(taskId) };
+  }
+
+  it('both pids reused: replayed at the fresh window with zero kills', async () => {
+    const r = await run('vi-0000000000d1', 'dispatch-d1d1d1d1d1d1', 5 * 60_000, Date.now() - 10 * 60_000);
+    assert.deepEqual(r.killed, []);
+    assert.equal(r.row.state, 'routed');
+    assert.equal(await pidGone(r.parent, 500), false);
+    assert.equal(await pidGone(r.child, 500), false);
+  });
+
+  it('a genuine silent dispatch is still killed before the replay', async () => {
+    const r = await run('vi-0000000000d2', 'dispatch-d2d2d2d2d2d2', DEFAULT_RUNNING_DEAD_DISPATCH_STALE_MS + 60_000, Date.now());
+    assert.deepEqual(r.killed.sort((a, b) => a - b), [r.parent, r.child].sort((a, b) => a - b));
+    assert.equal(r.row.state, 'routed');
+    assert.deepEqual(await listWorkerPids(), []);
+  });
+
+  const STALE = DEFAULT_RUNNING_DEAD_DISPATCH_STALE_MS + 60_000;
+
+  it('the kill list is judged on a fresh process list, not the cached one', async (t) => {
+    const freeze = (): void => {
+      const frozen = Date.now();
+      t.mock.method(Date, 'now', () => frozen);
+    };
+    try {
+      const r = await run('vi-0000000000d3', 'dispatch-d3d3d3d3d3d3', STALE, Date.now() - 10 * 60_000, { staleCache: { freeze } });
+      assert.deepEqual(r.killed, []);
+      assert.equal(r.row.state, 'routed');
+    } finally {
+      _setRawExecForTest(null);
+      _resetSnapshotCacheForTest();
+    }
+  });
+
+  it('a durable run between hosts whose pid was reused is replayed; a genuine one is left alone', async () => {
+    const reused = await run('vi-0000000000d4', 'dispatch-d4d4d4d4d4d4', STALE, Date.now() - 30 * 60_000, { durable: true });
+    assert.deepEqual(reused.killed, []);
+    assert.equal(reused.row.state, 'routed');
+    const genuine = await run('vi-0000000000d5', 'dispatch-d5d5d5d5d5d5', STALE, Date.now(), { durable: true });
+    assert.deepEqual(genuine.killed, []);
+    assert.equal(genuine.row.state, 'running');
+  });
+
+  it('a queued lane record does not hold a task whose dispatch pids were both reused', async () => {
+    const r = await run('vi-0000000000d6', 'dispatch-d6d6d6d6d6d6', 5 * 60_000, Date.now() - 10 * 60_000, { queuedCover: true });
+    assert.deepEqual(r.killed, []);
+    assert.equal(r.row.state, 'routed');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Feedback mark survives replays (2026-12-25): the REAL voice-inbox producer
+// (dist ledger + builder + briefing) driven by the real fallback job. Skipped
+// where voice-inbox is not built.
+// ---------------------------------------------------------------------------
+
+interface RealVi {
+  openLedger(p: string): Database.Database;
+  upsertTenant(db: Database.Database, i: { telegramUserId: number; telegramChatId: number }): { tenant_id: string };
+  createTask(db: Database.Database, tenantId: string, i: Record<string, unknown>): { task_id: string };
+  transitionTask(db: Database.Database, tenantId: string, taskId: string, to: string, i: Record<string, unknown>): unknown;
+}
+
+const viBuilt = existsSync(join(__dirname, '..', '..', '..', 'projects', 'voice-inbox', 'dist', 'conversation-briefing.js'));
+
+describe('voice-inbox fallback replays keep the feedback contract (real producer)', { skip: !viBuilt }, () => {
+  const ABOUT = 'vi-abababababab';
+
+  interface Real {
+    modules: VoiceInboxModules;
+    vi: RealVi;
+    db: Database.Database;
+    tenant: string;
+    contract: string;
+    /** A task parked where a replay arm picks it up. */
+    stuck(input: Record<string, unknown>, arm?: 'stale' | 'dead'): string;
+    done(input: Record<string, unknown>): string;
+    failed(input: Record<string, unknown>): string;
+    /** The one queued replay line for a task. */
+    replayed(taskId: string): string;
+    /** What the app's own reroute handler composes for the same row. */
+    handlerText(taskId: string): string;
+  }
+
+  async function real(): Promise<Real> {
+    writeConfigYaml();
+    writeTopicsJson();
+    const modules = await defaultLoadVoiceInboxModules(repoRoot);
+    const vi = modules.ledger as unknown as RealVi;
+    mkdirSync(dirname(voiceInboxLedgerPath()), { recursive: true });
+    const db = vi.openLedger(voiceInboxLedgerPath());
+    const tenant = vi.upsertTenant(db, { telegramUserId: 4242, telegramChatId: CHAT_ID }).tenant_id;
+    // The operator role, so replays render the operator frame.
+    db.prepare("UPDATE tenants SET role = 'operator' WHERE tenant_id = ?").run(tenant);
+    const make = (input: Record<string, unknown>): string =>
+      vi.createTask(db, tenant, { source: 'text', supersedeAtJoin: false, ...input }).task_id;
+    const bridge = modules.bridgeWriter as unknown as { FEEDBACK_TURN_CONTRACT: string };
+    return {
+      modules, vi, db, tenant,
+      contract: bridge.FEEDBACK_TURN_CONTRACT,
+      stuck(input, arm = 'stale') {
+        const id = make(input);
+        vi.transitionTask(db, tenant, id, 'routed', { eventKind: 'task.routed', routedTo: OTHER_TOPIC });
+        if (arm === 'dead') {
+          vi.transitionTask(db, tenant, id, 'running', { eventKind: 'task.progress' });
+          db.prepare('UPDATE tasks SET worker_dispatch_id = ? WHERE task_id = ?').run('dispatch-feedbacfeed1', id);
+        }
+        return id;
+      },
+      done(input) {
+        const id = make(input);
+        db.prepare("UPDATE tasks SET state = 'done' WHERE task_id = ?").run(id);
+        return id;
+      },
+      failed(input) {
+        const id = make(input);
+        vi.transitionTask(db, tenant, id, 'failed', { eventKind: 'task.failed' });
+        return id;
+      },
+      replayed(taskId) {
+        const lines = [...readRouteQueueLines(), ...readRouteQueuePwaLines()].filter((l) => l.task_id === taskId);
+        assert.equal(lines.length, 1, `one replay line for ${taskId}`);
+        return String(lines[0].text);
+      },
+      handlerText(taskId) {
+        const row = db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId) as {
+          request_text: string; conversation_id: string; feedback_about: string;
+        };
+        const briefing = modules.briefing as unknown as {
+          buildTargetInjectionTextWithBriefing(d: Database.Database, t: string, i: Record<string, unknown>): string;
+        };
+        return briefing.buildTargetInjectionTextWithBriefing(db, tenant, {
+          taskId, requestText: row.request_text, reason: 'operator reroute', repoRoot,
+          conversationId: row.conversation_id,
+          ...(row.feedback_about !== null
+            ? { feedback: { about: ABOUT, title: null, level: 'conversation', conversationId: ABOUT } }
+            : {}),
+        });
+      },
+    };
+  }
+
+  async function replay(modules?: VoiceInboxModules): Promise<void> {
+    await runVoiceInboxFallback(
+      { now: Date.now() + DEFAULT_RUNNING_DEAD_DISPATCH_STALE_MS + DEFAULT_ROUTED_STALE_MS + 60_000, everyMs: 300_000 },
+      {
+        listWorkerPidsFn: async () => [],
+        ...cannedOsReads(),
+        killProcessFn: () => {},
+        removeWorkerPidFn: async () => {},
+        fleetDispatchableFn: async () => true,
+        notifyFn: async () => ({ sent: true, suppressed: false }),
+        ...(modules ? { loadVoiceInboxModules: async () => modules } : {}),
+      }
+    );
+  }
+
+  /** The framing segment and the work-contract slot of one injection text. */
+  function slots(r: Real, text: string): { framed: boolean; work: boolean } {
+    return {
+      framed: text.includes(`(operator feedback about voice-inbox conversation ${ABOUT}) ${r.contract}`),
+      work: text.includes(`${r.contract}Run first:`),
+    };
+  }
+
+  const feedback = { requestText: 'it did the wrong thing', feedbackAbout: ABOUT };
+
+  it('FB-REAL-1: a root feedback turn replayed by either arm carries the handler\'s framing and work contract', async () => {
+    const r = await real();
+    const stale = r.stuck(feedback);
+    const dead = r.stuck(feedback, 'dead');
+    await replay();
+    for (const id of [stale, dead]) {
+      assert.deepEqual(slots(r, r.replayed(id)), { framed: true, work: true });
+      assert.deepEqual(slots(r, r.replayed(id)), slots(r, r.handlerText(id)));
+    }
+    r.db.close();
+  });
+
+  it('FB-REAL-2: a stamped retry is delivered with its contract AND its briefing; a follow-up gets neither contract', async () => {
+    const r = await real();
+    const rootId = r.failed(feedback);
+    const retry = r.stuck({ ...feedback, conversationId: rootId, retryOf: rootId });
+    const followUp = r.stuck({ ...feedback, requestText: 'now book the cab', conversationId: rootId }, 'dead');
+    await replay();
+    const text = r.replayed(retry);
+    assert.deepEqual(slots(r, text), { framed: true, work: true });
+    assert.ok(text.includes(`Conversation so far (${rootId})`));
+    assert.equal(r.replayed(followUp).includes(r.contract), false);
+    r.db.close();
+  });
+
+  it('FB-REAL-3: a long feedback retry keeps its briefing and as much of the request as the app keeps', async () => {
+    const r = await real();
+    const rootId = r.failed(feedback);
+    const retry = r.stuck({ ...feedback, requestText: 'zq '.repeat(4000), conversationId: rootId, retryOf: rootId });
+    await replay();
+    const text = r.replayed(retry);
+    assert.ok(text.includes(`Conversation so far (${rootId})`), 'the briefing survives');
+    const kept = (s: string): number => s.split('zq ').length - 1;
+    assert.ok(kept(text) >= kept(r.handlerText(retry)) - 20,
+      `replay keeps ${kept(text)} words, the app keeps ${kept(r.handlerText(retry))}`);
+    r.db.close();
+  });
+
+  it('FB-REAL-4: an unmarked feedback request keeps the contract when clamping cuts its wording', async () => {
+    const r = await real();
+    const id = r.stuck({ requestText: `${'zq '.repeat(4000)}feedback on the worker` });
+    await replay();
+    assert.equal(r.replayed(id).split(r.contract).length - 1, 2);
+    r.db.close();
+  });
+
+  it('FB-REAL-6: a replayed bundle carrier follows its stamp, not the joined wording', async () => {
+    const r = await real();
+    const rootId = r.done({ requestText: 'plan the trip' });
+    const member = (requestText: string, origin?: 'system'): string => {
+      const id = r.done({ requestText, conversationId: rootId });
+      if (origin) {
+        r.db.prepare("UPDATE events SET payload_json = ? WHERE task_id = ? AND kind = 'task.received'")
+          .run(JSON.stringify({ source: 'text', origin }), id);
+      }
+      return id;
+    };
+    const words = 'Check the feedback on this worker';
+    const calm = r.stuck({
+      requestText: `${words}\n\nbook the cab`, conversationId: rootId,
+      startedInsteadOf: [member(words, 'system'), member('book the cab')],
+    });
+    const cross = r.stuck({
+      requestText: 'feedback: your worker got this wrong\n\nthe run finished', conversationId: rootId,
+      startedInsteadOf: [member('feedback: your worker got this wrong'), member('the run finished', 'system')],
+    }, 'dead');
+    await replay();
+    assert.equal(r.replayed(calm).includes(r.contract), false);
+    assert.equal(r.replayed(cross).split(r.contract).length - 1, 2);
+    r.db.close();
+  });
+
+  it('FB-REAL-5: the unbriefed fallback render still carries the mark', async () => {
+    const r = await real();
+    const stale = r.stuck(feedback);
+    const dead = r.stuck(feedback, 'dead');
+    await replay({
+      ...r.modules,
+      briefing: {
+        ...r.modules.briefing,
+        conversationBriefingFloor: () => { throw new Error('forced briefing failure'); },
+      },
+    });
+    for (const id of [stale, dead]) assert.deepEqual(slots(r, r.replayed(id)), { framed: true, work: true });
+    r.db.close();
   });
 });

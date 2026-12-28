@@ -4,20 +4,16 @@ the 08:00 Swiggy re-run reminder — a pending DECISION originating in a
 voice-inbox UI conversation — fired as plain text ("⏰ *Reminder:* ...") and
 nothing resumed. The fix's contract, at this project's two seams:
 
-- MINT (CLI, the seam agents actually invoke): a reminder about a pending
-  task/decision carries --resume-action-json scoped to the origin —
-  {"type": "voice_inbox_resume", "conversation_id": "vi-<12 hex>", "prompt":
-  ...} for a voice-inbox conversation (the former {"type": "topic_resume"}
-  Telegram-topic vocabulary is retired and refused) — and the payload lands on
-  the stored record.
+- MINT (CLI): add_reminder.py's --resume-action-json flag is retired and
+  refused, naming condition_resume.py arm; nothing is stored.
 - FIRE: such a record must NOT deliver as plain text. It queues a
   pending-reminder-resume record whose resume_action the bot's drain
   (drainDueReminderResumes) type-branches on BEFORE the chat_id gate, so the
   work resumes in the originating conversation.
 
 Function-level mint validation is pinned in test_reminders.py; these tests
-pin the full CLI mint -> stored record -> fire -> queued-resume-record path
-for BOTH resume vocabularies, mirroring the recorded incident.
+pin the refusal and the stored record -> fire -> queued-resume-record path,
+mirroring the recorded incident.
 """
 import json
 import os
@@ -63,9 +59,9 @@ SWIGGY_INCIDENT_PROMPT = (
 
 
 def _mint_via_cli(tmpdir, resume_action_json, extra_args=()):
-    """Mint through the real CLI seam (subprocess), inheriting PA_HOME."""
+    """The retired CLI flag, through the real seam (subprocess), inheriting PA_HOME."""
     script = os.path.join(PROJECT_DIR, "add_reminder.py")
-    result = subprocess.run(
+    return subprocess.run(
         [sys.executable, script,
          "2026-09-12T08:00:00+02:00",
          "Swiggy re-run: approve fresh-OTP capture of delivery orders",
@@ -74,8 +70,6 @@ def _mint_via_cli(tmpdir, resume_action_json, extra_args=()):
          *extra_args],
         capture_output=True, text=True,
     )
-    assert result.returncode == 0, result.stderr
-    return result
 
 
 def _stored_reminders(tmpdir):
@@ -97,26 +91,18 @@ def _fire_and_capture(tmpdir, monkeypatch):
     return mock_send_text, records
 
 
-def test_voice_inbox_pending_decision_cli_mint_carries_resume_payload(temp_pa_home):
-    # The recorded incident's shape: a pending decision that originated in a
-    # voice-inbox UI conversation, minted through the CLI with the resume
-    # payload scoped to that conversation.
-    resume_json = json.dumps({
-        "type": "voice_inbox_resume",
-        "conversation_id": "vi-02a3c74901d4",
-        "prompt": SWIGGY_INCIDENT_PROMPT,
-    })
-    _mint_via_cli(temp_pa_home, resume_json, extra_args=("--no-keyboard",))
+def test_the_resume_flag_is_refused_and_names_the_one_way_to_arm(temp_pa_home):
+    for action_type in ("voice_inbox_resume", "topic_resume"):
+        result = _mint_via_cli(temp_pa_home, json.dumps({
+            "type": action_type,
+            "conversation_id": "vi-02a3c74901d4",
+            "prompt": SWIGGY_INCIDENT_PROMPT,
+        }), extra_args=("--no-keyboard",))
 
-    data = _stored_reminders(temp_pa_home)
-    assert len(data) == 1
-    assert data[0]["resume_action"] == {
-        "type": "voice_inbox_resume",
-        "conversation_id": "vi-02a3c74901d4",
-        "prompt": SWIGGY_INCIDENT_PROMPT,
-    }
-    # System-executed resume work mints with --no-keyboard.
-    assert data[0]["requires_user_decision"] is False
+        assert result.returncode == 1, result.stdout
+        assert "--resume-action-json is retired" in result.stderr
+        assert "condition_resume.py arm --conversation-id" in result.stderr
+        assert not os.path.exists(os.path.join(temp_pa_home, "reminders.json"))
 
 
 def test_voice_inbox_pending_decision_fires_as_resume_not_plain_text(temp_pa_home, monkeypatch):
@@ -154,24 +140,6 @@ def test_voice_inbox_pending_decision_fires_as_resume_not_plain_text(temp_pa_hom
 
     # The reminder was consumed.
     assert _stored_reminders(temp_pa_home) == []
-
-
-def test_topic_resume_cli_mint_is_refused_as_retired(temp_pa_home):
-    # The 2026-08-31 topic leg is retired with its Telegram target: the mint
-    # seam refuses the payload and stores nothing.
-    resume_json = json.dumps({
-        "type": "topic_resume",
-        "prompt": "Resume the Swiggy re-run thread: check the extraction result and report",
-    })
-    script = os.path.join(PROJECT_DIR, "add_reminder.py")
-    result = subprocess.run(
-        [sys.executable, script, "2026-09-12T08:00:00+02:00", "Swiggy re-run",
-         "-1001234567890", "--resume-action-json", resume_json],
-        capture_output=True, text=True,
-    )
-    assert result.returncode == 1
-    assert "topic_resume is retired (its Telegram target no longer exists)" in result.stderr
-    assert not os.path.exists(os.path.join(temp_pa_home, "reminders.json"))
 
 
 # process_reminders is payload-type-agnostic: a legacy topic_resume record

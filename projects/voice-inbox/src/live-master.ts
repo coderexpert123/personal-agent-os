@@ -13,7 +13,8 @@ import {
 } from './live-warm.js';
 
 export type MasterDo = 'ignore' | 'note' | 'next' | 'instead' | 'stop' | 'answer' | 'plan' | 'ask';
-export interface MasterDecision { do: MasterDo; text: string; brief: string; then: string[]; why: string; by: string; ms: number }
+/** apart: the newest part of what was said was not for the phone (room talk joined to a request, 27 Dec 2026). */
+export interface MasterDecision { do: MasterDo; text: string; brief: string; then: string[]; apart?: true; why: string; by: string; ms: number }
 
 /**
  * A weaker backup model that decides when the primary master is unavailable; null when it cannot. It has until `signal` is
@@ -33,7 +34,7 @@ export const MASTER_STABLE = [
   'You are the master of a live voice session on a person\'s Android phone. You keep the whole session in mind and decide what becomes of each new event. You never press anything yourself: Jev, a small fast model on the phone, does plain commands at once ("pause", "open YouTube") and carries out jobs; a planner writes the steps of a job.',
   '',
   'Each message gives the new events, oldest first: what the person said, talk overheard in the room, what the phone did and showed, how a job ended. The last one, after DECIDE, is the one to decide on, with the state of the phone. Reply with one JSON object only, nothing else:',
-  '{"do": "...", "text": "...", "brief": "...", "then": [], "why": "..."}',
+  '{"do": "...", "text": "...", "brief": "...", "then": [], "apart": false, "why": "..."}',
   '',
   'do is one of:',
   '- "ignore": not meant for the phone: talk to somebody else, a video, thinking aloud, thanks or praise. You still remember it.',
@@ -42,9 +43,10 @@ export const MASTER_STABLE = [
   '- "instead": drop the running request and do this now. Only when they say so plainly, or the new request makes the running one pointless, such as closing the app it works in.',
   '- "stop": stop the running work, and nothing more.',
   '- "answer": a question you can answer from this session alone. text: the answer, short.',
-  '- "plan": work to do on the phone now, or a question that needs the screen, the phone, a look-up or what was said before this session (the planner can search the talk of the day). brief: one or two sentences saying what is wanted, with what the planner needs from earlier in the session (which one, names, what was done already).',
+  '- "plan": work to do on the phone now, or a question that needs the screen, the phone, a look-up or what was said before this session (the planner can search the talk of the day). brief: one or two sentences saying what is wanted, with what the planner needs from earlier in the session (which one, names, what was done already). Something to be written out on a note, or a note on the screen to be brought back, made small, saved or closed, is "plan".',
   '- "ask": you cannot tell whether it was meant for the phone, or what it means. text: a short question back, such as "Did you mean me: ...?"',
   'then: more requests said in the same breath, in order, each in full words ("move the note to Gmail"). They are done one after another; never drop one.',
+  'apart: true only when the state names a newest part, and that part has nothing to do with the request before it and asks you for nothing by itself: talk between other people, a video, a stray name or word. It is then left out and the request before it is done exactly as it was, so decide about that request alone, as if the part was never said. false for anything that may be theirs to you: a correction, a detail, the rest of a sentence, a further wish, an answer, a question or a remark about the work.',
   'why: always. Your reason in plain words, at most 20, naming what in the session decided it ("asked the phone straight out, right after the song it played; nothing runs").',
   '',
   'Rules:',
@@ -60,6 +62,9 @@ export const MASTER_STABLE = [
 
 const DOES: MasterDo[] = ['ignore', 'note', 'next', 'instead', 'stop', 'answer', 'plan', 'ask'];
 
+/** Said with a decision that is carried over, so a later conversation knows it too. */
+const leftOut = (decision: { apart?: true }): string => (decision.apart ? ' (the newest part left out)' : '');
+
 /** The master's reply as a decision; null when it is none. */
 export function parseDecision(text: string): Omit<MasterDecision, 'by' | 'ms'> | null {
   const start = text.indexOf('{');
@@ -70,7 +75,7 @@ export function parseDecision(text: string): Omit<MasterDecision, 'by' | 'ms'> |
   if (raw === null || typeof raw !== 'object' || !DOES.includes(raw.do as MasterDo)) return null;
   const words = (value: unknown, most: number): string => (typeof value === 'string' ? value.trim().slice(0, most) : '');
   const then = Array.isArray(raw.then) ? raw.then.map((one) => words(one, 300)).filter((one) => one !== '').slice(0, 4) : [];
-  const decision = { do: raw.do as MasterDo, text: words(raw.text, 300), brief: words(raw.brief, 600), then, why: words(raw.why, 300) };
+  const decision = { do: raw.do as MasterDo, text: words(raw.text, 300), brief: words(raw.brief, 600), then, ...(raw.apart === true ? { apart: true as const } : {}), why: words(raw.why, 300) };
   // An answer or a question without words is nothing to show.
   if ((decision.do === 'answer' || decision.do === 'ask') && decision.text === '') return null;
   return decision;
@@ -258,9 +263,9 @@ export class LiveMaster implements LiveMasterDeps {
       this.log({ kind: 'master', session, by: fb.by, ms, do: null, backup: true, ...(wasRest ? { rest: true } : {}), unusable: fb.text.slice(0, 300) });
       return null;
     }
-    this.tell(session, 'To decide: ' + event.split('\n')[0] + ' -> backup ' + fb.by + ' decided ' + decision.do + (decision.text ? ': ' + decision.text : decision.brief ? ': ' + decision.brief : ''));
+    this.tell(session, 'To decide: ' + event.split('\n')[0] + ' -> backup ' + fb.by + ' decided ' + decision.do + (decision.text ? ': ' + decision.text : decision.brief ? ': ' + decision.brief : '') + leftOut(decision));
     s.waiting = [];
-    this.log({ kind: 'master', session, by: fb.by, ms, do: decision.do, backup: true, ...(wasRest ? { rest: true } : {}), text: decision.text || undefined, brief: decision.brief || undefined, then: decision.then.length ? decision.then : undefined, why: decision.why || undefined });
+    this.log({ kind: 'master', session, by: fb.by, ms, do: decision.do, backup: true, ...(wasRest ? { rest: true } : {}), text: decision.text || undefined, brief: decision.brief || undefined, then: decision.then.length ? decision.then : undefined, apart: decision.apart, why: decision.why || undefined });
     return { ...decision, by: fb.by, ms };
   }
 
@@ -394,10 +399,10 @@ export class LiveMaster implements LiveMasterDeps {
           s.next = undefined;
         }
         s.talk = Promise.resolve(talk);
-        this.tell(session, 'To decide: ' + event.split('\n')[0] + ' -> you decided ' + decision.do + (decision.text ? ': ' + decision.text : decision.brief ? ': ' + decision.brief : ''));
+        this.tell(session, 'To decide: ' + event.split('\n')[0] + ' -> you decided ' + decision.do + (decision.text ? ': ' + decision.text : decision.brief ? ': ' + decision.brief : '') + leftOut(decision));
         // Its own answer is in its conversation already.
         s.waiting = [];
-        this.log({ kind: 'master', session, by: talk.name, ms, do: decision.do, text: decision.text || undefined, brief: decision.brief || undefined, then: decision.then.length ? decision.then : undefined, why: decision.why || undefined });
+        this.log({ kind: 'master', session, by: talk.name, ms, do: decision.do, text: decision.text || undefined, brief: decision.brief || undefined, then: decision.then.length ? decision.then : undefined, apart: decision.apart, why: decision.why || undefined });
         return { ...decision, by: talk.name, ms };
       }
 

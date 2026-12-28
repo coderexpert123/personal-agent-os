@@ -25,5 +25,15 @@
   { "text": "how's it going so far", "chase": false },
   { "text": "updates now", "chase": false },
   { "text": "updates please", "chase": false },
-  { "text": "any updates now", "chase": true }
+  { "text": "any updates now", "chase": true },
+  { "text": "This still looks stuck", "chase": true },
+  { "text": "Still looks stuck", "chase": true },
+  { "text": "This looks stuck", "chase": true },
+  { "text": "Looks stuck", "chase": true },
+  { "text": "Still stuck", "chase": true },
+  { "text": "Is this stuck", "chase": true },
+  { "text": "Are you stuck", "chase": true },
+  { "text": "Show me the status", "chase": true },
+  { "text": "Give me the status", "chase": true },
+  { "text": "What is the status", "chase": true }
 ]

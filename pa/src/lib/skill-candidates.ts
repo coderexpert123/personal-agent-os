@@ -42,7 +42,7 @@ export interface AnalyzerState {
 
 export interface CandidateTurnRef {
   thread_id?: number;
-  message_id?: number;
+  message_id?: string | number; // a number only in entries saved before the app's own ids
   ts: string;
   run_id?: string;
 }

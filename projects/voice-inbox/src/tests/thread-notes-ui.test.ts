@@ -309,6 +309,7 @@ describe('renderConversationBody notes slot', () => {
       conversationProvenanceBlock: () => null,
       conversationTurns: () => [],
       groupCombinedTurns: (c: any) => c,
+      foldAnswerVersions: (c: any) => c,
       attachCoveredFollowups: (c: any) => c,
       viewRoot: () => ({ classList: { add() {} } }),
       feedbackOriginBanner: () => null,

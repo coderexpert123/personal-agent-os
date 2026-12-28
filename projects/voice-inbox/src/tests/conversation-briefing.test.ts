@@ -26,12 +26,15 @@ process.env.PA_HOME = briefingHome;
 
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openLedger, setConversationMeta, upsertTenant } from '../ledger.js';
-import { buildTargetInjectionText } from '../bridge-writer.js';
+import { VOICE_TRANSCRIBING_PLACEHOLDER, createTask, listEvents, openLedger, setConversationMeta, transitionTask, upsertTenant, type CreateTaskInput, type TaskRow } from '../ledger.js';
+import { createRouter, type ApiRequest, type RouteDeps } from '../routes.js';
+import { createSession } from '../identity.js';
+import { buildTargetInjectionText, FEEDBACK_TURN_CONTRACT, MACHINE_TURN_FRAMING, MACHINE_WORK_CONTRACT } from '../bridge-writer.js';
 import {
   BRIEFING_TRIM_MARKER,
   CONVERSATION_BRIEFING_FIELD_MAX,
@@ -909,6 +912,71 @@ describe('2026-11-04 route clamp incident — can-fail regression', () => {
  * hold → release over the real queue file and ledger — the exact consumer
  * seam, not a hand-built fixture.
  */
+describe('system-origin turns are never feedback-shaped', () => {
+  const TEXT = 'Check the feedback on this thread';
+  const script = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'create_conversation_task.py');
+
+  /** The turn is written by the real producer, create_conversation_task.py. */
+  function withTurn(origin: 'system' | 'operator', run: (fx: Fixture, taskId: string) => void): void {
+    const home = mkdtempSync(join(tmpdir(), 'voice-inbox-origin-'));
+    const dir = join(home, 'voice-inbox');
+    mkdirSync(dir);
+    const db = openLedger(join(dir, 'ledger.sqlite'));
+    try {
+      upsertTenant(db, { telegramUserId: 42, telegramChatId: -100042 });
+      seedTask(db, {
+        taskId: CONVO, conversationId: CONVO, requestText: 'earlier work',
+        resultSummary: 'done', state: 'done', createdAt: '2026-09-01T00:00:00.000Z',
+      });
+      const out = execFileSync('python3', [script, '--conversation-id', CONVO, '--text', TEXT, '--origin', origin], {
+        env: { ...process.env, PA_HOME: home, PA_NOTIFY_DISABLED: '1' },
+        encoding: 'utf8',
+      });
+      const taskId = /vi-[0-9a-f]{12}(?![\s\S]*vi-[0-9a-f]{12})/.exec(out)?.[0];
+      assert.ok(taskId && taskId !== CONVO, out);
+      run({ db, dir, cleanup: () => {} }, taskId);
+    } finally {
+      db.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  const render = (fx: Fixture, taskId: string, extra: object = {}): string =>
+    buildTargetInjectionTextWithBriefing(fx.db, TENANT, {
+      taskId, requestText: TEXT, reason: 'reroute', repoRoot: '<repo>', conversationId: CONVO, ...extra,
+    });
+
+  it('a system turn gets no diagnose-only contract', () => {
+    withTurn('system', (fx, taskId) => {
+      const text = render(fx, taskId);
+      assert.equal(text.includes(FEEDBACK_TURN_CONTRACT), false, text);
+      assert.ok(text.includes(MACHINE_TURN_FRAMING), text);
+      assert.ok(text.includes(MACHINE_WORK_CONTRACT), text);
+      assert.equal(text.includes("operator's request text"), false, text);
+    });
+  });
+
+  it('the same words from the operator still get it', () => {
+    withTurn('operator', (fx, taskId) => {
+      assert.equal(render(fx, taskId).split(FEEDBACK_TURN_CONTRACT).length - 1, 2);
+    });
+  });
+
+  it('an explicit feedback link keeps it on a system turn', () => {
+    withTurn('system', (fx, taskId) => {
+      const text = render(fx, taskId, { feedback: { about: CONVO, level: 'conversation', conversationId: CONVO, title: 'x' } });
+      assert.ok(text.includes(FEEDBACK_TURN_CONTRACT), text);
+    });
+  });
+
+  it('an unreadable payload falls back to the wording', () => {
+    withTurn('system', (fx, taskId) => {
+      fx.db.prepare("UPDATE events SET payload_json = 'not json' WHERE task_id = ? AND kind = 'task.received'").run(taskId);
+      assert.ok(render(fx, taskId).includes(FEEDBACK_TURN_CONTRACT));
+    });
+  });
+});
+
 describe('briefingForReleasedSteer — the released-steer briefing producer', () => {
   const steerEntry = (over: Partial<ReleasedSteerEntry> = {}): ReleasedSteerEntry => ({
     task_id: 'vi-cccccccccccc',
@@ -1036,6 +1104,288 @@ describe('briefingForReleasedSteer — the released-steer briefing producer', ()
       assert.ok(text.includes('Full turn-by-turn record'), text.slice(0, 200));
       assert.ok(text.endsWith('Is this moving along?'), text.slice(-200));
       assert.ok(text.length <= STEER_MESSAGE_LIMIT, `length ${text.length} over the steer limit`);
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+// --- feedback mark survives retries and replays (brief 03, 2026-12-25) -------
+
+// Session tokens are JWTs - pin the signing secret.
+process.env.VOICE_INBOX_JWT_SECRET = 'vi-test-jwt-secret-feedback-mark';
+
+const MARK_LANE = '-1001234567890_2002';
+
+interface MarkFixture {
+  db: ReturnType<typeof openLedger>;
+  dir: string;
+  tenantId: string;
+  cleanup: () => void;
+  post: (path: string, body?: unknown) => Promise<{ status: number; body: unknown }>;
+  /** Every destination-queue line, whichever channel file the demux picked. */
+  lines: () => Array<{ task_id: string; text: string }>;
+}
+
+function markFixture(): MarkFixture {
+  const dir = mkdtempSync(join(tmpdir(), 'voice-inbox-mark-'));
+  const db = openLedger(join(dir, 'ledger.sqlite'));
+  writeFileSync(join(dir, 'telegram-topic-names.json'),
+    JSON.stringify({ '-1001234567890': { '2002': { name: 'Errands' } } }), 'utf8');
+  const tenant = upsertTenant(db, { telegramUserId: 424242, telegramChatId: 0, displayName: 'Op' });
+  const { token } = createSession(db, tenant.tenant_id, 168);
+  const deps: RouteDeps = {
+    db,
+    config: { port: 8787, inboxTopic: '-1001234567890_1040', sessionTtlHours: 168, pairingTtlMinutes: 10 },
+    repoRoot: '/repo',
+    pairingCodesPath: join(dir, 'pairing-codes.json'),
+    routeQueuePath: join(dir, 'route-queue.jsonl'),
+    topicNamesPath: join(dir, 'telegram-topic-names.json'),
+    answersDir: join(dir, 'answers'),
+    filesDir: join(dir, 'files'),
+  };
+  const handle = createRouter(deps);
+  return {
+    db,
+    dir,
+    tenantId: tenant.tenant_id,
+    cleanup: () => {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+    post: async (path, body) => {
+      const url = new URL(path, 'http://127.0.0.1');
+      const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+      if (body !== undefined) headers['content-type'] = 'application/json';
+      const request: ApiRequest = {
+        method: 'POST', pathname: url.pathname, query: url.searchParams, headers,
+        body: body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body), 'utf8'),
+      };
+      const res = await handle(request);
+      return { status: res.status, body: res.body };
+    },
+    lines: () => ['route-queue.jsonl', 'route-queue-pwa.jsonl'].flatMap((name) => {
+      try {
+        return readFileSync(join(dir, name), 'utf8').split('\n').filter((l) => l !== '')
+          .map((l) => JSON.parse(l) as { task_id: string; text: string });
+      } catch {
+        return [];
+      }
+    }),
+  };
+}
+
+const ABOUT = 'vi-abababababab';
+
+function mk(fx: MarkFixture, input: Partial<CreateTaskInput> & { requestText: string }): TaskRow {
+  return createTask(fx.db, fx.tenantId, { source: 'text', supersedeAtJoin: false, ...input });
+}
+
+function failTask(fx: MarkFixture, taskId: string): void {
+  transitionTask(fx.db, fx.tenantId, taskId, 'failed', { eventKind: 'task.failed' });
+}
+
+function receivedOf(fx: MarkFixture, taskId: string): Record<string, unknown> {
+  const event = listEvents(fx.db, fx.tenantId, taskId).find((e) => e.kind === 'task.received');
+  return JSON.parse((event as unknown as { payload_json: string }).payload_json) as Record<string, unknown>;
+}
+
+async function retryVia(fx: MarkFixture, conversationId: string): Promise<string> {
+  const res = await fx.post(`/api/v1/conversations/${conversationId}/retry`);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const newest = fx.db.prepare('SELECT task_id FROM tasks WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1')
+    .get(conversationId) as { task_id: string };
+  return newest.task_id;
+}
+
+async function rerouteText(fx: MarkFixture, taskId: string): Promise<string> {
+  const res = await fx.post(`/api/v1/tasks/${taskId}/reroute`, { topic: MARK_LANE });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const line = fx.lines().filter((l) => l.task_id === taskId).at(-1);
+  assert.ok(line, 'the reroute must queue a line');
+  return line.text;
+}
+
+/** How many times the diagnose-only contract renders: 2 on a feedback turn
+ *  (framing + work-contract slot), 0 on a work order. */
+function contractCount(text: string): number {
+  return text.split(FEEDBACK_TURN_CONTRACT).length - 1;
+}
+
+describe('feedback mark survives retries and replays (brief 03)', () => {
+  it('a Retry of a root feedback turn, and a retry of that retry, stay feedback turns', async () => {
+    const fx = markFixture();
+    try {
+      const root = mk(fx, { requestText: 'it did the wrong thing', feedbackAbout: ABOUT });
+      assert.equal('carries_feedback' in receivedOf(fx, root.task_id), false, 'the root needs no stamp');
+      failTask(fx, root.task_id);
+      const first = await retryVia(fx, root.task_id);
+      assert.equal(receivedOf(fx, first).carries_feedback, true);
+      const firstText = await rerouteText(fx, first);
+      assert.equal(contractCount(firstText), 2, firstText);
+      assert.ok(firstText.includes(`(operator feedback about voice-inbox conversation ${ABOUT}`), firstText);
+      assert.ok(firstText.includes(`Conversation so far (${root.task_id})`), 'a retry keeps its own briefing');
+      failTask(fx, first);
+      const second = await retryVia(fx, root.task_id);
+      assert.notEqual(second, first);
+      assert.equal(receivedOf(fx, second).carries_feedback, true);
+      assert.equal(contractCount(await rerouteText(fx, second)), 2);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('an ordinary follow-up in a feedback conversation, and its retry, stay work orders', async () => {
+    const fx = markFixture();
+    try {
+      const root = mk(fx, { requestText: 'it did the wrong thing', feedbackAbout: ABOUT });
+      const followUp = mk(fx, { requestText: 'now book the cab', feedbackAbout: ABOUT, conversationId: root.task_id });
+      assert.equal('carries_feedback' in receivedOf(fx, followUp.task_id), false);
+      failTask(fx, followUp.task_id);
+      const retry = await retryVia(fx, root.task_id);
+      assert.equal('carries_feedback' in receivedOf(fx, retry), false);
+      assert.equal(contractCount(await rerouteText(fx, retry)), 0);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a redirect carrier holding the root plus an ordinary follow-up carries the work order out', async () => {
+    const fx = markFixture();
+    try {
+      const root = mk(fx, { requestText: 'it did the wrong thing', feedbackAbout: ABOUT });
+      const followUp = mk(fx, { requestText: 'go ahead and fix it', feedbackAbout: ABOUT, conversationId: root.task_id });
+      for (const others of [[followUp.task_id], [followUp.task_id, 'vi-000000000000'], ['vi-000000000000']]) {
+        const carrier = mk(fx, {
+          requestText: 'both together', feedbackAbout: ABOUT, conversationId: root.task_id,
+          startedInsteadOf: [...others, root.task_id],
+        });
+        assert.equal('carries_feedback' in receivedOf(fx, carrier.task_id), false, others.join());
+        const text = await rerouteText(fx, carrier.task_id);
+        assert.equal(contractCount(text), 0, text);
+        assert.ok(text.includes("Execute exactly the operator's request text"), text);
+      }
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a redirect carrier of only feedback turns and system turns keeps the mark', async () => {
+    const fx = markFixture();
+    try {
+      const root = mk(fx, { requestText: 'it did the wrong thing', feedbackAbout: ABOUT });
+      const system = mk(fx, { requestText: 'the run finished', conversationId: root.task_id });
+      const setPayload = (json: string): void => {
+        fx.db.prepare("UPDATE events SET payload_json = ? WHERE task_id = ? AND kind = 'task.received'")
+          .run(json, system.task_id);
+      };
+      const bundle = (ids: string[]): TaskRow => mk(fx, {
+        requestText: 'both together', feedbackAbout: ABOUT, conversationId: root.task_id, startedInsteadOf: ids,
+      });
+      setPayload(JSON.stringify({ source: 'text', chars: 16, origin: 'system' }));
+      const holding = bundle([system.task_id, root.task_id]);
+      assert.equal(receivedOf(fx, holding.task_id).carries_feedback, true);
+      assert.equal(contractCount(await rerouteText(fx, holding.task_id)), 2);
+      // A carrier of a stamped carrier is all-marker too.
+      assert.equal(receivedOf(fx, bundle([holding.task_id, root.task_id]).task_id).carries_feedback, true);
+      // No marker turn, or an unreadable member: no stamp.
+      assert.equal('carries_feedback' in receivedOf(fx, bundle([system.task_id]).task_id), false);
+      setPayload('not json');
+      assert.equal('carries_feedback' in receivedOf(fx, bundle([system.task_id, root.task_id]).task_id), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+// --- a bundle is judged only on the operator's words (brief 04, 2026-12-25) --
+
+describe('operator + system bundles are judged per message (brief 04)', () => {
+  const SYSTEM_WORDS = 'Check the feedback on this worker';
+  const COMPLAINT = 'feedback: your worker got this wrong';
+
+  function member(fx: MarkFixture, text: string, conversationId: string, origin?: 'system'): TaskRow {
+    const task = mk(fx, { requestText: text, conversationId });
+    if (origin === 'system') {
+      fx.db.prepare("UPDATE events SET payload_json = ? WHERE task_id = ? AND kind = 'task.received'")
+        .run(JSON.stringify({ source: 'text', chars: text.length, origin }), task.task_id);
+    }
+    return task;
+  }
+
+  function carrier(fx: MarkFixture, members: TaskRow[], extra: Partial<CreateTaskInput> = {}): TaskRow {
+    return mk(fx, {
+      requestText: `[Batched: ${members.length} messages, in the order they were sent]\n\n`
+        + members.map((m) => m.request_text).join('\n\n'),
+      conversationId: members[0].conversation_id,
+      startedInsteadOf: members.map((m) => m.task_id),
+      ...extra,
+    });
+  }
+
+  function withRoot(run: (fx: MarkFixture, conversationId: string) => Promise<void>): () => Promise<void> {
+    return async () => {
+      const fx = markFixture();
+      try {
+        await run(fx, mk(fx, { requestText: 'plan the trip' }).task_id);
+      } finally {
+        fx.cleanup();
+      }
+    };
+  }
+
+  it('a system message\'s wording does not turn the operator\'s request into diagnose-only', withRoot(async (fx, conv) => {
+    const bundle = carrier(fx, [member(fx, SYSTEM_WORDS, conv, 'system'), member(fx, 'book the cab', conv)]);
+    assert.equal(receivedOf(fx, bundle.task_id).feedback_shaped, false);
+    const text = await rerouteText(fx, bundle.task_id);
+    assert.equal(contractCount(text), 0, text);
+    assert.ok(text.includes("Execute exactly the operator's request text"), text);
+  }));
+
+  it('the operator\'s own complaint keeps diagnose-only beside a system message', withRoot(async (fx, conv) => {
+    const bundle = carrier(fx, [member(fx, COMPLAINT, conv), member(fx, 'the run finished', conv, 'system')]);
+    assert.equal(receivedOf(fx, bundle.task_id).feedback_shaped, true);
+    assert.equal(contractCount(await rerouteText(fx, bundle.task_id)), 2);
+  }));
+
+  it('an all-operator bundle is unchanged: no stamp, the wording decides', withRoot(async (fx, conv) => {
+    const bundle = carrier(fx, [member(fx, 'book the cab', conv), member(fx, COMPLAINT, conv)]);
+    assert.equal('feedback_shaped' in receivedOf(fx, bundle.task_id), false);
+    assert.equal(contractCount(await rerouteText(fx, bundle.task_id)), 2);
+  }));
+
+  it('a retry and a later bundle of a stamped carrier keep its verdict', withRoot(async (fx, conv) => {
+    const bundle = carrier(fx, [member(fx, SYSTEM_WORDS, conv, 'system'), member(fx, 'book the cab', conv)]);
+    const again = carrier(fx, [bundle, member(fx, 'and a hotel', conv)]);
+    assert.equal(receivedOf(fx, again.task_id).feedback_shaped, false);
+    failTask(fx, again.task_id);
+    const retry = await retryVia(fx, conv);
+    assert.equal(receivedOf(fx, retry).feedback_shaped, false);
+    assert.equal(contractCount(await rerouteText(fx, retry)), 0);
+  }));
+
+  it('a voice message is judged on its transcript, never on the placeholder', withRoot(async (fx, conv) => {
+    const spoken = mk(fx, {
+      source: 'voice', requestText: VOICE_TRANSCRIBING_PLACEHOLDER, transcript: COMPLAINT, conversationId: conv,
+    });
+    const bundle = carrier(fx, [spoken, member(fx, 'the run finished', conv, 'system')]);
+    assert.equal(receivedOf(fx, bundle.task_id).feedback_shaped, true);
+  }));
+
+  it('an unreadable or missing predecessor stamps nothing', withRoot(async (fx, conv) => {
+    const broken = member(fx, 'book the cab', conv);
+    fx.db.prepare("UPDATE events SET payload_json = 'not json' WHERE task_id = ?").run(broken.task_id);
+    const bundle = carrier(fx, [member(fx, SYSTEM_WORDS, conv, 'system'), broken]);
+    assert.equal('feedback_shaped' in receivedOf(fx, bundle.task_id), false);
+  }));
+
+  it('an explicit feedback mark keeps the contract whatever the stamp says', async () => {
+    const fx = markFixture();
+    try {
+      const root = mk(fx, { requestText: 'it did the wrong thing', feedbackAbout: ABOUT });
+      const bundle = carrier(fx, [root, member(fx, 'the run finished', root.task_id, 'system')], { feedbackAbout: ABOUT });
+      assert.equal(receivedOf(fx, bundle.task_id).feedback_shaped, false);
+      assert.equal(contractCount(await rerouteText(fx, bundle.task_id)), 2);
     } finally {
       fx.cleanup();
     }

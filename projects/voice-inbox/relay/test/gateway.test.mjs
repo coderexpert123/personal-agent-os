@@ -1002,3 +1002,152 @@ describe('test 16 — unenrolled instance (contract 3 unenrol)', () => {
     assert.equal(env.__reads.includes('desc:work-mac'), false, 'the assembly never reads a desc key of an unenrolled id');
   });
 });
+
+describe('connect forward — GET /connect with an inst. state', () => {
+  const NONCE = 'AbCdEfGh_ijkl-mnop1234';
+  const STATE = 'inst.personal-pc.' + NONCE;
+  const RELAY = personalDesc().relay_origin;
+  const DIRECT = personalDesc().direct_origin;
+  const cb = (params) => req('/connect?' + new URLSearchParams(params));
+
+  async function assertForward(res, origin, params) {
+    assert.equal(res.status, 302);
+    const loc = new URL(res.headers.get('location'));
+    assert.equal(loc.origin + loc.pathname, origin + '/api/v1/auth/callback');
+    assert.deepEqual([...loc.searchParams], Object.entries(params));
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+    assert.deepEqual(res.headers.getSetCookie(), []);
+  }
+
+  async function assertErrorPage(res, label) {
+    assert.equal(res.status, 400, label);
+    assert.equal(res.headers.get('location'), null, label);
+    assert.equal(res.headers.get('cache-control'), 'no-store', label);
+    assert.equal(res.headers.get('x-frame-options'), 'DENY', label);
+    assert.deepEqual(res.headers.getSetCookie(), [], label);
+    assert.match(await res.text(), /Sign-in did not complete/, label);
+  }
+
+  test('forwards to the relay origin with exactly state and code', async () => {
+    await assertForward(await gw(cb({ state: STATE, code: '4/0A-b_c+d' }), makeEnv()), RELAY, { state: STATE, code: '4/0A-b_c+d' });
+  });
+
+  test('error= is forwarded', async () => {
+    await assertForward(await gw(cb({ state: STATE, error: 'access_denied' }), makeEnv()), RELAY, { state: STATE, error: 'access_denied' });
+  });
+
+  test('falls back to the direct origin when relay_origin is null', async () => {
+    const state = 'inst.work-mac.' + NONCE;
+    await assertForward(await gw(cb({ state, code: 'c' }), makeEnv()), workDesc().direct_origin, { state, code: 'c' });
+  });
+
+  test('an unpinned relay origin is skipped for the pinned direct one', async () => {
+    const env = makeEnv({ index: indexJson(baseIndexEntries({ personal: { origins: [DIRECT] } })) });
+    await assertForward(await gw(cb({ state: STATE, code: 'c' }), env), DIRECT, { state: STATE, code: 'c' });
+  });
+
+  test('unknown instance, unpinned origins, missing or corrupt descriptor, missing or failing KV: error page', async () => {
+    const corrupt = makeEnv();
+    corrupt.__store.set('desc:personal-pc', '{not json');
+    const nullDesc = makeEnv();
+    nullDesc.__store.set('desc:personal-pc', 'null');
+    const throwing = makeEnv();
+    throwing.DIRECTORY = { get: async () => { throw new Error('kv down'); } };
+    const cases = [
+      ['unknown instance', makeEnv(), 'inst.nobody-here.' + NONCE],
+      ['origins not enrolled', makeEnv({ index: indexJson(baseIndexEntries({ personal: { origins: ['https://other.example'] } })) }), STATE],
+      ['corrupt index', makeEnv({ index: '{not json' }), STATE],
+      ['no descriptor', makeEnv({ storeDescs: false }), STATE],
+      ['corrupt descriptor', corrupt, STATE],
+      ['null descriptor', nullDesc, STATE],
+      ['no KV binding', makeEnv({ drop: ['DIRECTORY'] }), STATE],
+      ['KV read fails', throwing, STATE],
+    ];
+    for (const [label, env, state] of cases) await assertErrorPage(await gw(cb({ state, code: 'c' }), env), label);
+  });
+
+  test('malformed inst. state: error page', async () => {
+    const bad = [
+      'inst.', 'inst.personal-pc', 'inst.personal-pc.', 'inst.personal-pc.short', 'inst..' + NONCE,
+      'inst.Personal-PC.' + NONCE, 'inst.personal-pc.' + NONCE + '.more', 'inst.personal-pc.' + 'a'.repeat(257),
+      'inst.personal-pc.bad nonce 0123456789', STATE + '\n',
+    ];
+    for (const state of bad) await assertErrorPage(await gw(cb({ state, code: 'c' }), makeEnv()), JSON.stringify(state));
+  });
+
+  test('extra query params are dropped and cannot change the target', async () => {
+    const res = await gw(cb({
+      state: STATE, code: 'c', redirect: 'https://evil.example', target: 'https://evil.example',
+      redirect_uri: 'https://evil.example/cb', scope: 'openid', iss: 'https://accounts.google.com',
+    }), makeEnv());
+    await assertForward(res, RELAY, { state: STATE, code: 'c' });
+  });
+
+  test('works with no gateway secrets configured', async () => {
+    const env = makeEnv({ drop: ['GATEWAY_HMAC_KEY', 'HANDOFF_AES_KEY', 'PASS_SIGNING_JWK', 'PASS_KID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_CLIENT_ID'] });
+    await assertForward(await gw(cb({ state: STATE, code: 'c' }), env), RELAY, { state: STATE, code: 'c' });
+  });
+
+  test('a sign-in state or no state on /connect: error page', async () => {
+    await assertErrorPage(await gw(cb({ state: 'AbCdEfGhIjKlMnOpQrStUg', code: 'c' }), makeEnv()), 'sign-in state');
+    await assertErrorPage(await gw(cb({ code: 'c' }), makeEnv()), 'no state');
+  });
+
+  test('a sign-in state without its flow cookie still gets the error page', async () => {
+    const res = await gw(req('/callback?state=AbCdEfGhIjKlMnOpQrStUg&code=c'), makeEnv());
+    await assertErrorPage(res, 'sign-in state');
+  });
+
+  test('/callback refuses every inst. state before anything else and never redirects', async () => {
+    const noSecrets = makeEnv({ drop: ['GATEWAY_HMAC_KEY', 'HANDOFF_AES_KEY', 'PASS_SIGNING_JWK'] });
+    for (const state of [STATE, 'inst.', 'inst.nobody-here.' + NONCE]) {
+      for (const env of [makeEnv(), noSecrets]) {
+        await assertErrorPage(await gw(req('/callback?' + new URLSearchParams({ state, code: 'c' })), env), state);
+      }
+    }
+  });
+
+  // The attack: take a sign-in link for your own flow, rewrite only what Google
+  // lets you rewrite, and have someone else approve it. The Google stand-in
+  // binds each code to its redirect_uri and PKCE challenge, as Google does.
+  for (const lurePath of [null, '/connect']) {
+    test(`a rewritten sign-in link cannot sign the sender in as the approver (redirect_uri ${lurePath || 'unchanged'})`, async () => {
+      const codes = new Map();
+      const refusals = [];
+      const env = makeEnv({
+        __fetch: async (_url, init) => {
+          const f = new URLSearchParams(init.body);
+          const c = codes.get(f.get('code'));
+          codes.delete(f.get('code'));
+          const bad = !c ? 'code'
+            : c.redirect_uri !== f.get('redirect_uri') ? 'redirect_uri_mismatch'
+              : c.code_challenge !== await sha256B64url(f.get('code_verifier')) ? 'pkce' : null;
+          if (bad) {
+            refusals.push(bad);
+            return new Response(JSON.stringify({ error: bad }), { status: 400 });
+          }
+          return new Response(JSON.stringify({ id_token: gmailToken(c.nonce) }));
+        },
+      });
+      const own = await startFlow(env, '?dest=personal-pc&return=web');
+      const lure = new URL(own.loc);
+      lure.searchParams.set('state', 'inst.work-mac.' + NONCE);
+      if (lurePath) lure.searchParams.set('redirect_uri', ORIGIN + lurePath);
+      const code = 'victim-code';
+      codes.set(code, Object.fromEntries(lure.searchParams));
+      const back = new URL(lure.searchParams.get('redirect_uri'));
+      const landed = await gw(req(back.pathname + '?' + new URLSearchParams({ state: lure.searchParams.get('state'), code })), env);
+
+      // Unchanged redirect_uri: the code lands on the sign-in path and must not
+      // be handed on, so the sender never has anything to replay.
+      if (!lurePath) return assertErrorPage(landed, 'lure on /callback');
+      // Through /connect the code is forwarded, but it is bound to /connect.
+      await assertForward(landed, workDesc().direct_origin, { state: 'inst.work-mac.' + NONCE, code });
+      const replay = await runCallback(env, { flowValue: own.flowValue, state: own.state, query: '&code=' + code });
+      assert.equal(sessionCookieLine(replay), null, 'no session for the sender');
+      assert.equal(replay.status, 400);
+      assert.deepEqual(refusals, ['redirect_uri_mismatch']);
+    });
+  }
+});

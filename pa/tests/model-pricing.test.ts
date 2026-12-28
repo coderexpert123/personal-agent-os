@@ -369,8 +369,8 @@ describe('model-pricing', () => {
 
     it('should match spec values for agy worker', () => {
       const agyPrice = DEFAULT_MODEL_PRICING['agy'];
-      assert.strictEqual(agyPrice.input, 0.75);
-      assert.strictEqual(agyPrice.output, 3.75);
+      assert.strictEqual(agyPrice.input, 1.5);
+      assert.strictEqual(agyPrice.output, 7.5);
       assert.strictEqual(agyPrice.cacheRead, 0.075);
     });
 

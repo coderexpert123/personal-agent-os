@@ -83,7 +83,10 @@ export const CLI_AUTH_PROFILES: Record<string, CliAuthProfile> = {
     shape: 'S3',
     argv: ['claude', 'auth', 'login'],
     status_probe: { argv: ['claude', 'auth', 'status'], ok_re: '"loggedIn"\\s*:\\s*true' },
-    url_re: 'https://claude\\.com/cai/oauth/authorize\\S*',
+    // claude.ai/oauth/authorize since the Dec 2026 CLI; claude.com/cai before it.
+    url_re: 'https://claude\\.(?:com/cai|ai)/oauth/authorize\\S*',
+    auto_relogin: true,
+    clears_cooldown_for: ['claude'],
     prompt_re: 'Paste code here if prompted',
     prompt_template:
       'Claude re-login — open {url} on any device, approve, then enter the code shown here.',

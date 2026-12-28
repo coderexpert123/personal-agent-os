@@ -24,7 +24,8 @@ index and stores whole descriptors at `desc:<instance_id>`.
 | `GET /healthz` | `200 {"ok":true}` — always answers, even unconfigured. |
 | `GET /` | Session with 0 destinations: no-access page. 1: `302 /start?dest=<id>&return=web`. More: picker page. No session: landing page. |
 | `GET /start` | Params `return` (`web` default or `app`), `dest`, `app_challenge` (required iff `return=app`), `hint`. Makes state, PKCE verifier, jti; the nonce is bound to `dest + jti` for dest flows. `302` to Google with `prompt=select_account` only when there is no `login_hint`. Bad params: 400 error page. |
-| `GET /callback` | Verifies the flow cookie and state, exchanges the code, checks the id_token claims (aud/azp, iss, exp, `email_verified`, nonce), merges the identity into the session (max 4, newest first). With a destination: the directory must contain it with `sign_in_email` equal to the new identity — mint the pass (web: result page; app: `302 /app/return?code=<handoff>`). Without: no-access, or a `302 /start?...&hint=` when exactly one destination is visible, or the picker. |
+| `GET /connect` | Connect forward for `state=inst.<instance_id>.<nonce>`; needs no secret; no cookie is read or set. `302` to `<origin>/api/v1/auth/callback` carrying only `state`, `code` and `error`, with `cache-control: no-store` and `referrer-policy: no-referrer`. `<origin>` is the descriptor's `relay_origin` if enrolled, else its `direct_origin` if enrolled. Absent, non-`inst.` or malformed state, unknown instance, no descriptor or nothing enrolled: 400 error page. |
+| `GET /callback` | Sign-in only: any `state` starting `inst.` gets the 400 error page first, and is never redirected. Verifies the flow cookie and state, exchanges the code, checks the id_token claims (aud/azp, iss, exp, `email_verified`, nonce), merges the identity into the session (max 4, newest first). With a destination: the directory must contain it with `sign_in_email` equal to the new identity — mint the pass (web: result page; app: `302 /app/return?code=<handoff>`). Without: no-access, or a `302 /start?...&hint=` when exactly one destination is visible, or the picker. |
 | `GET /app/return` | Browser fallback page when the app link was not handed to the app: a link to the `intent://` URI. Code validated `/^[A-Za-z0-9_-]{20,8192}$/`, else 400. |
 | `POST /api/app/redeem` | `{code, verifier}`: opens the hand-off, checks expiry and `SHA-256(verifier)`, mints a dir token and returns the directory computed now. Anything else: `401 {"ok":false,"error":"handoff refused"}`. |
 | `GET /api/directory` | Bearer dir token or the session cookie: `200 <directory>`. Otherwise `401 {"ok":false,"error":"unauthorized"}`. |
@@ -92,6 +93,10 @@ What a compromised gateway alone can and cannot do:
 | The directory store | No entry. An added email fails the machine's own allowlist. |
 | Full gateway control while an allowlisted person signs in | That one sign-in can be hijacked until its session expires. The gateway serves the page that runs the flow. Not closable. |
 | The Cloudflare account, while someone is on the relay fallback | Traffic and session tokens in transit are readable at the Worker. This exists today and is not created by the wave. |
+
+Connect forward: the gateway sees connect codes but cannot exchange them (the instance holds the PKCE verifier).
+
+Connect (`/connect`) and sign-in (`/callback`) must never share a redirect address on one Google client. Anyone can rewrite `state` on a sign-in link, and neither PKCE nor the nonce protects a code whose state an attacker rewrote: the attacker made both values in his own flow, so a forwarded code is his to redeem. Both addresses must be registered on the Google client.
 
 Key and credential compromise, one row each (machines stay the authority):
 

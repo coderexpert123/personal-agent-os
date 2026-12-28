@@ -32,10 +32,10 @@ public final class TouchBackupPolicy {
     return true;
   }
 
-  /** Only the four gestures the backup touch knows how to make. */
+  /** Only the five gestures the backup touch knows how to make. */
   public static boolean supports(String kind) {
     return "tap".equals(kind) || "hold".equals(kind)
-        || "swipe".equals(kind) || "drag".equals(kind);
+        || "swipe".equals(kind) || "drag".equals(kind) || "double".equals(kind);
   }
 
   /**

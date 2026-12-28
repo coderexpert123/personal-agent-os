@@ -6,10 +6,10 @@
 // authenticated PWA.
 
 const STATE_LABELS = {
-  received: 'Recorded',
-  transcribing: 'Transcribing',
-  routed: 'Routed',
-  running: 'Running',
+  received: 'Received',
+  transcribing: 'Received',
+  routed: 'Starting',
+  running: 'Working',
   awaiting_input: 'Needs You',
   transcribe_failed: 'Couldn’t hear that',
   done: 'Done',

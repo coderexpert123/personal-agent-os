@@ -177,6 +177,11 @@ async function addSubcommand(args: string[], env: NodeJS.ProcessEnv | Record<str
     if (TOPIC_TASK_ORIGIN_TASK_RE.test(envId)) originTaskId = envId;
     else console.error(`Note: ignoring PA_TASK_ID=${envId} — not a vi-<12 hex> task id.`);
   }
+  // A lane worker's result would land in the Inbox, away from the work that asked for it.
+  if (originTaskId === undefined && env.PA_WORKER_RESOURCE?.startsWith('pwa-')) {
+    console.error('Error: name the conversation this belongs to: --origin-task <the task id you are working on>');
+    return 2;
+  }
 
   const pidRaw = parsed.values['--pid'];
   const input: WatchInput = {

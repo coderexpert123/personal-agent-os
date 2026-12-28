@@ -13,17 +13,6 @@
         ]
       },
       {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh -c 'if [ -n \"$PYTHON\" ]; then exec \"$PYTHON\" \"$0\"; elif command -v python3 >/dev/null 2>&1; then exec python3 \"$0\"; else exec python \"$0\"; fi' \"${CLAUDE_PROJECT_DIR}/pa/scripts/hooks/checkout-guard.py\"",
-            "timeout": 5,
-            "statusMessage": "Checking checkout/restore/clean targets"
-          }
-        ]
-      },
-      {
         "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
           {

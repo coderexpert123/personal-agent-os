@@ -14,7 +14,9 @@
 import { spawn, type ChildProcess } from 'child_process';
 import { randomUUID } from 'crypto';
 import type { BusEnvelope } from './bus-queue.js';
+import type { WorkerConfig } from '../types.js';
 import { resolveProfileCliEnvSync } from './profiles.js';
+import { stripUnlistedSecrets } from '../worker-exec.js';
 import { ownerRulesBlock, shownBody, shownEnvelope } from './bus-owner-rules.js';
 
 export interface AcpSession {
@@ -73,19 +75,22 @@ function acpCommand(worker: string): { cmd: string; args: string[] } {
  *  is responsible for `session.close()`. */
 export async function launchAcpSession(
   worker: string,
-  opts?: { model?: string; agentType?: 'summarizer' | 'review' },
+  opts?: { model?: string; agentType?: 'summarizer' | 'review'; config?: WorkerConfig },
 ): Promise<AcpSession> {
   const { cmd, args } = acpCommand(worker);
   if (opts?.model) args.push('--model', opts.model);
   if (opts?.agentType) args.push('--agent-type', opts.agentType);
 
+  // Same secrets rule as a real run of this worker; no config row = no list.
+  // Explicit env: this install's profile.cli_env above ambient (spawn defaults
+  // to process.env). Fail-open: absent/invalid block ⇒ {}.
+  const env: NodeJS.ProcessEnv = { ...process.env, ...resolveProfileCliEnvSync() };
+  stripUnlistedSecrets(env, opts?.config ?? { name: worker, command: cmd, args, check: '', priority: 0, rate_limit_patterns: [] });
+
   const proc = spawn(cmd, args, {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-    // Profiles phase 2 follow-up: explicit env carries this install's
-    // profile.cli_env above ambient (spawn defaults to process.env).
-    // Fail-open: absent/invalid block ⇒ {}.
-    env: { ...process.env, ...resolveProfileCliEnvSync() },
+    env,
   });
 
   let nextId = 1;

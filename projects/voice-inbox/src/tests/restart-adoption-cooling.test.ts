@@ -22,12 +22,13 @@
  */
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { redispatchLaneRecord } from '../restart-adoption.js';
 type ThreadRecord = import('../../../../pa/dist/src/lib/lane-engine/thread-store.js').ThreadRecord;
 
+const { owedInput } = await import('../../../../pa/dist/src/lib/lane-engine/thread-store.js');
 const rateLimits = await import('../../../../pa/dist/src/rate-limits.js');
 
 const SESSION_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -84,6 +85,7 @@ function makeStore(records: ThreadRecord[]): {
     async listStoreKeys(): Promise<string[]> { return ['0_0']; },
     async listThreads(_key: string): Promise<ThreadRecord[]> { return [...map.values()]; },
     async getThread(_key: string, id: string): Promise<ThreadRecord | undefined> { return map.get(id); },
+    owedInput,
     async updateThread(_key: string, id: string, patch: Partial<ThreadRecord>): Promise<void> {
       const rec = map.get(id);
       if (rec) Object.assign(rec, patch);
@@ -109,7 +111,7 @@ async function seedBench(minutes: number): Promise<void> {
   await rateLimits.recordRateLimit('claude', minutes, '[usage-limit-session] RA-C fixture — active bench', 'usage-limit-session');
 }
 
-async function redispatch(rec: ThreadRecord): Promise<{
+async function redispatch(rec: ThreadRecord, over: { sessionHasAnswer?: () => Promise<boolean> } = {}): Promise<{
   created: Array<Record<string, unknown>>;
   result: Awaited<ReturnType<typeof redispatchLaneRecord>>;
 }> {
@@ -118,6 +120,7 @@ async function redispatch(rec: ThreadRecord): Promise<{
     cause: 'voice-inbox server restarted mid-run',
     titlePrefix: 'restart resume: ',
     bootTimeMs: 0,
+    ...over,
   });
   return { created, result };
 }
@@ -141,12 +144,30 @@ describe('restart adoption consults worker availability (WP2c F1)', () => {
     assert.equal(init.startQueued, true, 'the successor is still a queued re-dispatch');
   });
 
+  it('RA-C3: a session that never answered gets no resume pointer', async () => {
+    pinHome();
+    const sessionResume = await import('../../../../pa/dist/src/lib/lane-engine/session-resume.js');
+    sessionResume._setSessionHomeDirForTest(dir);
+    try {
+      const file = sessionResume.claudeSessionPath(SESSION_ID, '/tmp/nowhere');
+      mkdirSync(join(file, '..'), { recursive: true });
+      writeFileSync(file, '{"type":"user","message":{"content":"hi"}}\n', 'utf8');
+      const { created } = await redispatch(makeRec(1, { worker: 'claude' }));
+      const goal = String(created[0].goal);
+      assert.ok(!goal.includes(SESSION_ID), goal);
+      assert.ok(goal.includes('do the actual work'), goal);
+      assert.equal(created[0].worker, 'claude', 'only a bench drops the worker pin');
+    } finally {
+      sessionResume._setSessionHomeDirForTest(undefined);
+    }
+  });
+
   it('RA-C2 (byte-identity guard): with no bench the same fixture keeps today\'s resume goal + worker pin', async () => {
     pinHome();
     assert.equal(await rateLimits.isWorkerCoolingDown('claude'), false, 'fixture sanity: no bench');
 
     const rec = makeRec(1, { worker: 'claude' });
-    const { created, result } = await redispatch(rec);
+    const { created, result } = await redispatch(rec, { sessionHasAnswer: async () => true });
     assert.equal((result as unknown as { ok: boolean }).ok, true);
     const init = created[0];
     assert.ok(init);

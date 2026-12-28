@@ -7,8 +7,9 @@ import { statfsSync } from 'fs';
 import { loadState, saveState, type DetectorState } from './detector-state.js';
 import {
   applyLadder, clearAlarms, countFailure, currentWindow, detectDry, dispatchNow, evalFreshness, evalOnHost, evalPublicState, evalQueue,
-  evalRulesets, evalScans, FLOW_SUBJECTS, localDate, resetCapsCache, resumeNow, stopRunner, otherMachines, type Alarm, type Evaluation,
+  evalRulesets, evalScans, FLOW_SUBJECTS, localDate, resetCapsCache, resumeNow, stopRunner, startedPidIdentity, otherMachines, type Alarm, type Evaluation,
 } from './detectors.js';
+import { getProcessSnapshot } from '../../process-tree.js';
 import { observeBackups, runMorning } from './morning.js';
 import { page } from './page.js';
 import { writePathProbe, probeNames } from './probe.js';
@@ -237,12 +238,17 @@ export async function watchCycle(ctx: FlowContext, emit: Emit): Promise<void> {
     });
 
     // scans (10.2: every cycle): a stalled scan is killed; its state carries and the next run restarts it
-    await step('scans', () => {
+    await step('scans', async () => {
       const ev = evalScans(ctx, now);
+      const snapshot = ev.stalled.length > 0 ? await getProcessSnapshot(undefined, true).catch(() => new Map()) : undefined;
       for (const s of ev.stalled) {
         applyLadder(ctx, st, now, {
           detector: 'scans', reason: `scan-stalled:${s.label}`, night: today,
-          recover: () => { if (s.pid > 1) { try { process.kill(s.pid, 'SIGTERM'); } catch { /* gone */ } } },
+          recover: () => {
+            if (s.pid > 1 && startedPidIdentity(s.pid, s.startedMs, snapshot) === 'verified') {
+              try { process.kill(s.pid, 'SIGTERM'); } catch { /* gone */ }
+            }
+          },
           subject: FLOW_SUBJECTS.alarm(`scans scan-stalled:${s.label}`), dedupKey: `flow:alarm:scans-${s.label}:${today}`,
         });
       }
@@ -251,16 +257,19 @@ export async function watchCycle(ctx: FlowContext, emit: Emit): Promise<void> {
     });
 
     // (8) on-host detector, every 30 minutes inside the window
-    await step('on-host', () => {
+    await step('on-host', async () => {
       const w = currentWindow(ctx, now);
       if (!w) { line('on-host', 'SKIP', 'outside-window'); return; }
       if (!evalDue(st, 'on-host', now)) { line('on-host', 'SKIP', 'not-due'); return; }
       st.lastEval['on-host'] = isoOf(now);
       const ev = evalOnHost(ctx, now);
+      const snapshot = ev.alarms.some((a) => a.reason === 'no-terminal')
+        ? await getProcessSnapshot(undefined, true).catch(() => new Map())
+        : undefined;
       ladderAll(ctx, st, now, 'on-host', ev, {
         night: w.night, major: (r) => r === 'no-terminal',
         recover: (r) => (r === 'not-dispatched' ? () => { dispatchNow(ctx, w.night, now); }
-          : r === 'no-terminal' ? () => stopRunner(ctx, w.night, now) : () => { resumeNow(ctx); }),
+          : r === 'no-terminal' ? () => stopRunner(ctx, w.night, now, { snapshot }) : () => { resumeNow(ctx); }),
       });
       if (ev.alarms.length > 0) line('on-host', 'ALARM', names(ev.alarms)); else line('on-host', 'OK', `night=${w.night}`);
     });

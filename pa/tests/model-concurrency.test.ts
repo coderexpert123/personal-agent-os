@@ -15,6 +15,7 @@ import {
   claimModelSlot,
   releaseModelSlot,
   setOperatorCap,
+  setOperatorCaps,
   modelFromArgs,
   type ModelConcurrencyState,
   type ModelCapRow,
@@ -240,7 +241,7 @@ describe('re-raise after quiet + min runs', () => {
 });
 
 describe('aging > 7d re-derives default', () => {
-  it('learned row older than LEARN_TTL_MS returns DEFAULT_CAP', async () => {
+  it('learned row older than LEARN_TTL_MS is served at no less than DEFAULT_CAP', async () => {
     const home = makeTempHome();
     let now = 1_000_000_000_000;
     const clock = () => now;
@@ -267,7 +268,53 @@ describe('aging > 7d re-derives default', () => {
       // Advance past LEARN_TTL_MS (7 days = 604,800,000 ms)
       now += 604_800_001;
       state = await readModelConcurrency(home);
-      assert.equal(effectiveCap(state, 'aging-test'), 3); // DEFAULT_CAP
+      assert.equal(effectiveCap(state, 'aging-test'), 4, 'ageing never cuts an earned limit');
+
+      writeFileSync(join(home, 'model-concurrency.json'), JSON.stringify({
+        ...seed, groups: { 'aging-test': { ...seed.groups['aging-test'], cap: 1 } },
+      }));
+      assert.equal(effectiveCap(await readModelConcurrency(home), 'aging-test'), 3, 'ageing lifts a low limit to DEFAULT_CAP');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      _resetForTest();
+    }
+  });
+
+  const OLD_REFUSAL = (now: number, cap: number): ModelConcurrencyState => ({
+    version: 1,
+    savedAtMs: now,
+    groups: {
+      'aged-tag': {
+        cap, source: 'learned',
+        lastRateLimitedAtMs: now - 604_800_001, lastRaiseAtMs: null,
+        successSinceDrop: 100, events: 1,
+      },
+    },
+  });
+
+  it('a raise on an aged row climbs from the served limit, not the stored one', async () => {
+    const home = makeTempHome();
+    const now = 1_000_000_000_000;
+    _setDepsForTest({ clock: () => now });
+    try {
+      writeFileSync(join(home, 'model-concurrency.json'), JSON.stringify(OLD_REFUSAL(now, 1)));
+      await noteModelRunSuccess('aged-tag', home);
+      assert.equal(effectiveCap(await readModelConcurrency(home), 'aged-tag'), 4);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      _resetForTest();
+    }
+  });
+
+  it('a refusal on an aged row halves the served limit, not the stored one', async () => {
+    const home = makeTempHome();
+    const now = 1_000_000_000_000;
+    _setDepsForTest({ clock: () => now });
+    try {
+      writeFileSync(join(home, 'model-concurrency.json'), JSON.stringify(OLD_REFUSAL(now, 6)));
+      assert.equal(effectiveCap(await readModelConcurrency(home), 'aged-tag'), 6);
+      await noteModelRateLimit('aged-tag', null, home);
+      assert.equal(effectiveCap(await readModelConcurrency(home), 'aged-tag'), 3);
     } finally {
       rmSync(home, { recursive: true, force: true });
       _resetForTest();
@@ -596,11 +643,9 @@ describe('new model-id tags inherit the CLI operator row', () => {
       await noteModelRunSuccess('claude-claude-opus-5-5', home);
       const state = await readModelConcurrency(home);
       assert.equal(effectiveCap(state, 'claude-claude-opus-5-5'), 10);
-      const row = state.groups['claude-claude-opus-5-5'];
-      if (row) {
-        assert.equal(row.source, 'operator');
-        assert.equal(row.cap, 10);
-      }
+      assert.equal(state.groups['claude-claude-opus-5-5'], undefined, 'no frozen copy of the tool-wide limit');
+      await setOperatorCaps({ 'claude-default': 12 }, home);
+      assert.equal(effectiveCap(await readModelConcurrency(home), 'claude-claude-opus-5-5'), 12);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

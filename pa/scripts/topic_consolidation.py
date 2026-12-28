@@ -12,6 +12,9 @@ What it does each run:
 - Finds merge candidates: registry topics with < MIN_TURNS turns whose title
   tokens overlap a larger topic's title by >= OVERLAP_THRESHOLD (containment of
   the smaller name's token set in the larger name's).
+- Reports those candidates, and merges them only when the config says
+  `topics.auto_title_merges: true` (default false: a title merge has no undo).
+  Area merges and operator merges do not depend on this switch.
 - Merges: appends the source brain's content to the target brain under an
   'Absorbed from' header, stamps the target brain with its watermark stamp
   (consolidated/covers, fix 3a 2026-09-25 — an unstamped target respools its
@@ -102,6 +105,11 @@ MIN_TURNS = 3                 # K: census turns in the window below which a topi
 OVERLAP_THRESHOLD = 0.5       # title token containment of the smaller name required to merge
 WINDOW_HOURS = 24             # census window
 TOP_ACTIVITY_GUARD = 3        # the N most active topics are never merge sources
+QUIET_WINDOW_DAYS = 14        # an automatic merge's source must also be quiet over this long
+QUIET_REQUEST_FLOOR = 3       # ... meaning fewer requests than this in that window
+LEDGER_READ_TRIES = 3         # a locked ledger is retried before it counts as unreadable
+LEDGER_UNREADABLE = 'app ledger unreadable, activity unknown: no automatic merge or retire this run'
+FLAGS_UNREADABLE = 'EXEMPT.json unreadable, operator flags unknown: no automatic merge or retire this run'
 
 # Generic vocabulary that carries no domain meaning when two topic titles are
 # compared. Without it, 'claude-support' vs 'zclaude-support' would clear the
@@ -418,17 +426,23 @@ def update_registry_locked(path: str,
     return fresh
 
 
-def load_exempt_registry(path: str) -> Dict[str, str]:
+def load_exempt_registry(path: str) -> Optional[Dict[str, str]]:
     """EXEMPT.json rows are the operator's hand flags; any class means
-    never-a-source. Missing file → no flags (same fail-open as topic_brains)."""
+    never-a-source, also one of the wrong type. Missing file → no flags. A
+    file that cannot be read or parsed → None: flags unknown, which forbids
+    every automatic merge."""
     if not os.path.exists(path):
         return {}
     try:
-        with open(path, 'r', encoding='utf-8') as f:
+        with open(path, 'r', encoding='utf-8-sig') as f:
             data = json.load(f)
-        return {k: v for k, v in data.items() if isinstance(v, str)} if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, IOError):
-        return {}
+    except (ValueError, OSError) as e:
+        print(f'Warning: {FLAGS_UNREADABLE} ({path}: {e})', file=sys.stderr)
+        return None
+    if not isinstance(data, dict):
+        print(f'Warning: {FLAGS_UNREADABLE} ({path}: not an object)', file=sys.stderr)
+        return None
+    return {k: v if isinstance(v, str) else 'unknown class' for k, v in data.items()}
 
 
 def census_turns(archive_path: str, now_utc: datetime,
@@ -469,6 +483,93 @@ def census_turns(archive_path: str, now_utc: datetime,
                 continue
             counts[thread_id] = counts.get(thread_id, 0) + 1
     return counts
+
+
+def ledger_topic_requests(pa_home: str, window_days: float, now_utc: datetime
+                          ) -> Optional[Dict[str, int]]:
+    """Requests per topic key (any tenant, by created_at) in the window,
+    read-only. None means the ledger is missing, locked or unreadable, or
+    holds a stamp nobody can read; that is never the same as {} (read, and
+    nothing there)."""
+    path = os.path.join(pa_home, 'voice-inbox', 'ledger.sqlite')
+    if not os.path.exists(path):
+        return None
+    import sqlite3
+    rows = None
+    for attempt in range(LEDGER_READ_TRIES):
+        try:
+            conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=0.25)
+            try:
+                rows = conn.execute(
+                    'SELECT routed_to, created_at FROM tasks').fetchall()
+            finally:
+                conn.close()
+            break
+        except sqlite3.OperationalError as exc:
+            if 'locked' not in str(exc) and 'busy' not in str(exc):
+                return None
+            time.sleep(0.1 * (attempt + 1))
+        except Exception:  # noqa: BLE001 — any other failure: unknown, not zero
+            return None
+    if rows is None:
+        return None
+    cutoff = now_utc - timedelta(days=window_days)
+    counts: Dict[str, int] = {}
+    for routed_to, created_at in rows:
+        if not isinstance(routed_to, str) or not TOPIC_KEY_PATTERN.match(routed_to):
+            continue
+        ts = _row_ts({'ts': created_at})
+        if ts is None:
+            return None  # skipping the row would make its topic look quiet
+        if ts >= cutoff:
+            counts[routed_to] = counts.get(routed_to, 0) + 1
+    return counts
+
+
+def read_activity(paths: Dict[str, str], now_utc: datetime,
+                  window_hours: float = WINDOW_HOURS) -> dict:
+    """App requests (recent + quiet window) and the archive's quiet-window
+    census. readable=False forbids every automatic merge."""
+    recent = ledger_topic_requests(paths['pa_home'], window_hours / 24, now_utc)
+    quiet = (None if recent is None else
+             ledger_topic_requests(paths['pa_home'], QUIET_WINDOW_DAYS, now_utc))
+    return {'readable': quiet is not None,
+            'recent': recent or {}, 'quiet': quiet or {},
+            'archive_quiet': census_turns(paths['conversation_history'], now_utc,
+                                          QUIET_WINDOW_DAYS * 24)}
+
+
+def _former_keys(registry: Dict[str, Dict[str, dict]], key: str) -> Set[str]:
+    """Older topic keys this row now answers for: its area_id and lineage
+    addresses whose own row is gone or on a retired channel."""
+    former = set()
+    for address in _lineage_addresses(_registry_entry(registry, key)):
+        row = _stored_row(registry, address)
+        if address != key and (not isinstance(row, dict) or dead_channel_row(
+                address.rpartition('_')[0], row)):
+            former.add(address)
+    return former
+
+
+def requests_with_former(counts: Dict[str, int],
+                         registry: Dict[str, Dict[str, dict]], key: str) -> int:
+    """A merge never rewrites routed_to, so the absorbed topic's requests stay
+    under its old key; they are still this topic's activity."""
+    return counts.get(key, 0) + sum(counts.get(k, 0)
+                                    for k in _former_keys(registry, key))
+
+
+def topic_turns(key: str, census: Dict[int, int], activity: dict,
+                registry: Dict[str, Dict[str, dict]]) -> Tuple[int, int]:
+    """(turns in the census window, turns in the quiet window). Ledger counts
+    are keyed by the full topic key, so a telegram row sharing a thread number
+    with an app topic inherits nothing. Former keys count only for the quiet
+    window: they may protect a source, never make a target look busy."""
+    thread_id = int(key.rpartition('_')[2])
+    recent = census.get(thread_id, 0) + activity['recent'].get(key, 0)
+    quiet = (activity['archive_quiet'].get(thread_id, 0)
+             + requests_with_former(activity['quiet'], registry, key))
+    return recent, max(recent, quiet)
 
 
 def archive_max_ts(paths: Dict[str, str], chat_key: str, thread_id: int
@@ -659,12 +760,21 @@ def plan_merges(registry: Dict[str, Dict[str, dict]],
                 paths: Dict[str, str],
                 min_turns: int = MIN_TURNS,
                 overlap_threshold: float = OVERLAP_THRESHOLD,
-                top_activity_guard: int = TOP_ACTIVITY_GUARD
+                top_activity_guard: int = TOP_ACTIVITY_GUARD,
+                activity: Optional[dict] = None,
+                cfg: Optional[dict] = None
                 ) -> Tuple[List[dict], List[dict]]:
-    """Pure candidate derivation. Returns (merges, skipped) — each a list of
+    """Candidate derivation (reads, never writes). Returns (merges, skipped) — each a list of
     dicts; merges carry source/target keys+names+turns+overlap, skipped carry
     a machine-readable reason. Deterministic: sources iterate by (turns,
     threadId) ascending; a target maximises (overlap, turns, -threadId)."""
+    if activity is None:
+        activity = read_activity(paths, datetime.now(timezone.utc))
+    if cfg is None:
+        cfg = read_topics_config(paths['pa_home'])
+    # A new area, or one an operator undo brought back, is immune here too.
+    now_utc = datetime.now(timezone.utc)
+    decided_rows = taxonomy_rows(paths)
     # Flatten registry, parse keys, drop unparseable rows.
     topics: Dict[str, dict] = {}
     thread_owner: Dict[int, List[str]] = {}
@@ -681,7 +791,9 @@ def plan_merges(registry: Dict[str, Dict[str, dict]],
                 'chat_id': int(match.group(1)),
                 'thread_id': thread_id,
                 'name': name,
-                'turns': census.get(thread_id, 0),
+                'retired': dead_channel_row(chat_str, entry),
+                'turns': topic_turns(key, census, activity, registry)[0],
+                'quiet_turns': topic_turns(key, census, activity, registry)[1],
             }
             thread_owner.setdefault(thread_id, []).append(key)
 
@@ -706,14 +818,22 @@ def plan_merges(registry: Dict[str, Dict[str, dict]],
         key = topic['key']
         skip = topic.get('blocked')
 
-        # Thread 0 is the general catch-all — never merged away.
-        if skip is None and topic['thread_id'] == 0:
+        # The general catch-all is never merged away, also after it moved off
+        # thread 0.
+        if skip is None and is_catch_all(key, _registry_entry(registry, key)):
             skip = 'general-topic'
         # EXEMPT.json rows are the operator's hand flag (the
         # operator-created/renamed guard, implemented via the registry that
         # exists on disk).
+        if skip is None and exempt is None:
+            skip = FLAGS_UNREADABLE
         if skip is None and key in exempt:
             skip = f'operator-flagged ({exempt[key]})'
+        # Title merges have no undo, so old Telegram rows move only by hand.
+        if skip is None and topic['retired']:
+            skip = 'retired-channel (explicit merge only)'
+        if skip is None and not activity['readable']:
+            skip = LEDGER_UNREADABLE
         # Activity floor before the activity guard: a topic at/above the floor
         # is skipped as a non-candidate regardless of rank; the guard's own
         # reason is reserved for sub-floor topics the rank protects.
@@ -721,10 +841,16 @@ def plan_merges(registry: Dict[str, Dict[str, dict]],
             skip = f'activity-floor ({topic["turns"]} turns >= {min_turns})'
         if skip is None and key in top_guarded:
             skip = f'top-{top_activity_guard}-by-activity'
+        if skip is None and topic['quiet_turns'] >= QUIET_REQUEST_FLOOR:
+            skip = (f'not-quiet ({topic["quiet_turns"]} turns in '
+                    f'{QUIET_WINDOW_DAYS}d >= {QUIET_REQUEST_FLOOR})')
         if skip is None:
             active = has_active_records(key, paths)
             if active:
                 skip = f'active-records ({active})'
+        if skip is None:
+            skip = (immunity_refusal(decided_rows, [key], now_utc)
+                    or _merge_protection(key, None, paths, cfg, registry))
 
         if skip is not None:
             skipped.append({'topic': key, 'name': topic['name'],
@@ -733,6 +859,7 @@ def plan_merges(registry: Dict[str, Dict[str, dict]],
 
         best: Optional[dict] = None
         best_rank: Optional[tuple] = None
+        refused: Optional[str] = None
         for target in topics.values():
             if target['key'] == key:
                 continue
@@ -746,6 +873,11 @@ def plan_merges(registry: Dict[str, Dict[str, dict]],
             overlap = title_overlap(topic['name'], target['name'])
             if overlap < overlap_threshold:
                 continue
+            protection = (immunity_refusal(decided_rows, [tkey], now_utc)
+                          or _merge_protection(key, tkey, paths, cfg, registry))
+            if protection:
+                refused = protection
+                continue
             rank = (overlap, target['turns'], -target['thread_id'])
             if best_rank is None or rank > best_rank:
                 best_rank = rank
@@ -753,7 +885,7 @@ def plan_merges(registry: Dict[str, Dict[str, dict]],
         if best is None:
             skipped.append({'topic': key, 'name': topic['name'],
                             'turns': topic['turns'],
-                            'reason': 'no-overlapping-larger-topic'})
+                            'reason': refused or 'no-overlapping-larger-topic'})
             continue
 
         merges.append({
@@ -767,6 +899,12 @@ def plan_merges(registry: Dict[str, Dict[str, dict]],
         })
 
     return merges, skipped
+
+
+def reported_turns(paths: Dict[str, str], key: str, now_utc: datetime) -> int:
+    """The count an operator-ordered merge records; never blocks it."""
+    census = census_turns(paths['conversation_history'], now_utc, WINDOW_HOURS)
+    return topic_turns(key, census, read_activity(paths, now_utc), {})[0]
 
 
 def brain_path_for(paths: Dict[str, str], topic_key: str) -> str:
@@ -1350,10 +1488,20 @@ def run(pa_home: Optional[str] = None, min_turns: int = MIN_TURNS,
 
     census = census_turns(paths['conversation_history'], now_utc, window_hours)
     exempt = load_exempt_registry(paths['exempt_registry'])
+    activity = read_activity(paths, now_utc, window_hours)
+    cfg = read_topics_config(pa_home)
     merges, skipped = plan_merges(registry, census, exempt, paths,
                                   min_turns=min_turns,
                                   overlap_threshold=overlap_threshold,
-                                  top_activity_guard=top_activity_guard)
+                                  top_activity_guard=top_activity_guard,
+                                  activity=activity, cfg=cfg)
+    if not cfg['auto_title_merges']:
+        # Emptied here, so the taxonomy pass sees no absorbed sources either.
+        skipped += [{'topic': m['source'], 'name': m['source_name'],
+                     'turns': m['source_turns'],
+                     'reason': f'title-merges-off (would merge into {m["target"]})'}
+                    for m in merges]
+        merges = []
 
     results: List[dict] = []
     if not dry_run:
@@ -1387,8 +1535,10 @@ def run(pa_home: Optional[str] = None, min_turns: int = MIN_TURNS,
     taxonomy_summary: dict = {'decisions': [], 'refused': [], 'deferred': []}
     try:
         taxonomy_summary = run_taxonomy_pass(
-            paths, registry, read_topics_config(pa_home), now_utc,
-            dry_run=dry_run, census=census)
+            paths, registry, cfg, now_utc,
+            dry_run=dry_run, census=census, activity=activity,
+            # A dry run pops nothing, so name the sources it already planned.
+            absorbed={m['source'] for m in merges} if dry_run else None)
     except Exception as exc:  # noqa: BLE001 — the nightly path stays green
         print(f'Warning: taxonomy pass failed: {exc}', file=sys.stderr)
         taxonomy_summary = {'error': str(exc)[:120]}
@@ -1615,12 +1765,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 print(f'SKIP {source_key}: source not in the registry')
                 skipped += 1
                 continue
-            census = census_turns(paths['conversation_history'], now_utc,
-                                  WINDOW_HOURS)
             merge = {'source': source_key, 'target': target_key,
                      'source_name': plan['source_name'],
-                     'source_turns': census.get(
-                         int(source_key.rpartition('_')[2]), 0),
+                     'source_turns': reported_turns(paths, source_key, now_utc),
                      'target_name': plan['target_name']}
             result = merge_topic(merge, registry, paths['topic_names'], paths,
                                  merged_date, now_utc)
@@ -1652,6 +1799,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
 TOPICS_DEFAULTS = {
     'mint_policy': 'fixed',
+    'auto_title_merges': False,
     'add_min_conversations': 3,
     'add_window_days': 14,
     'split_min_conversations': 5,
@@ -1666,7 +1814,7 @@ TOPICS_DEFAULTS = {
     'immunity_days': 30,
 }
 TOPICS_CONSOLIDATION_KEYS = frozenset(
-    k for k in TOPICS_DEFAULTS if k != 'mint_policy')
+    k for k in TOPICS_DEFAULTS if k not in ('mint_policy', 'auto_title_merges'))
 
 # merge(areas) evidence window and the split traffic-arm floor are PINNED
 # numbers in the decision table (spec §4.7) — deliberately not config knobs.
@@ -1792,6 +1940,10 @@ def read_topics_config(pa_home: str) -> dict:
         warned.add(key)
         print(f'[WARN] topics.{key}: {detail}; keeping default', file=sys.stderr)
 
+    default_conversation = _default_conversation_of(lines)
+    if default_conversation:
+        config['default_conversation'] = default_conversation
+
     block: List[Tuple[int, str]] = []
     in_topics = False
     for raw_line in lines:
@@ -1821,12 +1973,20 @@ def read_topics_config(pa_home: str) -> dict:
         if not sep:
             continue
         key = key.strip()
-        if key == 'mint_policy':
+        if key == 'support' and scalar(rest):
+            config['support'] = scalar(rest)
+        elif key == 'mint_policy':
             value = scalar(rest)
             if value in ('fixed', 'open'):
                 config['mint_policy'] = value
             elif value:
                 warn_once('mint_policy', f'invalid value {value!r}')
+        elif key == 'auto_title_merges':
+            value = scalar(rest)
+            if value.lower() in ('true', 'false'):
+                config['auto_title_merges'] = value.lower() == 'true'
+            elif value:
+                warn_once('auto_title_merges', f'invalid value {value!r}')
         elif key == 'hidden_areas':
             while i < len(block) and block[i][0] > indent:
                 item = block[i][1]
@@ -1853,6 +2013,33 @@ def read_topics_config(pa_home: str) -> dict:
                 config[c_key] = (num if c_key == 'merge_overlap' or not float(num).is_integer()
                                  else int(num))
     return config
+
+
+def _default_conversation_of(lines: List[str]) -> Optional[str]:
+    """channels.pwa.default_conversation, by the same stdlib line scan."""
+    in_channels = False
+    pwa_indent: Optional[int] = None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        indent = len(line) - len(line.lstrip(' '))
+        if indent == 0:
+            in_channels = re.match(r'^channels:\s*(#.*)?$', stripped) is not None
+            pwa_indent = None
+            continue
+        if not in_channels:
+            continue
+        if pwa_indent is not None and indent <= pwa_indent:
+            pwa_indent = None
+        if pwa_indent is None:
+            if not stripped.startswith('pwa:'):
+                continue
+            pwa_indent = indent
+        match = re.search(r'default_conversation:\s*["\']?(-?\d+_\d+)', stripped)
+        if match:
+            return match.group(1)
+    return None
 
 
 def is_route_candidate_entry(entry: object) -> bool:
@@ -2871,7 +3058,7 @@ def _fold_pass(paths: Dict[str, str], registry: Dict[str, Dict[str, dict]],
 
 def _hide_pass(paths: Dict[str, str], registry: Dict[str, Dict[str, dict]],
                cfg: dict, now_utc: datetime, result: dict, dry_run: bool,
-               traffic_lookup: Callable[[str, float], int]) -> None:
+               traffic_lookup: Callable[[str, float], Optional[int]]) -> None:
     """hide/unhide — every run, flag flip only: a seed area with zero
     conversations for hide_days since its seed-installed audit ts hides;
     hidden_areas '<seed_id>' forces hidden, '!<seed_id>' forces visible
@@ -2943,7 +3130,7 @@ def _hide_pass(paths: Dict[str, str], registry: Dict[str, Dict[str, dict]],
         if (now_utc - seed_ts) < timedelta(days=cfg['hide_days']):
             continue
         if traffic_lookup(key, cfg['hide_days']) != 0:
-            continue
+            continue  # busy, or unknown: an unreadable ledger is not quiet
         if dry_run:
             result['decisions'].append({'action': 'area-hidden',
                                         'decision': 'hide', 'from': key,
@@ -3043,6 +3230,7 @@ def _structural_candidates(paths: Dict[str, str],
                            suggestions: List[dict],
                            observed: Dict[str, dict],
                            convos_lookup: Callable[[str, float], List],
+                           activity: Optional[dict] = None,
                            ) -> Tuple[List[dict], Dict[str, dict]]:
     """Pure candidate derivation for add/split/merge/retire. Returns
     (candidates, next_observed). Cadence: split, merge and retire are eligible
@@ -3137,9 +3325,23 @@ def _structural_candidates(paths: Dict[str, str],
 
     # ── merge (areas): the INVERSE of split — two areas' conversation sets
     # inseparable (containment ≥ merge_overlap) AND the smaller < 3 turns/24 h
+    if activity is None:
+        activity = read_activity(paths, now_utc)
+    # One more read, over the retire window; losing it blocks both arms.
+    retire_requests = (ledger_topic_requests(
+        paths['pa_home'], cfg['retire_days'], now_utc)
+        if activity['readable'] else None)
+    blocked = (LEDGER_UNREADABLE if retire_requests is None else
+               FLAGS_UNREADABLE if load_exempt_registry(
+                   paths['exempt_registry']) is None else None)
+    readable = blocked is None
+    if blocked:
+        candidates.append({'kind': 'merge-blocked', 'fingerprint': 'merge:blocked',
+                           'runs': 1, 'touched': [], 'tokens': set(),
+                           'evidence': {}, 'blocked_reason': blocked})
     for area_items in [sorted((k, e) for k, e in
                               _standing_areas(registry).items()
-                              if not is_catch_all(k, e))]:
+                              if readable and not is_catch_all(k, e))]:
         conv_union: Dict[str, Set[str]] = {}
         for key, _entry in area_items:
             union: Set[str] = set()
@@ -3156,13 +3358,15 @@ def _structural_candidates(paths: Dict[str, str],
                     else (b_tokens, a_tokens)
                 if token_containment(smaller, larger) < overlap:
                     continue
-                a_turns = census.get(int(a_key.rpartition('_')[2]), 0)
-                b_turns = census.get(int(b_key.rpartition('_')[2]), 0)
+                a_turns = topic_turns(a_key, census, activity, registry)
+                b_turns = topic_turns(b_key, census, activity, registry)
                 source_key, target_key = (a_key, b_key) if a_turns <= b_turns \
                     else (b_key, a_key)
-                smaller_turns = min(a_turns, b_turns)
+                smaller_turns, quiet_turns = min(a_turns, b_turns)
                 if smaller_turns >= MIN_TURNS:
                     continue  # merge evidence: the smaller must be < 3 turns/24 h
+                if quiet_turns >= QUIET_REQUEST_FLOOR:
+                    continue  # ... and quiet over the longer window too
                 fingerprint = 'merge:' + '<>'.join(sorted((a_key, b_key)))
                 runs = observe(fingerprint, 'merge')
                 if runs < 2:
@@ -3174,14 +3378,20 @@ def _structural_candidates(paths: Dict[str, str],
                                           or {}),
                     'evidence': {'runs': runs,
                                  'smaller_turns_24h': smaller_turns},
-                    'apply': {'source': source_key, 'target': target_key}})
+                    'apply': {'source': source_key, 'target': target_key,
+                              'source_turns': smaller_turns}})
 
     # ── retire (non-seed areas; seed areas HIDE instead — the hide pass) ──
-    for key, entry in sorted(_standing_areas(registry).items()):
+    # Unknown activity is not quiet: nothing retires on an unread ledger.
+    for key, entry in (sorted(_standing_areas(registry).items())
+                       if readable else []):
         if entry.get('seed_id'):
             continue
         if is_catch_all(key, entry):
             continue  # the general catch-all is never retired
+        # convos_lookup drops moved conversations and reads a failure as none.
+        if requests_with_former(retire_requests, registry, key):
+            continue
         if convos_lookup(key, cfg['retire_days']):
             continue
         try:
@@ -3210,6 +3420,40 @@ def _structural_candidates(paths: Dict[str, str],
     return candidates, next_observed
 
 
+def _merge_protection(source: str, target: Optional[str],
+                      paths: Dict[str, str], cfg: dict,
+                      registry: Dict[str, Dict[str, dict]]) -> Optional[str]:
+    """Why this automatic merge must not happen, or None (title and area
+    merges). target=None checks the source alone. EXEMPT.json and the config
+    may still name a topic by the key it had before it moved or was merged,
+    so former keys are checked too."""
+    exempt = load_exempt_registry(paths['exempt_registry'])
+    if exempt is None:
+        return FLAGS_UNREADABLE
+    source_entry = _registry_entry(registry, source) or {}
+    if source_entry.get('seed_id'):
+        return (f'seed-areas-never-a-source: {source} '
+                f'carries seed_id {source_entry.get("seed_id")}')
+    for key in filter(None, (source, target)):
+        names = {key} | _former_keys(registry, key)
+        flagged = sorted(names & set(exempt))
+        if flagged:
+            return f'operator-flagged: {key} ({exempt[flagged[0]]})'
+        if cfg.get('support') in names:
+            return f'support topic: {key} is topics.support'
+        if key == source and cfg.get('default_conversation') in names:
+            return f'default conversation: {source} is never a merge source'
+    if target is not None and \
+            dead_channel_row(target.rpartition('_')[0],
+                             _registry_entry(registry, target) or {}) and \
+            not dead_channel_row(source.rpartition('_')[0], source_entry):
+        return f'retired-channel: {target} takes no live topic'
+    live = has_active_records(source, paths)
+    if live:
+        return f'live records: {source} ({live})'
+    return None
+
+
 def _apply_structural(candidate: dict, paths: Dict[str, str],
                       registry: Dict[str, Dict[str, dict]], cfg: dict,
                       now_utc: datetime, result: dict, dry_run: bool,
@@ -3225,10 +3469,8 @@ def _apply_structural(candidate: dict, paths: Dict[str, str],
     if refusal is None:
         refusal = immunity_refusal(rows, touched, now_utc)
     if refusal is None and kind == 'merge':
-        source_entry = _registry_entry(registry, apply_info.get('source', '')) or {}
-        if source_entry.get('seed_id'):
-            refusal = (f'seed-areas-never-a-source: {apply_info["source"]} '
-                       f'carries seed_id {source_entry.get("seed_id")}')
+        refusal = _merge_protection(apply_info['source'], apply_info['target'],
+                                    paths, cfg, registry)
     if refusal is None:
         dec_from = (apply_info.get('source') if kind == 'merge' else
                     apply_info.get('parent') if kind == 'split' else
@@ -3345,10 +3587,7 @@ def _apply_structural(candidate: dict, paths: Dict[str, str],
         target_entry = _registry_entry(registry, target_key) or {}
         merge = {'source': source_key, 'target': target_key,
                  'source_name': str(source_entry.get('name') or ''),
-                 'source_turns': census_turns(paths['conversation_history'],
-                                              now_utc,
-                                              WINDOW_HOURS).get(
-                     int(source_key.rpartition('_')[2]), 0),
+                 'source_turns': apply_info['source_turns'],
                  'target_name': str(target_entry.get('name') or '')}
         outcome = merge_topic(merge, registry, paths['topic_names'], paths,
                               merged_date, now_utc)
@@ -3401,7 +3640,9 @@ def _apply_structural(candidate: dict, paths: Dict[str, str],
 def run_taxonomy_pass(paths: Dict[str, str],
                       registry: Dict[str, Dict[str, dict]], cfg: dict,
                       now_utc: datetime, dry_run: bool,
-                      census: Optional[Dict[int, int]] = None) -> dict:
+                      census: Optional[Dict[int, int]] = None,
+                      activity: Optional[dict] = None,
+                      absorbed: Optional[Set[str]] = None) -> dict:
     """One taxonomy pass (spec §4.7): folds → hide/unhide → renames → the
     structural pass (cap → cooldown → immunity → reversal) and returns
     {decisions, refused, deferred}. Cross-run cadence state advances ONLY on
@@ -3419,15 +3660,18 @@ def run_taxonomy_pass(paths: Dict[str, str],
 
     _fold_pass(paths, registry, cfg, now_utc, result, dry_run,
                bucket_key, bucket_thread, bucket_name, turns)
-    _hide_pass(paths, registry, cfg, now_utc, result, dry_run,
-               lambda key, days: len(convos_lookup(key, days)))
+    def traffic_lookup(key: str, days: float) -> Optional[int]:
+        counts = ledger_topic_requests(paths['pa_home'], days, now_utc)
+        return None if counts is None else requests_with_former(counts, registry, key)
+
+    _hide_pass(paths, registry, cfg, now_utc, result, dry_run, traffic_lookup)
     _rename_pass(paths, registry, now_utc, result, dry_run)
 
     observed = load_taxonomy_state(paths)
     candidates, next_observed = _structural_candidates(
         paths, registry, cfg, now_utc, census,
         load_area_suggestions(paths, registry, cfg, now_utc), observed,
-        convos_lookup)
+        convos_lookup, activity)
     if not dry_run:
         save_taxonomy_state(paths, next_observed)
         # Read once: a suggestion is evidence for this run only.
@@ -3456,7 +3700,22 @@ def run_taxonomy_pass(paths: Dict[str, str],
                                  ['add', 'split', 'merge', 'retire'].index(c['kind']),
                                  c['fingerprint']))
     applied = 0
+    gone = set(absorbed or ())
+    decided: Set[str] = set()  # dry run only: stands in for the new audit rows
     for candidate in eligible:
+        # A decision that landed earlier in this run binds the later ones.
+        touched = candidate['touched']
+        missing = [k for k in touched
+                   if k in gone or _registry_entry(registry, k) is None]
+        if missing:
+            _refuse(result, touched, f'dropped: {missing[0]} is no longer in '
+                    'the registry (merged or retired earlier this run)')
+            continue
+        again = [k for k in touched if k in decided]
+        if again:
+            _refuse(result, touched,
+                    f'dropped: {again[0]} was already decided this run')
+            continue
         if applied >= cfg['max_decisions_per_run']:
             _defer(result,
                    candidate['touched'][0] if candidate['touched'] else None,
@@ -3466,6 +3725,10 @@ def run_taxonomy_pass(paths: Dict[str, str],
         if _apply_structural(candidate, paths, registry, cfg, now_utc,
                              result, dry_run, rows):
             applied += 1
+            if dry_run:
+                decided.update(touched)
+            else:
+                rows = taxonomy_rows(paths)
     if not dry_run:
         result['memory_shared'] = share_operator_memory(paths, registry)
     return result
@@ -3596,12 +3859,9 @@ def taxonomy_undo(paths: Dict[str, str], ref_id: str) -> int:
         return 0
     if decision == 'split':
         child_key, parent_key = str(target.get('to')), str(target.get('from'))
-        census = census_turns(paths['conversation_history'], now_utc,
-                              WINDOW_HOURS)
         merge = {'source': child_key, 'target': parent_key,
                  'source_name': _registry_entry_name(registry, child_key),
-                 'source_turns': census.get(
-                     int(child_key.rpartition('_')[2]), 0),
+                 'source_turns': reported_turns(paths, child_key, now_utc),
                  'target_name': _registry_entry_name(registry, parent_key)}
         outcome = merge_topic(merge, registry, paths['topic_names'], paths,
                               now_utc.astimezone(LOCAL_TZ).strftime('%Y-%m-%d'),
@@ -3989,7 +4249,6 @@ def migrate_fold_night(manifest: dict, night: int, paths: Dict[str, str],
     rows = pending
     merged = failed = skipped = 0
     merged_date = now_utc.astimezone(LOCAL_TZ).strftime('%Y-%m-%d')
-    census = census_turns(paths['conversation_history'], now_utc, WINDOW_HOURS)
     for fold in rows:
         source_key = _normalize_key(manifest, str(fold['from_key']))
         target_key = _fold_target_key(manifest, registry, str(fold['into']))
@@ -4023,8 +4282,7 @@ def migrate_fold_night(manifest: dict, night: int, paths: Dict[str, str],
             continue
         merge = {'source': source_key, 'target': target_key,
                  'source_name': str(source_entry.get('name') or ''),
-                 'source_turns': census.get(
-                     int(source_key.rpartition('_')[2]), 0),
+                 'source_turns': reported_turns(paths, source_key, now_utc),
                  'target_name': _registry_entry_name(registry, target_key)}
         # A freshly-minted seed target has no brain dir yet (the fragment
         # path only ever merges into established targets) — create it so the

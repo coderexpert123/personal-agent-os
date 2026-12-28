@@ -119,7 +119,7 @@ A "worker" is an external CLI process that the framework spawns to handle an LLM
 |---|---|
 | **Stdin** | Receives prompt as text or NDJSON, depending on `input_mode` |
 | **Args** | Receives arguments per `WorkerConfig.args`, with `{prompt}` and `{prompt_file}` substituted. A dispatch may pass `RunOptions.stripArgs` (flag names) to remove configured flags for that one run: bare form drops the flag and its following token, `=` form drops the token, repeats all drop; `extraArgs`/`getExtraArgs` output is never stripped. |
-| **Env** | `RunOptions.env` is the secrets bag; during `runWithFailover` it is replaced per candidate by the `secret_allowlist`-filtered subset (absent = all keys pass) — every non-allowlisted key is dropped, so non-secret dispatch keys belong on `getEnv`, never `env`. `RunOptions.getEnv` is the per-hop hook — evaluated with each failover candidate's own `WorkerConfig` and merged AFTER the filtered `env`, so framework-stamped keys (`PA_TASK_ID`, the `PA_WORKER_CLI` provenance) reach allowlisted workers and always reflect the hop that actually ran. |
+| **Env** | `RunOptions.env` is the secrets bag; during `runWithFailover` it is replaced per candidate by the `secret_allowlist`-filtered subset (absent = no secrets.env key passes) — with a list every other key is dropped, so non-secret dispatch keys belong on `getEnv`, never `env`. `RunOptions.getEnv` is the per-hop hook — evaluated with each failover candidate's own `WorkerConfig` and merged AFTER the filtered `env`, so framework-stamped keys (`PA_TASK_ID`, the `PA_WORKER_CLI` provenance) reach allowlisted workers and always reflect the hop that actually ran. |
 | **Stdout** | Plain text OR NDJSON events (when `output_format: stream-json`) |
 | **Stderr** | Used for rate-limit pattern matching and error diagnostics |
 | **Exit code** | 0 = success, non-zero = failure (logged + alerted) |
@@ -374,7 +374,7 @@ Returns:
   "timestamp": "2026-08-17T12:34:56.789Z",
   "worker": "agy",
   "chatId": 123456789,
-  "threadId": 9855,
+  "threadId": 4210,
   "messageId": 12345,
   "text": "The assistant's reply...",
   "source": "conversation-history"

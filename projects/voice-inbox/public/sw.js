@@ -580,7 +580,42 @@
 // v382: Settings, Models: each model shows its workers (how many runs at once) with − and +, plus how many are busy (app.js, sw.js, styles.css).
 // v383: Settings, Models: an assistant says whether another profile uses the same subscription, and workers busy there are shown (app.js, sw.js).
 // v384: Settings, Models says which profile the numbers are shared with, and when the link is down (app.js, sw.js).
-const SHELL_CACHE = 'voice-inbox-shell-v384';
+// v385: the browser's online event clears the offline notice and resumes polling/stream; offline shows the same toast; shell version v385 (app.js, sw.js).
+// v386: coming back online removes the offline message at once instead of leaving it up until it times out (app.js, sw.js).
+// v387: on laptops the Notes column scrolls again (it ran off the bottom of the screen), and a handle between the two panes hides or shows the message list (app.js, sw.js, styles.css).
+// v388: Settings, Models: Claude shows until when it is signed in, says Signed out when it is not, and has a Sign in again button (app.js, sw.js).
+// v389: a sent message can be edited and a new message can change the last answer: both make a new version of that answer in place, with arrows to the earlier ones; the send button's ▾ also picks this on a finished conversation (app.js, sw.js, styles.css).
+// v390: an update to an answer shows in a section of its own under the messages it was sent for, which stay as sent; an answer to several messages has Update instead of the pencil; a spoken message has one line of icons (play with a play bar, exact words, edit, flag), and messages answered together have a line between them (app.js, sw.js, styles.css).
+// v391: under an answer, Update comes first and Copy next to it, both as icons without a word (app.js, sw.js).
+// v392: every answer has Update left of Copy and sent messages have no pencil; an update is listed under the messages of its turn as Update 1, Update 2, in the order sent (app.js, sw.js, styles.css).
+// v393: Settings, This app offers Android 2.1.64 and has a Live mode line that says how to switch it on, or to update first (app.js, sw.js, releases.html).
+// v394: This app offers Android 2.1.65: live mode's listener lets only words said to the phone reach its work (app.js, sw.js, releases.html).
+// v395: signing out ends the session on the server too (Settings has Sign out on all devices), and an app without the bridge guard gets static copies of interactive views; offers Android 2.1.66 (app.js, sw.js, releases.html).
+// v396: This app offers Android 2.1.67: live mode takes longer step lists and checks the screen between steps (app.js, sw.js, releases.html).
+// v397: This app offers Android 2.1.68: live mode's times also count the checks of a finished list (app.js, sw.js, releases.html).
+// v398: This app offers Android 2.1.69; a family install is offered the family file and shows no live mode or phone control (app.js, sw.js, releases.html).
+// v399: the About pane's install advice agrees with the releases page; a browser with the earlier 2.1.69 page and files fetches them again (app.js, sw.js).
+// v400: in a plain browser the About pane's download opens the releases page; an installed app keeps its own file's link (app.js, sw.js).
+// v401: the 2.1.69 release notes say what the computer step prepares for phone control (releases.html, app.js, sw.js).
+// v402: This app offers Android 2.1.70 (notes in releases.html): it opens at once through the backup connection when Tailscale is off (app.js, sw.js).
+// v403: This app offers Android 2.1.71 (notes in releases.html): live mode works with the assistant that has the phone, whichever one is open (app.js, sw.js).
+// v404: a pinned conversation's outline (ready, failed or selected) has the same space above its title as the others (styles.css, app.js, sw.js).
+// v405: This app offers Android 2.1.72 (notes in releases.html): live mode's longer answers open as floating notes (app.js, sw.js).
+// v406: This app offers Android 2.1.73 (notes in releases.html): floating notes fit a sideways screen, the caption lies above them, two actions in one request (app.js, sw.js).
+// v407: This app offers Android 2.1.74 (notes in releases.html): a note can be saved in the same breath it is made, and the orb keeps off a note's buttons (app.js, sw.js).
+// v408: This app offers Android 2.1.75 (notes in releases.html): the titles of small notes no longer lie over the banner's Stop (app.js, sw.js).
+// v409: Settings, This app says why Phone control is missing on the family version (app.js, sw.js).
+// v410: Settings has an Extras page where each person turns the family extras on or off (app.js, sw.js).
+// v411: An Extras switch always shows what is really saved, and sign-out forgets it (app.js, sw.js).
+// v412: Settings, This app has a Hey buddy switch on a phone app that has the wake phrase; offers Android 2.1.76 (app.js, sw.js).
+// v413: This app offers Android 2.1.77 (notes in releases.html): Hey buddy has a natural voice (app.js, sw.js).
+// v414: an open conversation loads its latest messages first, with the older ones behind the Earlier conversation bar on demand (app.js, sw.js).
+// v415: A sent message opens its conversation at once; one set of plain status words; no raw error text; forms can ask for text and files; a free-only model count; Sign in appears in Settings, Models; dragging in the live screen no longer sticks (app.js, sw.js, styles.css).
+// v416: The live view of a computer with several screens has a button for each screen, and an unchanged picture is not sent again (live-pane.js, styles.css, app.js, sw.js).
+// v417: This app offers Android 2.1.78 (notes in releases.html): notes stay usable while live mode works, double tap zoom, Hey buddy hears better (app.js, sw.js).
+// v418: This app offers Android 2.1.79 (notes in releases.html): what is said after Hey buddy is heard from across the room (app.js, sw.js).
+// v419: the page no longer redraws while you control a live screen, so the keyboard stays open (vi-c3a3c7b73d7c) (live-pane.js, app.js, sw.js).
+const SHELL_CACHE = 'voice-inbox-shell-v419';
 
 const SHELL_ASSETS = [
   './',

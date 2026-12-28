@@ -32,7 +32,7 @@ STUBS = {
     "am": """
 [ "$1" = start ] && { echo "am $*" >> "$PHONE/touched"; exit 0; }
 mode=$(cat "$PHONE/mode"); op=""; prev=""
-for a in "$@"; do [ "$prev" = op ] && op=$a; [ "$prev" = edge ] && echo "$a" > "$PHONE/edge"; [ "$prev" = text ] && printf '%s' "$a" > "$PHONE/live-text"; prev=$a; done
+for a in "$@"; do [ "$prev" = op ] && op=$a; [ "$prev" = sid ] && sid=$a; [ "$prev" = edge ] && echo "$a" > "$PHONE/edge"; [ "$prev" = text ] && printf '%s' "$a" > "$PHONE/live-text"; prev=$a; done
 # The app's own step runner (PhoneJobRunner): "do" starts a job, "do-status" reports it.
 if [ "$op" = do ]; then echo "$*" >> "$PHONE/jobs"; echo "Broadcast completed: result=0, data=\\"$(cat "$PHONE/do-answer")\\""; exit 0; fi
 if [ "$op" = do-status ]; then echo "Broadcast completed: result=0, data=\\"job:$(base64 < "$PHONE/job-status" | tr -d '\n')\\""; exit 0; fi
@@ -59,9 +59,8 @@ fi
 state=active
 if [ "$mode" = stuck ]; then state=not-moved
 elif [ "$mode" = stopped ]; then state=stopped; rm -f "$PHONE/banner"
-elif [ "$op" = end ]; then state=none; rm -f "$PHONE/banner"
-elif [ "$op" = start ]; then touch "$PHONE/banner"
-elif [ ! -e "$PHONE/banner" ]; then state=none; fi
+elif [ "$mode" = old ] && [ "$op" = queue ]; then state=none
+else state=$("$PHONE/line" "$op" "$sid" "$PHONE"); fi
 echo "Broadcast completed: result=0, data=\\"$state\\""
 """,
     "dumpsys": """
@@ -89,6 +88,53 @@ case "$*" in *"resolve-activity --brief"*com.no.such*) echo "No activity found";
     "sleep": "exit 0",
     "screencap": "printf '\\211PNG rest'",
 }
+
+# Who has the phone and who waits, by the rules of PhoneControlSession: "banner" is there
+# while the holder's lease runs. Both links and every pretend computer ask this one.
+LINE = """#!{python}
+import fcntl, json, os, sys, time
+op, sid, home = sys.argv[1:4]
+lock = open(home + "/line.lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX)
+path, banner = home + "/line.json", home + "/banner"
+s = json.load(open(path)) if os.path.exists(path) else {"holder": "", "line": [], "stopped": []}
+now, held = time.time(), os.path.exists(banner)
+def first():
+    s["line"] = [e for e in s["line"] if now - e[1] < 120]
+    return next((e[0] for e in s["line"] if now - e[1] <= 15), "")
+def take():
+    s["holder"] = sid; s["line"] = [e for e in s["line"] if e[0] != sid]
+    open(banner, "w").close()
+    return "active"
+def decide():
+    if op == "STOP":
+        s["stopped"] += [s["holder"]] + [e[0] for e in s["line"]]
+        s["line"] = []
+        if held: os.remove(banner)
+        return ""
+    if op == "end":
+        s["line"] = [e for e in s["line"] if e[0] != sid]
+        if held and s["holder"] != sid: return "busy"
+        if held: os.remove(banner)
+        return "none"
+    if sid in s["stopped"]: return "stopped"
+    mine = held and s["holder"] == sid
+    if op == "start":
+        return take() if mine or not held and first() in ("", sid) else "busy"
+    if op == "queue":
+        place = next((e for e in s["line"] if e[0] == sid), None)
+        if "=true" in open(home + "/lock").read():
+            if place: place[1] = now
+            return "locked"
+        if mine: return take()
+        first()
+        if place in s["line"]: place[1] = now
+        else: s["line"].append([sid, now])
+        if not held and first() == sid: return take()
+        return "waiting-%d" % ([e[0] for e in s["line"]].index(sid) + 1)
+    return "active" if mine else "none"
+print(decide())
+json.dump(s, open(path, "w"))
+"""
 
 ADB = """#!{python}
 import os, subprocess, sys
@@ -124,6 +170,8 @@ class Phone:
             path = self.dir / "bin" / name
             path.write_text("#!/bin/sh\n" + body.strip() + "\n")
             path.chmod(0o755)
+        (self.dir / "line").write_text(LINE.replace("{python}", sys.executable))
+        (self.dir / "line").chmod(0o755)
         adb = tmp_path / "adb"
         adb.write_text(ADB.replace("{python}", sys.executable))
         adb.chmod(0o755)
@@ -154,7 +202,7 @@ class Phone:
         for name, text in files.items():
             (self.dir / name).write_text(text)
 
-    def question(self, request=REQUEST, **over):
+    def question(self, request=REQUEST, by=TASK, **over):
         sys.path.insert(0, os.path.dirname(SCRIPT))
         import phone_control as pc
         row = {"kind": "confirm", "status": "answered", "answered_at": stamp(),
@@ -162,7 +210,7 @@ class Phone:
         self.db.execute("DELETE FROM input_requests WHERE request_id = ?", (request,))
         self.db.execute(
             "INSERT INTO input_requests VALUES (?, ?, 'op', ?, ?, ?, ?, ?)",
-            (request, TASK, row["kind"], row["prompt"], row["status"], str(self.answer),
+            (request, by, row["kind"], row["prompt"], row["status"], str(self.answer),
              row["answered_at"]))
         self.db.commit()
 
@@ -171,6 +219,7 @@ class Phone:
             [sys.executable, SCRIPT, command, "--task", task, *args], capture_output=True, text=True,
             env={**os.environ, "PA_HOME": str(self.home), "PHONE": str(self.dir),
                  "PHONE_ONLINE": self.online, "PA_WORKER_TENANT_ROLE": "", **env})
+        self.code = done.returncode
         line = done.stdout.strip().splitlines()[-1] if done.stdout.strip() else "{}"
         return json.loads(line)
 
@@ -187,6 +236,24 @@ class Phone:
         state["jev_handed_back"] = value
         path.write_text(json.dumps(state))
 
+    def ask_line(self, op, sid=""):
+        return subprocess.run([str(self.dir / "line"), op, sid, str(self.dir)],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def lapse(self):
+        (self.dir / "banner").unlink()
+
+    @property
+    def line(self):
+        return json.loads((self.dir / "line.json").read_text())
+
+    @property
+    def session(self):
+        return json.loads((self.home / "voice-inbox" / "phone-control" / "session.json").read_text())
+
+    def place(self, task):
+        return self.home / "voice-inbox" / "phone-control" / f"waiting-{task}.json"
+
     @property
     def touched(self):
         path = self.dir / "touched"
@@ -200,6 +267,48 @@ class Phone:
 @pytest.fixture()
 def phone(tmp_path):
     return Phone(tmp_path)
+
+
+def controlled(phone, value="personal"):
+    path = phone.home / "voice-inbox" / "phone-control.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "controlled_by": value}))
+
+
+@pytest.mark.parametrize("command,args", [
+    ("ask", ("--purpose", "approve the sign-in")), ("begin", ("--request", REQUEST)),
+    ("live", ("--say", "open the mail")), ("do", ("--goal", "open the mail")), ("screen", ()), ("tap", ("--x", "5", "--y", "5")),
+    ("type", ("--text", "a")), ("swipe", ("--from", "1,2", "--to", "3,4")), ("key", ("--name", "home")),
+    ("open", ("--url", "https://example.com")), ("launch", ("--package", "com.android.chrome")), ("jev-key", ())])
+def test_a_profile_without_the_phone_hands_the_step_over(phone, command, args):
+    controlled(phone)
+    said = phone.run(command, *args)
+    assert phone.code == 1 and not said["ok"]
+    assert said["error"] == (
+        "this profile does not use the phone; the personal profile does. Hand the step over: write what to do, "
+        "in which app, what it needs to know from here and what counts as done into a file, run: "
+        f"pa bus peer personal --task {TASK} --body-file <file>  and end your turn. "
+        "Its answer arrives in this conversation.")
+    assert not phone.touched and not phone.banner
+
+
+@pytest.mark.parametrize("value", ["Personal", "my_work", "two words", ""])
+def test_a_value_the_server_does_not_read_as_a_name_is_no_setting_here_either(phone, value):
+    # phone-home.ts takes only such a name; refusing here while the worker rules still say to use the phone would be both.
+    controlled(phone, value)
+    assert phone.begin()["ok"] and phone.banner
+
+
+def test_an_open_session_can_still_be_ended(phone):
+    assert phone.begin()["ok"] and phone.banner
+    controlled(phone)
+    assert phone.run("tap", "--x", "5", "--y", "5")["ok"] is False
+    assert phone.run("end")["ok"] and not phone.banner
+
+
+@pytest.mark.parametrize("value", ["", 7, None])
+def test_no_name_means_the_phone_is_this_profiles(phone, value):
+    controlled(phone, value)
+    assert phone.begin()["ok"] and phone.banner
 
 
 def test_begin_act_end(phone):
@@ -325,7 +434,10 @@ def test_no_text_means_a_picture(phone, why):
     seen = phone.run("screen")
     assert seen["ok"] and os.path.exists(seen["image"]) and seen["items"] == []
     assert "by position" in phone.run("tap", "--text", "Authorize")["error"]
-    assert phone.touched == "" and phone.run("tap", "--x", "5", "--y", "9")["ok"]
+    # What a press does there can only be told from the picture, so the assistant says it.
+    assert "--shows" in phone.run("tap", "--x", "5", "--y", "9")["error"]
+    assert "payment" in phone.run("tap", "--x", "5", "--y", "9", "--shows", "Pay Rs 450")["error"]
+    assert phone.touched == "" and phone.run("tap", "--x", "5", "--y", "9", "--shows", "Next level")["ok"]
 
 
 def test_an_older_app_that_says_denied_still_gives_a_picture(phone):
@@ -368,7 +480,8 @@ def test_an_action_can_bring_back_the_new_screen(phone):
 def test_nothing_is_read_after_stop(phone):
     phone.begin()
     stub = phone.dir / "bin" / "input"
-    stub.write_text(stub.read_text() + 'echo stopped > "$PHONE/mode"' + "\n")
+    # The screen is read once before the tap, to tell a payment; only a read after it counts here.
+    stub.write_text(stub.read_text() + 'echo stopped > "$PHONE/mode"; rm -f "$PHONE/read"' + "\n")
     done = phone.run("tap", "--x", "1", "--y", "1", "--then", "both")
     assert "items" not in done and "image" not in done
     assert not (phone.dir / "read").exists()
@@ -431,14 +544,20 @@ class App:
     """The phone app on its own link: answers the queued steps while adb is down."""
 
     def __init__(self, phone, **answers):
+        self.phone = phone
         self.dir = phone.home / "voice-inbox" / "phone-control" / "remote"
-        self.answers = {"start": "active", "end": "none", "ping": "pong", **answers}
+        self.answers = {"ping": "pong", **answers}
         self.seen = []
         self.on = True
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
 
-    def answer(self, name):
+    def answer(self, name, sid):
+        if name in ("queue", "end") and name not in self.answers:
+            return self.phone.ask_line(name, sid)
+        if name not in ("queue", "end", "ping", "live-end") and self.phone.ask_line("beat", sid) == "none":
+            if self.phone.ask_line("start", sid) == "busy":
+                return "phone-busy"
         value = self.answers.get(name, "done")
         if isinstance(value, list):
             return value.pop(0) if len(value) > 1 else value[0]
@@ -451,7 +570,7 @@ class App:
                 path.unlink()
                 self.seen.append(op)
                 (self.dir / (op["id"] + ".result.json")).write_text(
-                    json.dumps({"id": op["id"], "result": self.answer(op["op"])}))
+                    json.dumps({"id": op["id"], "result": self.answer(op["op"], op["sid"])}))
             time.sleep(0.02)
 
 
@@ -480,6 +599,23 @@ def test_every_move_works_over_the_apps_own_link(phone, app):
         {"op": "key", "name": "back"},
         {"op": "swipe", "x": "500", "y": "1800", "x2": "500", "y2": "600"}]
     assert phone.touched == ""
+    assert phone.run("end")["session"] == "closed"
+
+
+def test_the_phone_is_found_on_a_new_wireless_debugging_port(phone):
+    phone.online = "9.9.9.9:41000\tdevice\n1.2.3.4:40557\tdevice"
+    opened = phone.begin()
+    assert opened["ok"] and "via" not in opened
+    assert phone.session["serial"] == "1.2.3.4:40557"
+
+
+def test_the_key_moves_an_app_session_to_adb_once_adb_is_back(phone, app):
+    assert phone.begin()["via"] == "app"
+    assert "adb only" in phone.run("jev-key", TYPESAFE_API_KEY="k-123")["error"]
+    assert phone.session["via"] == "app"
+    phone.online = "1.2.3.4:40557\tdevice"
+    assert phone.run("jev-key", TYPESAFE_API_KEY="k-123")["ok"]
+    assert "via" not in phone.session and phone.session["serial"] == "1.2.3.4:40557"
     assert phone.run("end")["session"] == "closed"
 
 
@@ -614,3 +750,330 @@ def test_end_turns_live_mode_off(phone):
     assert (phone.dir / "live").read_text().splitlines()[-1] == "live-end"
     state = json.loads((phone.home / "voice-inbox" / "phone-control" / "session.json").read_text())
     assert "live" not in state
+
+
+# --- Payments (27 Dec 2026) ------------------------------------------------------
+
+PAY_UI = """<hierarchy>
+<node text="To pay Rs 450 to Ravi Kumar" package="com.personalagentos.voiceinbox" bounds="[0,0][1080,90]" />
+<node text="{payee}" bounds="[0,300][1080,400]" />
+<node clickable="true" bounds="[0,2000][1080,2100]"><node text="Pay {amount}" bounds="[400,2020][600,2080]" /></node>
+<node text="Help" clickable="true" bounds="[0,500][100,600]" />
+</hierarchy>"""
+
+
+def pay_screen(phone, payee="Ravi Kumar", amount="₹450", purpose="pay Rs 450 to Ravi Kumar"):
+    import phone_control as pc
+    (phone.dir / "ui.xml").write_text(PAY_UI.format(payee=payee, amount=amount), encoding="utf-8")
+    phone.question(prompt=pc.PROMPT_HEAD + purpose + pc.PROMPT_TAIL)
+    assert phone.begin()["ok"]
+
+
+BUTTON = ("--x", "500", "--y", "2050")
+SLIDE = ("swipe", "--from", "500,2050", "--to", "1000,2060")
+
+
+def test_the_approved_payment_is_pressed(phone):
+    pay_screen(phone)
+    assert phone.run("tap", *BUTTON)["ok"] and "input tap 500 2050" in phone.touched
+    assert phone.run(*SLIDE)["ok"]
+
+
+@pytest.mark.parametrize("over", [
+    {"amount": "₹4,500"}, {"payee": "Ravi Sharma"}, {"purpose": "open the payment app"}, {"purpose": "approve the sign-in"}])
+def test_a_payment_the_yes_does_not_cover_is_not_pressed(phone, over):
+    # Our own banner repeats the approved words; they must not count as the screen's.
+    pay_screen(phone, **over)
+    for press in (("tap", *BUTTON), SLIDE):
+        assert "looks like a payment" in phone.run(*press)["error"]
+    if "amount" not in over:
+        assert "looks like a payment" in phone.run("key", "--name", "enter")["error"]
+    assert phone.touched == ""
+    assert phone.run("tap", "--text", "Help")["ok"] and phone.run("key", "--name", "back")["ok"]
+    assert phone.run("swipe", "--from", "500,2050", "--to", "500,600")["ok"]
+
+
+def test_payments_over_the_apps_link_too(phone, app):
+    tree = PAY_UI.format(payee="Ravi Kumar", amount="₹900")
+    app.answers["read"] = "tree:5:" + base64.b64encode(gzip.compress(tree.encode())).decode()
+    pay_screen(phone)
+    assert "looks like a payment" in phone.run("tap", *BUTTON)["error"]
+    assert not [op for op in app.seen if op["op"] == "tap"]
+
+
+def test_live_mode_gets_no_yes_to_another_payment(phone):
+    pay_screen(phone, amount="₹900")
+    (phone.dir / "live-on").touch()
+    phone.set(**{"live-answer": "asking | Ravi Kumar, ₹900 in GPay. Pay? Say yes or no."})
+    assert "looks like a payment" in phone.run("live", "--say", "yes", "--wait", "0")["error"]
+    assert not (phone.dir / "live-said").exists()
+    assert phone.run("live", "--say", "No.", "--wait", "0")["ok"]
+    (phone.dir / "ui.xml").write_text(PAY_UI.format(payee="Ravi Kumar", amount="₹450"), encoding="utf-8")
+    phone.set(**{"live-answer": "asking | Ravi Kumar, ₹450 in GPay. Pay? Say yes or no."})
+    assert phone.run("live", "--say", "yes", "--wait", "0")["ok"]
+
+
+def test_a_payment_question_must_name_amount_and_payee(phone):
+    for vague in ("pay Ravi", "buy the shoes", "send Rs 450"):
+        assert "about money" in phone.run("ask", "--purpose", vague)["error"]
+
+
+def test_one_yes_opens_one_session_however_many_begin_at_once(phone):
+    """Both have looked at the yes and stand in line when the first one gets the phone."""
+    phone.db.execute("INSERT INTO tasks VALUES ('vi-eeeeeeeeeeee', 'conv-1', 'op')")
+    phone.db.commit()
+    phone.question(SECOND, by=OTHER)
+    assert phone.begin(SECOND, task=OTHER)["ok"]
+    said = []
+    env = {**os.environ, "PA_HOME": str(phone.home), "PHONE": str(phone.dir), "PHONE_ONLINE": phone.online,
+           "PA_WORKER_TENANT_ROLE": ""}
+    runs = [subprocess.Popen([sys.executable, SCRIPT, "begin", "--task", task, "--request", REQUEST, "--wait", "40"],
+                             stdout=subprocess.PIPE, text=True, env=env) for task in (TASK, "vi-eeeeeeeeeeee")]
+    deadline = time.time() + 30
+    while len(phone.line["line"]) < 2 and time.time() < deadline:
+        time.sleep(0.2)
+    assert phone.run("end", task=OTHER)["ok"]
+    while all(run.poll() is None for run in runs) and time.time() < deadline + 20:
+        time.sleep(0.2)
+    first = next(run for run in runs if run.poll() is not None)
+    said.append(json.loads(first.communicate()[0].splitlines()[-1]))
+    assert said[0]["session"] == "open"
+    phone.ask_line("end", phone.session["sid"])
+    other = next(run for run in runs if run is not first)
+    said.append(json.loads(other.communicate(timeout=60)[0].splitlines()[-1]))
+    assert "already used" in said[1]["error"] and not phone.banner
+
+
+# --- One line for everyone who wants the phone (25 Dec 2026) -------------------
+
+SECOND = "ir-dddddddddddd"
+
+
+@pytest.fixture()
+def two(phone):
+    """The other task on the same machine has a yes of its own."""
+    phone.question(SECOND, by=OTHER)
+    return phone
+
+
+@pytest.fixture()
+def elsewhere(phone, tmp_path):
+    """Another computer or profile: its own PA_HOME, the same phone."""
+    (tmp_path / "two").mkdir()
+    second = Phone(tmp_path / "two")
+    second.dir = phone.dir
+    return second
+
+
+def test_a_second_task_waits_and_gets_the_phone_with_the_same_yes(two):
+    assert two.begin()["ok"]
+    first = two.line["holder"]
+    out = two.run("begin", "--request", SECOND, "--wait", "0", task=OTHER)
+    assert out["ok"] and out["session"] == "waiting" and out["place"] == 1 and "same --request" in out["next"]
+    assert two.code == 0 and two.line["holder"] == first and two.banner
+    sid = json.loads(two.place(OTHER).read_text())["sid"]
+    assert two.run("tap", "--x", "1", "--y", "1")["ok"]  # the holder goes on
+    assert two.run("end")["ok"]
+    assert two.run("begin", "--request", SECOND, "--wait", "0", task=OTHER)["session"] == "open"
+    assert two.line["holder"] == sid == two.session["sid"] and not two.place(OTHER).exists()
+    assert "no phone session" in two.run("tap", "--x", "1", "--y", "1")["error"]
+    assert "already used" in two.run("begin", "--request", REQUEST)["error"]
+    assert two.run("end", task=OTHER)["ok"] and not two.banner
+    assert "already used" in two.run("begin", "--request", SECOND, task=OTHER)["error"]
+
+
+def test_a_waiting_begin_goes_on_by_itself_when_the_phone_is_free(two):
+    two.begin()
+    timer = threading.Timer(1.5, lambda: two.ask_line("end", two.line["holder"]))
+    timer.start()
+    began = time.time()
+    assert two.run("begin", "--request", SECOND, "--wait", "30", task=OTHER)["session"] == "open"
+    timer.join()
+    assert time.time() - began < 20
+
+
+def test_another_computer_waits_and_a_lapsed_holder_cannot_take_the_phone_back(phone, elsewhere):
+    phone.begin()
+    assert elsewhere.run("begin", "--request", REQUEST, "--wait", "0")["place"] == 1
+    phone.lapse()
+    # Next in line comes before the old holder's own restart, and once on, it stays on.
+    assert elsewhere.begin()["session"] == "open"
+    holder = phone.line["holder"]
+    assert "another request has the phone" in phone.run("tap", "--x", "1", "--y", "1")["error"]
+    assert phone.touched == "" and phone.session["closed"] == "busy"
+    assert phone.line["holder"] == holder and phone.banner
+    assert elsewhere.run("tap", "--x", "2", "--y", "2")["ok"]
+
+
+def test_a_lapsed_holder_gives_way_to_whoever_is_next(phone, elsewhere):
+    phone.begin()
+    elsewhere.run("begin", "--request", REQUEST, "--wait", "0")
+    phone.lapse()
+    assert "another request has the phone" in phone.run("tap", "--x", "1", "--y", "1")["error"]
+    assert phone.touched == ""
+
+
+def test_first_come_first_served(two, elsewhere):
+    two.begin()
+    assert two.run("begin", "--request", SECOND, "--wait", "0", task=OTHER)["place"] == 1
+    assert elsewhere.run("begin", "--request", REQUEST, "--wait", "0")["place"] == 2
+    two.run("end")
+    assert elsewhere.run("begin", "--request", REQUEST, "--wait", "0")["session"] == "waiting"
+    assert two.run("begin", "--request", SECOND, "--wait", "0", task=OTHER)["session"] == "open"
+
+
+def test_stop_is_final_for_those_waiting_too(phone, elsewhere):
+    phone.begin()
+    elsewhere.run("begin", "--request", REQUEST, "--wait", "0")
+    phone.ask_line("STOP")
+    out = elsewhere.run("begin", "--request", REQUEST, "--wait", "0")
+    assert "pressed Stop" in out["error"] and elsewhere.code == 3
+    assert not elsewhere.place(TASK).exists() and not phone.banner
+    assert "already used" in elsewhere.run("begin", "--request", REQUEST)["error"]
+    assert not phone.banner
+    assert "pressed Stop" in phone.run("tap", "--x", "1", "--y", "1")["error"] and phone.code == 3
+
+
+def test_a_yes_that_runs_out_leaves_the_line(phone, elsewhere):
+    phone.begin()
+    elsewhere.run("begin", "--request", REQUEST, "--wait", "0")
+    assert len(phone.line["line"]) == 1
+    elsewhere.question(answered_at=stamp(31))
+    assert "ask again" in elsewhere.run("begin", "--request", REQUEST)["error"]
+    assert phone.line["line"] == [] and not elsewhere.place(TASK).exists() and phone.banner
+    elsewhere.question(SECOND, answered_at=stamp(30 - 2 / 60))  # two seconds left
+    assert "ran out" in elsewhere.run("begin", "--request", SECOND, "--wait", "20")["error"]
+    assert phone.line["line"] == [] and not elsewhere.place(TASK).exists() and phone.banner
+
+
+def test_a_locked_phone_keeps_the_place(two):
+    two.begin()
+    two.run("begin", "--request", SECOND, "--wait", "0", task=OTHER)
+    sid = json.loads(two.place(OTHER).read_text())["sid"]
+    two.set(lock="isKeyguardShowing=true")
+    assert "locked" in two.run("begin", "--request", SECOND, "--wait", "0", task=OTHER)["error"]
+    assert [e[0] for e in two.line["line"]] == [sid]
+    two.set(lock="isKeyguardShowing=false")
+    two.run("end")
+    assert two.run("begin", "--request", SECOND, task=OTHER)["session"] == "open"
+    assert two.session["sid"] == sid
+
+
+def test_end_gives_up_the_place(two):
+    two.begin()
+    two.run("begin", "--request", SECOND, "--wait", "0", task=OTHER)
+    assert two.run("end", task=OTHER)["ok"]
+    assert two.line["line"] == [] and two.banner and not two.place(OTHER).exists()
+
+
+def test_end_is_sure_even_when_the_next_banner_is_up(phone, elsewhere):
+    phone.begin()
+    phone.lapse()
+    assert elsewhere.begin()["ok"]
+    assert phone.run("end")["ok"] and phone.banner
+
+
+def test_a_new_yes_replaces_the_tasks_own_session_without_waiting(phone):
+    phone.begin()
+    phone.question(SECOND)
+    assert phone.run("begin", "--request", SECOND, "--wait", "0")["session"] == "open"
+
+
+def test_the_line_is_the_same_over_the_apps_link(phone, app, elsewhere):
+    assert elsewhere.begin()["ok"]  # this one over adb
+    assert phone.run("begin", "--request", REQUEST, "--wait", "0")["place"] == 1
+    assert elsewhere.run("end")["ok"]
+    opened = phone.begin()
+    assert opened["session"] == "open" and opened["via"] == "app"
+    assert [op["op"] for op in app.seen] == ["queue", "queue"] and app.seen[0]["sid"] == app.seen[1]["sid"]
+    phone.lapse()
+    elsewhere.question(SECOND)
+    assert elsewhere.begin(SECOND)["ok"]
+    assert "another request has the phone" in phone.run("tap", "--x", "1", "--y", "1")["error"]
+    assert phone.session["closed"] == "busy" and phone.banner
+
+
+def test_an_old_phone_app_is_named(phone):
+    phone.set(mode="old")
+    assert "too old" in phone.begin()["error"] and not phone.banner and not phone.place(TASK).exists()
+
+
+def test_an_old_phone_app_is_named_over_its_link_and_let_go(phone, app):
+    app.answers["queue"] = "bad-op"
+    assert "too old" in phone.begin()["error"] and not phone.place(TASK).exists()
+    assert app.seen[-1]["op"] == "end"  # its banner came up on the way
+
+
+def test_an_assistant_the_phone_does_not_allow_is_told_so_and_keeps_its_yes(phone, app):
+    app.answers["queue"] = "not-allowed"
+    said = phone.begin()["error"]
+    assert "not allowed to control this phone" in said and "Phone control" in said
+    assert not phone.place(TASK).exists()
+    del app.answers["queue"]
+    assert phone.begin()["ok"]  # the same yes, once the operator allowed it
+    app.answers["tap"] = app.answers["read"] = "not-allowed"
+    assert "not allowed" in phone.run("screen")["error"]
+
+
+def test_a_phone_that_does_not_allow_it_is_never_asked_about(phone, app):
+    app.answers["ping"] = "not-allowed"
+    assert "not allowed to control this phone" in phone.run("ask", "--purpose", "read one line")["error"]
+
+
+def test_a_private_app_on_the_screen_is_left_to_the_operator(phone, app):
+    assert phone.begin()["ok"]
+    for name in ("read", "picture", "tap", "key"):
+        app.answers[name] = "private-app"
+    for command in (["screen"], ["screen", "--only", "image"], ["tap", "--x", "5", "--y", "6"], ["key", "--name", "back"]):
+        answer = phone.run(*command)
+        assert not answer["ok"] and "full access is off" in answer["error"], command
+    assert phone.run("end")["session"] == "closed"
+
+
+def control(phone, monkeypatch):
+    sys.path.insert(0, os.path.dirname(SCRIPT))
+    import phone_control as pc
+    for name, value in (("PA_HOME", phone.home), ("PHONE", phone.dir), ("PHONE_ONLINE", phone.online)):
+        monkeypatch.setenv(name, str(value))
+    return pc
+
+
+def test_a_task_still_running_never_writes_over_the_next_ones_session(two, monkeypatch):
+    two.begin()
+    old = two.session
+    two.lapse()
+    two.begin(SECOND, task=OTHER)
+    seen = two.run("screen", "--only", "image", task=OTHER)["image"]
+    new = two.session
+    pc = control(two, monkeypatch)
+    assert not pc.save_state(dict(old, live=True))
+    assert pc.close(pc.load_config(), dict(old), "done")
+    with pytest.raises(SystemExit):
+        pc.seen_screen("", "text", TASK)
+    with pytest.raises(SystemExit):
+        pc.lost_phone(dict(old))
+    assert two.session == new and os.path.exists(seen) and two.banner
+
+
+def test_the_wait_is_told_once_and_never_breaks_the_command(two, monkeypatch, capsys):
+    two.begin()
+    pc = control(two, monkeypatch)
+    ran = []
+    real = subprocess.run
+
+    def run(command, **how):
+        if "task_telemetry.py" in str(command):
+            ran.append(command)
+            raise OSError("no telemetry")
+        return real(command, **how)
+    monkeypatch.setattr(pc.subprocess, "run", run)
+    for _ in range(2):
+        pc.main(["begin", "--task", OTHER, "--request", SECOND, "--wait", "1"])
+        assert json.loads(capsys.readouterr().out)["session"] == "waiting"
+    assert len(ran) == 1 and ran[0][-1] == "Waiting for the phone: another request is using it."
+
+
+def test_the_place_is_read_from_the_phones_answer():
+    sys.path.insert(0, os.path.dirname(SCRIPT))
+    import phone_control as pc
+    assert pc.banner_state('Broadcast completed: result=0, data="waiting-2"') == "waiting-2"

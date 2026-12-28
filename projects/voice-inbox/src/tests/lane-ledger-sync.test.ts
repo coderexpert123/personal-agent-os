@@ -110,7 +110,7 @@ describe('lane-ledger-sync: markLaneTasksRunning (WP-1)', () => {
     const events = listEvents(db, TENANT, taskId);
     const progress = events.filter((e) => e.kind === 'task.progress');
     assert.equal(progress.length, 1, `exactly one task.progress event, got ${JSON.stringify(events.map((e) => e.kind))}`);
-    assert.equal(progress[0]!.summary, "Picked up by the conversation's lane session");
+    assert.equal(progress[0]!.summary, 'Picked up');
     const payload = JSON.parse(progress[0]!.payload_json) as { worker_resource?: string };
     assert.equal(
       payload.worker_resource,

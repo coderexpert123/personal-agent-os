@@ -351,7 +351,7 @@ describe('P3 task action (structural)', () => {
     assert.ok(body.includes('control.disabled = false;'), 'a failed send must be retryable');
     assert.ok(body.includes("showNotice('Sent.');"), 'a sent task must be announced (the text sheet\'s own notice)');
     assert.ok(
-      body.includes("if (e.status !== 401) showNotice('Could not send: ' + e.message);"),
+      body.includes("if (e.status !== 401) showNotice('Could not send: ' + plainError(e));"),
       'the failure notice must mirror the text sheet (401 is already handled by api())'
     );
   });

@@ -94,6 +94,8 @@ export interface AuthCallbackArgs {
   state: string | null;
   code: string | null;
   error: string | null;
+  /** The `vi_sso_<state>` cookie of the requesting browser (login rows only). */
+  browserNonce?: string;
 }
 
 export interface AuthCallbackResult {
@@ -236,6 +238,9 @@ export async function handleAuthCallback(
   if (row.kind === 'login') {
     const sso = deps.ssoLogin;
     if (!sso) return fail();
+    // Only the browser that started the sign-in may finish it. The row stays
+    // pending, so a stranger's request cannot cancel the owner's flow.
+    if (!row.browser_nonce || args.browserNonce !== row.browser_nonce) return fail();
     const { handleSsoLoginCallback } = await import('./sso-login.js');
     return handleSsoLoginCallback(row, args.code, sso, sso.db, (next) => deps.writeRow(next));
   }

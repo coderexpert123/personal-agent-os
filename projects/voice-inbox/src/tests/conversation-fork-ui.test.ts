@@ -233,10 +233,21 @@ interface ComposerOut {
   state: Record<string, unknown>;
 }
 
+interface AppErrors { ApiError: new (status: number, message: string) => Error; plainError: (e: unknown) => string }
+
+let errorsCache: AppErrors | undefined;
+/** The real ApiError + plainError, one instance for the sandbox and the test. */
+function appErrors(): AppErrors {
+  const m = /\nclass ApiError extends Error \{[\s\S]*?\nfunction plainError\([\s\S]*?\n\}\n/.exec(src);
+  assert.ok(m, 'ApiError + plainError not found in public/app.js');
+  errorsCache ??= new Function(`${m[0]}return { ApiError, plainError };`)() as AppErrors;
+  return errorsCache;
+}
+
 /** Runs the REAL openComposer slice against the sandbox and returns the
  *  composer state, the live composerUi (field, updateSendState, sendNow), the
  *  rendered bar and the capture channels. */
-function runComposer(opts: Record<string, unknown>): ComposerOut {
+function runComposer(opts: Record<string, unknown>, extra: Record<string, unknown> = {}): ComposerOut {
   const notices: string[] = [];
   const created: Array<Record<string, unknown>> = [];
   const polled: number[] = [];
@@ -253,11 +264,13 @@ function runComposer(opts: Record<string, unknown>): ComposerOut {
     document: docStub(appended), armSheetKeyboard: () => {},
     closeSheet: () => {}, closeComposer: () => { notices.push('__closed'); },
     showNotice: (t: string) => { notices.push(t); },
-    createTask: (o: Record<string, unknown>) => { created.push(o); return Promise.resolve({ task_id: 'vi-new' }); },
+    createTask: (o: Record<string, unknown>) => { created.push(o); return Promise.resolve({ task_id: 'vi-new', conversation_id: 'vi-new' }); },
     pollRoute: () => { polled.push(1); },
+    navigate: () => {},
     steerableConversation: () => false,
     followupsOn: () => false,
     followupBusy: () => false,
+    canChangeAnswers: () => false,
     replySteerMode: () => undefined,
     conversationLines: (c: { title: string }) => ({ title: c.title }),
     notesFeatureOn: () => false,
@@ -288,8 +301,12 @@ function runComposer(opts: Record<string, unknown>): ComposerOut {
     refreshConversation: () => Promise.resolve({}),
     URL: { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} },
   };
+  Object.assign(sandbox, appErrors(), extra);
+  if (extra.realRoute) delete sandbox.pollRoute;
+  // `realRoute` swaps the pollRoute stub for the real one, over the stubbed api/navigate.
+  const route = extra.realRoute ? `${sliceFn('pollRoute').split('\n// ---')[0]}\n` : '';
   return new Function('optsRef', ...Object.keys(sandbox),
-    `${sliceFn('openComposer')}\nopenComposer(optsRef);\nreturn { ui: composerUi, composer: state.composer, sheet: sheetEl, notices, created, polled, state };`)(
+    `${sliceFn('followSentTask')}\n${route}${sliceFn('openComposer')}\nopenComposer(optsRef);\nreturn { ui: composerUi, composer: state.composer, sheet: sheetEl, notices, created, polled, state };`)(
     opts, ...Object.values(sandbox)) as ComposerOut;
 }
 
@@ -331,6 +348,94 @@ describe('fork + rename — sending in Fork mode (FU4)', () => {
     const route = out.state.awaitRoute as { taskId: string };
     assert.equal(route.taskId, 'vi-new', 'the send follows the NEW conversation');
     assert.deepEqual(out.polled, [1]);
+  });
+});
+
+describe('no raw error text in a notice (AI-552)', () => {
+  async function failSend(createTask: () => Promise<unknown>) {
+    const out = runComposer({}, { createTask });
+    out.ui.field.value = 'Book the cab';
+    out.ui.updateSendState();
+    await out.ui.sendNow();
+    return out.notices;
+  }
+
+  it('a crash inside the app is said in plain words', async () => {
+    assert.deepEqual(await failSend(() => Promise.reject(new TypeError('x is not a function'))),
+      ['Could not send: Something went wrong. Try again in a moment.']);
+  });
+
+  it('the server\'s own sentence is kept', async () => {
+    const { ApiError } = appErrors();
+    assert.deepEqual(await failSend(() => Promise.reject(new ApiError(503, 'The server is busy.'))),
+      ['Could not send: The server is busy.']);
+  });
+});
+
+describe('a sent message opens at once (AI-552)', () => {
+  /** The real composer, followSentTask and pollRoute; navigate/renderView do what app.js's do to awaitRoute. */
+  async function send() {
+    const events: string[] = [];
+    let answer: (v: unknown) => void = () => {};
+    const state: Record<string, unknown> = {
+      view: 'list', conversationId: '', conversation: null, capture: null,
+      composer: null, selected: null, conversations: [], awaitRoute: null,
+    };
+    const open = (how: string, id: string) => { state.awaitRoute = null; events.push(how + ':' + id); };
+    const extra: Record<string, unknown> = {
+      realRoute: true, state,
+      navigate: (_v: string, id: string) => open('navigate', id),
+      renderView: (_v: string, id: string) => open('render', id),
+      history: { replaceState: (s: { id: string }) => events.push('replace:' + s.id) },
+      api: () => { events.push('poll'); return new Promise((r) => { answer = r; }); },
+    };
+    const out = runComposer({}, extra);
+    out.ui.field.value = 'Book the cab';
+    out.ui.updateSendState();
+    await out.ui.sendNow();
+    const settle = async (task: unknown) => { answer({ task }); await new Promise((r) => setImmediate(r)); };
+    return { events, state, settle, open };
+  }
+
+  it('opens the conversation the send returned before placing has answered, then follows where it was placed', async () => {
+    const s = await send();
+    assert.deepEqual(s.events, ['navigate:vi-new', 'poll'], 'opened first, without waiting');
+    await s.settle({ state: 'routed', conversation_id: 'vi-older' });
+    assert.deepEqual(s.events.slice(2), ['replace:vi-older', 'render:vi-older']);
+    assert.equal(s.state.awaitRoute, null);
+  });
+
+  it('never moves the operator once they have opened another conversation', async () => {
+    const s = await send();
+    s.open('navigate', 'vi-other');
+    await s.settle({ state: 'routed', conversation_id: 'vi-older' });
+    assert.deepEqual(s.events, ['navigate:vi-new', 'poll', 'navigate:vi-other']);
+  });
+
+  it('a page still on the first conversation after a reload or Back follows the message to its new one', async () => {
+    const run = async (placed: string | null) => {
+      const events: string[] = [];
+      const state: Record<string, unknown> = { view: 'conversation', conversationId: 'vi-new', awaitRoute: null };
+      const { ApiError, plainError } = appErrors();
+      const sandbox: Record<string, unknown> = {
+        state, ApiError, plainError,
+        api: async (path: string) => {
+          if (path === '/tasks/vi-new' && placed) return { task: { state: 'running', conversation_id: placed } };
+          throw new ApiError(404, 'Could not find that.');
+        },
+        renderView: (_v: string, id: string) => { state.awaitRoute = null; state.conversationId = id; events.push('render:' + id); },
+        history: { replaceState: (s: { id: string }) => events.push('replace:' + s.id) },
+        document: { getElementById: () => null },
+        showNotice: (t: string) => { events.push(t); },
+      };
+      await (new Function(...Object.keys(sandbox),
+        `${sliceFn('pollRoute')}\n${sliceFn('refreshConversation')}\nreturn refreshConversation();`)(...Object.values(sandbox)) as Promise<void>);
+      return { events, state };
+    };
+    assert.deepEqual((await run('vi-older')).events, ['replace:vi-older', 'render:vi-older']);
+    const gone = await run(null); // no such message: the page says so and stops looking
+    assert.deepEqual(gone.events, ['Could not load: Could not find that.']);
+    assert.equal(gone.state.awaitRoute, null);
   });
 });
 

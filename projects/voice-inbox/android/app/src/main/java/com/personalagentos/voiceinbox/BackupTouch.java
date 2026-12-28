@@ -29,6 +29,8 @@ final class BackupTouch {
   private static final long WAIT_SERVICE_MS = 3_000;
   private static final long DRAG_HOLD_MS = 600;
   private static final long TAP_MS = 50;
+  /** From the start of the first tap of two to the start of the second; more than TAP_MS. */
+  private static final long SECOND_TAP_MS = 150;
 
   static synchronized String make(Context context, String kind, int x1, int y1, int x2, int y2, int ms) {
     if (context == null) return "no-link";
@@ -135,6 +137,15 @@ final class BackupTouch {
       int moved = dispatch(service, moveGesture, timeoutMs);
       if (moved == -1) return "unsure";
       return moved == 1 ? "done" : "unsure";
+    }
+    if ("double".equals(kind)) {
+      GestureDescription twice = new GestureDescription.Builder()
+          .addStroke(new GestureDescription.StrokeDescription(line(x1, y1, x1, y1), 0, TAP_MS))
+          .addStroke(new GestureDescription.StrokeDescription(line(x1, y1, x1, y1), SECOND_TAP_MS, TAP_MS))
+          .build();
+      int tapped = dispatch(service, twice, timeoutMs);
+      if (tapped == -1) return "no-link";
+      return tapped == 1 ? "done" : "unsure";
     }
     long duration;
     Path path;

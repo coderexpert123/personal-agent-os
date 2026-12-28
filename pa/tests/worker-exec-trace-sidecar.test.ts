@@ -96,14 +96,14 @@ describe('worker-exec trace sidecar', () => {
     const stub = await writeNdjsonStub('agy-bot-run', AGY_TOOL_RUN);
     const worker = makeWorker({ command: stub.command, args: stub.args });
 
-    await executeWorker(worker, 'test prompt', { timeout: 10, resource: 'topic--100123_7822', updateId: 4242 });
+    await executeWorker(worker, 'test prompt', { timeout: 10, resource: 'topic--100123_4210', updateId: 4242 });
 
     const lines = await readTraceLines();
     assert.equal(lines.length, 1);
     const trace = lines[0];
     assert.equal(trace.origin, 'bot');
     assert.equal(trace.chat_id, -100123);
-    assert.equal(trace.thread_id, 7822);
+    assert.equal(trace.thread_id, 4210);
     assert.equal(trace.update_id, 4242);
   });
 

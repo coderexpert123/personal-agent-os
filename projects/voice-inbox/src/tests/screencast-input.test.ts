@@ -1002,6 +1002,63 @@ describe('operator_input_at (task detail + live status)', () => {
   });
 });
 
+// --- choosing a display ----------------------------------------------------------
+
+describe('the display command', () => {
+  it('is accepted and drained, and is not recorded as operator input', async () => {
+    const inputAt = 1_700_000_000_000;
+    const fx = makeFixture({ now: () => inputAt });
+    try {
+      const { tenantId, bearer } = seedSession(fx, 1001, 'A');
+      const task = makeTask(fx, tenantId);
+      const base = `/api/v1/live/${task.task_id}`;
+      const post = (cmd: unknown) =>
+        fx.handle(makeReq('POST', `${base}/input`, { auth: bearer, body: jsonBody(cmd), contentType: 'application/json' }));
+      const logged = () =>
+        (fx.db
+          .prepare("SELECT COUNT(*) AS n FROM events WHERE task_id = ? AND summary LIKE 'Operator live input%'")
+          .get(task.task_id) as { n: number }).n;
+      const status = async () =>
+        (await fx.handle(makeReq('GET', base, { auth: bearer }))).body as Record<string, unknown>;
+
+      const res = await post({ type: 'display', index: 2, x: 5 });
+      assert.deepEqual(res.body, { ok: true, seq: 1 });
+      assert.deepEqual(fx.inputStore?.drainSince(task.task_id, 0).cmds, [{ seq: 1, type: 'display', index: 2 }]);
+      assert.equal(fx.inputStore?.lastInputAt(task.task_id), null);
+      assert.equal(logged(), 0);
+      assert.equal('operator_input_at' in (await status()), false);
+
+      await post(tap);
+      assert.equal(fx.inputStore?.lastInputAt(task.task_id), inputAt);
+      assert.equal(logged(), 1);
+      assert.equal((await status())['operator_input_at'], inputAt);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('refuses an index that is not an integer 0..9', async () => {
+    const fx = makeFixture();
+    try {
+      const { tenantId, bearer } = seedSession(fx, 1001, 'A');
+      const task = makeTask(fx, tenantId);
+      for (const index of [undefined, -1, 10, 1.5, '2', true, null]) {
+        const res = await fx.handle(
+          makeReq('POST', `/api/v1/live/${task.task_id}/input`, {
+            auth: bearer,
+            body: jsonBody({ type: 'display', index }),
+            contentType: 'application/json',
+          })
+        );
+        assert.equal(res.status, 400, String(index));
+        assert.deepEqual(res.body, { ok: false, error: 'index must be an integer 0..9' });
+      }
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
 // --- the fullscreen gate (SPEC gate 4) -----------------------------------------
 
 describe('fullscreen gating (SPEC gate 4)', () => {

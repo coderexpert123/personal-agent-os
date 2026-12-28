@@ -1,0 +1,22 @@
+{
+ "days": [
+  {
+   "name": "First fasting day",
+   "fast_day": "2027-01-12",
+   "eve": "2027-01-11",
+   "break_window": "07:00 AM - 09:00 AM (2027-01-13)"
+  },
+  {
+   "name": "Second fasting day",
+   "fast_day": "2027-01-28",
+   "eve": "2027-01-27",
+   "break_window": "07:00 AM - 09:00 AM (2027-01-29)"
+  },
+  {
+   "name": "Third fasting day",
+   "fast_day": "2027-11-17",
+   "eve": "2027-11-16",
+   "break_window": "07:00 AM - 09:00 AM (2027-11-18)"
+  }
+ ]
+}

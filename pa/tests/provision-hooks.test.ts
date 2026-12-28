@@ -31,6 +31,7 @@ function fixtureRepo(parent: string): string {
 /** SPEC 3.9, byte for byte as parsed JSON. */
 const SPEC_39 = {
   SessionStart: [{ hooks: [{ type: 'command', command: 'sh "$HOME/.claude/hooks/pa-hook.sh" bus-session-start.py SessionStart', timeout: 10 }] }],
+  PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'sh "$HOME/.claude/hooks/pa-hook.sh" checkout-guard.py PreToolUse', timeout: 5 }] }],
   UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'sh "$HOME/.claude/hooks/pa-hook.sh" bus-inject-claude.py UserPromptSubmit', timeout: 10 }] }],
   PostToolUse: [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash', hooks: [{ type: 'command', command: 'sh "$HOME/.claude/hooks/pa-hook.sh" bus-inject-claude.py PostToolUse', timeout: 10 }] }],
   Stop: [{ hooks: [{ type: 'command', command: 'sh "$HOME/.claude/hooks/pa-hook.sh" bus-inject-claude.py Stop', timeout: 20 }] }],
@@ -93,10 +94,10 @@ describe('provision ladder — claude hook coexistence arm', () => {
   const realConfigure = (cli: Parameters<typeof defaultConfigureCli>[0], reason: Parameters<typeof defaultConfigureCli>[1]) =>
     defaultConfigureCli(cli, reason, { probeWingman: async () => false, apply: applyAdditive });
 
-  it('hookEntriesForCli: claude yields exactly the five SPEC 3.9 entries; other CLIs yield none', () => {
+  it('hookEntriesForCli: claude yields exactly the six entries; other CLIs yield none', () => {
     const entries = hookEntriesForCli('claude', '/opt/pa-fixture');
     assert.deepEqual(entries.map((e) => e.key), [
-      'hooks.SessionStart', 'hooks.UserPromptSubmit', 'hooks.PostToolUse', 'hooks.Stop', 'hooks.FileChanged',
+      'hooks.SessionStart', 'hooks.PreToolUse', 'hooks.UserPromptSubmit', 'hooks.PostToolUse', 'hooks.Stop', 'hooks.FileChanged',
     ]);
     const built: Record<string, unknown> = {};
     for (const e of entries) built[e.key.split('.')[1]] = e.value;
@@ -117,7 +118,7 @@ describe('provision ladder — claude hook coexistence arm', () => {
     assert.equal(mod.busHookCommand('bus-inject-claude.py', 'Stop'), 'sh "$HOME/.claude/hooks/pa-hook.sh" bus-inject-claude.py Stop');
   });
 
-  it('E2E: YES appends 5 entries beside the user hook (user bytes intact), installs the launcher; restore removes exactly those', async () => {
+  it('E2E: YES appends 6 entries beside the user hook (user bytes intact), installs the launcher; restore removes exactly those', async () => {
     const { settings, paHome } = fixture();
     const io = makeIo(['yes', 'yes', 'no']); // connect claude; hooks yes; preserve no
     const r = await runProvisionLadder({
@@ -139,6 +140,7 @@ describe('provision ladder — claude hook coexistence arm', () => {
     assert.ok(cfg.mcpServers['pa-mcp'], 'MCP registered');
     assert.equal(cfg.hooks.SessionStart.length, 2, 'appended beside the user hook');
     assert.equal(cfg.hooks.SessionStart[0].hooks[0].command, 'echo user-start', 'user hook untouched and first');
+    assert.deepEqual(cfg.hooks.PreToolUse, SPEC_39.PreToolUse);
     assert.equal(cfg.hooks.PostToolUse.length, 1);
     assert.equal(cfg.hooks.Stop.length, 1);
     assert.equal(cfg.hooks.UserPromptSubmit.length, 1);
@@ -153,7 +155,7 @@ describe('provision ladder — claude hook coexistence arm', () => {
     const rows = await list();
     const hookRow = rows.find((x) => x.addedKeys.includes('hooks.Stop'));
     assert.ok(hookRow, 'a registry row carries the hook keys');
-    assert.deepEqual(hookRow!.priorArrayLength, { 'hooks.SessionStart': 1, 'hooks.UserPromptSubmit': 0, 'hooks.PostToolUse': 0, 'hooks.Stop': 0, 'hooks.FileChanged': 0 });
+    assert.deepEqual(hookRow!.priorArrayLength, { 'hooks.SessionStart': 1, 'hooks.PreToolUse': 0, 'hooks.UserPromptSubmit': 0, 'hooks.PostToolUse': 0, 'hooks.Stop': 0, 'hooks.FileChanged': 0 });
     const res = await restore(hookRow!.id);
     assert.equal(res.byteIdentical, true);
     const after = JSON.parse(readFileSync(settings, 'utf8'));

@@ -319,7 +319,7 @@ async function collectDraftCandidates(nowMs: number, deps: ReviewDeps): Promise<
   return candidates;
 }
 
-async function collectSubsystemCandidates(input: OpenNightlyReviewInput, deps: ReviewDeps): Promise<CandidateItem[]> {
+export async function collectSubsystemCandidates(input: OpenNightlyReviewInput, deps: ReviewDeps): Promise<CandidateItem[]> {
   const prepared = input.prepared;
   if (!prepared) return [];
   const records = await getReadAuditRecordsFn(deps)();

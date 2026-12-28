@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import {
   STEER_RESUME_CACHE_MS,
   _resetSteerResumeCacheForTest,
+  _resetStuckHelperStopCacheForTest,
+  readStuckHelperStopCached,
   readSteerResumeCached,
   readVoiceInboxRoutingFileConfig,
   resolveVoiceInboxDefaultTopic,
@@ -226,6 +228,39 @@ describe('readSteerResumeCached — voice_inbox.steer_resume (AI-431 SR-WPB)', (
       });
     } finally {
       _resetSteerResumeCacheForTest();
+    }
+  });
+});
+
+describe('readStuckHelperStopCached — voice_inbox.stuck_helper_stop (PA-25)', () => {
+  const readFresh = (yaml: string): boolean => {
+    let value: boolean | undefined;
+    withTempConfig(yaml, (path) => {
+      _resetStuckHelperStopCacheForTest();
+      value = readStuckHelperStopCached(0, path);
+    });
+    _resetStuckHelperStopCacheForTest();
+    return value!;
+  };
+
+  it('SH1: absent and true read on; only an explicit false reads off', () => {
+    assert.equal(readFresh('voice_inbox:\n  inbox_topic: "0_0"\n'), true);
+    assert.equal(readFresh('voice_inbox:\n  stuck_helper_stop: true\n'), true);
+    assert.equal(readFresh('voice_inbox:\n  stuck_helper_stop: false\n'), false);
+    assert.equal(readFresh('voice_inbox:\n  stuck_helper_stop: "no"\n'), true, 'a string stays on');
+  });
+
+  it('SH2: caches for 5 s, then re-reads', () => {
+    _resetStuckHelperStopCacheForTest();
+    try {
+      withTempConfig('voice_inbox:\n  stuck_helper_stop: true\n', (path) => {
+        assert.equal(readStuckHelperStopCached(0, path), true, 'cold read');
+        writeFileSync(path, 'voice_inbox:\n  stuck_helper_stop: false\n', 'utf8');
+        assert.equal(readStuckHelperStopCached(1000, path), true, 'inside the window');
+        assert.equal(readStuckHelperStopCached(STEER_RESUME_CACHE_MS, path), false, 'at the window');
+      });
+    } finally {
+      _resetStuckHelperStopCacheForTest();
     }
   });
 });

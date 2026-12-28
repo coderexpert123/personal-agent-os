@@ -86,9 +86,11 @@ export const detectD3: DetectorFactory = (ctx) => {
     async finish(): Promise<DetectorOutput> {
       let partial = false;
       const shadowEvidence: Evidence[] = [];
-      let majorCount = 0;
-      let firstSeen: string | undefined;
-      let lastSeen: string | undefined;
+      // One request writes a line per rung, all under its conversation: a first-judge failure the
+      // backup judge then answered (`rung2:…`) is no fail-open, and a failure whose floor line is
+      // `fallback-empty` is one failure, not two.
+      const majors: Array<{ at: string; reason: string; tier: string; store: string } | null> = [];
+      const open = new Map<string, number>();
 
       const read = await readMaybeTail(ctx.shadowPath, D3_SHADOW_TAIL_BYTES);
       if (read) {
@@ -112,6 +114,14 @@ export const detectD3: DetectorFactory = (ctx) => {
           const ms = Date.parse(at);
           if (!Number.isFinite(ms) || ms < ctx.sinceMs || ms > ctx.untilMs) continue;
           const reason = str(row.reason) ?? '';
+          const key = `${str(row.store) ?? ''}|${str(row.topicKey) ?? ''}`;
+          const prior = open.get(key);
+          const judgeFailedToo = reason.startsWith('rung2:') && D3_MAJOR_SHADOW_REASONS.has(reason.slice('rung2:'.length));
+          if (!judgeFailedToo) open.delete(key);
+          if (prior !== undefined && reason.startsWith('rung2:') && !judgeFailedToo) {
+            majors[prior] = null;
+            stats.classifyFailed--;
+          }
           if (!reason.startsWith('fallback-')) stats.routedTurns++;
           if (reason === 'classify-failed') stats.classifyFailed++;
           else if (reason === 'nothing-available') stats.nothingAvailable++;
@@ -120,24 +130,25 @@ export const detectD3: DetectorFactory = (ctx) => {
           else if (reason.startsWith('fallback-spawn')) stats.fallbackSpawn++;
           else if (reason === 'fallback-suppressed') stats.fallbackSuppressed++;
 
-          if (D3_MAJOR_SHADOW_REASONS.has(reason)) {
-            majorCount++;
-            if (!firstSeen || at < firstSeen) firstSeen = at;
-            if (!lastSeen || at > lastSeen) lastSeen = at;
-            if (shadowEvidence.length < 10) {
-              shadowEvidence.push({
-                kind: 'shadow-line',
-                ref: at,
-                at,
-                excerpt: `${reason} tier=${str(row.tier) ?? '-'} store=${str(row.store) ?? '-'}`,
-              });
-            }
+          if (D3_MAJOR_SHADOW_REASONS.has(reason) && !(reason === 'fallback-empty' && prior !== undefined)) {
+            if (reason !== 'fallback-empty') open.set(key, majors.length);
+            majors.push({ at, reason, tier: str(row.tier) ?? '-', store: str(row.store) ?? '-' });
           }
         }
       }
 
+      const failed = majors.filter((m) => m !== null);
+      const majorCount = failed.length;
+      const times = failed.map((m) => m.at).sort();
+      const firstSeen = times[0];
+      const lastSeen = times[times.length - 1];
+      for (const m of failed.slice(0, 10)) {
+        shadowEvidence.push({ kind: 'shadow-line', ref: m.at, at: m.at, excerpt: `${m.reason} tier=${m.tier} store=${m.store}` });
+      }
+
       const findings: Finding[] = [];
-      if (majorCount > 0) {
+      // One failure nothing recovered is a blip; two in the window are worth filing.
+      if (majorCount >= 2) {
         findings.push({
           detector: 'D3',
           family: SYSTEMIC_FAMILY.routerFailOpen,
@@ -625,4 +636,38 @@ export const detectD11: DetectorFactory = (ctx) => ({
   },
 });
 
-export const LOG_DETECTORS: DetectorFactory[] = [detectD3, detectD4, detectD5, detectD8, detectD9, detectD11];
+// ---------------------------------------------------------------------------
+// D15 — reset time read on an assumed zone (AI-520): the parsers log each date-and-time reset
+// that carried no zone. Relative waits ("resets in N minutes") carry no clock and never log it.
+// ---------------------------------------------------------------------------
+
+export const detectD15: DetectorFactory = () => {
+  const evidence: Evidence[] = [];
+  let count = 0;
+  let firstSeen = '';
+  let lastSeen = '';
+  return {
+    id: 'D15',
+    onLine(row: LogRow, tsMs, where) {
+      const message = str(row.message) ?? '';
+      if (str(row.module) !== 'rate-limits' || !message.startsWith('reset time zone assumed: ')) return;
+      const at = new Date(tsMs).toISOString();
+      count++;
+      if (!firstSeen || at < firstSeen) firstSeen = at;
+      if (at > lastSeen) lastSeen = at;
+      if (evidence.length < 10) evidence.push({ kind: 'log-line', ref: str(row.refId) ?? `${where.shard}:${where.line}`, at, excerpt: message });
+    },
+    async finish(): Promise<DetectorOutput> {
+      if (count === 0) return { findings: [], minor: [] };
+      return {
+        findings: [{
+          detector: 'D15', family: SYSTEMIC_FAMILY.resetZoneGuessed, mode: 'new', owner: 'rate-limits',
+          majorRule: MAJOR_RULE.resetZoneGuessed, count, firstSeen, lastSeen, severity: 'warn', evidence,
+        }],
+        minor: [],
+      };
+    },
+  };
+};
+
+export const LOG_DETECTORS: DetectorFactory[] = [detectD3, detectD4, detectD5, detectD8, detectD9, detectD11, detectD15];

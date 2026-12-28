@@ -38,7 +38,7 @@ VAULT_SCRIPT = Path(__file__).resolve().parent / "credential_vault.py"
 
 
 def b32decode(secret: str) -> bytes:
-    cleaned = "".join(secret.split()).upper().replace("=", "")
+    cleaned = "".join(secret.split()).replace("-", "").upper().replace("=", "")
     for ch in cleaned:
         if ch not in B32_ALPHABET:
             raise ValueError("invalid base32 character in totp secret")
@@ -56,8 +56,8 @@ def b32decode(secret: str) -> bytes:
 
 def compute_totp(secret_b32: str, at_epoch: float, digits: int = DIGITS) -> str:
     key = b32decode(secret_b32)
-    if len(key) < 16:
-        raise ValueError("totp secret shorter than 16 bytes")
+    if len(key) < 10:
+        raise ValueError("totp secret shorter than 10 bytes")
     counter = int(at_epoch // STEP_SECONDS)
     mac = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
     offset = mac[-1] & 0x0F

@@ -3,7 +3,7 @@
 // and every public commit message, and no other machine starts a read.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { parse as yamlParse, stringify as yamlStringify } from 'yaml';
 import { createWorld, launcherPath, standInWorker, World, PRIVATE_TOKEN } from './helpers/flow-world.js';
@@ -85,6 +85,14 @@ test('a read whose engine is refused names the reason, so the nightly alert says
   assert.match(r.last, /^FLOW PRIVACY FAILED reason=scan-incomplete detail=strict judged 0\/\d+, stopped class=quota$/);
   assert.equal(r.status, 1);
 }, { realPicker: true }));
+
+test('a read that cannot start names the reason too', T, () => world(async (w) => {
+  await published(w, { 'lib/x.txt': 'clean file\n' });
+  unlinkSync(join(w.mac.home, 'pii-tripwires.txt'));
+  const r = await nightlyRead(w);
+  assert.equal(r.last, 'FLOW PRIVACY FAILED reason=scan-incomplete detail=no tripwire list');
+  assert.equal(r.status, 1);
+}));
 
 /** A second CLI in front of the stand-in one, answering with `sh` (POSIX) or `cmd` (Windows) lines. */
 function addFirstCli(w: World, sh: string, cmd: string): void {

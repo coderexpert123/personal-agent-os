@@ -41,6 +41,8 @@
       <action android:name="android.intent.action.MAIN" />
       <category android:name="android.intent.category.LAUNCHER" />
     </intent>
+    <!-- "Hey buddy": whether the phone is connected to a car (CarLink). -->
+    <provider android:authorities="androidx.car.app.connection" />
   </queries>
 
   <application
@@ -81,6 +83,25 @@
       <property
           android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
           android:value="Voice control the person switches on: listens for spoken instructions and carries them out on the phone, with a banner on screen the whole time." />
+    </service>
+
+    <!-- "Hey buddy" (28 Dec 2026): listens for the two words by itself, with a notification the whole time. The
+         activity has no screen: a microphone service may only start while the app is seen, so after a restart or
+         an update it is seen for a moment. Not in the family version. -->
+    <activity
+        android:name=".WakeStartActivity"
+        android:exported="false"
+        android:excludeFromRecents="true"
+        android:noHistory="true"
+        android:taskAffinity=""
+        android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+    <service
+        android:name=".WakeService"
+        android:exported="false"
+        android:foregroundServiceType="microphone|specialUse">
+      <property
+          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+          android:value="Wake phrase the person switches on: the phone listens for two words by itself and starts a spoken conversation, with a notification the whole time." />
     </service>
 
     <!-- Live mode moves what plays (seek) through the playing app's own media

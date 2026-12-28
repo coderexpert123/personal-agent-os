@@ -244,6 +244,10 @@ describe('deriveThreadStatus (v14)', () => {
     assert.deepEqual(THREAD_STATUS_TOKENS.map((t) => THREAD_STATUS_RANK[t]), [1, 2, 2, 2, 2, 3, 4, 5, 6, 7, 7, 8, 9, 10]);
     assert.equal(THREAD_STATUS_WORDS.needs_you, 'Needs You');
     assert.equal(THREAD_STATUS_WORDS.waiting, 'Waiting');
+    assert.deepEqual(
+      (['recorded', 'transcribing', 'routed', 'running', 'failed', 'viewed', 'concluded'] as const).map((t) => THREAD_STATUS_WORDS[t]),
+      ['Received', 'Received', 'Starting', 'Working', 'Didn’t work', 'Done', 'Done'],
+    );
     assert.deepEqual([1, 6, 7, 8, 9, 10].map(bandForRank), ['live', 'live', 'live', 'history', 'history', 'older']);
   });
 

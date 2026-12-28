@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { writeFile, mkdir, readFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { createTempPaHome, createTempConfig, cleanup } from './helpers.js';
+import { createTempPaHome, createTempConfig, createTempSecrets, cleanup } from './helpers.js';
 import { executeWorker } from '../src/workers.js';
 import type { WorkerConfig } from '../src/types.js';
 
@@ -212,7 +212,7 @@ describe('profile.cli_env injection into worker spawn (worker-exec.ts, profiles 
     const iProcess = body.indexOf('...process.env,');
     const iProfile = body.indexOf('...resolveProfileCliEnvSync(),');
     const iOptsEnv = body.indexOf('...(options.env || {}),');
-    const iGetEnv = body.indexOf('...(options.getEnv?.(worker) ?? {}),');
+    const iGetEnv = body.indexOf('...hopEnv,');
     assert.ok(iProcess >= 0, 'mergedEnv must still spread process.env');
     assert.ok(iProfile >= 0, 'mergedEnv must spread resolveProfileCliEnvSync()');
     assert.ok(iOptsEnv >= 0, 'mergedEnv must still spread options.env');
@@ -221,5 +221,78 @@ describe('profile.cli_env injection into worker spawn (worker-exec.ts, profiles 
       iProcess < iProfile && iProfile < iOptsEnv && iOptsEnv < iGetEnv,
       'merge order: process.env < profile.cli_env < options.env < options.getEnv'
     );
+  });
+});
+
+describe('secret_allowlist is enforced at the spawn seam (worker-exec.ts)', () => {
+  const keys = ['SA_LISTED', 'SA_AMBIENT_KEY', 'SA_SERVICE_ENV_KEY', 'SA_PASSED', 'SA_PLAIN', 'SA_HOP', 'CLAUDE_CODE_OAUTH_TOKEN'];
+  const script = () => writeScript('allowlist-env.js',
+    `process.stdout.write(JSON.stringify(${JSON.stringify(keys)}.filter((k) => process.env[k] !== undefined)));`);
+
+  async function seenBy(overrides: Partial<WorkerConfig>, env: Record<string, string> = {}, ambientClaude?: string): Promise<string[]> {
+    await createTempSecrets(tempDir, ['SA_LISTED=a', 'SA_AMBIENT_KEY=b', 'SA_PASSED=c', 'SA_HOP=d', 'CLAUDE_CODE_OAUTH_TOKEN=from-file'].join('\n'));
+    setAmbient('SA_LISTED', 'a');
+    setAmbient('SA_AMBIENT_KEY', 'b');
+    setAmbient('SA_PLAIN', 'not-a-secret');
+    setAmbient('SA_SERVICE_ENV_KEY', 'not-in-the-file');
+    if (ambientClaude) setAmbient('CLAUDE_CODE_OAUTH_TOKEN', ambientClaude);
+    else deleteAmbient('CLAUDE_CODE_OAUTH_TOKEN');
+    const worker = makeWorker({ command: 'node', args: [await script()], ...overrides });
+    const result = await executeWorker(worker, 'unused', {
+      timeout: 10, resource: 'allowlist', env: { SA_PASSED: 'c', ...env }, getEnv: () => ({ SA_HOP: 'stamp' }),
+    });
+    assert.equal(result.success, true);
+    return JSON.parse(result.output.trim());
+  }
+
+  it('drops unlisted secrets.env keys from both the inherited and the passed env', async () => {
+    assert.deepEqual(await seenBy({ secret_allowlist: ['SA_LISTED'] }), ['SA_LISTED', 'SA_SERVICE_ENV_KEY', 'SA_PLAIN', 'SA_HOP']);
+  });
+
+  it("keeps claude's sign-in when only the service env carries it", async () => {
+    const seen = await seenBy({ name: 'claude', secret_allowlist: ['SA_LISTED'] }, {}, 'service-env');
+    assert.ok(seen.includes('CLAUDE_CODE_OAUTH_TOKEN'));
+  });
+
+  // SA_LISTED stays in both cases: a plain-named setting the install's own
+  // environment already carries (the same carve-out a listed worker gets).
+  for (const [label, overrides] of [['a missing', {}], ['an empty', { secret_allowlist: [] as string[] }]] as const) {
+    it(`${label} list receives no secrets.env key`, async () => {
+      assert.deepEqual(await seenBy(overrides), ['SA_LISTED', 'SA_SERVICE_ENV_KEY', 'SA_PLAIN', 'SA_HOP']);
+    });
+  }
+
+  it("no list: claude's sign-in still arrives, from the service env or the signed-out token", async () => {
+    assert.ok((await seenBy({ name: 'claude' }, {}, 'service-env')).includes('CLAUDE_CODE_OAUTH_TOKEN'));
+    await mkdir(join(tempDir, 'auth'), { recursive: true });
+    await writeFile(join(tempDir, 'auth', 'claude-signed-out'), 'x', 'utf8');
+    await writeFile(join(tempDir, 'claude-oauth-token'), 'long-lived', 'utf8');
+    assert.ok((await seenBy({ name: 'claude' }, { CLAUDE_CODE_OAUTH_TOKEN: 'long-lived' })).includes('CLAUDE_CODE_OAUTH_TOKEN'));
+  });
+
+  it('no list: warns once per worker, with names and never values', async () => {
+    const warnings: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+    try {
+      await seenBy({ name: 'warnme' });
+      await seenBy({ name: 'warnme' });
+      await seenBy({ name: 'listed-quiet', secret_allowlist: ['SA_LISTED'] });
+    } finally {
+      console.warn = original;
+    }
+    const about = warnings.filter((w) => w.includes('no secret_allowlist'));
+    assert.equal(about.length, 1, about.join('\n'));
+    assert.match(about[0], /'warnme'.*SA_AMBIENT_KEY.*secret_allowlist/);
+    assert.doesNotMatch(about[0], /from-file|listed-quiet/);
+  });
+
+  it('keeps the signed-out claude token the framework injects', async () => {
+    await mkdir(join(tempDir, 'auth'), { recursive: true });
+    await writeFile(join(tempDir, 'auth', 'claude-signed-out'), 'x', 'utf8');
+    await writeFile(join(tempDir, 'claude-oauth-token'), 'long-lived', 'utf8');
+    const seen = await seenBy({ name: 'claude', secret_allowlist: ['SA_LISTED'] }, { CLAUDE_CODE_OAUTH_TOKEN: 'long-lived' });
+    assert.ok(seen.includes('CLAUDE_CODE_OAUTH_TOKEN'));
+    assert.ok(!(await seenBy({ name: 'claude', secret_allowlist: ['SA_LISTED'] }, { CLAUDE_CODE_OAUTH_TOKEN: 'from-file' })).includes('CLAUDE_CODE_OAUTH_TOKEN'));
   });
 });

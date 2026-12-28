@@ -113,6 +113,19 @@ process.env.PA_TEST_LOG_HOME = suiteHome;
 // legitimately holds it, hanging for the full GIT_LOCK_WAIT_MS wait. Always override.
 process.env.PA_HOME = suiteHome;
 
+// Stand-in helpers that loop until killed outlived a test run that was cut off (dozens piled up
+// and starved the machine). Every node process started below this one now exits by itself once
+// this test process is gone: NODE_OPTIONS carries the watcher, so no fixture has to remember it.
+process.env.PA_TEST_OWNER_PID = String(process.pid);
+if (!process.env.NODE_OPTIONS?.includes('PA_TEST_OWNER_PID')) {
+  const watch =
+    'const o=Number(process.env.PA_TEST_OWNER_PID);' +
+    'if(o>0&&o!==process.pid)setInterval(()=>{try{process.kill(o,0)}catch(e){if(e.code==="ESRCH")process.exit(0)}},1000).unref()';
+  process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, `--import=data:text/javascript,${encodeURIComponent(watch)}`]
+    .filter(Boolean)
+    .join(' ');
+}
+
 // Each test file runs in its own process, so each gets (and removes) its own
 // suite home. Best-effort: never let teardown fail a run.
 process.on('exit', () => {

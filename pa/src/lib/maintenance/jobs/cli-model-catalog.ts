@@ -68,7 +68,6 @@ import { writeFileAtomic } from '../../atomic-write.js';
 import { readObservedTunableValues } from '../../tunables-observed.js';
 import { catalogContentHealth, modelCatalogPath, readModelCatalogFile } from '../../model-catalog.js';
 import type { CatalogWorkerEntry, ModelCatalogFile, RosterStatus } from '../../model-catalog.js';
-import { modelCapabilitiesPath, readModelCapabilitiesFile, uncapabilityedLiveIds } from '../../model-capabilities.js';
 import { SHIPPED_PROFILES } from '../../model-router/profiles-shipped.js';
 import type { WorkerConfig } from '../../../types.js';
 import type { MaintenanceJob, MaintenanceJobContext, MaintenanceJobResult } from '../types.js';
@@ -208,6 +207,8 @@ interface RosterEntry {
   declaredModels: string[];
   /** Raw tunables block, reused for the observed scan (getTunableSpec shape). */
   tunables: unknown;
+  /** secrets.env keys this worker may receive; the probe obeys it like a run. */
+  secretAllowlist: string[];
 }
 
 /** One parsed devin model variant: what the roster renders and how the free
@@ -239,15 +240,12 @@ export interface BuildCatalogResult {
   /** Per-worker resolution failures — the job surfaces them in its detail. */
   skipped: Array<{ worker: string; reason: string }>;
   /**
-   * Run-report detail for the catalog pass: per-worker live/deprecated counts,
-   * the skipped list, and `uncapabilityed` — live ids with no capabilities
-   * entry in the runtime overlay OR the shipped seed (model-capability-SOT
-   * §WP-4). Read-only addition: the catalog file's shape is unchanged.
+   * Run-report detail for the catalog pass: per-worker live/deprecated counts
+   * and the skipped list.
    */
   detail: {
     counts: Record<string, { live: number; deprecated: number }>;
     skipped: Array<{ worker: string; reason: string }>;
-    uncapabilityed: string[];
   };
 }
 
@@ -285,7 +283,7 @@ function readRoster(configPath: string): RosterEntry[] {
       modelSpec !== null && typeof modelSpec === 'object' && !Array.isArray(modelSpec)
         ? stringList((modelSpec as Record<string, unknown>)['values'])
         : [];
-    out.push({ name: w['name'], declaredModels, tunables });
+    out.push({ name: w['name'], declaredModels, tunables, secretAllowlist: stringList(w['secret_allowlist']) });
   }
   return out;
 }
@@ -305,7 +303,10 @@ function stringList(value: unknown): string[] {
  * `timeoutMs` (falls back to PROBE_TIMEOUT_MS_FALLBACK when unset). Any failure
  * resolves null; the caller falls back to the stale cached lineup.
  */
-async function spawnProbe(cli: string, args: string[], timeoutMs: number = PROBE_TIMEOUT_MS_FALLBACK): Promise<string | null> {
+async function spawnProbe(cli: string, args: string[], secretAllowlist: string[], timeoutMs: number = PROBE_TIMEOUT_MS_FALLBACK): Promise<string | null> {
+  const { stripUnlistedSecrets } = await import('../../../worker-exec.js');
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  stripUnlistedSecrets(env, { name: cli, command: cli, args, check: '', priority: 0, rate_limit_patterns: [], secret_allowlist: secretAllowlist });
   return await new Promise<string | null>((resolve) => {
     let settled = false;
     const done = (value: string | null): void => {
@@ -314,7 +315,7 @@ async function spawnProbe(cli: string, args: string[], timeoutMs: number = PROBE
       resolve(value);
     };
     try {
-      const child = spawn(cli, args, { shell: true, windowsHide: true, timeout: timeoutMs });
+      const child = spawn(cli, args, { shell: true, windowsHide: true, timeout: timeoutMs, env });
       let stdout = '';
       child.stdout?.on('data', (chunk: Buffer) => {
         stdout += chunk.toString('utf8');
@@ -1674,7 +1675,7 @@ export async function buildModelCatalogDetailed(opts: BuildCatalogOptions = {}):
     ((cli: string): Promise<string | null> => {
       const entry = PROBED_CLIS[cli];
       if (!entry) return Promise.resolve(null);
-      return spawnProbe(cli, entry.args, entry.timeoutMs);
+      return spawnProbe(cli, entry.args, roster.find((w) => w.name === cli)?.secretAllowlist ?? [], entry.timeoutMs);
     });
 
   const workers: Record<string, CatalogWorkerEntry> = {};
@@ -1718,12 +1719,7 @@ export async function buildModelCatalogDetailed(opts: BuildCatalogOptions = {}):
   for (const [worker, entry] of Object.entries(file.workers)) {
     counts[worker] = { live: entry.live.length, deprecated: Object.keys(file.deprecated[worker] ?? {}).length };
   }
-  // Flag live ids no capabilities source knows — runtime overlay first, then
-  // the shipped seed (read from `home` so the opts.home override is honored).
-  // These degrade safely (no strengths) and need operator authoring.
-  const runtime = readModelCapabilitiesFile(modelCapabilitiesPath(home));
-  const uncapabilityed = uncapabilityedLiveIds(file, runtime, SHIPPED_PROFILES.models);
-  return { file, skipped, detail: { counts, skipped, uncapabilityed } };
+  return { file, skipped, detail: { counts, skipped } };
 }
 
 /** Per-worker resolution. Undefined = no catalog entry for this worker. */

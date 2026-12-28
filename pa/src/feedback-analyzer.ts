@@ -259,7 +259,7 @@ export async function analyzeFeedbackRules(
     });
 
     if (!result.success) {
-      // Log but don't throw — lane failure is noise, the weekly digest surfaces pending rules
+      // Log but don't throw — lane failure is noise; `pa rules list` shows pending rules
       console.error('[feedback-analyzer] rules lane LLM failed:', result.error);
       return;
     }
@@ -374,7 +374,11 @@ export async function analyzeFeedbackPatterns(
   days: number = 14,
   runner: typeof runWithFailover = runWithFailover
 ): Promise<DraftProposal[]> {
-  const turns = await readRecentConversations(days);
+  // The nightly run awaits this beside its other passes: an unreadable ledger must not end it.
+  const turns = await readRecentConversations(days).catch((err: unknown) => {
+    console.error('[feedback-analyzer] could not read operator messages:', err instanceof Error ? err.message : String(err));
+    return [];
+  });
 
   if (turns.length === 0) return [];
 

@@ -136,3 +136,19 @@ test('readBacklogPrefix: manifest value honoured, invalid or absent falls back t
   assert.equal(readBacklogPrefix(bad), 'AI');
   assert.equal(readBacklogPrefix(join(base, 'nonexistent')), 'AI');
 });
+
+test('a status change for an old AI- number reaches the AI entry, not the same number under the new prefix', async () => {
+  const L = makeRepo('legacy', { kind: 'profile', contract: 1, profile: 'x', backlog_prefix: 'PA' });
+  const section = (name: string, id: string) =>
+    `# Open Items\n\n## ${name}\n\n#### [${id}] item\nBug / P3 / OPEN — untouched.\n`;
+  rmSync(join(L, 'backlog', 'open-work.md'));
+  writeFileSync(join(L, 'backlog', 'open-old.md'), section('old', 'AI-157'));
+  writeFileSync(join(L, 'backlog', 'open-new.md'), section('new', 'PA-157'));
+  sh(L, 'add', '-A');
+  sh(L, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'two prefixes');
+  const seam = { repoRootFn: async () => L };
+  await backlogCommand(['status', '--target', 'AI-157', '--status-line', 'Bug / P3 / DONE — closed.', '--session', 'wp15'], seam);
+  await runBacklogFragmentsDrain(ctx, { ...drainDeps, ...seam });
+  assert.match(readFileSync(join(L, 'backlog', 'open-old.md'), 'utf8'), /DONE — closed/);
+  assert.equal(readFileSync(join(L, 'backlog', 'open-new.md'), 'utf8'), section('new', 'PA-157'));
+});

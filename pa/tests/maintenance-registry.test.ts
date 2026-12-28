@@ -36,8 +36,10 @@ describe('MAINTENANCE_JOBS registry', () => {
   // 2026-12-24 (shared Models-page settings): +settings-sync → 73.
   // 2026-12-24 (one subscription, one allowance): +usage-share → 74.
   // 2026-12-24 (one computer owns the shared limits): -settings-sync, -usage-share, +shared-limits-check → 73.
-  it('registry declares 73 jobs (73 pa + 0 bot) with the expected names', () => {
-    assert.equal(MAINTENANCE_JOBS.length, 73);
+  // 2026-12-25 (Claude sign-in): +claude-signin-check (hourly; reminder and sign-in card) → 74.
+  // 2026-12-28 (live mode reviews itself): +live-mode-review (a review turn after a spoken session) → 75.
+  it('registry declares 75 jobs (75 pa + 0 bot) with the expected names', () => {
+    assert.equal(MAINTENANCE_JOBS.length, 75);
     const names = MAINTENANCE_JOBS.map((j) => j.name).sort();
     assert.deepEqual(names, [
       'alert-census',
@@ -54,6 +56,7 @@ describe('MAINTENANCE_JOBS registry', () => {
       'bus-prune',
       'c-disk-floor-watchdog',
       'claude-cli-refresh',
+      'claude-signin-check',
       'cli-model-catalog',
       'clobber-sentinel',
       'condition-resume-watch',
@@ -71,6 +74,7 @@ describe('MAINTENANCE_JOBS registry', () => {
       'knowledge-publish',
       'lane-progress-watch',
       'lane-silence-watchdog',
+      'live-mode-review',
       'model-arrival-autopilot',
       'model-profile-recalibrate',
       'model-profile-research',
@@ -145,8 +149,8 @@ describe('MAINTENANCE_JOBS registry', () => {
     );
   });
 
-  it('splits jobs correctly by host (73 pa, 0 bot)', () => {
-    assert.equal(jobsForHost('pa').length, 73);
+  it('splits jobs correctly by host (75 pa, 0 bot)', () => {
+    assert.equal(jobsForHost('pa').length, 75);
     assert.equal(jobsForHost('bot').length, 0);
     assert.deepEqual(jobsForHost('bot').map((j) => j.name), []);
   });

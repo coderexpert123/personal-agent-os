@@ -71,7 +71,15 @@ export const DEFAULT_BACKLOG_PREFIX = 'AI';
 /** `status` target shape: AI keeps today's exactly-3-digit rule (byte-for-byte);
  *  any other prefix accepts 1+ digits (a fresh work backlog starts at WK-1). */
 function targetIdRe(prefix: string): RegExp {
-  return new RegExp(prefix === DEFAULT_BACKLOG_PREFIX ? `^${prefix}-\\d{3}$` : `^${prefix}-\\d+$`);
+  return prefix === DEFAULT_BACKLOG_PREFIX
+    ? new RegExp(`^${prefix}-\\d{3}$`)
+    : new RegExp(`^(?:${prefix}-\\d+|${DEFAULT_BACKLOG_PREFIX}-\\d{3})$`);
+}
+
+/** `PA-57` → its parts. Numbers repeat across prefixes, so both are the id. */
+export function splitTargetId(target: string): { prefix: string; id: number } {
+  const cut = target.lastIndexOf('-');
+  return { prefix: target.slice(0, cut), id: parseInt(target.slice(cut + 1), 10) };
 }
 
 function errnoCode(err: unknown): string | undefined {
@@ -147,6 +155,8 @@ export function parseFragment(raw: string, prefix: string = DEFAULT_BACKLOG_PREF
 // ---------------------------------------------------------------------------
 
 export interface BacklogEntry {
+  /** `AI` in `[AI-nnn]`: the profile's prefix, or the one it used before. */
+  prefix: string;
   /** Numeric nnn of the `[AI-nnn]` heading id. */
   id: number;
   title: string;
@@ -195,6 +205,8 @@ export function parseBacklog(content: string, prefix: string = DEFAULT_BACKLOG_P
     }
   }
 
+  // A profile with its own prefix keeps the entries filed before it had one.
+  const entryRe = new RegExp(`^#### \\[(${prefix}|${DEFAULT_BACKLOG_PREFIX})-(\\d+)\\] (.*)$`);
   const sections: BacklogSection[] = [];
   for (let i = openIdx + 1; i < archIdx; i++) {
     const m = /^## (.+)$/.exec(lines[i].trim());
@@ -209,12 +221,12 @@ export function parseBacklog(content: string, prefix: string = DEFAULT_BACKLOG_P
     }
     const entries: BacklogEntry[] = [];
     for (let j = headingLine + 1; j < endIndex; j++) {
-      const e = new RegExp(`^#### \\[${prefix}-(\\d+)\\] (.*)$`).exec(lines[j]);
+      const e = entryRe.exec(lines[j]);
       if (!e) continue;
       const paraStart = j + 1;
       let paraEnd = paraStart - 1;
       while (paraEnd + 1 < endIndex && lines[paraEnd + 1].trim() !== '') paraEnd++;
-      entries.push({ id: parseInt(e[1], 10), title: e[2], headingLine: j, paraStart, paraEnd });
+      entries.push({ prefix: e[1], id: parseInt(e[2], 10), title: e[3], headingLine: j, paraStart, paraEnd });
     }
     sections.push({ name: m[1], headingLine, endIndex, entries });
   }
@@ -312,12 +324,11 @@ function applyStatus(
   model: BacklogModel,
   fragment: BacklogFragment,
   stem: string,
-  prefix: string,
 ): { ok: true; content: string } | { ok: false; error: string } {
-  const targetId = parseInt(String(fragment.target).slice(prefix.length + 1), 10);
+  const target = splitTargetId(String(fragment.target));
   const hits: BacklogEntry[] = [];
   for (const sec of model.sections) {
-    for (const e of sec.entries) if (e.id === targetId) hits.push(e);
+    for (const e of sec.entries) if (e.id === target.id && e.prefix === target.prefix) hits.push(e);
   }
   // Archived ids are out of reach by construction — parseBacklog only models
   // open items, so an archived target reads as unknown.
@@ -345,7 +356,7 @@ function applyFragment(
 ): { ok: true; content: string } | { ok: false; error: string } {
   return fragment.verb === 'add'
     ? applyAdd(model, fragment, stem, assignedId, prefix)
-    : applyStatus(model, fragment, stem, prefix);
+    : applyStatus(model, fragment, stem);
 }
 
 export interface MergeFragmentInput {

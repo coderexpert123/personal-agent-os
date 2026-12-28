@@ -22,8 +22,9 @@
  *      relaunched (up to MAX_RELAUNCH_COUNT attempts, each one LOGGED — a
  *      restart is not a problem, 2026-12-17); after the third attempt the
  *      record becomes 'exhausted_retries' and ONE attention row says so.
- *      A relaunch that THROWS leaves the record pending (the next pass
- *      retries) — it never escapes the job; and the record is re-read from
+ *      A relaunch that THROWS counts as one of those attempts (a restart that
+ *      can never work must reach the attention row, not retry in silence) and
+ *      never escapes the job; and the record is re-read from
  *      disk directly before the exhausted/relaunch judgment, so a lane
  *      cancelled mid-pass is neither marked exhausted nor resurrected. A
  *      record whose bound `laneTaskId` is a vi- task in
@@ -73,22 +74,25 @@
  * and status-file lifecycle and is the only writer of lane-launches.json.
  */
 
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { paHome } from '../../../paths.js';
 import { isProcessAlive } from '../../../worker-pids.js';
-import { killProcessTree } from '../../../process-tree.js';
+import { killProcessTree, parseElapsedSeconds } from '../../../process-tree.js';
 import { log } from '../../log.js';
 import { notifyUser } from '../../notify.js';
 import { voiceInboxTerminalTaskIds } from '../../voice-inbox-ledger.js';
@@ -199,6 +203,8 @@ export interface LaneLaunchRecord {
   /** The voice task the run's progress posts into; a relaunch reuses it. */
   laneTaskId?: string;
   conversationId?: string;
+  /** The runner script that registered the run; a restart outside Windows uses it. */
+  runner?: string;
   finishedAt?: string;
 }
 
@@ -213,6 +219,8 @@ export interface LaneRelaunchRequest {
   logDir?: string;
   /** Skip the briefs the dead run already completed (launcher `-Resume` -> runner LANE_RESUME=1). */
   resume?: boolean;
+  /** The recorded runner script (used where there is no launch-lane.ps1). */
+  runner?: string;
 }
 
 /** Structural view of `NotifyOpts` (that type is not exported by notify.ts,
@@ -402,9 +410,15 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** Relaunch through the ps1's own WMI launch path; stdout's last line is the
- *  new bash pid (the ps1 prints the pid and nothing else on stdout). */
-async function defaultRelaunch(req: LaneRelaunchRequest): Promise<number> {
+/** Windows relaunches through the ps1's own WMI launch path; stdout's last line is the new
+ *  bash pid. Elsewhere the runner script itself is started detached with the launcher's
+ *  environment. Resolves the new pid, throws when nothing could be started. */
+export async function defaultRelaunch(
+  req: LaneRelaunchRequest,
+  repoRoot: string | null = LANE_REPO_ROOT,
+  platform: NodeJS.Platform = process.platform
+): Promise<number> {
+  if (platform !== 'win32') return startRunnerDetached(req, repoRoot);
   const { stdout } = await promisify(execFile)(
     POWERSHELL_EXE,
     [
@@ -438,11 +452,52 @@ async function defaultRelaunch(req: LaneRelaunchRequest): Promise<number> {
   return pid;
 }
 
-/** Start time of a live Windows pid via one hidden PowerShell call; null on any failure (fail open:
- *  an unknown start time means "trust the pid-alive answer"). */
-function processStartMs(pid: number): number | null {
-  if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) return null;
+async function startRunnerDetached(req: LaneRelaunchRequest, repoRoot: string | null): Promise<number> {
+  if (!repoRoot) throw new Error('the framework folder could not be located');
+  // Only the two known runners: the registry file is data, never a command to run.
+  const runner = req.runner === 'lane-v2.sh' ? 'lane-v2.sh' : 'lane.sh';
+  const script = join(repoRoot, 'pa', 'scripts', 'free-stack', runner);
+  if (!existsSync(script)) throw new Error(`runner script missing: ${script}`);
+  const logDir = req.logDir ?? join(repoRoot, 'scratch', 'urb-logs');
+  mkdirSync(logDir, { recursive: true });
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    // a scheduler's PATH is minimal: keep this node and the user's own tools reachable
+    PATH: [dirname(process.execPath), process.env.PATH ?? '', join(homedir(), '.local', 'bin')].join(delimiter),
+    BRIEFS_DIR: req.briefs,
+    LANE_LABEL: req.label,
+    LANE_LOG_DIR: logDir,
+  };
+  delete env.PA_REPO_ROOT;
+  delete env.LANE_TASK_ID;
+  delete env.LANE_RESUME;
+  if (req.laneTaskId) env.LANE_TASK_ID = req.laneTaskId;
+  if (req.resume) env.LANE_RESUME = '1';
+  const out = openSync(join(logDir, `lane-${req.label.replace(/[^A-Za-z0-9._-]/g, '_')}.out`), 'a');
   try {
+    const child = spawn('bash', [script, req.queue], { cwd: repoRoot, env, detached: true, stdio: ['ignore', out, out] });
+    await new Promise<void>((resolve, reject) => {
+      child.once('spawn', () => resolve());
+      child.once('error', reject);
+    });
+    child.unref();
+    if (!child.pid) throw new Error('bash started without a process id');
+    return child.pid;
+  } finally {
+    closeSync(out);
+  }
+}
+
+/** Start time of a live pid (Windows: one hidden PowerShell call; elsewhere `ps` elapsed time); null on
+ *  any failure (fail open: an unknown start time means "trust the pid-alive answer"). */
+function processStartMs(pid: number): number | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    if (process.platform !== 'win32') {
+      const out = execFileSync('ps', ['-o', 'etime=', '-p', String(pid)], { timeout: 15_000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      const seconds = parseElapsedSeconds(out.trim());
+      return Number.isNaN(seconds) ? null : Date.now() - seconds * 1000;
+    }
     const out = execFileSync(
       POWERSHELL_EXE,
       [
@@ -805,7 +860,7 @@ export async function runLaneSilenceWatchdog(
           now,
           `lane-watchdog:${label}:exhausted`,
           'Background job could not be restarted: ' + label,
-          'It stopped three times and was not started again.',
+          'It did not keep running after three restart attempts.',
           rec
         );
         continue;
@@ -820,6 +875,7 @@ export async function runLaneSilenceWatchdog(
           ...(statusFile && logDir !== LAUNCHER_DEFAULT_LOG_DIR ? { logDir } : {}),
           // a run that DIED mid-queue must not redo the briefs it already completed
           ...(mode === 'died' ? { resume: true } : {}),
+          ...(typeof rec.runner === 'string' && rec.runner ? { runner: rec.runner } : {}),
         });
         rec.launchedAt = new Date(now).toISOString();
         rec.relaunchCount = relaunchCount + 1;
@@ -844,9 +900,11 @@ export async function runLaneSilenceWatchdog(
           maxAttempts: MAX_RELAUNCH_COUNT,
         });
       } catch (err) {
-        // Leave it as is: the next pass re-enters this branch (still silent/dead,
-        // still under the relaunch cap) and tries again.
-        d.log('warn', 'relaunch failed; launch record left as is', {
+        // The attempt counts: the next pass tries again, and at the cap the attention row says
+        // the job could not be restarted (an uncounted failure retried silently for ever).
+        rec.relaunchCount = relaunchCount + 1;
+        changed.add(key);
+        d.log('warn', 'relaunch failed', {
           label,
           error: errorText(err),
         });

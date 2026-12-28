@@ -165,6 +165,7 @@ const FAMILY_LABELS: Record<string, string> = {
   [SYSTEMIC_FAMILY.routingBlind]: 'Routing without knowing the remaining allowance',
   [SYSTEMIC_FAMILY.routingCorrections]: 'Answers you had to correct more often than before',
   [SYSTEMIC_FAMILY.notesUnread]: 'The nightly notes run not reading conversations',
+  [SYSTEMIC_FAMILY.resetZoneGuessed]: 'A usage limit reset time read with a guessed time zone',
 };
 
 export function familyLabel(key: string): string {

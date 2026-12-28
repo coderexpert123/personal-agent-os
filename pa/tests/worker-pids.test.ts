@@ -2,8 +2,10 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { access, readFile, mkdir, writeFile, unlink, rm } from 'fs/promises';
 import { join } from 'path';
-import { createTempPaHome, cleanup } from './helpers.js';
+import { spawnFamily, createTempPaHome, cleanup } from './helpers.js';
 import { flushLog } from '../src/lib/log.js';
+import * as identity from '../src/worker-pids.js';
+import type { ProcessRecord } from '../src/process-tree.js';
 
 async function readLogRows(dir: string): Promise<Array<{ module?: string; message?: string; level?: string; [k: string]: unknown }>> {
   await flushLog();
@@ -132,7 +134,9 @@ describe('worker-pids', () => {
 
     // A real live process standing in for a CLI child that outlived its shell
     // wrapper (2026-07-04: cmd wrapper dead, claude alive → reaper false-negative)
-    const orphan = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    // A real orphan: a short-lived parent started it and is gone.
+    const { parent, child } = await spawnFamily(false);
+    const orphan = { pid: child, kill: (sig: NodeJS.Signals) => process.kill(child, sig) };
     try {
       await new Promise((r) => setTimeout(r, 200));
       assert.ok(orphan.pid && isProcessAlive(orphan.pid), 'stand-in orphan must be running');
@@ -143,7 +147,7 @@ describe('worker-pids', () => {
       await writeFile(
         join(pidsDir, '999993.json'),
         JSON.stringify({
-          pid: 999993, spawnedBy: 999999, worker: 'codex', skill: 'test',
+          pid: parent, spawnedBy: 999999, worker: 'codex', skill: 'test',
           startedAt: new Date().toISOString(), descendants: [orphan.pid],
         }),
         'utf8'
@@ -240,7 +244,9 @@ describe('worker-pids: AI-114 harvest-window protection', () => {
 
     // Real stand-in for the CLI child a crashed-instance dispatch is still
     // waiting to harvest a reply from (AI-095's 45-minute window).
-    const orphan = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    // A real orphan: a short-lived parent started it and is gone.
+    const { parent, child } = await spawnFamily(false);
+    const orphan = { pid: child, kill: (sig: NodeJS.Signals) => process.kill(child, sig) };
     try {
       await new Promise((r) => setTimeout(r, 200));
       assert.ok(orphan.pid && isProcessAlive(orphan.pid), 'stand-in must be running');
@@ -252,7 +258,7 @@ describe('worker-pids: AI-114 harvest-window protection', () => {
       await writeFile(
         join(pidsDir, '999988.json'),
         JSON.stringify({
-          pid: 999988, spawnedBy: 999999, worker: 'agy', skill: 'topic--999_1',
+          pid: parent, spawnedBy: 999999, worker: 'agy', skill: 'topic--999_1',
           startedAt, descendants: [orphan.pid], harvestUntil,
         }),
         'utf8'
@@ -302,7 +308,9 @@ describe('worker-pids: AI-114 harvest-window protection', () => {
   it('no harvestUntil → killed exactly as today (regression guard for `pa run`)', async () => {
     const { cleanupOrphanedWorkers, isProcessAlive } = await import('../src/worker-pids.js');
     const { spawn } = await import('child_process');
-    const orphan = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    // A real orphan: a short-lived parent started it and is gone.
+    const { parent, child } = await spawnFamily(false);
+    const orphan = { pid: child, kill: (sig: NodeJS.Signals) => process.kill(child, sig) };
     try {
       await new Promise((r) => setTimeout(r, 200));
       const pidsDir = join(dir, 'worker-pids');
@@ -310,7 +318,7 @@ describe('worker-pids: AI-114 harvest-window protection', () => {
       await writeFile(
         join(pidsDir, '999985.json'),
         JSON.stringify({
-          pid: 999985, spawnedBy: 999999, worker: 'agy', skill: 'topic--999_3',
+          pid: parent, spawnedBy: 999999, worker: 'agy', skill: 'topic--999_3',
           startedAt: new Date().toISOString(), descendants: [orphan.pid],
         }),
         'utf8'
@@ -332,7 +340,9 @@ describe('worker-pids: AI-114 harvest-window protection', () => {
   it('corrupt/unparseable harvestUntil fails closed (treated as no protection)', async () => {
     const { cleanupOrphanedWorkers, isProcessAlive } = await import('../src/worker-pids.js');
     const { spawn } = await import('child_process');
-    const orphan = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    // A real orphan: a short-lived parent started it and is gone.
+    const { parent, child } = await spawnFamily(false);
+    const orphan = { pid: child, kill: (sig: NodeJS.Signals) => process.kill(child, sig) };
     try {
       await new Promise((r) => setTimeout(r, 200));
       const pidsDir = join(dir, 'worker-pids');
@@ -340,7 +350,7 @@ describe('worker-pids: AI-114 harvest-window protection', () => {
       await writeFile(
         join(pidsDir, '999984.json'),
         JSON.stringify({
-          pid: 999984, spawnedBy: 999999, worker: 'agy', skill: 'topic--999_4',
+          pid: parent, spawnedBy: 999999, worker: 'agy', skill: 'topic--999_4',
           startedAt: new Date().toISOString(), descendants: [orphan.pid], harvestUntil: 'not-a-valid-date',
         }),
         'utf8'
@@ -398,4 +408,96 @@ describe('worker-pids: AI-114 harvest-window protection', () => {
       try { phantom.kill('SIGKILL'); } catch { /* already dead — expected */ }
     }
   });
+});
+
+describe('worker-pids: one identity rule (verifiedEntryDescendants / verifiedEntryPids)', () => {
+  const T0 = Date.parse('2026-12-24T10:00:00.000Z');
+  const entry = (over: Record<string, unknown> = {}): identity.WorkerPidEntry =>
+    ({ pid: 100, spawnedBy: 1, worker: 'claude', skill: 's', startedAt: new Date(T0).toISOString(), descendants: [101], ...over });
+  const rec = (parentPid: number, createdMs?: number): ProcessRecord =>
+    ({ parentPid, cmdline: 'node', ...(createdMs === undefined ? {} : { createdMs }) });
+  const snap = (...rows: Array<[number, ProcessRecord]>): Map<number, ProcessRecord> => new Map(rows);
+  const verified = (e: identity.WorkerPidEntry, s: Map<number, ProcessRecord>, plat: NodeJS.Platform): number[] =>
+    identity.verifiedEntryDescendants(e, [101], s, plat);
+
+  for (const plat of ['win32', 'darwin'] as const) {
+    it(`${plat}: no record, or created before the run, never counts`, () => {
+      assert.deepEqual(verified(entry(), snap(), plat), []);
+      assert.deepEqual(verified(entry(), snap([101, rec(100, T0 - 6_000)]), plat), []);
+    });
+
+    it(`${plat}: a creation time that differs from the recorded one by over 5 s is another process`, () => {
+      const e = entry({ descendantsCreatedMs: { '101': T0 + 1_000 } });
+      assert.deepEqual(verified(e, snap([101, rec(100, T0 + 60_000)]), plat), []);
+      assert.deepEqual(verified(e, snap([101, rec(100, T0 + 4_000)]), plat), [101]);
+    });
+
+    it(`${plat}: the child of a process that took the wrapper pid is not the worker's`, () => {
+      const wrapper: [number, ProcessRecord] = [100, rec(1, T0 + 10 * 60_000)];
+      assert.deepEqual(verified(entry(), snap(wrapper, [101, rec(100, T0 + 11 * 60_000)]), plat), []);
+      // A grandchild of that impostor, through a recorded intermediate.
+      const deep = entry({ descendants: [101, 102] });
+      assert.deepEqual(identity.verifiedEntryDescendants(deep, [101], snap(wrapper, [102, rec(100, T0 + 11 * 60_000)], [101, rec(102, T0 + 12 * 60_000)]), plat), []);
+      // Older than the impostor: a real child of the wrapper that had the pid before.
+      assert.deepEqual(verified(entry(), snap(wrapper, [101, rec(100, T0 + 1_000)]), plat), [101]);
+    });
+  }
+
+  it('off Windows a recorded pid with its recorded creation time counts under any parent (subreaper)', () => {
+    const e = entry({ descendantsCreatedMs: { '101': T0 + 1_000 } });
+    const s = snap([101, rec(777, T0 + 2_000)], [777, rec(1, T0 - 60_000)]);
+    assert.deepEqual(verified(e, s, 'darwin'), [101]);
+    assert.deepEqual(verified(e, s, 'linux'), [101]);
+    assert.deepEqual(verified(e, s, 'win32'), []);
+    assert.deepEqual(verified(entry(), s, 'darwin'), [], 'no recorded time: the parent chain decides');
+  });
+
+  it('the parent-pid-1 fallback is only for a pid with no recorded creation time', () => {
+    const s = snap([101, rec(1)]);
+    assert.deepEqual(verified(entry(), s, 'darwin'), [101]);
+    assert.deepEqual(verified(entry({ descendantsCreatedMs: { '101': T0 } }), s, 'darwin'), []);
+    assert.deepEqual(verified(entry(), s, 'win32'), []);
+  });
+
+  it('verifiedEntryPids judges the wrapper by its start window and keeps input order', () => {
+    const e = entry({ descendants: [101, 102] });
+    const rows: Array<[number, ProcessRecord]> = [[101, rec(100, T0 + 1_000)], [102, rec(100, T0 + 2_000)]];
+    assert.deepEqual(identity.verifiedEntryPids(e, [102, 100, 101], snap([100, rec(1, T0 - 1_000)], ...rows), 'win32'), [102, 100, 101]);
+    assert.deepEqual(identity.verifiedEntryPids(e, [100], snap([100, rec(1, T0 + 10 * 60_000)]), 'win32'), []);
+  });
+
+  it('updateWorkerPidDescendants stores creation times and drops them when none are given', async () => {
+    const home = await createTempPaHome();
+    try {
+      await identity.addWorkerPid(entry({ pid: 999_981, spawnedBy: process.pid }));
+      await identity.updateWorkerPidDescendants(999_981, [101], { '101': T0 });
+      assert.deepEqual((await identity.listWorkerPids())[0].descendantsCreatedMs, { '101': T0 });
+      await identity.updateWorkerPidDescendants(999_981, [101]);
+      assert.equal('descendantsCreatedMs' in (await identity.listWorkerPids())[0], false);
+    } finally {
+      await cleanup(home);
+    }
+  });
+});
+
+describe('worker-pids: a stranger holding a dead middle process\'s pid', () => {
+  const T0 = Date.parse('2026-12-24T10:00:00.000Z');
+  const entry: identity.WorkerPidEntry = { pid: 100, spawnedBy: 1, worker: 'claude', skill: 's', startedAt: new Date(T0).toISOString(), descendants: [101, 102] };
+  const rec = (parentPid: number, createdMs?: number): ProcessRecord =>
+    ({ parentPid, cmdline: 'node', ...(createdMs === undefined ? {} : { createdMs }) });
+  // 101 is the real worker, 102 whatever holds its parent's number now, 777 a process outside the entry.
+  const verified = (middle: ProcessRecord, plat: NodeJS.Platform): number[] =>
+    identity.verifiedEntryDescendants(entry, [101], new Map([[101, rec(102, T0 + 5_000)], [102, middle], [777, rec(1, T0 - 60_000)]]), plat);
+
+  for (const plat of ['win32', 'darwin'] as const) {
+    it(`${plat}: a holder younger than its child is not the parent, so the chain ends inside the family`, () => {
+      assert.deepEqual(verified(rec(777, T0 + 60_000), plat), [101]);
+    });
+
+    it(`${plat}: a parent that is older, or no more than 2 s younger, is walked past to a foreign ancestor`, () => {
+      assert.deepEqual(verified(rec(777, T0 + 4_500), plat), []);
+      assert.deepEqual(verified(rec(777, T0 + 6_500), plat), []);
+      assert.deepEqual(verified(rec(777, undefined), plat), [], 'unknown time changes nothing');
+    });
+  }
 });

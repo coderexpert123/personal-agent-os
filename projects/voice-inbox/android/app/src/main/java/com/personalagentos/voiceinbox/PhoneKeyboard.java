@@ -81,6 +81,8 @@ final class PhoneKeyboard {
   }
 
   private static String textOf(AccessibilityNodeInfo field) {
-    return field == null || field.isShowingHintText() || field.getText() == null ? "" : field.getText().toString();
+    if (field == null) return "";
+    return DictationTextCleaner.fieldText(field.getText() == null ? null : field.getText().toString(),
+        field.getHintText() == null ? null : field.getHintText().toString(), field.isShowingHintText());
   }
 }

@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import {
   answerInputRequest,
+  appendEvent,
   createInputRequest,
   createTask,
   getTask,
@@ -68,6 +69,7 @@ const brain = await import('../../../../pa/dist/src/lib/model-router/brain.js');
 const paLog = await import('../../../../pa/dist/src/lib/log.js');
 const conversationEvents = await import('../../../../pa/dist/src/lib/conversation-events.js');
 const steerCompose = await import('../../../../pa/dist/src/lib/steer-compose.js');
+const followupAnswer = await import('../../../../pa/dist/src/lib/model-router/followup-answer.js');
 
 type ThreadRecord = import('../../../../pa/dist/src/lib/lane-engine/thread-store.js').ThreadRecord;
 
@@ -113,6 +115,8 @@ let answerDelayMs = 0;
 let deepAnswerThrows = false;
 let deepReadThrows = false;
 const NOT_FOUND = "I can't find that in this conversation.";
+/** Set by a test that needs the real pa answerer instead of the fake one. */
+let answerImpl: ((ev: FollowupAnswerEvidence, budgetMs: number) => Promise<FollowupAnswer>) | undefined;
 async function fakeAnswer(ev: FollowupAnswerEvidence, budgetMs: number): Promise<FollowupAnswer> {
   answerCalls.push(ev);
   answerBudgets.push(budgetMs);
@@ -411,7 +415,7 @@ function makeFollowupDeps(): FollowupEngineDeps {
     pump: (key) => pumpPwaThreads(key, threadDeps),
     fire: async (key, recs) => { if (!fireBlocked) await firePwaRecords(key, recs, threadDeps); },
     classify: fakeClassify,
-    answer: fakeAnswer,
+    answer: (ev, budgetMs) => (answerImpl ?? fakeAnswer)(ev, budgetMs),
     readNamedSessions: (text: string) => {
       const refs = sessionHistory.findSessionReferences(text);
       if (refs.length === 0) return undefined;
@@ -540,6 +544,7 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     brainBudgets = [];
     brainDelays = [];
     answerCalls = [];
+    answerImpl = undefined;
     answerBudgets = [];
     answerDelayMs = 0;
     deepAnswerThrows = false;
@@ -606,6 +611,98 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     // Windows keeps ledger.sqlite locked for a moment after the last handle closes;
     // only the async rm retries EBUSY (rmSync throws at once), so await it.
     await rm(DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+
+  /** Work of `conv` on a second lane: the record the lane move or replay mints there. */
+  async function mintOnLane(key: string, conv: string, taskId: string): Promise<void> {
+    mkdirSync(workdirOf(key), { recursive: true });
+    const created = await store.createThread(key, {
+      title: 'moved', goal: `[Voice task ${taskId}] Migrate the billing tables`, workdir: workdirOf(key),
+      voiceTaskIds: [taskId], conversationId: conv, startQueued: true,
+    });
+    assert.ok(created.ok);
+  }
+
+  it('S90 a waiting message follows its work to another lane', async () => {
+    const { conv, run } = await startWork('Migrate the billing tables to the new schema');
+    brainSays('README', 'queue');
+    const f = send(conv, "also update the README when you're done");
+    await settle();
+    assert.equal(state(f.task_id), 'queued');
+
+    // The running task moves itself to another lane, as --self-reroute does.
+    db.prepare('UPDATE tasks SET routed_to = ?, worker_cli = NULL, worker_dispatch_id = NULL, worker_resource = NULL WHERE task_id = ?').run('0_9', conv);
+    await mintOnLane('0_9', conv, conv);
+    let most = 0;
+    const watch = setInterval(() => { most = Math.max(most, world.live().length); }, 2);
+    try {
+      world.skipClose = true;
+      world.finish(run);
+      // The record's own close reminders end at once too.
+      const finisher = setInterval(() => { for (const r of world.live()) world.finish(r); }, 5);
+      await engine._waitForThreadExecutionsForTest();
+      clearInterval(finisher);
+      world.skipClose = false;
+      const onOld = world.runs.filter((r) => r.resource.startsWith(`pwa-${KEY}-`) && r.prompt.includes(f.task_id));
+      assert.deepEqual(onOld.map((r) => r.n), [], 'the message never runs on the old lane');
+      for (const r of world.live()) world.finish(r);
+      await engine._waitForThreadExecutionsForTest();
+      await fu.tick();
+      await pumpPwaThreads('0_9', threadDeps);
+      await waitFor(() => world.runs.some((r) => r.resource.startsWith('pwa-0_9-') && r.prompt.includes(f.task_id)), 'the message to reach the new lane');
+    } finally {
+      clearInterval(watch);
+    }
+    const told = world.runs.filter((r) => r.prompt.includes(f.task_id));
+    assert.deepEqual(told.map((r) => r.resource.split('-')[1]), ['0_9'], 'exactly one prompt carries it');
+    assert.ok(most <= 1, `two runs were live at once`);
+    assert.equal(getFollowup(db, tenantId, f.task_id)?.target_key, '0_9');
+  });
+
+  it('S92 a waiting message stays with its work while an old question is open on another lane', async () => {
+    const { conv, run } = await startWork('Migrate the billing tables to the new schema');
+    const old = createTask(db, tenantId, { source: 'text', requestText: 'book the venue', conversationId: conv, supersedeAtJoin: false });
+    transitionTask(db, tenantId, old.task_id, 'routed', { eventKind: 'task.routed', routedTo: '0_9' });
+    transitionTask(db, tenantId, old.task_id, 'running', { eventKind: 'task.progress' });
+    transitionTask(db, tenantId, old.task_id, 'awaiting_input', { eventKind: 'task.input_needed' });
+    brainSays('README', 'queue');
+    const f = send(conv, "also update the README when you're done");
+    await settle();
+    assert.equal(state(f.task_id), 'queued');
+    world.finish(run);
+    await waitFor(async () => { await fu.tick(); await pumpPwaThreads('0_9', threadDeps); return world.runs.some((r) => r.prompt.includes(f.task_id)); }, 'the message to run');
+    const told = world.runs.filter((r) => r.prompt.includes(f.task_id));
+    assert.deepEqual(told.map((r) => r.resource), [`pwa-${KEY}-th1`]);
+    assert.equal(told[0].resumedFrom, run.sessionId);
+  });
+
+  it('S91 a redirect and a progress question reach replayed work on a second lane', async () => {
+    const { conv, run } = await startWork('Migrate the billing tables to MySQL');
+    world.finish(run);
+    await engine._waitForThreadExecutionsForTest();
+    const replay = createTask(db, tenantId, { source: 'text', requestText: 'redo the billing migration', conversationId: conv, supersedeAtJoin: false });
+    transitionTask(db, tenantId, replay.task_id, 'routed', { eventKind: 'task.routed', routedTo: '0_9' });
+    await mintOnLane('0_9', conv, replay.task_id);
+    await pumpPwaThreads('0_9', threadDeps);
+    await waitFor(() => world.runs.length === 2, 'the replayed run to start');
+    await waitFor(async () => (await store.getThread('0_9', 't-1'))?.session?.session_id === world.runs[1].sessionId, 'the replayed run to report its session');
+
+    brainSays('how far', 'ask');
+    const ask = send(conv, 'how far is it?');
+    await settle();
+    await waitFor(async () => { await fu.tick(); return state(ask.task_id) === 'answered'; }, 'the question to be answered');
+    assert.equal(world.runs.length, 2, 'the question starts no run');
+    assert.match(answerCalls.at(-1)?.history ?? '', /run2\b|run 2\b/, 'the answer is read from the run in progress');
+
+    brainSays('Postgres', 'redirect');
+    const f = send(conv, 'actually use Postgres, not MySQL');
+    await settle();
+    clockOffsetMs += 11_000;
+    await fu.tick();
+    await waitFor(() => world.runs.length === 3, 'the corrected run');
+    assert.deepEqual(world.stops, [{ resource: 'pwa-0_9-th1', dispatchId: world.runs[1].dispatchId, killed: 1 }]);
+    assert.equal(world.runs[2].resource, 'pwa-0_9-th1');
+    assert.ok(world.runs[2].prompt.includes(f.task_id), world.runs[2].prompt);
   });
 
   it('S1 After this: queued on the running record, the run is untouched, delivered to the SAME session at the turn boundary', async () => {
@@ -1078,6 +1175,27 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     const completions = (id: string) => (db.prepare("SELECT COUNT(*) AS n FROM events WHERE task_id = ? AND kind = 'task.completed'").get(id) as { n: number }).n;
     assert.equal(completions(a.task_id), 1);
     assert.equal(completions(b.task_id), 1);
+  });
+
+  it('S22p "how is it going" names what was delivered under another message of the run and the newest step of any running message (PA-21)', async () => {
+    const { conv } = await startWork('Compare the two quotes');
+    // A later message the same run took up: the newest running message, so it is "the work".
+    const later = createTask(db, tenantId, { source: 'text', requestText: 'also list the suppliers', conversationId: conv, supersedeAtJoin: false });
+    transitionTask(db, tenantId, later.task_id, 'routed', { eventKind: 'task.routed', routedTo: KEY });
+    transitionTask(db, tenantId, later.task_id, 'running', { eventKind: 'task.progress', eventPayload: { step: 'working' } });
+    appendEvent(db, tenantId, later.task_id, 'task.progress', { summary: 'opened the first quote', payload: { step: 'opened the first quote' } });
+    await new Promise((r) => setTimeout(r, 5));
+    // The run then reports under the first message.
+    assert.equal(await runLedgerScript(REPO_ROOT, 'task_complete.py', ['--task', conv, '--part', 'suppliers', '--title', 'The supplier list', '--long', 'Three suppliers can deliver this month.']), 0);
+    appendEvent(db, tenantId, conv, 'task.progress', { summary: 'compared the delivery dates', payload: { step: 'compared the delivery dates' } });
+    answerImpl = (ev, budgetMs) => followupAnswer.answerFollowupQuestion(ev, { budgetMs }, { modelFn: async () => ({ ok: false }), groqFn: async () => null });
+    brainSays('how is it going', 'ask');
+    const f = send(conv, 'how is it going?');
+    await settle();
+    await waitFor(() => state(f.task_id) === 'answered', 'the progress answer');
+    const answer = String(getTask(db, tenantId, f.task_id)!.result_summary);
+    assert.match(answer, /Already answered: The supplier list\./);
+    assert.match(answer, /latest step: compared the delivery dates\./);
   });
 
   it('S22 worker waiting on the operator + "btw how long will it take?" (D2): an Ask — the question stays open', async () => {
@@ -2146,7 +2264,7 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     assert.equal(world.stops.length, 0);
   });
 
-  it('S60 turn parts: a brain-routed status check is a line, an operator-picked Ask a part, thanks an ack (answer_json.channel)', async () => {
+  it('S60 turn parts: a brain-routed status check and an operator-picked Ask are parts, thanks an ack (answer_json.channel)', async () => {
     const { conv } = await startWork('Migrate the billing tables');
     brainSays('how far', 'ask');
     brainSays('thanks', 'ask');
@@ -2156,7 +2274,7 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     await settle();
     await waitFor(() => [line, part, ack].every((f) => state(f.task_id) === 'answered'), 'all three answers');
     const channel = (f: TaskRow) => (JSON.parse(getFollowup(db, tenantId, f.task_id)!.answer_json!) as { channel: string }).channel;
-    assert.deepEqual([channel(line), channel(part), channel(ack)], ['line', 'part', 'ack']);
+    assert.deepEqual([channel(line), channel(part), channel(ack)], ['part', 'part', 'ack']);
     assert.equal(world.stops.length, 0);
   });
 

@@ -420,7 +420,7 @@ describe('operator model select: prepareLaneDispatch wiring (SPEC §1.10)', () =
       assert.equal(strict.options.noFallback, true,
         'an operator pick must not silently serve the turn on another assistant');
 
-      // The Rohit/Devin incident shape: resolution rejected the pick because
+      // The cooling-pick shape: resolution rejected the pick because
       // the worker was cooling, so decision.manualSelect is absent and the
       // chain contains only other workers. The raw pick still makes the turn
       // exact; failover must not answer it on zclaude instead.

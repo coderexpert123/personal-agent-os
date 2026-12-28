@@ -14,6 +14,8 @@
   <string name="dictation_recording">Recording…</string>
   <string name="dictation_complete">Dictation complete</string>
   <string name="dictation_failed">Dictation failed</string>
+  <string name="dictation_callout_done">Cleaned up by %1$s</string>
+  <string name="dictation_callout_missed">%1$s could not clean this up. Check the names before you send.</string>
   <string name="dictation_copied">Copied — paste where you were typing</string>
   <string name="dictation_channel_name">Dictation</string>
   <string name="dictation_notif_processing">Turning speech into text…</string>
@@ -22,6 +24,7 @@
   <string name="dictation_accessibility_service_description">Types the dictated text into the field you were in. While the red “Assistant is using your phone” banner is up, it also reads the screen for your assistant. It never reads keystrokes.</string>
   <string name="dictation_need_mic_permission">Microphone permission is off — open the app to allow it</string>
   <string name="dictation_need_signin">Sign in to the Voice Inbox app first</string>
+  <string name="dictation_home_signed_out">Your dictation profile is signed out. Open the app and sign in to it.</string>
   <string name="dictation_record_failed">Recording failed</string>
   <string name="dictation_still_transcribing">Still transcribing — try again shortly</string>
   <string name="dictation_still_working">Still working on your last clip — one moment</string>
@@ -40,11 +43,23 @@
   <string name="direct_back_toast">Tailscale is back — using it again</string>
   <string name="profiles_title">Profiles</string>
   <string name="profiles_dictation">Dictation goes to: %1$s</string>
+  <string name="profiles_dictation_gone">a signed-out profile</string>
   <string name="profiles_add">Sign in to another account</string>
+  <string name="phone_control_button">Phone control</string>
+  <string name="phone_control_who">This assistant may control this phone</string>
+  <string name="phone_control_done">Done</string>
+  <string name="full_access_title">Turn on full access?</string>
+  <string name="full_access_body">Live mode and phone jobs may then make payments, read bank and password screens, and type a PIN you say.</string>
+  <string name="full_access_yes">Turn on</string>
+  <string name="full_access_no">Cancel</string>
   <string name="profile_shortcut_missing">That profile is no longer on this phone.</string>
   <string name="signin_failed">Sign-in did not finish. Try again.</string>
   <string name="phone_control_title">Assistant is using your phone. Please don\'t touch.</string>
   <string name="phone_control_stop">Stop</string>
+  <string name="wake_label">Hey buddy</string>
+  <string name="wake_notification">Say \u201cHey buddy\u201d</string>
+  <string name="wake_off">Turn off</string>
+  <string name="wake_locked">Your phone is locked, so I can\u2019t do that on it.</string>
   <string name="live_mode_label">Live mode</string>
   <string name="live_mode_shortcut">Live mode: talk to your phone</string>
   <string name="live_mode_notification">Listening. Say \u201cstop listening\u201d to switch it off.</string>
@@ -61,4 +76,11 @@
   <string name="live_mode_need_service">Live mode needs the Voice Inbox accessibility service switched on</string>
   <string name="touch_backup_label">Voice Inbox backup touch</string>
   <string name="touch_backup_description">Lets live mode make a touch when the computer cannot. Off unless that happens.</string>
+  <string name="sign_in_card_title">Sign in to your assistant</string>
+  <string name="sign_in_card_message">Sign in once with your Google account.</string>
+  <string name="sign_in_card_button">Sign in</string>
+  <string name="phone_control_step_title">One more step</string>
+  <string name="phone_control_step_message">In the list that opens, choose Voice Inbox and switch it on. You can switch it off the same way.</string>
+  <string name="phone_control_step_open">Open settings</string>
+  <string name="phone_control_step_later">Not now</string>
 </resources>

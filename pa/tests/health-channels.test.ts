@@ -5,7 +5,6 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import {
   checkSecrets,
-  checkConversationLog,
   checkRefIdLogging,
   checkChannelEngine,
 } from '../src/commands/health.js';
@@ -105,12 +104,6 @@ describe('channel-aware health verdicts (W5 WP-3, D13; post-WP-12)', () => {
   });
 
   // ---- the log/traffic checks (mode arms died at WP-12; the plain reads stay) ----
-
-  it('conversation-log absent ⇒ WARN fresh-install line (no bot copy to create it)', async () => {
-    const conv = await checkConversationLog();
-    assert.equal(conv.status, 'WARN');
-    assert.match(conv.detail, /missing/);
-  });
 
   it('ref-id-logging with no message-sent rows ⇒ WARN absence line (idle arms gone)', async () => {
     await writeFile(join(home, 'app.log.jsonl'), '{"level":"info","message":"boot"}\n');

@@ -54,7 +54,7 @@ SUMMARY_QUEUED = "Waiting for the current task — next up"
 SUMMARY_REDIRECTED = "Took over from your earlier message"
 SUMMARY_STARTED = "The earlier work had already finished — started right away"
 SUMMARY_REDIRECT_CANCEL = "Redirected by your next message"
-SUMMARY_SUPERSEDED = "Superseded by a newer request in this conversation."
+SUMMARY_SUPERSEDED = "Replaced by a newer message"
 SUMMARY_BATCH_LANDED = "Picked up together with your other messages"
 SUMMARY_SINGLE_LANDED = "Picked up — the earlier task finished"
 SUMMARY_TURN_GROUP = "Answered together with your other messages in one reply"
@@ -808,6 +808,22 @@ def test_L8_chase_gate_wins_over_the_claim_stamp(tmp_path):
     payload = out_json(proc)
     assert payload["superseded"] == [], payload
     assert task_state(db_path, ASKING) == "awaiting_input", task_state(db_path, ASKING)
+
+
+@pytest.mark.parametrize("chase", ["This still looks stuck", "Show me the status"])
+def test_L9_a_stuck_chase_keeps_the_open_question(tmp_path, chase):
+    db_path = make_ledger(tmp_path)
+    seed_task(db_path, ROOT, state="done", request_text="root request")
+    seed_task(db_path, PLAIN, state="routed", conversation_id=ROOT, request_text=chase)
+    seed_task(db_path, ASKING, state="awaiting_input", conversation_id=ROOT,
+              request_text="book the flight")
+    seed_pending_ask(db_path, ASKING, created_at=ASK_BEFORE)
+    write_config(tmp_path, SERIAL_CONFIG)
+
+    proc = run_steer("land", "--task", PLAIN, "--claimed-at", CLAIM_AT, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert out_json(proc)["superseded"] == [], out_json(proc)
+    assert task_state(db_path, ASKING) == "awaiting_input"
 
 
 # ---------------------------------------------------------------------------

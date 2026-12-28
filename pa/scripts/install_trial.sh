@@ -54,21 +54,12 @@ for f in config.yaml secrets.env skills; do [ -e "$PA_HOME/$f" ] || fail "S3 exp
 grep -q "Next steps" "$LOG_DIR/init.log" || fail "S3 expected a 'Next steps' block"
 echo "[trial] S3 ok"
 
-# S4 — provision. The trial has no human to answer the ladder's asks, so every
-# ask gets "no" from stdin (the INSTALL.md-sanctioned decline path: the
-# degraded floor line IS the success state when the user declines everything).
-# Bounded answers, not `yes no`: a never-EOF feeder dies on SIGPIPE when node
-# closes stdin, which under pipefail fails the step even on success. And the
-# lines must be PACED: the ladder's ask flow creates a fresh readline
-# interface per question on shared stdin, so an all-at-once pipe gets fully
-# buffered by the first interface and later questions starve (they never see
-# a line and the ladder dies). One "no" every 0.4 s for ~20 s keeps each
-# interface fed exactly once. pipefail is dropped for the pipeline so $? is
-# pa's own exit (the feeder's inevitable final SIGPIPE must not mask it).
-set +o pipefail
-( for _ in $(seq 1 50); do echo no; sleep 0.4; done ) | pa init --provision > "$LOG_DIR/provision.log" 2>&1
+# S4 — provision. The trial has no human, so an answers file declines every
+# question (the INSTALL.md-sanctioned decline path: the degraded floor line IS
+# the success state when the user declines everything).
+printf '%s: no\n' connect keep_settings hooks harness free_tiers keep_copy > "$LOG_DIR/answers.yaml"
+pa init --provision --answers "$LOG_DIR/answers.yaml" > "$LOG_DIR/provision.log" 2>&1
 S4_EXIT=$?
-set -o pipefail
 [ "$S4_EXIT" -eq 0 ] || { tail -20 "$LOG_DIR/provision.log" >&2; fail "S4 provision failed (exit=$S4_EXIT)"; }
 grep -qE "state: (configured|degraded-floor)|can't think yet" "$LOG_DIR/provision.log" || fail "S4 no configured/degraded-floor state line"
 [ -d "$PA_HOME/outbox" ] || fail "S4 expected $PA_HOME/outbox"

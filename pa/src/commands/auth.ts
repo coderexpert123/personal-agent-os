@@ -27,6 +27,7 @@
  * child-exit-nonzero).
  */
 
+import { resolveProfileCliEnvSync } from '../lib/profiles.js';
 import { AUTH_SHAPES, type AuthShape } from '../lib/auth/shapes.js';
 import { readRow } from '../lib/auth/store.js';
 import { upsertProfile, type AuthProfile } from '../lib/auth/profiles.js';
@@ -40,6 +41,7 @@ import {
   waitRequest,
   deliverAnswer,
   closeRequest,
+  expireWaitedRequest,
   readSecretAnswer,
   type WaitRequestResult,
 } from '../lib/auth/broker-api.js';
@@ -48,6 +50,7 @@ import {
   publishRunLink,
   clearRunLink,
   noteMint,
+  noteRunChild,
   readRunState,
   verifyRunLive,
   RUN_MAX_AGE_MS,
@@ -329,6 +332,7 @@ async function requestSubcommand(args: string[], deps: Partial<AuthCommandDeps>)
         conversationId: parsed.values['--conversation'],
         tenantId: parsed.values['--tenant'],
         expiresSeconds: expiresFlag !== undefined ? Number(expiresFlag) : undefined,
+        refuseIfCodePending: shape === 'S3' ? true : undefined,
       },
       deps
     );
@@ -425,6 +429,9 @@ async function waitSubcommand(args: string[], deps: Partial<AuthCommandDeps>): P
     console.error(`pa auth: ${err instanceof Error ? err.message : String(err)}`);
     return 3;
   }
+
+  // Not closed here = answered meanwhile (or closed by someone else): look once more.
+  if (res.status === 'expired' && !(await expireWaitedRequest(requestId, deps))) res = await waitRequest(requestId, 0, deps);
 
   if (res.status === 'answered') {
     // bridgeWriter is needed only for the human rendering of a secret
@@ -683,6 +690,7 @@ const CHILD_ENV_ALLOWLIST = [
   'SystemDrive',
   'windir',
   'HOME',
+  'USER', // the Keychain item a Mac sign-in is saved under
   'USERPROFILE',
   'APPDATA',
   'LOCALAPPDATA',
@@ -702,7 +710,8 @@ function childEnv(): Record<string, string> {
     const v = process.env[k];
     if (v !== undefined) env[k] = v;
   }
-  return env;
+  // The sign-in must land in the folder this install's workers read.
+  return { ...env, ...resolveProfileCliEnvSync() };
 }
 
 /** Line-buffered async iterator over a child stdout — the driver's contract
@@ -1317,7 +1326,12 @@ async function reloginSubcommand(args: string[], deps: Partial<AuthCommandDeps>)
       spawnInteractive: (
         argv: string[],
         opts?: { env?: Record<string, string>; mergeStderr?: boolean; consoleInput?: boolean }
-      ) => spawnInteractive(argv, opts, deps.spawnFn, { log: debugLog, iteration: ++spawnIteration }),
+      ) => {
+        const child = spawnInteractive(argv, opts, deps.spawnFn, { log: debugLog, iteration: ++spawnIteration });
+        // So a later run can stop this program if this one crashes.
+        if (child.pid !== undefined) void noteRunChild(runKey, process.pid, child.pid, Date.now());
+        return child;
+      },
       // Silent-death evidence (2026-10-05): a resolved mint IS the proof the
       // operator was shown something, so it flips the run's flag and stamps the
       // holder row — fire-and-forget, never awaited here and never allowed to

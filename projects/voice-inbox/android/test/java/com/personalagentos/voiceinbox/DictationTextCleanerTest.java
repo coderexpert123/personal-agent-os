@@ -14,6 +14,7 @@ public class DictationTextCleanerTest {
     combinedInsertTextDecidesSetText();
     stripMessagePrefixKeepsWordMidText();
     resolveForegroundPackageTests();
+    fieldTextDropsThePlaceholder();
 
     System.out.println((failures == 0 ? "PASS" : "FAIL") + " - " + checks + " checks, " + failures + " failed");
     if (failures > 0) System.exit(1);
@@ -92,6 +93,17 @@ private static void stripMessagePrefixKeepsWordMidText() {
     // 5. Blank event package treated as nothing, root wins
     eqCheck("blank event, root wins -> com.whatsapp",
              "com.whatsapp", DictationTextCleaner.resolveForegroundPackage("  ", "com.whatsapp"));
+  }
+
+  private static void fieldTextDropsThePlaceholder() {
+    eqCheck("placeholder word, null hint -> empty", "", DictationTextCleaner.fieldText("Message", null, false));
+    eqCheck("placeholder word, other case and spaces -> empty", "", DictationTextCleaner.fieldText(" message ", null, false));
+    eqCheck("hint match -> empty", "", DictationTextCleaner.fieldText(" Search ", "search", false));
+    eqCheck("showing hint -> empty", "", DictationTextCleaner.fieldText("Type here", null, true));
+    eqCheck("null existing -> empty", "", DictationTextCleaner.fieldText(null, "Message", false));
+    eqCheck("blank existing -> empty", "", DictationTextCleaner.fieldText("  ", null, false));
+    eqCheck("real text kept untrimmed", " Hey there ", DictationTextCleaner.fieldText(" Hey there ", "Message", false));
+    eqCheck("'Messages' kept", "Messages", DictationTextCleaner.fieldText("Messages", null, false));
   }
 
   private static void eqCheck(String label, String expected, String actual) {

@@ -268,6 +268,7 @@ export function followupEngineDeps(input: {
   const answersDir = join(input.voiceInboxDir, 'answers');
   const fa = pa.followupAnswer;
   const rd = input.reader;
+  if (fa === undefined) input.log('error', 'follow-up answers are unavailable: pa carries no follow-up answerer (rebuild pa, then restart)');
   const reader: FollowupEngineDeps['reader'] | undefined =
     rd !== undefined && fa?.answerFromEvidence !== undefined && fa.redactEvidenceText !== undefined
       ? {
@@ -307,11 +308,8 @@ export function followupEngineDeps(input: {
       return pa.followupClassify.classifyFollowup(ev, { budgetMs });
     },
     answer: async (ev, budgetMs) => {
-      if (pa.followupAnswer === undefined) {
-        const step = ev.running?.steps[ev.running.steps.length - 1];
-        const text = step ? `It's still working. The latest step: ${step}` : "It's still working.";
-        return { ack: false, summary: text, short: text, by: 'template', source: 'From the progress log' };
-      }
+      // The engine's catch turns this into "I couldn't read the work's progress just now."
+      if (pa.followupAnswer === undefined) throw new Error('pa has no follow-up answerer');
       return pa.followupAnswer.answerFollowupQuestion(ev, { budgetMs });
     },
     ...(pa.sessionHistory !== undefined

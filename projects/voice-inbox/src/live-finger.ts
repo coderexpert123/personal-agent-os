@@ -43,6 +43,9 @@ export function fingerCommand(f: Finger): string | undefined {
   }
   if (!isSpot(f.x1) || !isSpot(f.y1)) return undefined;
   if (f.kind === 'tap') return `input tap ${f.x1} ${f.y1}`;
+  // "&": the taps start 100 ms apart however long the phone takes to start "input". The answer is that of
+  // "wait", which says ok also when a tap failed.
+  if (f.kind === 'double') return `input tap ${f.x1} ${f.y1} & sleep 0.1; input tap ${f.x1} ${f.y1}; wait`;
   if (!isSpot(f.x2) || !isSpot(f.y2) || typeof f.ms !== 'number' || !Number.isInteger(f.ms) || f.ms < 50 || f.ms > 5_000) return undefined;
   const kind = f.kind === 'swipe' || f.kind === 'hold' ? 'swipe' : f.kind === 'drag' ? 'draganddrop' : undefined;
   return kind ? `input ${kind} ${f.x1} ${f.y1} ${f.x2} ${f.y2} ${f.ms}` : undefined;

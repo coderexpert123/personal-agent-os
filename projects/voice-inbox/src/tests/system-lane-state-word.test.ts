@@ -28,7 +28,7 @@ function lane(partial: Partial<SystemLaneRow>): SystemLaneRow {
     state: partial.state ?? 'done',
     startedAt: partial.startedAt ?? '2026-10-29T11:00:00.000Z',
     lastTransitionAt: partial.lastTransitionAt ?? '2026-10-29T11:05:00.000Z',
-    live: partial.live ?? false,
+    live: partial.live ?? true,
     note: partial.note ?? '',
   };
 }

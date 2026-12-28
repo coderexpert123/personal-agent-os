@@ -174,6 +174,11 @@ public final class PhoneStepsTest {
     }
 
     @Override
+    public String doubleTouch(int x, int y) throws PhoneSteps.Unable {
+      return touch(new PhoneSteps.Item(), "double " + x + "," + y);
+    }
+
+    @Override
     public String slide(int x1, int y1, int x2, int y2, boolean quick) throws PhoneSteps.Unable {
       if (quick) quicks++;
       return touch(new PhoneSteps.Item(), x1 + "," + y1 + ">" + x2 + "," + y2);
@@ -226,6 +231,294 @@ public final class PhoneStepsTest {
 
   private static Set<String> plain(Map<String, String> values) {
     return new HashSet<String>(values.keySet());
+  }
+
+  /** A new screen with each press; a pause brings the next of the late ones, when there are any. */
+  static class Walk extends Pretend {
+    final List<String> pages = new ArrayList<String>();
+    final List<String> late = new ArrayList<String>();
+    int pauses = 0;
+
+    Walk(String first, String... more) {
+      super(first, null);
+      pages.addAll(Arrays.asList(more));
+    }
+
+    @Override
+    public String act(String kind, PhoneSteps.Item item, String text) throws PhoneSteps.Stopped {
+      super.act(kind, item, text);
+      if (!pages.isEmpty()) screen = pages.remove(0);
+      return screen;
+    }
+
+    @Override
+    public void pause(long ms) {
+      pauses++;
+      if (!late.isEmpty()) screen = late.remove(0);
+    }
+  }
+
+  private static Map<String, Object> checked(PhoneSteps.Phone phone, PhoneSteps.Asker jev, Map<String, Object> progress,
+      List<String> steps, List<String> expect) {
+    return PhoneSteps.run("use the settings", steps, expect, values(), values(), new HashSet<String>(), phone, jev, progress, null);
+  }
+
+  private static int count(Map<String, Object> progress, String name) {
+    return progress.containsKey(name) ? num(progress.get(name)) : 0;
+  }
+
+  /** Asks that were a check on their own. */
+  private static int alone(Plan jev) {
+    int n = 0;
+    for (Map<String, Object> q : jev.asked) if (q.size() == 1 && q.containsKey("expected")) n++;
+    return n;
+  }
+
+  private static String button(String name) {
+    return page(node("Button", name, "clickable=\"true\"", 300));
+  }
+
+  /** Step lists with checkpoints (27 Dec 2026): what the screen should show after a step. */
+  private static void checkpoints() {
+    String a = button("Display"), b = button("Theme"), c = button("Dark"), wrong = button("Sound");
+    List<String> two = Arrays.asList("Tap Display", "Tap Theme");
+    List<String> first = Arrays.asList("the display settings", "");
+    Object[] tap = {"action", "tap", "target", "e1"};
+
+    check("the question for a check, in its own words", ("{\"type\":\"noul\",\"instructions\":" + MiniJson.write(
+        "Is this what the screen shows now: \"the display settings\"? Judge by meaning: the same thing under other words "
+        + "counts. A page that only has a button, tab or row leading there is not there yet, and does not count. Nor does a "
+        + "page still loading, an error, a sign-in page, a pop-up that covers it, or another page of the same app. "
+        + PhoneSteps.UNTRUSTED) + "}").equals(MiniJson.write(PhoneSteps.expectedQuestion("the display settings", false)))
+        && MiniJson.write(PhoneSteps.expectedQuestion("x", true)).contains("screen_picture"));
+    check("the bar", PhoneSteps.EXPECTED_BAR == 0.8);
+
+    Walk p = new Walk(a, b, c);
+    Plan jev = new Plan().add(tap).add("step_done", 0.9, "expected", 0.95, "next_action", "tap", "next_target", "e1").add("step_done", 0.9);
+    Map<String, Object> progress = new LinkedHashMap<String, Object>();
+    Map<String, Object> out = checked(p, jev, progress, two, first);
+    check("the check rides along with a tap's own ask", "done".equals(out.get("status")) && p.acts.size() == 2
+        && jev.asked.size() == 3 && jev.asked.get(1).containsKey("expected") && !jev.asked.get(0).containsKey("expected")
+        && !jev.asked.get(2).containsKey("expected") && alone(jev) == 0 && count(progress, "checks") == 1
+        && count(progress, "checks_failed") == 0);
+
+    p = new Walk(a, wrong, c);
+    jev = new Plan().add(tap).add("step_done", 0.9, "expected", 0.79, "next_action", "tap", "next_target", "e1");
+    progress = new LinkedHashMap<String, Object>();
+    out = checked(p, jev, progress, two, first);
+    check("a wrong page: handed back, and the next press is not made", "handed_back".equals(out.get("status"))
+        && "after \"Tap Display\" the screen does not show: the display settings".equals(out.get("why"))
+        && "Tap Display".equals(out.get("step")) && ((List<?>) progress.get("done")).equals(Arrays.asList("Tap Display"))
+        && p.acts.size() == 1 && p.pauses == PhoneSteps.LOAD_TRIES && alone(jev) == 1
+        && count(progress, "checks") == 2 && count(progress, "checks_failed") == 1);
+    check("a check on its own carries the app and the text only", jev.states.get(2).keySet().equals(
+        new HashSet<String>(Arrays.asList("app", "text"))));
+
+    p = new Walk(a, wrong, c);
+    p.late.add(b);
+    jev = new Plan().add(tap).add("step_done", 0.9, "expected", 0.1).add("expected", 0.1).add("expected", 0.9)
+        .add(tap).add("step_done", 0.9);
+    progress = new LinkedHashMap<String, Object>();
+    out = checked(p, jev, progress, two, first);
+    check("a page that turns right after one wait goes on, from the new screen", "done".equals(out.get("status"))
+        && p.acts.size() == 2 && p.pauses == 1 && alone(jev) == 2 && String.valueOf(jev.states.get(4).get("text")).contains("Theme"));
+
+    Guided g = new Guided(a, c);
+    g.touched = b;
+    jev = new Plan().add("expected", 0.9).add(tap).add("step_done", 0.9);
+    progress = new LinkedHashMap<String, Object>();
+    out = checked(g, jev, progress, Arrays.asList("Touch 540,300: Display", "Tap Theme"), first);
+    check("a touch by place is checked on its own, then the next step", "done".equals(out.get("status"))
+        && g.touches.size() == 1 && g.acts.size() == 1 && alone(jev) == 1 && jev.asked.get(0).containsKey("expected")
+        && count(progress, "checks") == 1);
+    g = new Guided(a, null);
+    jev = new Plan();
+    out = checked(g, jev, new LinkedHashMap<String, Object>(),
+        Arrays.asList("Touch 540,400: the video", "Drag 60,600 to 700,600: the bar"), Arrays.asList("the controls", ""));
+    check("no check between two quick place steps", "done".equals(out.get("status")) && jev.asked.isEmpty() && g.quicks == 1);
+
+    p = new Walk(a, button("Send"));
+    out = checked(p, new Plan().add(tap).add("step_done", 0.9, "expected", 0.95, "next_action", "tap", "next_target", "e1"),
+        new LinkedHashMap<String, Object>(), Arrays.asList("Tap Display", "Tap Send"), first);
+    check("a passed check makes no final press allowed", "needs_you".equals(out.get("status")) && p.acts.size() == 1);
+
+    String off = page(node("Switch", "Wi-Fi", "clickable=\"true\" checkable=\"true\" checked=\"false\"", 300));
+    String locked = page(node("Switch", "Wi-Fi", "clickable=\"true\" checkable=\"true\" checked=\"true\"", 300),
+        node("EditText", "", "password=\"true\"", 500));
+    p = new Walk(off, locked);
+    jev = new Plan().add("action", "turn_on", "target", "e1");
+    progress = new LinkedHashMap<String, Object>();
+    out = checked(p, jev, progress, Arrays.asList("Turn on Wi-Fi"), Arrays.asList("the list of networks"));
+    check("a password field: handed back for that, and Jev is not asked the check",
+        "a password field is on screen".equals(out.get("why")) && jev.asked.size() == 1 && alone(jev) == 0
+        && ((List<?>) progress.get("done")).size() == 1);
+
+    String blank = page(node("ImageView", "", "clickable=\"true\"", 300));
+    g = new Guided(a, null) {
+      @Override
+      public byte[] picture() {
+        return new byte[]{1};
+      }
+    };
+    g.touched = blank;
+    jev = new Plan().add("expected", 0.1).add("expected", 0.9);
+    out = checked(g, jev, new LinkedHashMap<String, Object>(), Arrays.asList("Touch 540,300: Display"), Arrays.asList("a map"));
+    check("a picture-only screen is checked with the picture, asked again after a wait", "done".equals(out.get("status"))
+        && alone(jev) == 2 && "screen".equals(jev.states.get(0).get("screen_picture")));
+    g = new Guided(a, null);
+    g.touched = blank;
+    jev = new Plan();
+    progress = new LinkedHashMap<String, Object>();
+    out = checked(g, jev, progress, Arrays.asList("Touch 540,300: Display", "Tap Theme"), first);
+    check("no picture: it could not be checked", "handed_back".equals(out.get("status"))
+        && "the screen after \"Touch 540,300: Display\" could not be checked".equals(out.get("why"))
+        && jev.asked.isEmpty() && g.touches.size() == 1 && count(progress, "checks_failed") == 1);
+
+    p = new Walk(a, b, c);
+    jev = new Plan().add(tap).add("step_done", 0.9, "next_action", "tap", "next_target", "e1").add("step_done", 0.9);
+    progress = new LinkedHashMap<String, Object>();
+    out = checked(p, jev, progress, two, Arrays.asList("the display settings"));
+    check("lists of different length: no check at all", "done".equals(out.get("status")) && alone(jev) == 0
+        && !jev.asked.get(1).containsKey("expected") && !progress.containsKey("checks"));
+
+    Walk before = new Walk(a, b, c);
+    Plan old = new Plan().add(tap).add("step_done", 0.9, "next_action", "tap", "next_target", "e1").add("step_done", 0.9);
+    PhoneSteps.run("use the settings", two, values(), values(), new HashSet<String>(), before, old, new LinkedHashMap<String, Object>());
+    p = new Walk(a, b, c);
+    jev = new Plan().add(tap).add("step_done", 0.9, "next_action", "tap", "next_target", "e1").add("step_done", 0.9);
+    checked(p, jev, new LinkedHashMap<String, Object>(), two, new ArrayList<String>());
+    check("no expect: the asks are what they were", MiniJson.write(old.asked).equals(MiniJson.write(jev.asked))
+        && MiniJson.write(old.states).equals(MiniJson.write(jev.states)));
+
+    final long[] clock = {0};
+    PhoneSteps.Spent spent = new PhoneSteps.Spent(new PhoneSteps.Spent.Clock() {
+      @Override
+      public long now() {
+        return clock[0];
+      }
+    });
+    spent.enter("press");
+    clock[0] = 10;
+    spent.enter("screen");
+    clock[0] = 25;
+    spent.exit();
+    clock[0] = 30;
+    spent.exit();
+    clock[0] = 100;
+    spent.enter("screen");
+    clock[0] = 101;
+    spent.exit();
+    check("time in a nested part counts for that part only", "{\"press\":15,\"screen\":16}".equals(MiniJson.write(spent.all())));
+
+    Map<String, Object> job = new LinkedHashMap<String, Object>();
+    job.put("steps", two);
+    job.put("expect", first);
+    check("the rest of a job keeps each check beside its step", LiveText.list(LiveText.rest(job, 1), "expect").equals(Arrays.asList(""))
+        && LiveText.list(LiveText.rest(job, 1), "steps").equals(Arrays.asList("Tap Theme"))
+        && !LiveText.rest(new LinkedHashMap<String, Object>(), 1).containsKey("expect"));
+  }
+
+  /** A touch whose screen reads as nothing once, or for good, and a pause that brings the late pages (F1, F4). */
+  static class Shown extends Guided {
+    final List<String> late = new ArrayList<String>();
+    int unread = 0; // how many reads give nothing, the touch's own first
+
+    Shown(String first, String touched) {
+      super(first, null);
+      this.touched = touched;
+    }
+
+    @Override
+    public String touch(int x, int y, boolean quick) throws PhoneSteps.Unable {
+      String now = super.touch(x, y, quick);
+      return unread-- > 0 ? null : now;
+    }
+
+    @Override
+    public String look() throws PhoneSteps.Stopped {
+      String now = super.look();
+      return !touches.isEmpty() && unread-- > 0 ? null : now;
+    }
+
+    @Override
+    public void pause(long ms) {
+      if (!late.isEmpty()) screen = late.remove(0);
+    }
+
+    @Override
+    public byte[] picture() {
+      snaps++;
+      return new byte[]{1};
+    }
+  }
+
+  /** What the check after 02 asked for (27 Dec 2026). */
+  private static void checkFixes() {
+    String a = button("Display"), b = button("Theme"), wrong = button("Sound");
+    String blank = page(node("ImageView", "", "clickable=\"true\"", 300));
+    List<String> two = Arrays.asList("Touch 540,300: Display", "Tap Theme");
+    List<String> first = Arrays.asList("the display settings", "");
+    String hides = "the screen after \"Touch 540,300: Display\" could not be checked: this app hides it";
+    String bank = "com.phonepe.app"; // pii-scan:ignore-line (public app package id)
+    check("the app of the next tests is one the denylist names", BubbleDenylist.isDenied(bank));
+
+    Shown p = new Shown(a, blank);
+    p.app = bank;
+    Plan jev = new Plan().add("expected", 0.1).add("expected", 0.1).add("expected", 0.1);
+    Map<String, Object> progress = new LinkedHashMap<String, Object>();
+    Map<String, Object> out = checked(p, jev, progress, two, first);
+    check("a wordless page of a bank app: no picture, no ask", "handed_back".equals(out.get("status"))
+        && hides.equals(out.get("why")) && p.snaps == 0 && jev.asked.isEmpty() && p.acts.isEmpty()
+        && p.touches.size() == 1 && count(progress, "checks_failed") == 1);
+    p = new Shown(a, wrong);
+    p.app = bank;
+    p.late.add(blank);
+    jev = new Plan().add("expected", 0.1).add("expected", 0.1).add("expected", 0.1);
+    out = checked(p, jev, new LinkedHashMap<String, Object>(), two, first);
+    check("the wordless page on the second look: no picture and no further ask", hides.equals(out.get("why"))
+        && p.snaps == 0 && jev.asked.size() == 1 && p.acts.isEmpty() && p.touches.size() == 1);
+
+    String pin = "<hierarchy><node class=\"android.widget.FrameLayout\" package=\"com.example.clock\" bounds=\"[0,0][1080,2400]\">"
+        + "<node text=\"Enter your PIN\" bounds=\"[0,100][900,200]\" />"
+        + "<node class=\"android.widget.EditText\" password=\"true\" bounds=\"[0,300][900,400]\" /></node></hierarchy>";
+    p = new Shown(a, pin) {
+      @Override
+      public boolean stopsAtPin() {
+        return true;
+      }
+    };
+    jev = new Plan();
+    progress = new LinkedHashMap<String, Object>();
+    out = checked(p, jev, progress, two, first);
+    check("a PIN page after a checked step: not the why that goes on with the rest", "handed_back".equals(out.get("status"))
+        && "after \"Touch 540,300: Display\" a PIN or a finger was asked for, so what came up was not checked".equals(out.get("why"))
+        && ((List<?>) progress.get("done")).equals(Arrays.asList("Touch 540,300: Display")) && p.acts.isEmpty() && jev.asked.isEmpty());
+    Walk w = new Walk(a, pin) {
+      @Override
+      public boolean stopsAtPin() {
+        return true;
+      }
+    };
+    jev = new Plan().add("action", "tap", "target", "e1");
+    progress = new LinkedHashMap<String, Object>();
+    out = checked(w, jev, progress, Arrays.asList("Tap Display", "Tap Theme"), first);
+    check("a tap that leads to a PIN page before it is done stays as it was", LivePin.WHY.equals(out.get("why"))
+        && (progress.get("done") == null || ((List<?>) progress.get("done")).isEmpty()));
+
+    p = new Shown(a, b);
+    p.unread = 1;
+    p.after = wrong; // the next press brings up something else
+    jev = new Plan().add("expected", 0.9).add("action", "tap", "target", "e1").add("step_done", 0.9);
+    out = checked(p, jev, new LinkedHashMap<String, Object>(), two, first);
+    check("a screen that cannot be read once is waited for", "done".equals(out.get("status")) && alone(jev) == 1 && p.acts.size() == 1);
+    p = new Shown(a, b);
+    p.unread = 100;
+    jev = new Plan();
+    progress = new LinkedHashMap<String, Object>();
+    out = checked(p, jev, progress, two, first);
+    check("a screen that never reads: handed back after the waits, nothing asked",
+        "the screen after \"Touch 540,300: Display\" could not be checked".equals(out.get("why")) && jev.asked.isEmpty()
+        && p.looks >= PhoneSteps.LOAD_TRIES && p.acts.isEmpty() && count(progress, "checks_failed") == 1);
   }
 
   /** "You're not able to click a lot of things, you're not able to see a lot of things" (operator, 18 Dec 2026). */
@@ -307,6 +600,27 @@ public final class PhoneStepsTest {
         && !PhoneSteps.floatsAt(0, 0, 1080, 63, 1080, 2400) && !PhoneSteps.floatsAt(0, 0, 1080, 2400, 1080, 2400)
         && PhoneSteps.floatsAt(900, 700, 1080, 880, 1080, 2400) && PhoneSteps.floatsAt(560, 1300, 1020, 1620, 1080, 2400)
         && PhoneSteps.floatsAt(0, 900, 1080, 1300, 1080, 2400));
+    String own = "com.personalagentos.voiceinbox";
+    check("the phone maker's game panel is no floating window", !PhoneSteps.floatingApp("com.nothing.ntgamedashboard", own));
+    check("nor are Android's own windows, this app's or a nameless one", !PhoneSteps.floatingApp("", own) && !PhoneSteps.floatingApp("android", own)
+        && !PhoneSteps.floatingApp("com.android.systemui", own) && !PhoneSteps.floatingApp("com.android.systemui.overlay", own) && !PhoneSteps.floatingApp(own, own));
+    check("another app's window is", PhoneSteps.floatingApp("com.whatsapp", own));
+    for (String said : Arrays.asList("Double-tap 540,1260: the map", "double tap (540, 1260): the map", "Double click at 540,1260: the map", "DOUBLE TOUCH 540,1260: the map")) {
+      p = new Guided(tiles, null);
+      Map<String, Object> told = new LinkedHashMap<String, Object>();
+      out = PhoneSteps.run("zoom the map", Arrays.asList(said), new LinkedHashMap<String, String>(), new LinkedHashMap<String, String>(),
+          new HashSet<String>(), p, new Plan(), told);
+      check("tapped twice by its place: " + said, "done".equals(out.get("status")) && p.touches.equals(Arrays.asList("double 540,1260"))
+          && Arrays.asList("double tap the map").equals(told.get("did")) && LiveText.atPlace(told));
+    }
+    p = new Guided(tiles, null);
+    out = run(p, new Plan().add("irreversible", 0.9), "Double-tap 540,1260: the button Pay 500");
+    check("a double tap on a final button is not made without a yes", "needs_you".equals(out.get("status")) && p.touches.isEmpty()
+        && Integer.valueOf(540).equals(out.get("x")));
+    p = new Guided(tiles, null);
+    out = run(p, new Plan(), "Touch 540,400: the middle of the video", "Double-tap 800,400: the right of the video");
+    check("a touch right before a double tap does not wait for the page to rest", "done".equals(out.get("status"))
+        && p.touches.equals(Arrays.asList("540,400", "double 800,400")) && p.quicks == 1);
     check("a card is no small player, and its cross is found in the corner only", PhoneSteps.isCard(1000, 1080) && !PhoneSteps.isCard(460, 1080)
         && PhoneSteps.inCorner(930, 620, 1010, 700, 40, 600, 1040, 1000) && !PhoneSteps.inCorner(40, 600, 1040, 1000, 40, 600, 1040, 1000)
         && !PhoneSteps.inCorner(800, 900, 1000, 980, 40, 600, 1040, 1000) && !PhoneSteps.inCorner(60, 620, 140, 700, 40, 600, 1040, 1000));
@@ -963,6 +1277,8 @@ public final class PhoneStepsTest {
     check("summary: a late one leaves the gap to the one made here", late.containsKey("summary")
         && Integer.valueOf(10).equals(((Map<String, Object>) late.get("earlier")).get("actions")));
 
+    checkpoints();
+    checkFixes();
     guided();
 
     // Answers that were not offered are refused.

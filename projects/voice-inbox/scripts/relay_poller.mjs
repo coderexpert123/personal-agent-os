@@ -133,8 +133,8 @@ const DEFAULTS = {
 // §WP-R3 human-message shape: cause + next action, never a stack dump.
 export const MISSING_SECRET_MESSAGE =
   'voice-inbox relay: VOICE_INBOX_RELAY_SECRET is not set. ' +
-  'Start the poller via scripts/relay_start.ps1 (it loads the secret from ' +
-  '~/.pa/secrets.env), or re-run "node scripts/relay_setup.mjs" to create it.';
+  'Start the poller with "pa svc start relay" (it loads the secret from secrets.env in the pa home folder: ' +
+  'PA_HOME, or ~/.pa), or re-run "node scripts/relay_setup.mjs" to create it.';
 
 const missingConfigMessage = (path) =>
   `voice-inbox relay: config not found at ${path}. ` +

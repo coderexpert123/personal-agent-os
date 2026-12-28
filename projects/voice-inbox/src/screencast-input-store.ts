@@ -5,7 +5,8 @@
  * steer (they carry the operator's taps and keystrokes into a live browser),
  * so nothing under files/<task_id>/, or anywhere else, persists them.
  *
- * The PWA (fullscreen only) POSTs one command at a time; the bridge
+ * The PWA POSTs one command at a time (page input in fullscreen only, the
+ * `display` choice in either mode); the bridge
  * long-polls `drainSince` and injects each command over its existing CDP
  * WebSocket. Unlike the frame store there is no TTL and no sweeper:
  * commands are DRAINED by the consumer, not aged out — the only bound a
@@ -30,7 +31,8 @@ export type ScreencastInputType =
   | 'navigate'
   | 'back'
   | 'forward'
-  | 'reload';
+  | 'reload'
+  | 'display';
 
 /** One normalized input command — the bridge maps `type` + the relevant
  *  fields to CDP calls. Only the fields the type needs are populated; the
@@ -48,6 +50,7 @@ export interface ScreencastInputCommand {
   code?: string;
   modifiers?: string[];
   url?: string;
+  index?: number;
 }
 
 /** A queued command as the bridge receives it — `seq` rides inside so the
@@ -84,7 +87,7 @@ export interface ScreencastInputStore {
    *  as a command with seq > `since` exists, or null on timeout / clear /
    *  stop. timeoutMs 0 = a single immediate drain attempt. */
   drainSinceWait(taskId: string, since: number, timeoutMs: number): Promise<ScreencastInputDrain | null>;
-  /** ms epoch of the task's most recent accepted operator input, or null. */
+  /** ms epoch of the task's most recent accepted page input, or null. */
   lastInputAt(taskId: string): number | null;
   /** Drop the task's queued commands and release its waiters (null), but
    *  KEEP the seq counter — monotonicity survives a clear so a bridge's
@@ -126,7 +129,7 @@ interface TaskInputQueue {
   /** Next seq to assign — monotonic for the life of the store; clear() and
    *  drain exhaustion both leave it untouched. */
   nextSeq: number;
-  /** ms epoch of the most recent ACCEPTED enqueue — survives clear() (same
+  /** ms epoch of the most recent ACCEPTED page-input enqueue — survives clear() (same
    *  rule as nextSeq: the operator-input record must outlive a queue
    *  drain/bridge restart so the resume signal still fires); stop() drops it. */
   lastInputAt: number | null;
@@ -189,7 +192,8 @@ export function createScreencastInputStore(options: ScreencastInputStoreOptions)
       q.hits = q.hits.filter((h) => t - h < RATE_WINDOW_MS);
       if (q.hits.length >= rateLimitPerSec) return 'rate-limited';
       q.hits.push(t);
-      q.lastInputAt = t; // accepted input only — rejections never move it
+      // accepted input only — rejections never move it, nor does choosing what to watch
+      if (cmd.type !== 'display') q.lastInputAt = t;
       if (q.cmds.length >= maxQueuePerTask) q.cmds.shift(); // drop oldest on overflow
       const seq = q.nextSeq++;
       q.cmds.push({ seq, cmd });

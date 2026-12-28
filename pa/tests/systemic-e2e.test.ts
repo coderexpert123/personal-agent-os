@@ -68,21 +68,21 @@ async function seedFixtureNight(ph: string, repoRoot: string): Promise<void> {
     for (const [i, msAgo] of [3 * H, 2 * H, 1 * H].entries()) {
       seedEvent(db, {
         task_id: 'vi-000000000d01', kind: 'task.rerouted',
-        payload: { reason: `Rerouted without a worker picking up the route (lap ${i + 1})` },
+        payload: { reason: `No helper picked this up for ${i + 6} minutes, so it was placed here automatically` },
         ts: isoAgo(NOW_MS, msAgo),
       });
     }
     // D1: task B — 1 no-live-worker reroute in window.
     seedEvent(db, {
       task_id: 'vi-000000000d02', kind: 'task.rerouted',
-      payload: { reason: '60 minutes running with no live worker process' },
+      payload: { reason: 'Re-sent after 60 minutes running with no live helper process for its dispatch' },
       ts: isoAgo(NOW_MS, 30 * 60_000),
     });
     // D1: task C — 2 out-of-window reroutes (now-26h), must not count.
     for (const msAgo of [26 * H, 26 * H + 60_000]) {
       seedEvent(db, {
         task_id: 'vi-000000000d03', kind: 'task.rerouted',
-        payload: { reason: 'Rerouted without a worker picking up the route' },
+        payload: { reason: 'No helper picked this up for 12 minutes, so it was placed here automatically' },
         ts: isoAgo(NOW_MS, msAgo),
       });
     }
@@ -208,10 +208,11 @@ async function seedFixtureNight(ph: string, repoRoot: string): Promise<void> {
   rows.push(...notifyPair('self-improver-report-test', 'Nightly self-improver report', isoAgo(NOW_MS, 1 * H), false, 'timeout-unknown-outcome'));
   await writeAppLog(ph, rows);
 
-  // --- shadow: 40 table-rank + 1 classify-failed, in window ---
+  // --- shadow: 40 table-rank + 2 classify-failed, in window ---
   const shadowRows: Array<Record<string, unknown>> = [];
   for (let i = 0; i < 40; i++) shadowRows.push({ at: isoAgo(NOW_MS, (1 * H) - i * 1000), reason: 'table-rank' });
   shadowRows.push({ at: isoAgo(NOW_MS, 90 * 60_000), reason: 'classify-failed' });
+  shadowRows.push({ at: isoAgo(NOW_MS, 80 * 60_000), reason: 'classify-failed' });
   await writeShadow(ph, shadowRows);
 
   // --- DLQ: 25 lines (attention-card, one subject) + 1 quarantined (different subject), in window ---
@@ -272,7 +273,7 @@ describe('systemic-failure E2E (WP-I)', () => {
     const expectedFamilies: Record<string, number> = {
       'sys-voice-route-unpicked': 4,
       'voice-inbox-reroute-parked': 1,
-      'sys-router-fail-open': 1,
+      'sys-router-fail-open': 2,
       'sys-typed-route-escalated': 1,
       'sys-delivery-dlq-churn': 26,
       'pwa-dlq-quarantined': 1,

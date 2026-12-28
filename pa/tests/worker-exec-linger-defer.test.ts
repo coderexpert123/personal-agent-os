@@ -8,6 +8,7 @@ import { writeFile, mkdir, rm, readFile } from 'fs/promises';
 import { createTempPaHome, createTempSecrets, cleanup } from './helpers.js';
 import { executeWorker } from '../src/workers.js';
 import { _setResultLingerGraceMsForTest, _setResultLingerDeferBudgetMsForTest, countsAsBackgroundWork } from '../src/worker-exec.js';
+import { isProcessAlive } from '../src/worker-pids.js';
 import type { WorkerConfig } from '../src/types.js';
 
 /**
@@ -84,14 +85,18 @@ describe('worker-exec result-linger defer', () => {
    */
   async function deferStub(opts: {
     earlyResult: string;
-    child?: 'node-sleeper' | 'cmd-ping' | null;
+    child?: 'node-sleeper' | 'cmd-ping' | 'pa-tool-server' | null;
     killChildAtMs?: number | null;   // kill the background child after this long
     exitAtMs?: number | null;        // exit 0 after this long
     finalResult?: string | null;     // emit a second result just before exiting
     finishAtMs?: number | null;      // INT-4v: final line + child kill + process exit in ONE tick (see test 1)
   }): Promise<WorkerConfig> {
     const path = join(scriptDir, `defer-stub-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.js`);
-    const spawnChild = opts.child === 'cmd-ping'
+    const paScript = join(scriptDir, 'pa.js');
+    if (opts.child === 'pa-tool-server') await writeFile(paScript, 'setTimeout(() => process.exit(0), 30000);');
+    const spawnChild = opts.child === 'pa-tool-server'
+      ? `const child = require('child_process').spawn(process.execPath, [${JSON.stringify(paScript)}, 'mcp', 'serve'], { stdio: 'ignore' });`
+      : opts.child === 'cmd-ping'
       // The Windows arm holds a literal `cmd /c ping` wrapper (a shell-host
       // image, structural — must NOT defer). POSIX equivalent: a two-command
       // `sh -c 'sleep 20; true'` — the trailing command keeps sh from
@@ -204,6 +209,36 @@ describe('worker-exec result-linger defer', () => {
       'result-linger-defer-exhausted warn row');
   });
 
+  // pa's own tool server runs from the built script; it is not work either.
+  it("pa's own tool server only: linger-killed at grace, no deferral", async () => {
+    const worker = await deferStub({ earlyResult: 'SERVER-TEXT', child: 'pa-tool-server' });
+    const r = await executeWorker(worker, 'hi', { timeout: 30, idleTimeout: 30, suppressExitAlert: true });
+    assert.equal(r.success, true, JSON.stringify(r));
+    assert.equal(r.output, 'SERVER-TEXT', r.output);
+    await waitForLogRow(e => e.message === 'result-linger-kill', 'result-linger-kill row');
+    assert.equal((await readLogEntries()).filter(e => e.message === 'result-linger-deferred').length, 0);
+  });
+
+  // The run is reported finished only once what it leaves behind is dead.
+  it('linger kill: a helper child that ignores the polite signal is dead when the run resolves', { skip: process.platform === 'win32' }, async () => {
+    const path = join(scriptDir, 'stubborn-stub.js');
+    const pidFile = join(scriptDir, 'stubborn.pid');
+    await writeFile(path, [
+      `const child = require('child_process').spawn('/bin/sh', ['-c', "trap '' TERM; sleep 30; true"], { stdio: 'ignore' });`,
+      `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+      `console.log(JSON.stringify({type:'system',subtype:'init',session_id:'sess-stubborn'}));`,
+      `console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,result:'STUBBORN-TEXT'}));`,
+      `setInterval(() => {}, 1000);`,
+    ].join('\n'));
+    const r = await executeWorker(claudeStub(path), 'hi', { timeout: 30, idleTimeout: 30, suppressExitAlert: true });
+    const pid = Number(await readFile(pidFile, 'utf8'));
+    const alive = isProcessAlive(pid);
+    if (alive) process.kill(pid, 'SIGKILL');
+    assert.equal(r.success, true, JSON.stringify(r));
+    assert.equal(r.output, 'STUBBORN-TEXT');
+    assert.equal(alive, false, 'the child outlived the run that was reported finished');
+  });
+
   // Test 4b — the refinement, E2E: a wrapper/shell-shaped child is structural,
   // NOT background work — it must NOT defer; the old kill path runs unchanged.
   it('wrapper-shaped child only: still linger-killed at grace, no deferral', async () => {
@@ -229,12 +264,8 @@ describe('countsAsBackgroundWork classifier', () => {
     assert.equal(countsAsBackgroundWork('   '), false);
   });
   it('MCP-server wrapper shapes → false', () => {
-    // SPEC GAP note (WP1 report 2026-11-23): the brief's example
-    // `node pa/dist/bin/pa.js mcp serve` does NOT match the pinned
-    // MCP_WRAPPER_SHAPE_RE (which matches the literal `pa mcp serve`, as
-    // spawned via the installed shim: `cmd /c pa mcp serve`), so the fixture
-    // uses RE-matching shapes; the classifier is pinned to the RE verbatim.
     assert.equal(countsAsBackgroundWork('pa mcp serve'), false);
+    assert.equal(countsAsBackgroundWork('node D:/example/pa/dist/bin/pa.js mcp serve'), false);
     assert.equal(countsAsBackgroundWork('cmd /c pa mcp serve'), false);
     assert.equal(countsAsBackgroundWork('node jev-browser-wingman with-chrome'), false);
     assert.equal(countsAsBackgroundWork('node C:/host/node_modules/@playwright/mcp/cli.js'), false);
@@ -243,6 +274,7 @@ describe('countsAsBackgroundWork classifier', () => {
     assert.equal(countsAsBackgroundWork('cmd /c foo'), false);
     assert.equal(countsAsBackgroundWork('C:\\Windows\\system32\\cmd.exe /d /s /c "node x.js"'), false);
     assert.equal(countsAsBackgroundWork('conhost.exe 0xffffffff -ForceV1'), false);
+    assert.equal(countsAsBackgroundWork('caffeinate -i -t 300'), false);
     assert.equal(countsAsBackgroundWork('powershell -command "exit"'), false);
     assert.equal(countsAsBackgroundWork('pwsh -NoProfile -c ls'), false);
     assert.equal(countsAsBackgroundWork('/bin/bash -c echo'), false);

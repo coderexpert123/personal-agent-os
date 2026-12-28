@@ -88,6 +88,7 @@ import {
   newestSteerMarker,
   sqlStateList,
   STEER_MARKER_PREFILTER_SQL,
+  SUPERSEDED_CANCEL_SUMMARY,
   validateInputRequest,
   type InputKind,
   type TaskEventKind,
@@ -104,9 +105,10 @@ import {
 } from './thread-status.js';
 import { readScheduledArms } from './scheduled-arms.js';
 import { FOLLOWUP_TERMINAL_STATES } from './followups.js';
+import { isFeedbackShapedText } from './bridge-writer.js';
 import { followLinkedTodo, openTodoTimes, type LinkedTodoChange } from './todos.js';
 
-export const LEDGER_SCHEMA_VERSION = 35;
+export const LEDGER_SCHEMA_VERSION = 36;
 
 // --- Device metadata validation patterns (schema v19, 2026-09-30) ------------
 // Live in ONE place: routes.ts imports them for its validate-and-degrade path
@@ -221,6 +223,13 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at   TEXT NOT NULL,
   last_seen_at TEXT
 );
+-- v36: revoked sessions. token_hash NULL = every token of the tenant issued up to revoked_at.
+CREATE TABLE IF NOT EXISTS session_revocations (
+  tenant_id  TEXT NOT NULL,
+  token_hash TEXT,
+  revoked_at TEXT NOT NULL                   -- ISO-8601 Z, millisecond
+);
+CREATE INDEX IF NOT EXISTS session_revocations_tenant ON session_revocations(tenant_id);
 CREATE TABLE IF NOT EXISTS pairing_codes (
   code_hash        TEXT PRIMARY KEY,           -- sha256 hex of the 8-char code
   telegram_user_id INTEGER NOT NULL,
@@ -590,10 +599,10 @@ export const LIVE_STATE_SQL_LIST = sqlStateList(LIVE_TASK_STATE_LIST);
  * cancelled), pinned by src/tests/task-state-spec.test.ts.
  */
 export const TASK_STATE_LABELS: Readonly<Record<TaskState, string>> = {
-  received: 'Recorded',
-  transcribing: 'Transcribing',
-  routed: 'Routed',
-  running: 'Running',
+  received: 'Received',
+  transcribing: 'Received',
+  routed: 'Starting',
+  running: 'Working',
   awaiting_input: 'Needs You',
   transcribe_failed: 'Couldn’t hear that',
   done: 'Done',
@@ -1737,6 +1746,10 @@ export interface CreateTaskInput {
    * refused), and the new task's task.received payload records retry_of.
    * Server-only (routes.ts thread retry). */
   retryOf?: string;
+  /** Answer versions (2026-12-25): the operator's own say on whether this
+   *  message replaces an earlier answer (answer-versions.ts). Rides the
+   *  task.received payload as `revises`; absent = the routing brain decides. */
+  revises?: { task_id: string; kind: 'edit' | 'tweak' } | { task_id: null };
   /** Server-only (brief 04, 2026-12-15): the task ids whose words this
    *  carrier task holds instead of its predecessors (the waiting task first,
    *  then every folded prompt). When non-empty and EVERY listed task's
@@ -1792,6 +1805,65 @@ function newestReceivedPayloadObject(
   } catch {
     return null;
   }
+}
+
+/** The creation-time feedback-shape verdict of a bundle carrier (or its
+ *  retry); undefined when the task has none or its payload is unreadable. */
+export function feedbackShapeStampOf(db: Database.Database, tenantId: string, taskId: string): boolean | undefined {
+  const stamp = newestReceivedPayloadObject(db, tenantId, taskId)?.['feedback_shaped'];
+  return typeof stamp === 'boolean' ? stamp : undefined;
+}
+
+/** The unmarked feedback-shape verdict of a bundle that mixes the system's
+ *  turns with the operator's: each message judged alone, never the joined
+ *  text. A system turn is false; an earlier carrier keeps its stamp; else the
+ *  detector reads that message's words. undefined (stamp nothing) when no
+ *  message is a system turn or already stamped, or any one is unreadable. */
+function bundledFeedbackShape(
+  db: Database.Database,
+  tenantId: string,
+  taskIds: readonly string[],
+): boolean | undefined {
+  let mixed = false;
+  let shaped = false;
+  for (const taskId of taskIds) {
+    const payload = newestReceivedPayloadObject(db, tenantId, taskId);
+    const row = db
+      .prepare('SELECT source, transcript, request_text FROM tasks WHERE tenant_id = ? AND task_id = ?')
+      .get(tenantId, taskId) as { source: string; transcript: string | null; request_text: string } | undefined;
+    if (payload === null || row === undefined) return undefined;
+    const stamp = payload['feedback_shaped'];
+    if (payload['origin'] === 'system') {
+      mixed = true;
+    } else if (typeof stamp === 'boolean') {
+      mixed = true;
+      shaped ||= stamp;
+    } else {
+      let words = row.request_text;
+      if (row.source === 'voice') {
+        if ((row.transcript ?? '').trim() !== '') words = row.transcript as string;
+        else if (words === VOICE_TRANSCRIBING_PLACEHOLDER) words = '';
+      }
+      shaped ||= isFeedbackShapedText(words);
+    }
+  }
+  return mixed ? shaped : undefined;
+}
+
+/** The stored `feedback_about` of a task that IS a feedback turn, else ''. A
+ *  turn is one when it carries the value and is its conversation's root, or its
+ *  newest task.received payload says `carries_feedback` (a retry or redirect
+ *  carrier of such a turn, stamped by createTask). Python twin:
+ *  effective_feedback_about in scripts/route_task.py. A missing row or an
+ *  unreadable payload adds nothing. */
+export function feedbackMarkOf(db: Database.Database, tenantId: string, taskId: string): string {
+  const row = db
+    .prepare('SELECT conversation_id, feedback_about FROM tasks WHERE tenant_id = ? AND task_id = ?')
+    .get(tenantId, taskId) as { conversation_id: string; feedback_about: string | null } | undefined;
+  const about = (row?.feedback_about ?? '').trim();
+  if (about === '') return '';
+  if (row?.conversation_id === taskId) return about;
+  return newestReceivedPayloadObject(db, tenantId, taskId)?.['carries_feedback'] === true ? about : '';
 }
 
 export function createTask(db: Database.Database, tenantId: string, input: CreateTaskInput): TaskRow {
@@ -1904,7 +1976,26 @@ export function createTask(db: Database.Database, tenantId: string, input: Creat
       if (newestReceivedPayloadObject(db, tenantId, input.retryOf)?.['origin'] === 'system') {
         receivedPayload.origin = 'system';
       }
+      const stamp = feedbackShapeStampOf(db, tenantId, input.retryOf);
+      if (stamp !== undefined) receivedPayload.feedback_shaped = stamp;
     }
+    // A retry or redirect carrier of a feedback turn is a new task id, which
+    // the root rule would read as a plain follow-up: carry the mark across.
+    if (input.feedbackAbout !== undefined) {
+      // A redirect carrier also absorbs its predecessors' words under one
+      // diagnose-only verdict, so one ordinary operator order among them (or
+      // an unreadable member) leaves it unmarked.
+      const isMarker = (id: string): boolean => feedbackMarkOf(db, tenantId, id) !== '';
+      const bundled = input.startedInsteadOf ?? [];
+      const onlyFeedbackAndSystem = bundled.some(isMarker) && bundled.every((id) => {
+        const payload = newestReceivedPayloadObject(db, tenantId, id);
+        return payload !== null && (payload['origin'] === 'system' || isMarker(id));
+      });
+      if ((input.retryOf !== undefined && isMarker(input.retryOf)) || onlyFeedbackAndSystem) {
+        receivedPayload.carries_feedback = true;
+      }
+    }
+    if (input.revises !== undefined) receivedPayload.revises = { ...input.revises, by: 'operator' };
     if (input.startedInsteadOf !== undefined && input.startedInsteadOf.length > 0) {
       // Brief 04: a carrier that holds a waiting task's words (and every
       // folded prompt's) keeps the machine label only when EVERY listed task
@@ -1919,6 +2010,9 @@ export function createTask(db: Database.Database, tenantId: string, input: Creat
         if (typeof trigger === 'string' && trigger !== '') {
           receivedPayload.trigger = trigger;
         }
+      } else {
+        const shaped = bundledFeedbackShape(db, tenantId, input.startedInsteadOf);
+        if (shaped !== undefined) receivedPayload.feedback_shaped = shaped;
       }
     }
     insertEvent(db, tenantId, taskId, 'task.received', { payload: receivedPayload });
@@ -1940,7 +2034,7 @@ export function createTask(db: Database.Database, tenantId: string, input: Creat
       for (const row of staleAwaiting) {
         transitionTask(db, tenantId, row.task_id, 'cancelled', {
           eventKind: 'task.cancelled',
-          eventSummary: 'Superseded by a newer request in this conversation.',
+          eventSummary: SUPERSEDED_CANCEL_SUMMARY,
           eventPayload: { superseded_by: taskId },
         });
       }
@@ -4680,6 +4774,22 @@ export function listInputRequests(
       .prepare('SELECT * FROM input_requests WHERE tenant_id = ? AND task_id = ? ORDER BY created_at ASC')
       .all(tenantId, taskId);
   return rows as InputRequestRow[];
+}
+
+/** Task ids in one conversation that still have a pending input request. */
+export function listPendingInputRequestTaskIds(
+  db: Database.Database,
+  tenantId: string,
+  conversationId: string
+): string[] {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT r.task_id FROM input_requests r
+       JOIN tasks t ON t.task_id = r.task_id AND t.tenant_id = r.tenant_id
+       WHERE r.tenant_id = ? AND r.status = 'pending' AND t.conversation_id = ?`
+    )
+    .all(tenantId, conversationId) as Array<{ task_id: string }>;
+  return rows.map((r) => r.task_id);
 }
 
 export interface AnsweredInputRequest {

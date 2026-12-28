@@ -27,6 +27,8 @@ import {
   readImproverAudit,
   readFindings,
   ACTIVITY_CAP,
+  __resetLaneRowsCacheForTests,
+  readLaneRows,
   type SystemSurfaceInput,
   type SystemLaneRow,
 } from '../system-surface.js';
@@ -41,7 +43,7 @@ function lane(partial: Partial<SystemLaneRow>): SystemLaneRow {
     state: partial.state ?? 'done',
     startedAt: partial.startedAt ?? '2026-10-29T11:00:00.000Z',
     lastTransitionAt: partial.lastTransitionAt ?? '2026-10-29T11:05:00.000Z',
-    live: partial.live ?? false,
+    live: partial.live ?? true,
     note: partial.note ?? '',
   };
 }
@@ -403,5 +405,36 @@ describe('readers: fail-open on missing and corrupt state', () => {
     setUpDir();
     rmSync(dir, { recursive: true, force: true });
     assert.equal(existsSync(dir), false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AI-575 — a run that died silently, with no conversation behind it
+// ---------------------------------------------------------------------------
+
+describe('a background run whose process is gone', () => {
+  it('reads stopped, not working, and needs fixing when no conversation owns it (real registry read)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'vi-dead-lane-'));
+    const prior = process.env.PA_HOME;
+    process.env.PA_HOME = home;
+    try {
+      mkdirSync(join(home, 'observations'));
+      const record = {
+        ts: new Date(Date.now() - 60_000).toISOString(), kind: 'observed', source: 'window', provider: 'lane',
+        session: 'lane:gone', pid: 999999999, dispatchId: 'lane-gone',
+        note: 'running::wp1', paths: ['@dispatch:lane-gone'],
+      };
+      writeFileSync(join(home, 'observations', 'dispatch-lane-gone.jsonl'), JSON.stringify(record) + '\n');
+      const deps = { paHomeDir: home, readAsyncWorkFn: readLaneRows };
+      __resetLaneRowsCacheForTests();
+      const activity = (await handleSystemActivity(deps)).body.activity.find((a) => a.id === 'lane-gone');
+      assert.equal(activity?.state, 'stopped');
+      const attention = (await handleSystemAttention(deps)).body.attention;
+      assert.deepEqual(attention.map((a) => [a.id, a.title]), [['lane-gone', 'Background run wp1 stopped']]);
+    } finally {
+      __resetLaneRowsCacheForTests();
+      if (prior === undefined) delete process.env.PA_HOME; else process.env.PA_HOME = prior;
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

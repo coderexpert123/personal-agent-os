@@ -16,7 +16,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startChannelEngine, type ChannelEngine, type PaSurface } from '../channel-engine.js';
@@ -182,6 +182,39 @@ describe('channel-engine destinationThreadProbeFn wiring (WP-2 self-heal dedup)'
         h.warnings.some((w) => /destination thread probe failed/.test(w)),
         `expected a probe warn, got: ${JSON.stringify(h.warnings)}`,
       );
+    } finally {
+      await stopProbe(h);
+    }
+  });
+});
+
+describe('channel-engine carrier self-heal keeps the feedback framing (2026-12-25)', () => {
+  it('CS1: a stamped retry and a root marker render the contract; a follow-up does not', async () => {
+    const { createTask, openLedger, upsertTenant, transitionTask } = await import('../ledger.js');
+    const { FEEDBACK_TURN_CONTRACT } = await import('../bridge-writer.js');
+    const h = await startProbe(async () => []);
+    try {
+      mkdirSync(join(h.dir, 'voice-inbox'), { recursive: true });
+      const db = openLedger(join(h.dir, 'voice-inbox', 'ledger.sqlite'));
+      const tenant = upsertTenant(db, { telegramUserId: 42, telegramChatId: -100042 }).tenant_id;
+      const about = 'vi-abababababab';
+      const base = { source: 'text' as const, requestText: 'it did the wrong thing', feedbackAbout: about, supersedeAtJoin: false };
+      const root = createTask(db, tenant, base);
+      transitionTask(db, tenant, root.task_id, 'failed', { eventKind: 'task.failed' });
+      const retry = createTask(db, tenant, { ...base, conversationId: root.task_id, retryOf: root.task_id });
+      const followUp = createTask(db, tenant, { ...base, requestText: 'now book the cab', conversationId: root.task_id });
+      db.close();
+      const render = (taskId: string): string => h.opts.composeCarrierEntryFn!({
+        task_id: taskId, tenant_id: tenant, routed_to: DEST_KEY, request_text: 'x',
+        conversation_id: root.task_id, device_os: null, device_install: null,
+        device_timezone: null, device_locale: null, reason: 'self-heal',
+      });
+      for (const taskId of [root.task_id, retry.task_id]) {
+        const text = render(taskId);
+        assert.equal(text.split(FEEDBACK_TURN_CONTRACT).length - 1, 2, text);
+        assert.ok(text.includes(`(operator feedback about voice-inbox conversation ${about}`), text);
+      }
+      assert.equal(render(followUp.task_id).includes(FEEDBACK_TURN_CONTRACT), false);
     } finally {
       await stopProbe(h);
     }

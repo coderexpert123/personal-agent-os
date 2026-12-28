@@ -1,6 +1,8 @@
-import { describe, it, before, after } from 'node:test';
+import { seedOperatorTurns } from './operator-turns-fixture.js';
+import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile } from 'fs/promises';
+import { writeFile, mkdtemp, rm } from 'fs/promises';
+import { tmpdir } from 'os';
 import { join } from 'path';
 import {
   buildKeyingPrompt,
@@ -486,129 +488,58 @@ describe('analyzer', () => {
     });
   });
 
-  describe('readRecentConversations', () => {
-    it('reads and filters turns by date range', async () => {
-      const now = new Date();
-      const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-      const tenDaysAgo = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
-
-      const lines = [
-        JSON.stringify({ role: 'user', text: 'Recent', timestamp: now.toISOString() }),
-        JSON.stringify({ role: 'user', text: 'Yesterday', timestamp: yesterday.toISOString() }),
-        JSON.stringify({ role: 'user', text: 'Old', timestamp: tenDaysAgo.toISOString() }),
-      ].join('\n');
-
-      await writeFile(join(dir, 'conversation-history.jsonl'), lines, 'utf8');
-
-      const recent = await readRecentConversations(3); // last 3 days
-      const texts = recent.map((t) => t.text);
-      assert.ok(texts.includes('Recent'));
-      assert.ok(texts.includes('Yesterday'));
-      assert.ok(!texts.includes('Old'));
+  describe('operator turns for the analyzers come from the app, not the frozen chat file', () => {
+    let home: string;
+    let prior: string | undefined;
+    const ago = (days: number): string => new Date(Date.now() - days * 86_400_000).toISOString();
+    beforeEach(async () => {
+      prior = process.env.PA_HOME;
+      home = await mkdtemp(join(tmpdir(), 'pa-turns-'));
+      process.env.PA_HOME = home;
+      await writeFile(join(home, 'conversation-history.jsonl'), JSON.stringify({ role: 'user', text: 'frozen file', timestamp: ago(0) }), 'utf8');
+    });
+    afterEach(async () => {
+      process.env.PA_HOME = prior;
+      await rm(home, { recursive: true, force: true });
     });
 
-    it('returns empty array when file does not exist', async () => {
-      const origHome = process.env.PA_HOME;
-      try {
-        process.env.PA_HOME = join(dir, 'no-such-subdir');
-        const result = await readRecentConversations(7);
-        assert.deepEqual(result, []);
-      } finally {
-        process.env.PA_HOME = origHome;
+    it('starts from now: what was said before the first run is never processed', async () => {
+      seedOperatorTurns(home, [{ text: 'weeks old', timestamp: ago(2) }], { mark: false });
+      assert.deepEqual(await readRecentConversations(14), []);
+      seedOperatorTurns(home, [{ text: 'new since', timestamp: new Date(Date.now() + 1000).toISOString() }], { mark: false });
+      assert.deepEqual((await readRecentConversations(14)).map((t) => t.text), ['new since']);
+      assert.deepEqual((await readTurnsSince(null, 14)).map((t) => t.text), ['new since']);
+    });
+
+    it('a start mark left empty or cut off by a crash still means "from about then", never a backlog or a failed run', async () => {
+      seedOperatorTurns(home, [{ text: 'weeks old', timestamp: ago(2) }, { text: 'new since', timestamp: new Date(Date.now() + 60_000).toISOString() }], { mark: false });
+      for (const left of ['', '{"since":"2026-1', '{}', '{"since":"soon"}']) {
+        await writeFile(join(home, 'operator-turns-start.json'), left, 'utf8');
+        assert.deepEqual((await readRecentConversations(14)).map((t) => t.text), ['new since'], JSON.stringify(left));
       }
     });
 
-    it('skips malformed lines', async () => {
-      const lines = [
-        'not json at all',
-        JSON.stringify({ role: 'user', text: 'Valid', timestamp: new Date().toISOString() }),
-      ].join('\n');
-
-      await writeFile(join(dir, 'conversation-history.jsonl'), lines, 'utf8');
-
-      const turns = await readRecentConversations(1);
-      assert.equal(turns.length, 1);
-      assert.equal(turns[0].text, 'Valid');
-    });
-  });
-
-  describe('readTurnsSince', () => {
-    it('returns only user turns', async () => {
-      const rtsDir = dir + '-rts-roles';
-      const origHome = process.env.PA_HOME;
-      try {
-        const { mkdir } = await import('fs/promises');
-        await mkdir(rtsDir + '/skills', { recursive: true });
-        await mkdir(rtsDir + '/skill-drafts', { recursive: true });
-        await mkdir(rtsDir + '/logs', { recursive: true });
-        process.env.PA_HOME = rtsDir;
-
-        const lines = [
-          JSON.stringify({ role: 'user', text: 'User turn', timestamp: new Date().toISOString() }),
-          JSON.stringify({ role: 'assistant', text: 'Assistant turn', timestamp: new Date().toISOString() }),
-        ].join('\n');
-        await writeFile(join(rtsDir, 'conversation-history.jsonl'), lines, 'utf8');
-
-        const turns = await readTurnsSince(null, 7);
-        assert.equal(turns.length, 1);
-        assert.equal(turns[0].role, 'user');
-      } finally {
-        process.env.PA_HOME = origHome;
-      }
+    it('masks a token typed in a message before a model can read it', async () => {
+      const token = 'ghp_' + '0'.repeat(24);
+      seedOperatorTurns(home, [{ text: `use ${token} for this`, timestamp: ago(1) }]);
+      const [turn] = await readRecentConversations(3);
+      assert.ok(turn.text.startsWith('use ') && !turn.text.includes(token), turn.text);
     });
 
-    it('respects the watermark strictly (> not >=)', async () => {
-      const rtsDir = dir + '-rts-watermark';
-      const origHome = process.env.PA_HOME;
-      try {
-        const { mkdir } = await import('fs/promises');
-        await mkdir(rtsDir + '/skills', { recursive: true });
-        await mkdir(rtsDir + '/skill-drafts', { recursive: true });
-        await mkdir(rtsDir + '/logs', { recursive: true });
-        process.env.PA_HOME = rtsDir;
-
-        const watermark = '2026-08-01T12:00:00.000Z';
-        const lines = [
-          JSON.stringify({ role: 'user', text: 'At watermark', timestamp: watermark }),
-          JSON.stringify({ role: 'user', text: 'After watermark', timestamp: '2026-08-01T12:00:00.001Z' }),
-          JSON.stringify({ role: 'user', text: 'Before watermark', timestamp: '2026-08-01T11:59:59.999Z' }),
-        ].join('\n');
-        await writeFile(join(rtsDir, 'conversation-history.jsonl'), lines, 'utf8');
-
-        const turns = await readTurnsSince(watermark, 30);
-        const texts = turns.map((t) => t.text);
-        assert.deepEqual(texts, ['After watermark']);
-      } finally {
-        process.env.PA_HOME = origHome;
-      }
-    });
-
-    it('falls back to the day window when the watermark is null', async () => {
-      const rtsDir = dir + '-rts-window';
-      const origHome = process.env.PA_HOME;
-      try {
-        const { mkdir } = await import('fs/promises');
-        await mkdir(rtsDir + '/skills', { recursive: true });
-        await mkdir(rtsDir + '/skill-drafts', { recursive: true });
-        await mkdir(rtsDir + '/logs', { recursive: true });
-        process.env.PA_HOME = rtsDir;
-
-        const now = new Date();
-        const recent = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-        const old = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
-        const lines = [
-          JSON.stringify({ role: 'user', text: 'Recent', timestamp: recent.toISOString() }),
-          JSON.stringify({ role: 'user', text: 'Old', timestamp: old.toISOString() }),
-        ].join('\n');
-        await writeFile(join(rtsDir, 'conversation-history.jsonl'), lines, 'utf8');
-
-        const turns = await readTurnsSince(null, 3);
-        const texts = turns.map((t) => t.text);
-        assert.ok(texts.includes('Recent'));
-        assert.ok(!texts.includes('Old'));
-      } finally {
-        process.env.PA_HOME = origHome;
-      }
+    it('returns only what the operator said: no automatic, skill or family-member requests', async () => {
+      seedOperatorTurns(home, [
+        { text: 'typed', timestamp: ago(1), message_id: 'vi-a' },
+        { text: 'spoken', timestamp: ago(0.5), source: 'voice' },
+        { text: 'reminder card', timestamp: ago(1), origin: 'system' },
+        { text: 'skill card', timestamp: ago(1), source: 'skill' },
+        { text: 'Sign-in needed: open the link', timestamp: ago(1), signInCard: true },
+        { text: 'family', timestamp: ago(1), tenant: 'family' },
+        { text: 'old', timestamp: ago(10) },
+      ]);
+      const turns = await readRecentConversations(3);
+      assert.deepEqual(turns.map((t) => [t.role, t.text]), [['user', 'typed'], ['user', 'spoken']]);
+      assert.deepEqual([turns[0].message_id, turns[0].thread_id], ['vi-a', 5]);
+      assert.deepEqual((await readTurnsSince(turns[0].timestamp, 30)).map((t) => t.text), ['spoken']);
     });
   });
 });

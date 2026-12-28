@@ -222,12 +222,45 @@ const INPUT_KINDS = ['secret', 'text', 'choice', 'oauth', 'file', 'confirm', 'fo
 // v382: Settings, Models: each model shows its workers (how many runs at once) with − and +, plus how many are busy (app.js, sw.js, styles.css).
 // v383: Settings, Models: an assistant says whether another profile uses the same subscription, and workers busy there are shown (app.js, sw.js).
 // v384: Settings, Models says which profile the numbers are shared with, and when the link is down (app.js, sw.js).
-const SHELL_VERSION = 'v384';
+// v385: the browser's online event clears the offline notice and resumes polling/stream; offline shows the same toast; shell version v385 (app.js, sw.js).
+// v386: coming back online removes the offline message at once instead of leaving it up until it times out (app.js, sw.js).
+// v387: on laptops the Notes column scrolls again (it ran off the bottom of the screen), and a handle between the two panes hides or shows the message list (app.js, sw.js, styles.css).
+// v388: Settings, Models: Claude shows until when it is signed in, says Signed out when it is not, and has a Sign in again button (app.js, sw.js).
+// v389: a sent message can be edited and a new message can change the last answer: both make a new version of that answer in place, with arrows to the earlier ones; the send button's ▾ also picks this on a finished conversation (app.js, sw.js, styles.css).
+// v390: an update to an answer shows in a section of its own under the messages it was sent for, which stay as sent; an answer to several messages has Update instead of the pencil; a spoken message has one line of icons (play with a play bar, exact words, edit, flag), and messages answered together have a line between them (app.js, sw.js, styles.css).
+// v391: under an answer, Update comes first and Copy next to it, both as icons without a word (app.js, sw.js).
+// v392: every answer has Update left of Copy and sent messages have no pencil; an update is listed under the messages of its turn as Update 1, Update 2, in the order sent (app.js, sw.js, styles.css).
+// v393: Settings, This app offers Android 2.1.64 and has a Live mode line that says how to switch it on, or to update first (app.js, sw.js, releases.html).
+// v394: This app offers Android 2.1.65: live mode's listener lets only words said to the phone reach its work (app.js, sw.js, releases.html).
+// v395: signing out ends the session on the server too (Settings has Sign out on all devices), and an app without the bridge guard gets static copies of interactive views; offers Android 2.1.66 (app.js, sw.js, releases.html).
+// v396: This app offers Android 2.1.67: live mode takes longer step lists and checks the screen between steps (app.js, sw.js, releases.html).
+// v397: This app offers Android 2.1.68: live mode's times also count the checks of a finished list (app.js, sw.js, releases.html).
+// v398: This app offers Android 2.1.69; a family install is offered the family file and shows no live mode or phone control (app.js, sw.js, releases.html).
+// v399: the About pane's install advice agrees with the releases page; a browser with the earlier 2.1.69 page and files fetches them again (app.js, sw.js).
+// v400: in a plain browser the About pane's download opens the releases page; an installed app keeps its own file's link (app.js, sw.js).
+// v401: the 2.1.69 release notes say what the computer step prepares for phone control (releases.html, app.js, sw.js).
+// v402: This app offers Android 2.1.70 (notes in releases.html): it opens at once through the backup connection when Tailscale is off (app.js, sw.js).
+// v403: This app offers Android 2.1.71 (notes in releases.html): live mode works with the assistant that has the phone, whichever one is open (app.js, sw.js).
+// v404: a pinned conversation's outline (ready, failed or selected) has the same space above its title as the others (styles.css, app.js, sw.js).
+// v405: This app offers Android 2.1.72 (notes in releases.html): live mode's longer answers open as floating notes (app.js, sw.js).
+// v406: This app offers Android 2.1.73 (notes in releases.html): floating notes fit a sideways screen, the caption lies above them, two actions in one request (app.js, sw.js).
+// v407: This app offers Android 2.1.74 (notes in releases.html): a note can be saved in the same breath it is made, and the orb keeps off a note's buttons (app.js, sw.js).
+// v408: This app offers Android 2.1.75 (notes in releases.html): the titles of small notes no longer lie over the banner's Stop (app.js, sw.js).
+// v409: Settings, This app says why Phone control is missing on the family version (app.js, sw.js).
+// v410: Settings has an Extras page where each person turns the family extras on or off (app.js, sw.js).
+// v411: An Extras switch always shows what is really saved, and sign-out forgets it (app.js, sw.js).
+// v412: Settings, This app has a Hey buddy switch on a phone app that has the wake phrase; offers Android 2.1.76 (app.js, sw.js).
+// v413: This app offers Android 2.1.77 (notes in releases.html): Hey buddy has a natural voice (app.js, sw.js).
+// v414: an open conversation loads its latest messages first, with the older ones behind the Earlier conversation bar on demand (app.js, sw.js).
+// v415: A sent message opens its conversation at once; one set of plain status words; no raw error text; forms can ask for text and files; a free-only model count; Sign in appears in Settings, Models; dragging in the live screen no longer sticks (app.js, sw.js, styles.css).
+// v416: The live view of a computer with several screens has a button for each screen, and an unchanged picture is not sent again (live-pane.js, styles.css, app.js, sw.js).
+// v417: This app offers Android 2.1.78 (notes in releases.html): notes stay usable while live mode works, double tap zoom, Hey buddy hears better (app.js, sw.js).
+// v418: This app offers Android 2.1.79 (notes in releases.html): what is said after Hey buddy is heard from across the room (app.js, sw.js).
+// v419: the page no longer redraws while you control a live screen, so the keyboard stays open (vi-c3a3c7b73d7c) (live-pane.js, app.js, sw.js).
+const SHELL_VERSION = 'v419';
 /** WP-5 recap pagination: folded earlier turns render in pages of this size. */
 const RECAP_PAGE = 10;
 
-/** WP-5 §9: cap on the post-send wait for routing to settle. */
-const ROUTE_WAIT_MS = 90000;
 /** A recording shorter than this is a mis-tap, not a real capture (AI-223:
  *  raised from 400 to 1000 after two sub-second taps became stuck
  *  "Not placed yet" rows instead of being rejected up front). */
@@ -242,17 +275,17 @@ const TERMINAL_STATES = ['done', 'failed', 'cancelled', 'transcribe_failed'];
  * one duplicate. (Sync note in the project brain.)
  */
 const EVENT_FALLBACK = {
-  'task.received': 'Task received',
-  'task.routed': 'Task routed to a topic',
-  'task.progress': 'Progress update',
-  'task.input_needed': 'Waiting for your input',
-  'task.input_received': 'Your input was received',
-  'task.result_ready': 'Result ready',
-  'task.completed': 'Task completed',
-  'task.failed': 'Task failed',
-  'task.cancelled': 'Task cancelled',
-  'task.rerouted': 'Task rerouted to another topic',
-  'task.transcribed': 'Voice transcribed',
+  'task.received': 'Received',
+  'task.routed': 'Sent to a worker',
+  'task.progress': 'Update',
+  'task.input_needed': 'Needs your answer',
+  'task.input_received': 'Your answer was received',
+  'task.result_ready': 'Ready',
+  'task.completed': 'Done',
+  'task.failed': 'Didn’t work',
+  'task.cancelled': 'Cancelled',
+  'task.rerouted': 'Moved to another worker',
+  'task.transcribed': 'Heard your voice',
 };
 
 // ---------------------------------------------------------------------------
@@ -559,6 +592,13 @@ function flagIcon(size, tone) {
     'M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z',
     'M4 22v-7',
   ]);
+}
+
+function exactWordsIcon(size, tone) {
+  return strokeIcon(size, tone, ['M17 6H3', 'M21 12H8', 'M21 18H8', 'M3 12v6']);
+}
+function pencilIcon(size, tone) {
+  return strokeIcon(size, tone, ['M12 20h9', 'M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z']);
 }
 
 /** A terminal window (frame + `>_` prompt) — the Commands palette entry and
@@ -1105,6 +1145,9 @@ const state = {
   expanded: new Set(),     // task_ids whose working block is open
   expandedRecaps: new Set(), // conversation_ids whose earlier-turns recap is open
   recapPaging: new Map(),    // convId -> { mode: 'tail' | 'head', shown: number } (recap pagination)
+  fullHistory: new Set(),    // conversation_ids whose open loaded the FULL turn list (latest-first reads, 2026-12-27)
+  provenanceOpen: new Set(), // conversation_ids whose 'Who worked on this' details are open
+  answerVersions: new Map(), // first turn's task_id -> { at, of }: the answer version the arrows picked
   expandedTurns: new Set(),  // task_ids whose earlier full turn content is open
   collapsedTurns: new Set(), // task_ids explicitly closed by the operator (win over auto-open)
   expandedSteps: new Set(), // 'taskId:eventIndex' keys whose long routed/rerouted reason is expanded
@@ -1114,7 +1157,7 @@ const state = {
   capture: null,           // the live recording, see E19
   composer: null,          // the open composer: { conv, continuesTaskId, feedback, items,
                            // steer, steerPicked, confirmed, sendAfterStop }, see openComposer
-  awaitRoute: null,        // { taskId, startedAt } — the WP-5 §9 auto-navigate
+  awaitRoute: null,        // { taskId, conversationId } — a sent message still being placed
 
   total: 0,                // total conversations (GET /conversations `total`, vi-19787afc4b2e) — > payload length means depth history exists
   archive: null,           // the archive view's page state: { rows, total, loading, error, q }
@@ -1148,6 +1191,7 @@ const state = {
   authOptions: { gatewayUrl: null, instanceId: null, via: null, directSso: null }, // GET /auth/options answer (WP-08); `via` stays null = unknown until it replies; `directSso` stays null = unknown
   meInstanceLabel: null,  // /me's instance_label (the gateway label; the profile chip's fallback text)
   meRole: null,           // /me's role string ('operator' gates the About profile-switch link, WP-08)
+  meExtras: false,        // /me says this account has Settings → Extras
   offline: false,          // network-down flag (H4): set on the first failed
                            // api() call, cleared on the first success; the
                            // "last known state" notice rides it
@@ -1508,6 +1552,12 @@ class ApiError extends Error {
     // takes the warning text off e.body.warning).
     if (body !== undefined && body !== null) this.body = body;
   }
+}
+
+/** What a notice may say about a failure: the app's own ApiError sentences,
+ * never a crash or browser message. */
+function plainError(e) {
+  return e instanceof ApiError ? e.message : 'Something went wrong. Try again in a moment.';
 }
 
 /**
@@ -2189,6 +2239,21 @@ function listPlaceRestoreConversation(id) {
   return true;
 }
 
+/** True when a saved open state needs every turn at the first render: the
+ * recap bar was open, another turn/part was expanded, or the saved scroll
+ * anchor sits away from the end (latest-first reads, 2026-12-27). */
+function seedNeedsFullHistory(seed) {
+  if (!seed || isSplitViewport()) return false;
+  const o = seed.open;
+  if (o) {
+    if (o.rc === true || (o.rp && (o.rp.mode || o.rp.shown))) return true;
+    for (const k of ['ex', 'st', 'tu', 'ct', 'an', 'or', 'ga']) {
+      if (Array.isArray(o[k]) && o[k].length) return true;
+    }
+  }
+  return !!(seed.anchor && !seed.bottom);
+}
+
 /** Boot: hand the record's offsets to the views that will show. */
 function listPlaceSeed(place) {
   listPlace.reloaded = true;
@@ -2443,10 +2508,10 @@ function maybeNotify(conversations) {
  * never derived here: the server sends its status token (THREAD_STATUS_TEXT).
  */
 const STATE_TEXT = {
-  received: 'Recorded',
-  transcribing: 'Transcribing',
-  routed: 'Routed',
-  running: 'Running',
+  received: 'Received',
+  transcribing: 'Received',
+  routed: 'Starting',
+  running: 'Working',
   awaiting_input: 'Needs You',
   transcribe_failed: 'Couldn’t hear that',
   done: 'Done',
@@ -2464,17 +2529,17 @@ const UNKNOWN_STATE_TEXT = 'Unknown';
  */
 const THREAD_STATUS_TEXT = {
   needs_you: 'Needs You',
-  recorded: 'Recorded',
-  transcribing: 'Transcribing',
-  routed: 'Routed',
+  recorded: 'Received',
+  transcribing: 'Received',
+  routed: 'Starting',
   delayed: 'Delayed',
-  failed: 'Failed',
-  running: 'Running',
+  failed: 'Didn’t work',
+  running: 'Working',
   ready: 'Ready',
-  viewed: 'Viewed',
+  viewed: 'Done',
   waiting: 'Waiting',
   scheduled: 'Scheduled',
-  concluded: 'Concluded',
+  concluded: 'Done',
   cancelled: 'Cancelled',
   done: 'Done',
 };
@@ -2501,18 +2566,18 @@ const TERMINAL_STATUSES = ['viewed', 'concluded', 'cancelled', 'done'];
  * landed but has no worker yet. Only three of the design's four rows are
  * derivable from the list summary — 'received' covers both a typed task
  * fresh off creation and a voice task just back from transcribing, and the
- * API exposes no signal to tell those apart, so both render as 'Recorded'
+ * API exposes no signal to tell those apart, so both render as 'Received'
  * rather than guessing.
  */
-const WAITING_SUBSTATE_TEXT = { received: 'Recorded', transcribing: 'Transcribing', routed: 'Routed' };
+const WAITING_SUBSTATE_TEXT = { received: 'Received', transcribing: 'Received', routed: 'Starting' };
 
 /**
- * The Running substate word from a worker's task.progress `step` payload.
+ * The Working substate word from a worker's task.progress `step` payload.
  * Workers signal planning/building/verifying by starting their step with
  * that word (task_telemetry.py --step); 'started' is the default first
  * checkpoint and is NOT surfaced as a phase — a running row reads plain
- * 'Running' until a substantive substate arrives. Anything else is
- * untagged progress — plain 'Running'.
+ * 'Working' until a substantive substate arrives. Anything else is
+ * untagged progress — plain 'Working'.
  */
 function phaseFromStep(step) {
   if (typeof step !== 'string' || !step) return null;
@@ -2561,7 +2626,7 @@ function stateWord(state, step) {
 
 /**
  * The conversation-detail header word: the server's thread status word, with
- * the running phase appended ("Running · Verifying"). Returns { text, tone }.
+ * the running phase appended ("Working · Verifying"). Returns { text, tone }.
  */
 function conversationHeaderWord(conv) {
   const text = threadStatusWord(conv);
@@ -2602,7 +2667,7 @@ function statusToneClass(status) {
 /**
  * The list row's status-spine class (UI redesign phase 1, WP2) — the 3px
  * bar's state colour as a `.row-spine-*` class on the row button, styled in
- * styles.css: accent = Needs You / Ready, pulsing accent = Running /
+ * styles.css: accent = Needs You / Ready, pulsing accent = Working /
  * Transcribing, dim = Waiting / Recorded / Viewed / Failed (a failed row
  * keeps its own ring; the dim bar just says "not needing you"), hairline =
  * the settled history (Routed / Done / Concluded / Cancelled). Unknown or
@@ -3247,7 +3312,7 @@ async function runTaskAction(action, task, control) {
     showNotice('Sent.');
   } catch (e) {
     control.disabled = false;
-    if (e.status !== 401) showNotice('Could not send: ' + e.message);
+    if (e.status !== 401) showNotice('Could not send: ' + plainError(e));
   }
 }
 
@@ -3279,7 +3344,7 @@ async function runShareAction(action, task, itemLabel) {
     await navigator.share({ title, text: itemLabel, url: location.href });
   } catch (e) {
     if (e && e.name === 'AbortError') return;
-    showNotice('Could not share: ' + (e && e.message ? e.message : 'unknown error'));
+    showNotice('Could not share: ' + (plainError(e)));
   }
 }
 
@@ -3300,6 +3365,43 @@ const FORMSET_DRAFT_PREFIX = 'vi.formset.';
 const FORMSET_DRAFT_TTL_MS = 30 * 24 * 3600 * 1000; // 30 days
 /** taskId -> { stepId -> File }: this page's staged uploads for file steps. */
 const formSetFiles = new Map();
+
+/** The form step file types the server accepts (contracts.ts FORM_FILE_EXTENSIONS). */
+const FORM_FILE_ACCEPT = '.png,.jpg,.jpeg,.gif,.webp,.pdf,.doc,.docx,.txt,.csv';
+
+/** One file step's control: pick, change or remove the step's single file,
+ *  held in formSetFiles under `key`. `onChange` gets the File, or null. */
+function fileAnswerControl({ key, label, accept, maxBytes, onChange }) {
+  const input = h('input', { type: 'file', hidden: true, 'aria-hidden': 'true', accept: accept || undefined });
+  const pickBtn = h('button', { class: 'act act-quiet', type: 'button', 'aria-label': 'Choose a file for ' + label });
+  const removeBtn = h('button', {
+    class: 'act act-quiet', type: 'button', 'aria-label': 'Remove the attachment for ' + label,
+    hidden: !formSetFiles.has(key),
+  }, 'Remove');
+  const nameLine = h('div', { class: 'formset-file' });
+  const paint = () => {
+    const held = formSetFiles.get(key);
+    pickBtn.replaceChildren(document.createTextNode(held ? 'Change file' : 'Choose a file'));
+    nameLine.replaceChildren(document.createTextNode(held ? held.name : 'No file chosen'));
+    removeBtn.hidden = !held;
+  };
+  input.addEventListener('change', () => {
+    const f = input.files && input.files[0];
+    if (!f) return;
+    if (maxBytes && f.size > maxBytes) { showNotice('That file is larger than 10 MB.'); return; }
+    formSetFiles.set(key, f);
+    paint();
+    onChange(f);
+  });
+  pickBtn.addEventListener('click', () => { input.value = ''; input.click(); });
+  removeBtn.addEventListener('click', () => {
+    formSetFiles.delete(key);
+    paint();
+    onChange(null);
+  });
+  paint();
+  return [input, pickBtn, removeBtn, nameLine];
+}
 
 /** A step answered by recordings alone (their audio lives in voiceNotes). */
 const FORMSET_SPOKEN = '🎙';
@@ -3531,6 +3633,7 @@ async function submitFormset(mode, steps, answers, data, taskId) {
     const f = formSetFiles.get(taskId + ':' + steps[i].id);
     if (f) files.push(f);
   }
+  files.push(...(formSetFiles.get(taskId) || new Map()).values());
   const voiceKeys = mode === 'save-only' ? [] : path.map((i) => formsetVoiceKey(taskId, steps[i]));
   for (const k of voiceKeys) if (stepRecActive.has(k)) await voiceNotesFinishTake(k);
   const text = formsetAnswersText(steps, answers, data && data.title, path,
@@ -3641,74 +3744,45 @@ function renderFormSet(data, task) {
   }, h('span', { class: 'attach-icon' }, 'Attach'));
   const attachList = h('div', { class: 'formset-attach-list' });
   
-  attachBtn.addEventListener('click', () => fileInput.value = '');
+  attachBtn.addEventListener('click', () => { fileInput.value = ''; fileInput.click(); });
   fileInput.addEventListener('change', () => {
-    const f = fileInput.files && fileInput.files[0];
-    if (!f) return;
-    // Store files per form (taskId)
-    if (!formSetFiles.has(taskId)) formSetFiles.set(taskId, new Map());
-    const formFiles = formSetFiles.get(taskId);
-    // Use timestamp + filename as unique key
-    const fileKey = Date.now() + '_' + f.name;
-    formFiles.set(fileKey, f);
-    attachList.append(createAttachItem(fileKey, f.name, () => {
-      formFiles.delete(fileKey);
-      if (!formFiles.size) attachList.replaceChildren();
-      attachList.append(attachBtn);
-    }));
-    attachList.replaceChildren(...Array.from(formFiles.entries(), ([key, file]) => createAttachItem(key, file.name, () => {
-      formFiles.delete(key);
-      if (!formFiles.size) attachList.replaceChildren();
-      attachList.append(attachBtn);
-    })));
+    addFormFiles(Array.from(fileInput.files || []));
     fileInput.value = '';
-    persist(atIndex);
   });
-  
-  function createAttachItem(key, fileName, onRemove) {
-    const item = h('div', { class: 'formset-attach-item' });
-    const nameEl = h('span', { class: 'formset-attach-name' }, fileName);
-    const removeBtn = h('button', {
-      class: 'act act-quiet', type: 'button',
-      'aria-label': 'Remove ' + fileName,
-      title: 'Remove',
-      onclick: () => onRemove()
-    }, '×');
-    item.append(nameEl, removeBtn);
-    return item;
+
+  // The form's own extra files (not tied to a step), kept under the bare taskId.
+  function addFormFiles(list) {
+    if (!list.length) return;
+    if (!formSetFiles.has(taskId)) formSetFiles.set(taskId, new Map());
+    const held = formSetFiles.get(taskId);
+    for (const f of list) held.set(Date.now() + '_' + held.size + '_' + f.name, f);
+    paintFormFiles();
+    persist(atIndex);
   }
 
-  const dropZone = h('div', { class: 'formset-attach-dropzone', 
+  function paintFormFiles() {
+    const held = formSetFiles.get(taskId) || new Map();
+    attachList.replaceChildren(...Array.from(held, ([key, file]) => h('div', { class: 'formset-attach-item' },
+      h('span', { class: 'formset-attach-name' }, file.name),
+      h('button', {
+        class: 'act act-quiet', type: 'button',
+        'aria-label': 'Remove ' + file.name,
+        title: 'Remove',
+        onclick: () => { held.delete(key); paintFormFiles(); },
+      }, '×'))));
+  }
+  paintFormFiles();
+
+  const dropZone = h('div', { class: 'formset-attach-dropzone',
     ondragover: (e) => { e.preventDefault(); e.currentTarget.classList.add('dragover'); },
     ondragleave: (e) => { e.preventDefault(); e.currentTarget.classList.remove('dragover'); },
     ondrop: (e) => {
       e.preventDefault();
       e.currentTarget.classList.remove('dragover');
-      const files = e.dataTransfer.files;
-      if (!files.length) return;
-      for (let i = 0; i < files.length; i++) {
-        const f = files[i];
-        if (!formSetFiles.has(taskId)) formSetFiles.set(taskId, new Map());
-        const formFiles = formSetFiles.get(taskId);
-        const fileKey = Date.now() + '_' + f.name;
-        formFiles.set(fileKey, f);
-        attachList.append(createAttachItem(fileKey, f.name, () => {
-          formFiles.delete(fileKey);
-          if (!formFiles.size) attachList.replaceChildren();
-          attachList.append(attachBtn);
-        }));
-      }
-      if (formSetFiles.has(taskId) && formSetFiles.get(taskId).size > 0) {
-        attachList.replaceChildren(...Array.from(formSetFiles.get(taskId).entries(), ([key, file]) => createAttachItem(key, file.name, () => {
-          formSetFiles.get(taskId).delete(key);
-          if (!formSetFiles.get(taskId).size) attachList.replaceChildren();
-          attachList.append(attachBtn);
-        })));
-      }
-      persist(atIndex);
+      addFormFiles(Array.from(e.dataTransfer.files || []));
     }
   }, h('span', { class: 'attach-icon' }, '📎'), ' Drop files here');
-  
+
   attachSection.append(attachBtn, fileInput, dropZone, attachList);
   root.append(attachSection);
 
@@ -3798,7 +3872,7 @@ function renderFormSet(data, task) {
     const result = await submitFormset(mode, steps, answers, data, taskId);
     if (result === 'sent' || result === 'continued' || result === 'saved') {
       for (const k of [...formSetFiles.keys()]) {
-        if (k.startsWith(taskId + ':')) formSetFiles.delete(k);
+        if (k === taskId || k.startsWith(taskId + ':')) formSetFiles.delete(k);
       }
       if (taskId) writeFormsetDraft(taskId, { answers, at: atIndex, done: true, updatedAt: Date.now() });
       stage.replaceChildren(h('div', { class: 'formset-step' },
@@ -3853,40 +3927,15 @@ function renderFormSet(data, task) {
       });
       node.append(...answerFieldRow(input, stepVoice(step)));
     } else if (step.type === 'file') {
-      const fileInput = h('input', { type: 'file', hidden: true, 'aria-hidden': 'true' });
-      const pickBtn = h('button', {
-        class: 'act act-quiet', type: 'button', 'aria-label': 'Choose a file for ' + step.title,
-      }, answers[step.id] ? 'Change file' : 'Choose a file');
-      const nameLine = h('div', { class: 'formset-file' }, answers[step.id] || 'No file chosen');
-      fileInput.addEventListener('change', () => {
-        const f = fileInput.files && fileInput.files[0];
-        if (!f) return;
-        formSetFiles.set(taskId + ':' + step.id, f);
-        answers[step.id] = f.name;
-        nameLine.replaceChildren(document.createTextNode(f.name));
-        pickBtn.replaceChildren(document.createTextNode('Change file'));
-        if (removeBtn) removeBtn.hidden = false;
-        if (nextBtn) nextBtn.disabled = false;
-        persist(atIndex);
-      });
-      pickBtn.addEventListener('click', () => { fileInput.value = ''; fileInput.click(); });
-      // Staged files must be removable — the save-only 'blocked' notice tells
-      // the operator to remove the attachment, so the control has to exist
-      // (and detaching a staged upload is honest UX in every mode).
-      const removeBtn = h('button', {
-        class: 'act act-quiet', type: 'button', hidden: !answers[step.id],
-        'aria-label': 'Remove the attachment for ' + step.title,
-      }, 'Remove');
-      removeBtn.addEventListener('click', () => {
-        formSetFiles.delete(taskId + ':' + step.id);
-        delete answers[step.id];
-        nameLine.replaceChildren(document.createTextNode('No file chosen'));
-        pickBtn.replaceChildren(document.createTextNode('Choose a file'));
-        removeBtn.hidden = true;
-        if (nextBtn) nextBtn.disabled = true;
-        persist(atIndex);
-      });
-      node.append(fileInput, pickBtn, removeBtn, nameLine);
+      node.append(...fileAnswerControl({
+        key: taskId + ':' + step.id,
+        label: step.title,
+        onChange: (f) => {
+          if (f) answers[step.id] = f.name; else delete answers[step.id];
+          if (nextBtn) nextBtn.disabled = !f;
+          persist(atIndex);
+        },
+      }));
     } else {
       // choice / confirm — one tap registers, then the slide. The escape
       // field is a choice step's only text lane (a confirm is a real Yes/No).
@@ -4909,12 +4958,12 @@ function answerProvenanceRow(task) {
   // 'ladder' is read-only legacy — kept so a row stamped before the routing
   // brain still reads; it is never produced again.
   const CHOSEN_BY_TEXT = {
-    router: 'automatic routing',
-    ladder: 'standard selection',
+    router: 'your assistant',
+    ladder: 'your assistant',
     command: 'your instruction',
-    floor: 'standard selection',
+    floor: 'your assistant',
     rule: 'a fixed rule',
-    rung2: 'backup routing',
+    rung2: 'your assistant',
     origin: 'the conversation it belongs to',
   };
   // Own-key lookup, not a bare index: task_telemetry.py stores
@@ -5161,22 +5210,40 @@ function conversationProvenanceBlock(conv) {
   const groups = conversationProvenanceGroups(conv && conv.tasks);
   if (!groups.length) return null;
   const detailsId = 'conv-provenance-details-' + conv.conversation_id;
-  const details = h('div', { class: 'answer-provenance-details', id: detailsId, hidden: true },
+  const openSaved = typeof state !== 'undefined' && state.provenanceOpen && typeof state.provenanceOpen.has === 'function'
+    && state.provenanceOpen.has(conv.conversation_id);
+  const details = h('div', { class: 'answer-provenance-details', id: detailsId, hidden: !openSaved },
     groups.map((group) => h('p', null,
       h('strong', null, group.desc),
       ' — ' + group.count + (group.count === 1 ? ' message' : ' messages') + (group.working ? ' (working now)' : ''))));
   const chip = h('button', {
     class: 'answer-provenance-chip', type: 'button',
-    'aria-expanded': 'false', 'aria-controls': detailsId,
+    'aria-expanded': openSaved ? 'true' : 'false', 'aria-controls': detailsId,
     onclick: () => {
+      // Latest-first reads (2026-12-27): the counts span every turn, so a
+      // sliced payload loads the full history first and re-renders open.
+      if (conv && conv.omitted_count > 0 && typeof state !== 'undefined' && state.provenanceOpen
+        && state.provenanceOpen.has && typeof loadFullConversation === 'function'
+        && !(state.fullHistory && typeof state.fullHistory.has === 'function' && state.fullHistory.has(conv.conversation_id))) {
+        state.provenanceOpen.add(conv.conversation_id);
+        Promise.resolve(loadFullConversation(conv.conversation_id)).then((ok) => {
+          if (!ok && state.provenanceOpen) state.provenanceOpen.delete(conv.conversation_id);
+        }, () => { if (state.provenanceOpen) state.provenanceOpen.delete(conv.conversation_id); });
+        return;
+      }
       const open = chip.getAttribute('aria-expanded') === 'true';
       chip.setAttribute('aria-expanded', String(!open));
       details.hidden = open;
+      if (typeof state !== 'undefined' && state.provenanceOpen && state.provenanceOpen.add) {
+        if (open) state.provenanceOpen.delete(conv.conversation_id);
+        else state.provenanceOpen.add(conv.conversation_id);
+      }
     },
     onkeydown: (e) => {
       if (e && e.key === 'Escape') {
         chip.setAttribute('aria-expanded', 'false');
         details.hidden = true;
+        if (typeof state !== 'undefined' && state.provenanceOpen && state.provenanceOpen.delete) state.provenanceOpen.delete(conv.conversation_id);
       }
     },
   }, strokeIcon(13, 'currentColor', [
@@ -5553,11 +5620,11 @@ function postFrameTickets(frames) {
  * style attributes — copy-fallback precedent).
  */
 function renderRawHtmlBlock(block, nodes, depth, taskId) {
-  const staticCopy = (notice) => [
+  const staticCopy = (notice, sandbox = 'allow-scripts') => [
     h('p', { class: 'answer' }, notice),
     h('iframe', {
       class: 'answer-raw-frame',
-      sandbox: 'allow-scripts',
+      sandbox,
       // rawHtmlFrameSrcdoc (round 4): the guard-carrying document — the
       // srcdoc rides no URL budget, so the U-EXFIL guard stays inline here
       // while the route path gets it injected server-side.
@@ -5567,6 +5634,11 @@ function renderRawHtmlBlock(block, nodes, depth, taskId) {
       title: 'Custom answer view',
     }),
   ];
+  // An app without the bridge guard lets any frame call it: no script runs here.
+  if (typeof nativeBridgePresent === 'function' && nativeBridgePresent() && !nativeBridgeHas('bridgeGuarded')) {
+    nodes.push(...staticCopy('The interactive version of this view needs the newer app.', ''));
+    return;
+  }
   const src = rawHtmlFrameSrc(block.html);
   if (!src) {
     nodes.push(...staticCopy('This custom view is too large for its live frame, so it is shown as a static copy.'));
@@ -5700,7 +5772,7 @@ function copyAnswerText(text, button, restore, copiedChildren) {
     button._copyTimer = setTimeout(restore, 1600);
   };
   const fail = (err) => {
-    showNotice('Could not copy: ' + (err && err.message ? err.message : 'unknown error'));
+    showNotice('Could not copy: ' + (plainError(err)));
     restore();
   };
   const legacyCopy = () => {
@@ -5727,11 +5799,10 @@ function copyAnswerText(text, button, restore, copiedChildren) {
   }
 }
 
-/** The copy control shared by the answer turn and each code block. The answer
- *  turn passes withText (feedback vi-bbe47c8dd244, 2026-11-13): an icon-only
- *  glyph under the answer was missed on the phone, so that one control now
- *  carries a visible "Copy" label that flips to "Copied" on success. The
- *  code-block control stays icon-only. */
+/** The copy control shared by the answer turn and each code block. Both are
+ *  icon-only (the operator dropped the answer's "Copy" word on 2026-12-25,
+ *  vi-0b522969b2aa); withText adds a visible label that flips to "Copied" on
+ *  success, for a ready-to-paste message and the Ask panel. */
 function copyAnswerButton(text, label, withText) {
   const copyLabel = label || 'Copy this answer';
   const restore = () => {
@@ -5963,7 +6034,7 @@ const audioPlayerState = new Map(); // taskId -> { audio: HTMLAudioElement, obje
  * from a playing recording, used by the stop tap, `ended`, the error paths
  * and every navigation away from the conversation detail view: pauses the
  * audio, revokes the blob URL, drops the audioPlayerState entry and
- * restores the button to its idle "Play recording" state, so an orphaned
+ * restores the button to its idle play state, so an orphaned
  * <audio> can never keep playing after its view is gone.
  */
 function stopAudioFor(taskId) {
@@ -5989,19 +6060,26 @@ function stopAllAudio() {
  * upload lands (state transcribing) and unchanged once transcription
  * finishes, since GET /tasks/:id/audio serves the same file either way.
  * Lazy: the audio is fetched only on tap, not for every voice turn a
- * conversation renders. Renders one compact toggle button (play <-> stop),
- * matching the other .act-row icon buttons — the <audio> element is a
+ * conversation renders. Renders one icon button (play <-> stop); while it
+ * plays, `slot` (beside it) holds the play bar — the <audio> element is a
  * playback engine only and is never attached to the visible DOM.
  */
-function audioPlayer(taskId) {
+function audioPlayer(taskId, slot) {
   const btn = h('button', {
-    class: 'act act-quiet with-icon audio-play-btn', type: 'button',
-    'aria-label': 'Play recording',
-  }, playIcon(16, 'currentColor'), 'Play recording');
+    class: 'msg-act audio-play-btn', type: 'button',
+    'aria-label': 'Play recording', title: 'Play recording',
+  }, playIcon(20, 'currentColor'));
+  const paint = (icon, label, busy) => {
+    btn.replaceChildren(icon);
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('title', label);
+    btn.disabled = busy;
+    if (slot) slot.hidden = label !== 'Stop playback';
+  };
 
-  const setIdleUi = () => { btn.replaceChildren(playIcon(16, 'currentColor'), 'Play recording'); btn.setAttribute('aria-label', 'Play recording'); btn.disabled = false; };
-  const setPlayingUi = () => { btn.replaceChildren(stopIcon(16, 'currentColor'), 'Stop'); btn.setAttribute('aria-label', 'Stop playback'); btn.disabled = false; };
-  const setLoadingUi = () => { btn.replaceChildren(playIcon(16, 'currentColor'), 'Play recording'); btn.setAttribute('aria-label', 'Play recording'); btn.disabled = true; };
+  const setIdleUi = () => paint(playIcon(20, 'currentColor'), 'Play recording', false);
+  const setPlayingUi = () => paint(stopIcon(20, 'currentColor'), 'Stop playback', false);
+  const setLoadingUi = () => paint(playIcon(20, 'currentColor'), 'Play recording', true);
 
   const existing = audioPlayerState.get(taskId);
   if (existing && existing.audio) {
@@ -6015,6 +6093,7 @@ function audioPlayer(taskId) {
     audio.onplay = setPlayingUi;
     audio.onpause = setIdleUi;
     audio.onended = () => stopAudioFor(taskId);
+    if (slot) wirePlayBar(slot, existing);
     (audio.paused ? setIdleUi : setPlayingUi)();
     btn.addEventListener('click', () => {
       if (audio.paused) {
@@ -6053,6 +6132,7 @@ function audioPlayer(taskId) {
       audio.onplay = setPlayingUi;
       audio.onpause = setIdleUi;
       audio.onended = () => stopAudioFor(taskId);
+      if (slot) wirePlayBar(slot, claim);
       audio.addEventListener('error', () => {
         stopAudioFor(taskId);
         showNotice('Could not play the recording — try again.');
@@ -6066,6 +6146,40 @@ function audioPlayer(taskId) {
     }
   });
   return btn;
+}
+
+/** The play bar of a recording that is playing: drag to move, time so far and
+ *  in all. A phone recording carries no length, so a second, silent element
+ *  finds it by seeking to the end; until then only the time so far shows. */
+function wirePlayBar(slot, entry) {
+  const audio = entry.audio;
+  const mmss = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+  const range = h('input', { type: 'range', min: '0', max: '1000', value: '0', 'aria-label': 'Position in the recording' });
+  const time = h('span', {});
+  const show = () => {
+    const at = audio.currentTime || 0;
+    range.disabled = !entry.length;
+    range.value = entry.length ? String(Math.round((at / entry.length) * 1000)) : '0';
+    time.textContent = mmss(at) + (entry.length ? ' / ' + mmss(entry.length) : '');
+  };
+  range.addEventListener('input', () => { if (entry.length) { audio.currentTime = (Number(range.value) / 1000) * entry.length; show(); } });
+  audio.ontimeupdate = show;
+  slot.replaceChildren(range, time);
+  show();
+  if (entry.length || entry.measuring) return;
+  entry.measuring = true;
+  const probe = new Audio();
+  const read = () => {
+    if (Number.isFinite(probe.duration)) {
+      if (probe.duration > 0) entry.length = probe.duration;
+      probe.ondurationchange = null;
+      probe.removeAttribute('src');
+    } else if (probe.readyState >= 1) probe.currentTime = 1e9;
+  };
+  probe.onloadedmetadata = read;
+  probe.ondurationchange = read;
+  probe.preload = 'metadata';
+  probe.src = entry.objectUrl;
 }
 
 /**
@@ -6271,16 +6385,17 @@ function hasDistinctOriginal(task) {
   return transcript !== request;
 }
 
-/** "Your exact words" disclosure under a tidied voice turn; [] otherwise.
+/** "Your exact words" under a tidied voice turn, [icon button, text it opens]; [] otherwise.
  *  Open/closed rides state.expandedOriginals so a re-render never folds it. */
 function originalWordsNodes(task) {
   if (!hasDistinctOriginal(task)) return [];
   const id = 'said-original-' + task.task_id;
   const open = state.expandedOriginals.has(task.task_id);
-  const label = document.createTextNode(open ? 'Hide your exact words' : 'Your exact words');
+  const name = (on) => (on ? 'Hide your exact words' : 'Your exact words');
   const detail = h('p', { class: 'meta said-original', id, hidden: !open }, task.transcript.trim());
   const toggle = h('button', {
-    class: 'linkish said-original-toggle', type: 'button',
+    class: 'msg-act said-original-toggle', type: 'button',
+    'aria-label': name(open), title: name(open),
     'aria-expanded': open ? 'true' : 'false',
     'aria-controls': id,
     onclick: () => {
@@ -6289,9 +6404,10 @@ function originalWordsNodes(task) {
       else state.expandedOriginals.delete(task.task_id);
       toggle.setAttribute('aria-expanded', nowOpen ? 'true' : 'false');
       detail.hidden = !nowOpen;
-      label.data = nowOpen ? 'Hide your exact words' : 'Your exact words';
+      toggle.setAttribute('aria-label', name(nowOpen));
+      toggle.setAttribute('title', name(nowOpen));
     },
-  }, label);
+  }, exactWordsIcon(18, 'currentColor'));
   return [toggle, detail];
 }
 
@@ -6371,7 +6487,7 @@ function turnTiming(task) {
   if (!task || typeof task !== 'object') return null;
   const parse = (v) => { const t = Date.parse(v); return Number.isNaN(t) ? null : t; };
   let askedMs = null;
-  const reqs = Array.isArray(task.turn_requests) ? task.turn_requests : [];
+  const reqs = Array.isArray(task.turn_requests) ? task.turn_requests.filter((r) => !(r && r.version_base)) : [];
   if (reqs.length >= 2) {
     for (const r of reqs) {
       const t = parse(r && r.created_at);
@@ -6400,7 +6516,7 @@ function turnTiming(task) {
  *   + ' (N of it waiting to start)' only when the queue gap reached 60 s
  *   'Asked 9:04 pm · stopped after 2 min'   (cancelled)
  *   'Asked 9:04 pm · failed after 40s'      (failed)
- * Running turns render no line — their counting work block speaks. Both
+ * Working turns render no line — their counting work block speaks. Both
  * stamps go through replyTimeLabel (one clock style on the line; a stamp
  * not from today carries its date, never a bare time that reads as today),
  * duration for the spans; '' when a needed stamp is missing.
@@ -6493,14 +6609,14 @@ function timingSheetRows(task, timing) {
   const rows = [{ label: 'Asked', stamp: stamp(timing.askedMs), gap: null }];
   let prev = timing.askedMs;
   if (timing.queueMs !== null && timing.queueMs >= 60000) {
-    rows.push({ label: 'Queued', stamp: duration(timing.queueMs), gap: null });
+    rows.push({ label: 'Waited', stamp: duration(timing.queueMs), gap: null });
     prev = timing.startMs;
   }
   const routed = (Array.isArray(task.events) ? task.events : []).find((e) => e
     && (e.kind === 'task.routed' || e.kind === 'task.rerouted') && !Number.isNaN(Date.parse(e && e.ts)));
   if (routed) {
     const at = Date.parse(routed.ts);
-    rows.push({ label: 'Routed', stamp: stamp(at), gap: gapSince(at, prev) });
+    rows.push({ label: 'Sent to a worker', stamp: stamp(at), gap: gapSince(at, prev) });
     prev = at;
   }
   if (timing.startMs !== null) {
@@ -6519,7 +6635,7 @@ function timingSheetRows(task, timing) {
   const ended = timing.replyMs !== null ? timing.replyMs
     : (isTerminal(task.state) ? timing.endMs : null);
   if (ended !== null && ended !== undefined) {
-    const label = timing.replyMs !== null ? 'Replied' : (task.state === 'cancelled' ? 'Stopped' : 'Failed');
+    const label = timing.replyMs !== null ? 'Replied' : (task.state === 'cancelled' ? 'Stopped' : 'Didn’t work');
     rows.push({ label, stamp: stamp(ended), gap: gapSince(ended, prev) });
   }
   return rows;
@@ -6555,6 +6671,7 @@ function doSignOut() {
   for (const k of Object.keys(systemFeedSeq)) { systemFeedSeq[k]++; systemFeedBusy[k] = false; }
   state.settingsModels = null;
   state.meInstanceLabel = null;
+  state.meExtras = false;
   // The next account must not inherit this one's scroll places or a stored reload place.
   if (typeof listPlaceCancel === 'function') {
     listPlaceCancel();
@@ -6569,8 +6686,64 @@ function doSignOut() {
   showLogin('Signed out.');
 }
 
+/** Ends the session on the server too. Best effort: false when it did not
+ *  answer yes (an older server has no such route), never a reason to stay.
+ *  It waits as long as a relay's short poll needs (AUTH_OPTIONS_TIMEOUT_MS). */
+async function endServerSession(everywhere) {
+  const token = getToken();
+  if (!token) return false;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), AUTH_OPTIONS_TIMEOUT_MS);
+  try {
+    const res = await fetch(API + '/auth/logout', {
+      method: 'POST',
+      keepalive: true, // still sent when the page closes right after the tap
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ everywhere }),
+      signal: abort.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** This device is signed out at once while the server hears of it (the token is read before
+ *  it is cleared); only "all devices" waits for the server's answer, to say what came of it. */
+async function signOut(everywhere) {
+  const asked = endServerSession(everywhere);
+  if (everywhere) showNotice('Signing out on all devices.');
+  const ended = everywhere && await asked;
+  doSignOut();
+  if (everywhere && !ended) showLogin('Signed out here. Other devices may still be signed in.');
+}
+
 function confirmSignOut() {
-  if (window.confirm('Sign out?')) doSignOut();
+  if (window.confirm('Sign out?')) signOut(false);
+}
+
+function openSignOutEverywhereSheet() {
+  if (sheetEl) closeSheet();
+  sheetTrigger = document.activeElement;
+  scrimEl = h('div', { class: 'scrim' });
+  scrimEl.addEventListener('click', closeSheet);
+  sheetEl = h('div', {
+    class: 'sheet', role: 'dialog', 'aria-modal': 'true',
+    'aria-label': 'Sign out on all devices', tabindex: '-1',
+  },
+    h('div', { class: 'pill-row' }, h('span', { class: 'pill' }, 'Sign out on all devices?')),
+    h('p', { class: 'sheet-secondary' }, 'Every phone and browser signed in to this account has to sign in again.'),
+    h('div', { class: 'act-row' },
+      h('button', {
+        class: 'act act-quiet', type: 'button',
+        onclick: () => { closeSheet(); signOut(true); },
+      }, 'Sign out everywhere'),
+      h('button', { class: 'act act-quiet', type: 'button', onclick: closeSheet }, 'Cancel')));
+  document.body.append(scrimEl, sheetEl);
+  armSheetKeyboard();
+  sheetEl.focus();
 }
 
 /**
@@ -7203,7 +7376,7 @@ function conversationRow(conv) {
     conv.task_count > 1 ? h('span', {}, conv.task_count + ' messages') : null,
     waitingBit,
     // Async-work visibility (2026-10-28, SPEC §4.3): one quiet chip saying the
-    // conversation's live work is happening OUTSIDE it — a generic "Running"
+    // conversation's live work is happening OUTSIDE it — a generic "Working"
     // does not. Legibility only: the band, the status word and the phase word
     // already carry "not finished" and "what it is doing", and the server's
     // rank already places `running` above `ready`, so no new live group and no
@@ -7402,7 +7575,7 @@ function renderListBody() {
   }
 
   // Two header-free bands split by a gap (thread lifecycle, 2026-09-17): live
-  // (Recorded/Transcribing/Routed, Needs You, Ready, Failed, Running), then
+  // (Received/Starting, Needs You, Ready, Didn’t work, Working), then
   // history (Viewed, Concluded, Cancelled). The server already sorted by
   // status rank, then newest update.
   // Pinned conversations (2026-11-30, schema v29): a pinned row leaves its
@@ -7436,7 +7609,7 @@ function renderListBody() {
   if (live.length) {
     // Ready + Viewed form their own group (operator, vi-116ff0833139,
     // 2026-10-21): a seen answer stays in the Ready section for its hour and
-    // never reads as part of the Running rows above or the parked Waiting rows
+    // never reads as part of the Working rows above or the parked Waiting rows
     // below. The server's rank order already puts them contiguous; this splits
     // the live band into contiguous runs, one rows-group per run.
     const liveGroups = [];
@@ -8431,12 +8604,12 @@ async function refreshConversations(force) {
     if (e.status === 401 || e.status === 0) return;
     const slot = document.getElementById('list-notice-slot');
     if (slot) slot.replaceChildren(
-      notice('Could not load: ' + e.message),
+      notice('Could not load: ' + plainError(e)),
       h('button', {
         class: 'act act-quiet', type: 'button',
         onclick: () => refreshConversations(),
       }, 'Try again'));
-    else showNotice('Could not load: ' + e.message);
+    else showNotice('Could not load: ' + plainError(e));
     return;
   }
   clearNotice();
@@ -8543,7 +8716,7 @@ function fmtGeneratedAt(secs) {
 function systemStateWord(s) {
   const map = {
     starting: 'Starting', working: 'Working', blocked: 'Blocked',
-    done: 'Done', failed: 'Failed', 'needs you': 'Needs You',
+    done: 'Done', failed: 'Didn’t work', 'needs you': 'Needs You',
     ran: 'Ran', skipped: 'Skipped',
     HEALTHY: 'Healthy', FIXED: 'Fixed', DEGRADED: 'Degraded', BLOCKED: 'Blocked',
     'validation-failed': 'Didn’t pass checks',
@@ -8565,7 +8738,7 @@ function systemStateWord(s) {
  *  greater than 0 counts as a problem; 0 occurrences is quiet. */
 function systemActivityTier(item) {
   const word = systemStateWord(item.state);
-  if (word === 'Failed' || word === 'Needs You' || word === 'Blocked' ||
+  if (word === 'Didn’t work' || word === 'Needs You' || word === 'Blocked' ||
     word === 'Didn’t pass checks') return 'problem';
   if (item.kind === 'finding') {
     const m = /^\D*0*(\d+)/.exec(String(item.detail || ''));
@@ -8870,7 +9043,7 @@ function systemActivitySection(items) {
 /** The settings list at the top of the screen: the built sections, then the
  *  Commands sheet. Unbuilt sections are not listed. */
 function systemSettingsSection() {
-  const built = SETTINGS_SECTIONS.filter((s) => SETTINGS_BUILT.includes(s.id));
+  const built = shownSettingsSections();
   const row = (name, onclick) => h('button', {
     class: 'system-settings-row', type: 'button', onclick,
   }, h('span', null, name), settingsChevron());
@@ -8941,18 +9114,18 @@ function renderSystemBody(status, attention, activity) {
     ? h('span', { class: 'time-chip', title: 'Updated ' + relativeTime(updatedIso) }, updatedIcon(11, 'currentColor'), compactAge(updatedIso))
     : null;
   const statsRows = [
-    statRow('Running', String(status.threads.running_count)),
-    statRow('Queued', String(status.threads.queued_count)),
+    statRow('Working', String(status.threads.running_count)),
+    statRow('Waiting', String(status.threads.queued_count)),
     statRow('Active topics', status.threads.active_topic_count + ' / ' + status.threads.total_topic_count),
-    statRow('Live workers', String(status.workers.alive_count)),
-    statRow('Concurrency slots', status.workers.slot_used + ' / ' + status.workers.slot_ceiling),
+    statRow('Workers running', String(status.workers.alive_count)),
+    statRow('Worker places in use', status.workers.slot_used + ' / ' + status.workers.slot_ceiling),
     statRow('CPU', status.system.cpu_percent.toFixed(0) + '% of ' + (status.system.cpu_count || '?') + ' cores'),
     statRow('Memory', fmtBytes(status.system.mem_used) + ' / ' + fmtBytes(status.system.mem_total) + ' (' + status.system.mem_percent.toFixed(0) + '%)'),
     statRow('Assistant memory', fmtBytes(status.assistant_mem_bytes)),
     ...disks,
-    statRow('.pa directory', fmtBytes(status.pa_dir_size.bytes) + ' (' + status.pa_dir_size.files + ' files)'),
+    statRow('Assistant data', fmtBytes(status.pa_dir_size.bytes) + ' (' + status.pa_dir_size.files + ' files)'),
     statRow('System uptime', fmtUptime(status.system.uptime_secs)),
-    statRow('Catch-up loop', status.health.catchup_alive ? 'running' : 'down', status.health.catchup_alive ? null : 'status-problem'),
+    statRow('Scheduled jobs', status.health.catchup_alive ? 'working' : 'stopped', status.health.catchup_alive ? null : 'status-problem'),
   ];
   body.replaceChildren(...[
     problems,
@@ -9279,7 +9452,7 @@ async function loadArchivePage() {
     if (e.status === 401 || e.status === 0) return;
     if (state.view !== 'archive' || state.archive !== archive) return;
     archive.loading = false;
-    archive.error = e.message || 'load failed';
+    archive.error = plainError(e);
     renderArchiveBody();
   }
 }
@@ -9392,7 +9565,7 @@ async function loadKb(force) {
   } catch (e) {
     if (e.status === 401 || e.status === 0) return;
     if (state.view !== 'kb') return;
-    state.kbError = e.message || 'load failed';
+    state.kbError = plainError(e);
     el.replaceChildren(h('div', { class: 'widget' },
       h('p', { class: 'meta' }, 'Could not load the knowledge base: ' + state.kbError),
       h('div', { class: 'act-row' },
@@ -9482,6 +9655,7 @@ function kbSectionNodes(section) {
 const SETTINGS_SECTIONS = [
   { id: 'models', name: 'Models' },
   { id: 'passwords', name: 'Passwords' },
+  { id: 'extras', name: 'Extras' },
   { id: 'voice', name: 'Voice' },
   { id: 'notifications', name: 'Notifications' },
   { id: 'connections', name: 'Connections' },
@@ -9493,7 +9667,12 @@ const SETTINGS_SECTIONS = [
 
 /** The sections that actually work — everything else is parked under one
  *  quiet "Coming later" row in both lists (brief 03, 2026-10-29). */
-const SETTINGS_BUILT = ['models', 'passwords', 'health', 'about'];
+const SETTINGS_BUILT = ['models', 'passwords', 'extras', 'health', 'about'];
+
+/** What both settings lists show. Extras only where /me says this account has them. */
+function shownSettingsSections() {
+  return SETTINGS_SECTIONS.filter((s) => SETTINGS_BUILT.includes(s.id) && (s.id !== 'extras' || state.meExtras));
+}
 
 function settingsSectionName(id) {
   const s = SETTINGS_SECTIONS.find((x) => x.id === id);
@@ -9560,7 +9739,7 @@ function adaptSettingsSnapshot(body) {
     const statusKind = worker.status?.kind || 'ready';
     const statusClass =
       statusKind === 'ready' ? 'ok' :
-      statusKind === 'cooling' ? 'cooling' :
+      statusKind === 'cooling' || statusKind === 'signed-out' ? 'cooling' :
       statusKind === 'manual-only' ? 'manual' :
       statusKind === 'out-of-quota' || statusKind === 'weekly-limit' ? 'cooling' :
       'ok';
@@ -9717,6 +9896,8 @@ function adaptSettingsSnapshot(body) {
       quota,
       credit,
       subscription: worker.subscription || null,
+      signin: worker.signin || null,
+      canSignIn: worker.can_sign_in === true,
       cost,
       price_summary,
       models
@@ -9810,7 +9991,7 @@ function settingsShell(section) {
 /** LEFT RAIL: the built settings sections only. On phone, a built section drills down (sets
  *  settingsSubview + re-renders the shell); on desktop it swaps the pane. */
 function settingsRail(section) {
-  const built = SETTINGS_SECTIONS.filter((s) => SETTINGS_BUILT.includes(s.id));
+  const built = shownSettingsSections();
   const items = built.map((s) => {
     const active = s.id === section;
     return h('button', {
@@ -9859,6 +10040,8 @@ function settingsPane(section) {
       ? settingsModelsPane()
       : section === 'passwords'
         ? settingsPasswordsPane()
+      : section === 'extras'
+        ? settingsExtrasPane()
       : section === 'health'
         ? settingsHealthPane()
       : section === 'about'
@@ -9873,6 +10056,8 @@ function settingsPaneContent(section) {
     ? settingsModelsPane()
     : section === 'passwords'
       ? settingsPasswordsPane()
+    : section === 'extras'
+      ? settingsExtrasPane()
     : section === 'health'
       ? settingsHealthPane()
     : section === 'about'
@@ -9884,9 +10069,72 @@ function settingsComingSoon(name) {
   return emptyBlock(name + ' — coming later', 'This section is not built yet. It will appear here when it is.');
 }
 
+// Settings → Extras: the family pack's features, on or off per person.
+// One save at a time: a tap while one is on its way is ignored, and a rebuilt
+// pane waits for it, so a switch never shows other than what is stored.
+let extrasSaving = null;
+
+function settingsExtrasPane() {
+  const root = h('div', { class: 'pw-pane' });
+  let data = null;
+  const quiet = (text) => h('p', { class: 'meta' }, text);
+
+  function render() {
+    const waiting = (f) => f.needs_google && !data.google_connected;
+    root.replaceChildren(
+      quiet('Things your assistant can do on its own. Turn on the ones you want.'),
+      h('div', null, ...data.features.map((f) => settingsLine(f.title,
+        f.about + ' ' + f.when + '.' + (waiting(f) ? ' Starts once Google is connected.' : ''),
+        settingsSwitch(f.on, () => toggle(f), f.title)))),
+      ...(data.features.some(waiting) ? [quiet('To connect Google, tell your assistant: Connect my Google.')] : []));
+  }
+
+  async function toggle(f) {
+    if (extrasSaving) return;
+    const was = f.on;
+    f.on = !was;
+    render();
+    const save = (async () => {
+      try {
+        data = await api('/settings/extras', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: f.id, on: !was }),
+        });
+      } catch (e) {
+        f.on = was;
+        if (e && e.status === 401) return; // api() has already shown the sign-in screen
+        // The change may have been stored all the same: show what is stored,
+        // and say it failed only if it really did.
+        data = await api('/settings/extras').catch(() => data);
+        if (data.features.some((x) => x.id === f.id && x.on === was)) showNotice('Could not change this. Try again.');
+      }
+    })();
+    extrasSaving = save;
+    await save;
+    extrasSaving = null;
+    render();
+  }
+
+  async function load() {
+    root.replaceChildren(quiet('Loading…'));
+    try {
+      if (extrasSaving) await extrasSaving;
+      data = await api('/settings/extras');
+      render();
+    } catch {
+      root.replaceChildren(h('div', { class: 'settings-error' },
+        quiet("Couldn't load your extras. Try again."),
+        h('button', { class: 'act act-quiet', type: 'button', onclick: () => load() }, 'Try again')));
+    }
+  }
+  load();
+  return root;
+}
+
 /** The newest Android build this server offers (public/releases.html lists it
  *  first). Bump both with every Android release. */
-const ANDROID_APP_VERSION = '2.1.20';
+const ANDROID_APP_VERSION = '2.1.79';
 
 /** One settings line: a name, a quiet line under it, and what sits on the
  *  right (a value, a switch or an arrow). With an href or onclick the whole
@@ -9932,17 +10180,29 @@ function settingsAboutPane() {
       { href: state.authOptions.gatewayUrl + '/' });
   }
   const installed = settingsAppVersion();
-  const current = installed !== '' && installed.localeCompare(ANDROID_APP_VERSION, undefined, { numeric: true }) >= 0;
+  // The family version (no phone control) says '-family' after its number.
+  const family = /-family$/.test(installed);
+  const current = installed !== '' && installed.replace(/-family$/, '').localeCompare(ANDROID_APP_VERSION, undefined, { numeric: true }) >= 0;
   return h('div', { class: 'settings-about-pane' },
-    settingsDictationBubbleRow(),
-    settingsLiveAccessRow(),
+    family ? null : settingsDictationBubbleRow(),
+    installed && !family ? settingsLine('Live mode', current
+      ? 'Talk to your phone. Hold the app\'s icon on your home screen and choose Live mode, or tap Live mode on the app\'s notification.'
+      : 'Talk to your phone. This phone needs the newer app first: download it below.', null) : null,
+    family ? null : settingsLiveAccessRow(),
+    family ? null : settingsWakeRow(),
     profileLine,
+    // With one profile nothing else opens the phone's profile screen, where phone control is switched.
+    !family && nativeBridgeHas('bridgeGuarded') && nativeProfiles === 1
+      ? settingsLine('Phone control', null, settingsChevron(), { onclick: () => { nativeBridgeCall('openProfileSwitcher', []); } }) : null,
+    family ? settingsLine('Phone control', 'Not in this version of the app yet. Android only lets it be added by cable: connect this phone once to the computer your assistant runs on, and it appears here.', null) : null,
     settingsLine('Version', installed ? 'Android app ' + installed + ', screens ' + SHELL_VERSION : 'Screens ' + SHELL_VERSION, null),
     current
       ? settingsLine('Android app', 'This phone has the latest version', null)
-      : settingsLine('Download the Android app', 'Version ' + ANDROID_APP_VERSION + '. If Android warns you, tap More details, then Install anyway.',
-        settingsChevron(), { href: origin + '/download/VoiceInbox-' + ANDROID_APP_VERSION + '.apk' }),
+      // Only an installed app knows which of the two files it needs; a browser chooses on the releases page.
+      : settingsLine('Download the Android app', 'Version ' + ANDROID_APP_VERSION + (installed ? '.' : '. The releases page lists both files.'),
+        settingsChevron(), { href: installed ? origin + '/download/VoiceInbox-' + ANDROID_APP_VERSION + (family ? '-family' : '') + '.apk' : origin + '/releases.html' }),
     settingsLine('Older versions', null, settingsChevron(), { href: origin + '/releases.html' }),
+    settingsLine('Sign out on all devices', null, settingsChevron(), { onclick: () => openSignOutEverywhereSheet() }),
     installed ? null : settingsLine('On an iPhone', 'Open this page in Safari, tap Share, then Add to Home Screen.', null));
 }
 
@@ -10295,13 +10555,19 @@ function settingsCliCard(c) {
     h('span', { class: 'settings-cli-name' }, settingsCliName(c)));
 
   const live = (c.models || []).filter((m) => !m.retired);
-  const count = typeof c.modelCount === 'number' ? c.modelCount : live.length;
-  const offCount = cliOn ? live.filter((m) => !settingsModelEnabled(c, m)).length : 0;
+  // An assistant with no paid plan is used for its free models only, so the
+  // headline leaves the paid ones out.
+  const free = live.filter((m) => m.free);
+  const freeOnly = !c.quota && free.length > 0 && free.length < live.length;
+  const counted = freeOnly ? free : live;
+  const count = !freeOnly && typeof c.modelCount === 'number' ? c.modelCount : counted.length;
+  const noun = (freeOnly ? 'free ' : '') + (count === 1 ? 'model' : 'models');
+  const offCount = cliOn ? counted.filter((m) => !settingsModelEnabled(c, m)).length : 0;
   const countText = count === 0
     ? ((c.models || []).length > 0 ? '0 models' : 'Uses its own model')
     : offCount > 0
-      ? (live.length - offCount) + ' of ' + count + ' models on'
-      : count + (count === 1 ? ' model' : ' models');
+      ? (counted.length - offCount) + ' of ' + count + (freeOnly ? ' free' : '') + ' models on'
+      : count + ' ' + noun;
   const line2 = h('div', { class: 'settings-cli-line2' });
   // "Ready" is the normal state and says nothing; only the exceptions show.
   if (cliOn && (c.status || 'ok') !== 'ok') {
@@ -10354,13 +10620,13 @@ function settingsCliCard(c) {
  *  no chevron and never expands — one line total. */
 function settingsHasDetail(c) {
   if ((c.models || []).length > 0) return true;
-  return !!(c.quota || c.credit || c.limited || c.cost || c.price_summary || settingsDominantPrice(c));
+  return !!(c.signin || c.canSignIn || c.quota || c.credit || c.limited || c.cost || c.price_summary || settingsDominantPrice(c));
 }
 
 
 /** The status words under the name — a cooling window reads as a real time. */
 function settingsStatusWord(c) {
-  if (c.cooling) return 'Back in ' + c.cooling;
+  if (c.cooling && c.statusKind !== 'signed-out') return 'Back in ' + c.cooling;
   const t = c.statusText || 'Ready';
   return t === 'Only when picked' ? 'Only when you pick it' : t;
 }
@@ -10375,16 +10641,18 @@ function settingsChevron() {
   }, svgEl('path', { d: 'M6 9l6 6 6-6' }));
 }
 
-/** A toggle switch element (mirrors the mock's .switch). */
-function settingsSwitch(on, onToggle) {
-  const b = h('button', {
+/** A toggle switch element (mirrors the mock's .switch). `label` names it
+ *  where the text beside it is not part of the button. */
+function settingsSwitch(on, onToggle, label) {
+  const attrs = {
     class: 'settings-switch',
     type: 'button',
     role: 'switch',
     'aria-pressed': on ? 'true' : 'false',
     onclick: (ev) => { ev.stopPropagation(); onToggle(); },
-  });
-  return b;
+  };
+  if (label) attrs['aria-label'] = label;
+  return h('button', attrs);
 }
 
 /** Quota windows grouped by pool, in the order the server sent them. Windows
@@ -10428,10 +10696,54 @@ function settingsHasOwnPrices(c) {
   return keys.size > 1;
 }
 
+/** Asks for an assistant's sign-in card. */
+function settingsSigninButton(c, label) {
+  const button = h('button', { class: 'settings-workers-auto', type: 'button', onclick: async () => {
+    button.disabled = true;
+    try {
+      const res = await api('/settings/models/signin', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ worker: c.id }),
+      });
+      showNotice(res && res.already ? 'A sign-in card is already waiting in your inbox.' : 'A sign-in card is on its way to your inbox.');
+    } catch (e) {
+      button.disabled = false;
+      if (e.status !== 401 && e.status !== 0) showNotice('Could not start the sign-in. Try again.');
+    }
+  } }, label);
+  return button;
+}
+
+/** Claude's own sign-in: until when it lasts, and a button to do it again. */
+function settingsSigninLines(c) {
+  const ends = c.signin.expires_at ? new Date(c.signin.expires_at) : null;
+  const day = ends && !Number.isNaN(ends.getTime())
+    ? ends.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : null;
+  const soon = !!day && ends.getTime() - Date.now() < 3 * 86400000;
+  const out = !c.signin.logged_in;
+  const button = settingsSigninButton(c, out ? 'Sign in' : 'Sign in again');
+  return [
+    h('div', { class: 'settings-meta-line' },
+      h('span', { class: 'settings-meta-k' }, out ? 'Sign-in' : 'Signed in until'),
+      h('span', { class: 'settings-meta-v' + (out || soon ? ' settings-warn' : '') }, out ? 'Signed out' : day || 'No end date given')),
+    h('div', { class: 'settings-q-sub' }, c.signin.covered
+      ? (out ? 'Claude keeps working on its one-year sign-in' : 'If this runs out, Claude keeps working on its one-year sign-in')
+      : (out ? 'Claude is skipped until you sign in' : 'You get a reminder 3 days before')),
+    h('div', { class: 'settings-meta-line' }, button),
+  ];
+}
+
 /** The metadata block inside an expanded CLI: quota windows, limited-until, cost,
  *  price. Mirrors the mock's metaBlock(). */
 function settingsMetaBlock(c) {
   const box = h('div', { class: 'settings-meta' });
+  if (c.signin) settingsSigninLines(c).forEach((el) => box.appendChild(el));
+  else if (c.canSignIn) {
+    box.appendChild(h('div', { class: 'settings-meta-line' },
+      h('span', { class: 'settings-meta-k' }, 'Sign-in'),
+      h('span', { class: 'settings-meta-v settings-warn' }, 'Signed out')));
+    box.appendChild(h('div', { class: 'settings-q-sub' }, settingsCliName(c) + ' is skipped until you sign in'));
+    box.appendChild(h('div', { class: 'settings-meta-line' }, settingsSigninButton(c, 'Sign in')));
+  }
 
   // The operator's other profile on the same subscription: one allowance.
   if (c.subscription) {
@@ -10485,7 +10797,7 @@ function settingsMetaBlock(c) {
     box.appendChild(foot);
   }
 
-  if (c.limited) {
+  if (c.limited && c.statusKind !== 'signed-out') {
     const l = h('div', { class: 'settings-meta-line' },
       h('span', { class: 'settings-meta-k' }, 'Limited until'),
       h('span', { class: 'settings-meta-v settings-warn' }, c.limited.until));
@@ -11639,7 +11951,7 @@ async function settingsPatch(toggles, rollback) {
     }
     if (rollback) rollback();
     if (e.status === 401 || e.status === 0) return;
-    showNotice('Could not update settings: ' + (e.message || 'retry'));
+    showNotice('Could not update settings: ' + plainError(e));
   }
 }
 
@@ -11677,7 +11989,7 @@ async function loadSettings(force) {
   } catch (e) {
     if (e.status === 401 || e.status === 0) return;
     if (state.view !== 'settings') return;
-    state.settingsError = e.message || 'load failed';
+    state.settingsError = plainError(e);
     if (state.settingsSubview === 'index' || state.settingsSubview === 'models') renderSettingsBody();
   }
 }
@@ -11733,7 +12045,7 @@ async function loadDoctorStatus() {
     state.doctorStatus = await api('/doctor/status');
   } catch (e) {
     if (e.status === 401 || e.status === 0) return;
-    state.doctorError = e.message || 'status unavailable';
+    state.doctorError = plainError(e);
     state.doctorStatus = null;
   }
   renderSettingsBody();
@@ -11772,7 +12084,7 @@ async function runDoctor() {
       return;
     }
     if (e.status !== 409) {
-      state.doctorError = e.message || 'Could not start the doctor.';
+      state.doctorError = plainError(e);
     }
   }
   renderSettingsBody();
@@ -11874,11 +12186,31 @@ function settingsLiveAccessRow() {
   return settingsLine('Live mode: full access',
     'Makes payments, reads bank and password screens, and types a PIN you say. Off, it leaves those to you.',
     settingsSwitch(on, () => {
+      // A guarded app turns it on only after a tap in its own dialog, and says so here.
+      window.__viLiveAccessChanged = (yes) => { nativeCacheValue(key, yes === true); renderSettingsBody(); };
       Promise.resolve(nativeBridgeCall('setLiveModeFullAccess', [!on])).then((now) => {
         nativeCacheValue(key, now === true);
         renderSettingsBody();
       }).catch(() => { /* a refused answer leaves the switch as it was */ });
     }));
+}
+
+/** "Hey buddy" (operator, 28 Dec 2026): the phone listens for the two words by
+ *  itself. The phone keeps the choice; '' = this app has no such part. */
+function settingsWakeRow() {
+  if (!nativeBridgeHas('wakeMode')) return null;
+  const key = 'vi:wake-mode';
+  const mode = nativeSyncValue(nativeBridgeCall('wakeMode', []), key, '', renderSettingsBody);
+  if (!mode) return null;
+  const on = mode !== 'off';
+  return settingsLine('Hey buddy',
+    'Say “Hey buddy” and talk. Your phone listens for those two words by itself; nothing is sent until it hears them. Android shows the microphone dot while it listens, and it uses some battery. Works everywhere, also while the phone is connected to your car.',
+    settingsSwitch(on, () => {
+      Promise.resolve(nativeBridgeCall('setWakeMode', [on ? 'off' : 'on'])).then((now) => {
+        nativeCacheValue(key, now);
+        renderSettingsBody();
+      }).catch(() => { /* a refused answer leaves the switch as it was */ });
+    }, 'Hey buddy'));
 }
 
 /** The installed Android app's version, or '' outside the wrapper. */
@@ -12246,10 +12578,36 @@ function splitDetailEmpty() {
     recordFooter(null));
 }
 
+const LS_LIST_HIDDEN = 'vi.list.hidden';
+
+/** The handle on the split's divider: hides the message list so the open
+ *  conversation gets the full width, and brings it back. Remembered per device. */
+function splitListToggle(wrap) {
+  let hidden = false;
+  try { hidden = localStorage.getItem(LS_LIST_HIDDEN) === '1'; } catch { /* private mode: page-only */ }
+  const btn = h('button', { class: 'split-toggle', type: 'button', 'aria-controls': 'split-list' });
+  const paint = () => {
+    const label = hidden ? 'Show message list' : 'Hide message list';
+    wrap.classList.toggle('list-hidden', hidden);
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('title', label);
+    btn.setAttribute('aria-expanded', hidden ? 'false' : 'true');
+    btn.replaceChildren(chevron(18, 'currentColor', hidden ? 'M9 18l6-6-6-6' : 'M15 18l-6-6 6-6', 'tone-dim'));
+  };
+  btn.addEventListener('click', () => {
+    hidden = !hidden;
+    try { localStorage.setItem(LS_LIST_HIDDEN, hidden ? '1' : '0'); } catch { /* private mode: page-only */ }
+    paint();
+  });
+  paint();
+  return btn;
+}
+
 function buildSplitShell() {
   const wrap = h('div', { class: 'split-wrap' },
     h('section', { class: 'split-list', id: 'split-list', 'aria-label': 'Conversations' }, listViewContent()),
     h('section', { class: 'split-detail', id: 'split-detail', 'aria-label': 'Conversation' }, splitDetailEmpty()));
+  wrap.append(splitListToggle(wrap));
   viewRoot().replaceChildren(wrap);
   document.getElementById('split-list').addEventListener('scroll', onListScroll, { passive: true });
   if (state.conversations.length) renderListBody();
@@ -12310,6 +12668,8 @@ function showConversation(id) {
   state.signature = '';
   state.expandedRecaps.delete(id);
   state.recapPaging.delete(id);
+  state.fullHistory.delete(id); // fresh open: latest-first again
+  state.provenanceOpen.delete(id);
   state.expandedTurns.clear();
   state.expandedAnswers.clear();
   state.expandedOriginals.clear();
@@ -12318,6 +12678,13 @@ function showConversation(id) {
     listPlace.convSeed = { id, y: p.y, bottom: p.bottom, anchor: p.anchor, open: p.open, draft: '' };
   }
   if (typeof listPlaceApplyOpen === 'function') listPlaceApplyOpen(id); // back from a reload: the same parts open
+  // Latest-first reads (2026-12-27): a restore that left the recap or an older
+  // turn open (incl. a saved scroll anchor away from the end) needs the whole
+  // turn list before its first render, so fetch it without params up front.
+  if (listPlace.convSeed && String(listPlace.convSeed.id) === String(id)
+    && typeof seedNeedsFullHistory === 'function' && seedNeedsFullHistory(listPlace.convSeed)) {
+    state.fullHistory.add(id);
+  }
   stopLiveWatch();
   resetLiveWatchDismissals(); // a fresh view session may re-show a closed pane
   if (isSplitViewport()) {
@@ -12548,8 +12915,25 @@ function notesSheetOpen() {
 function notesScrollToTurn(taskId) {
   const id = String(taskId || '').replace(/[^A-Za-z0-9_-]/g, '');
   if (!id) return;
-  const el = document.querySelector('[data-notes-task="' + id + '"]');
-  if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  const scroll = () => {
+    const el = document.querySelector('[data-notes-task="' + id + '"]');
+    if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    return !!el;
+  };
+  if (scroll()) return;
+  // Latest-first reads (2026-12-27): the target turn may be older than the
+  // loaded slice. Load the full history, open the bar/item so the target
+  // renders on screen, then scroll to it.
+  const conv = state.conversation;
+  if (conv && conv.omitted_count > 0 && typeof loadFullConversation === 'function') {
+    const cid = conv.conversation_id;
+    state.expandedTurns.add(id);
+    state.expandedRecaps.add(cid);
+    Promise.resolve(loadFullConversation(cid)).then((ok) => {
+      if (ok && state.conversation && state.conversation.conversation_id === cid) scroll();
+      else { state.expandedTurns.delete(id); state.expandedRecaps.delete(cid); }
+    }, () => { state.expandedTurns.delete(id); state.expandedRecaps.delete(cid); });
+  }
 }
 
 /** An error the server worded for the operator, else the plain fallback. */
@@ -13891,7 +14275,7 @@ function renderShareSheetMinting() {
   mintShareLink().then((token) => {
     if (shareSheetBody()) renderShareSheetActive(token);
   }, (e) => {
-    renderShareSheetMintError(e && e.message ? e.message : 'unknown error');
+    renderShareSheetMintError(plainError(e));
   });
 }
 
@@ -13931,7 +14315,7 @@ function renderShareSheetActive(token) {
         } catch (e) {
           // A dismissal is the operator's own choice, not a failure.
           if (e && e.name === 'AbortError') return;
-          renderShareSheetError('Could not share: ' + (e && e.message ? e.message : 'unknown error'));
+          renderShareSheetError('Could not share: ' + (plainError(e)));
         }
       },
     }, 'Share'));
@@ -13959,7 +14343,7 @@ function renderShareSheetActive(token) {
       showNotice('Sharing stopped.');
     } catch (e) {
       stop.disabled = false;
-      renderShareSheetError('Could not stop sharing: ' + (e && e.message ? e.message : 'unknown error'));
+      renderShareSheetError('Could not stop sharing: ' + (plainError(e)));
     }
   });
   bodyEl.replaceChildren(
@@ -13968,26 +14352,82 @@ function renderShareSheetActive(token) {
     stop);
 }
 
-async function refreshConversation() {
+async function refreshConversation(opts) {
   const id = state.conversationId;
-  if (!id) return;
+  if (!id) return false;
+  const o = opts || {};
+  const fullFlag = !!(state.fullHistory && typeof state.fullHistory.has === 'function' && state.fullHistory.has(id));
+  const wantFull = o.full === true || fullFlag;
+  const prevConv = state.conversation && state.conversation.conversation_id === id ? state.conversation : null;
+  const prevTasks = prevConv && Array.isArray(prevConv.tasks) ? prevConv.tasks : [];
   let conv;
   try {
-    const resp = await api('/conversations/' + encodeURIComponent(id), { conditional: true });
+    // Latest-first reads (2026-12-27): the first load of an open asks for the
+    // latest 8 turns; later polls of the same open anchor on the first task
+    // held (?from=) so turns never drop out while the page is open; once the
+    // full-history flag is set the call carries no params (older callers and
+    // full loads stay byte-identical).
+    let resp;
+    if (wantFull) {
+      resp = await api('/conversations/' + encodeURIComponent(id), { conditional: true });
+    } else {
+      const fromId = prevTasks.length && prevTasks[0] && prevTasks[0].task_id ? prevTasks[0].task_id : null;
+      const query = fromId ? '?from=' + encodeURIComponent(fromId) : '?recent=8';
+      resp = await api('/conversations/' + encodeURIComponent(id) + query, { conditional: true });
+    }
     conv = resp.conversation;
   } catch (e) {
-    if (e.status === 401 || e.status === 0) return;
+    if (e.status === 401 || e.status === 0) return false;
+    if (e.status === 404) {
+      // A new conversation carries its first message's id. When that message was
+      // placed elsewhere while this page was away (a reload, Back), follow it.
+      if (!state.awaitRoute) state.awaitRoute = { taskId: id, conversationId: id };
+      await pollRoute();
+      if (state.conversationId !== id) return false;
+    }
     const slot = document.getElementById('conv-notice-slot');
     if (slot) slot.replaceChildren(
-      notice('Could not load: ' + e.message),
+      notice('Could not load: ' + plainError(e)),
       h('button', {
         class: 'act act-quiet', type: 'button',
         onclick: () => refreshConversation(),
       }, 'Try again'));
-    else showNotice('Could not load: ' + e.message);
-    return;
+    else showNotice('Could not load: ' + plainError(e));
+    return false;
   }
-  if (state.conversationId !== id) return; // navigated away meanwhile
+  if (state.conversationId !== id) return false; // navigated away meanwhile
+  // Stored annotation drafts on an older (omitted) turn are an all-turns
+  // reader (2026-12-27): load the full history before rendering so the review
+  // pill and the review sheet see every draft.
+  if (!wantFull && conv && conv.omitted_count > 0 && typeof annDraftsOutside === 'function' && annDraftsOutside(conv)) {
+    if (state.fullHistory && typeof state.fullHistory.add === 'function') state.fullHistory.add(id);
+    return refreshConversation({ ...o, full: true });
+  }
+  // Scheduled-visibility (2026-11-04; latest-first reads 2026-12-27): the
+  // scheduled card lists every armed callback, which can sit on an omitted
+  // older turn while the thread status (computed over all turns) still says
+  // scheduled — load the full history for such a thread up front.
+  if (!wantFull && conv && conv.omitted_count > 0 && conv.status === 'scheduled') {
+    if (state.fullHistory && typeof state.fullHistory.add === 'function') state.fullHistory.add(id);
+    return refreshConversation({ ...o, full: true });
+  }
+  if (wantFull && state.fullHistory && typeof state.fullHistory.add === 'function') state.fullHistory.add(id);
+  // Older history arriving after a sliced open folds like already-seen turns
+  // (mail rule, 2026-12-27): seed the frozen fold set with the turns that
+  // came with the full list BEFORE the first held task, so conversationTurns
+  // counts them as seen instead of rendering them as newly added.
+  if (state.foldOpen && Array.isArray(state.foldOpen.ids) && prevConv && prevConv.omitted_count > 0
+    && Array.isArray(conv.tasks) && prevTasks.length) {
+    const firstHeld = prevTasks[0] && prevTasks[0].task_id;
+    const cut = conv.tasks.findIndex((t) => t && t.task_id === firstHeld);
+    if (cut > 0) {
+      const known = new Set(prevTasks.map((t) => t && t.task_id));
+      for (let i = 0; i < cut; i += 1) {
+        const tid = conv.tasks[i] && conv.tasks[i].task_id;
+        if (tid && !known.has(tid) && state.foldOpen.ids.indexOf(tid) === -1) state.foldOpen.ids.push(tid);
+      }
+    }
+  }
   clearNotice();
   // Mail rule (2026-11-09): the earlier-turn fold judges "seen" against the
   // viewed_at AS IT WAS WHEN THIS PAGE OPENED, never the live one — the view
@@ -14009,7 +14449,14 @@ async function refreshConversation() {
   // OD-1: lazily re-read this conversation's stored recordings (once per id).
   annHydrateConversation(conv).then((n) => { if (n) annRefreshConversation(); }).catch(() => {});
   const sig = conversationSignature(conv);
-  if (sig === state.signature) return;
+  if (sig === state.signature) return true;
+  // Under a take-over a rebuild would replace the live pane and close the phone
+  // keyboard. The signature stays stale, so the refresh after the exit renders.
+  if (typeof liveTakeoverHoldsPage === 'function' && liveTakeoverHoldsPage()) {
+    liveInput.heldRender = true;
+    syncLiveWatch(conv);
+    return true;
+  }
   state.signature = sig;
   const renderT0 = perfNow();
   renderConversationBody(conv);
@@ -14023,7 +14470,7 @@ async function refreshConversation() {
     // the saved offset INSTEAD of landing on the newest turn.
     if (typeof listPlaceRestoreConversation === 'function' && listPlaceRestoreConversation(id)) {
       syncLiveWatch(conv);
-      return;
+      return true;
     }
     const logEl = document.querySelector('#conv-body .log');
     const lastEl = logEl && logEl.lastElementChild;
@@ -14036,6 +14483,34 @@ async function refreshConversation() {
     }
   }
   syncLiveWatch(conv);
+  return true;
+}
+
+/**
+ * Latest-first reads (2026-12-27): load the whole thread for this open and
+ * re-render in place, keeping the reading position (never a jump to the
+ * bottom). Resolves true on success, false on failure.
+ */
+async function loadFullConversation(id) {
+  const cid = id || state.conversationId;
+  if (!cid) return false;
+  if (state.conversationId !== cid) return false;
+  let pos = null;
+  try {
+    const pane = document.getElementById('split-detail');
+    pos = pane ? { pane, y: pane.scrollTop || 0 } : { pane: null, y: (typeof window !== 'undefined' && window.scrollY) || 0 };
+  } catch { pos = null; }
+  const ok = await refreshConversation({ full: true });
+  if (!ok || state.conversationId !== cid) return false;
+  if (pos) {
+    try {
+      if (pos.pane) pos.pane.scrollTop = pos.y;
+      else if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo({ top: pos.y, left: 0, behavior: 'instant' });
+      }
+    } catch { /* no scroll in this context */ }
+  }
+  return true;
 }
 
 /**
@@ -14074,10 +14549,17 @@ function renderConversationBody(conv) {
   const body = document.getElementById('conv-body');
   if (!body) return;
   const folded = foldStartedInstead(conv);
+  // A new version of an answer is not one more message. A sliced payload
+  // carries the all-turn revision count (latest-first reads, 2026-12-27) so
+  // omitted revised answers are not counted as messages either.
+  const revisionCount = typeof folded.revision_count === 'number'
+    ? folded.revision_count
+    : (folded.tasks || []).filter((t) => t && t.revises).length;
+  const messageCount = Math.max(1, folded.task_count - revisionCount);
   const word = conversationHeaderWord(conv);
   const head = h('div', { class: 'row-head' },
     h('span', { class: 'meta' },
-      (folded.task_count === 1 ? '1 message' : folded.task_count + ' messages') + ' · ' + relativeTime(conv.updated_at)),
+      (messageCount === 1 ? '1 message' : messageCount + ' messages') + ' · ' + relativeTime(conv.updated_at)),
     h('span', { class: 'row-head-state' },
       h('span', { id: 'live-badge-slot', hidden: true }),
       h('span', { class: 'state ' + word.tone }, word.text)),
@@ -14121,7 +14603,7 @@ function renderConversationBody(conv) {
   const convProv = conversationProvenanceBlock(conv);
   if (convProv) parts.push(convProv);
   const summary = h('div', { class: 'summary' }, ...parts);
-  const log = h('div', { class: 'log' }, conversationTurns(attachCoveredFollowups(groupCombinedTurns(folded))));
+  const log = h('div', { class: 'log' }, conversationTurns(foldAnswerVersions(attachCoveredFollowups(groupCombinedTurns(folded)))));
   viewRoot().classList.add('compact-footer'); // scroll padding for the one-row footer
   // Sharing lives in the footer's sheet since vi-19787afc4b2e — no inline
   // panel slot above the footer anymore.
@@ -14198,7 +14680,7 @@ function turnSummaryText(task) {
   }
   if (task.state === 'awaiting_input') {
     const pending = (task.input_requests || []).find((r) => r.status === 'pending');
-    return pending && pending.prompt ? pending.prompt : 'Waiting for your input';
+    return pending && pending.prompt ? pending.prompt : 'Needs your answer';
   }
   // WP-11: status_detail takes precedence for non-awaiting_input states
   if (task.status_detail && statusDetailText(task.status_detail)) {
@@ -14224,42 +14706,46 @@ function renderTurnContent(task, conv, newestAnswered, opts) {
   // now means only "the request is machine text": no original-words
   // disclosure and no exact-words affordance for it.
   const nodes = [];
+  // One message (2026-12-25, vi-61d95af296fd): its words, and under a spoken
+  // one a single line of icons: play, exact words, then the flag. A typed
+  // message has only the flag, beside its words. An update says which one it is.
+  const messageNode = (t, side, onSaid) => {
+    const voice = t.source === 'voice';
+    const acts = h('span', { class: 'msg-side' }, side, messageFeedbackButton(t, conv));
+    const said = h('div', { class: 'turn-said' + (t.followup && t.followup.state === 'queued' ? ' fu-queued-msg' : '') },
+      sourceMark(t, 14, 'currentColor', 4, 'tone-dim'), h('div', { class: 'said' },
+        t.version_change ? h('span', { class: 'said-update' }, 'Update ' + t.version_change + ': ') : null, turnRequestLabel(t)), voice ? null : acts);
+    wireFeedbackGestures(said, () => openFeedbackSheet({ about: t.task_id, title: turnRequestLabel(t), task: t }));
+    if (onSaid) onSaid(said);
+    const [wordsBtn, words] = hideQuestion ? [] : originalWordsNodes(t);
+    const bar = voice ? h('span', { class: 'play-bar', hidden: true }) : null;
+    return h('div', { class: 'turn-msg' }, said,
+      voice ? h('div', { class: 'msg-acts' }, audioPlayer(t.task_id, bar), bar, wordsBtn, acts) : null, words);
+  };
   {
     const turnRequests = task.turn_requests || [];
     if (turnRequests.length >= 2) {
-      for (const reqTask of turnRequests) {
-        const said = h('div', { class: 'turn-said' }, sourceMark(reqTask, 14, 'currentColor', 4, 'tone-dim'), h('div', { class: 'said' }, turnRequestLabel(reqTask)), messageFeedbackButton(reqTask, conv));
-        wireFeedbackGestures(said, () => openFeedbackSheet({ about: reqTask.task_id, title: turnRequestLabel(reqTask), task: reqTask }));
-        nodes.push(said);
-        if (!hideQuestion) nodes.push(...originalWordsNodes(reqTask));
-        // A voice request keeps its play button inside the joined turn (a
-        // covered message's recording, like any batch member's). The turn's
-        // own audio row below stays single, so skip the leading copy of THIS
-        // task here.
-        if (reqTask.source === 'voice' && reqTask.task_id !== task.task_id) {
-          nodes.push(h('div', { class: 'turn-audio act-row' }, audioPlayer(reqTask.task_id)));
-        }
+      const asked = [];
+      // Oldest first, also when a later message carries the answer.
+      const sent = (t) => Date.parse(t.created_at) || 0;
+      for (const reqTask of [...turnRequests].sort((x, y) => sent(x) - sent(y))) {
+        asked.push(messageNode(reqTask, null));
       }
+      nodes.push(h('div', { class: 'turn-msgs' }, ...asked));
     } else {
       const fu = task.followup;
       const queuedFu = !!fu && fu.state === 'queued';
-      const said = h('div', { class: 'turn-said' + (queuedFu ? ' fu-queued-msg' : '') }, sourceMark(task, 14, 'currentColor', 4, 'tone-dim'), h('div', { class: 'said' }, turnRequestLabel(task)), queuedFu ? followupQueuedTag() : null, messageFeedbackButton(task, conv));
-      wireFeedbackGestures(said, () => openFeedbackSheet({ about: task.task_id, title: turnRequestLabel(task), task }));
-      // Follow-ups v2: tap a follow-up for its options (long-press stays
-      // feedback) — only while it has any (a settled one is just a message).
-      if (fu && ['new', 'deciding', 'decided', 'queued', 'redirect_waiting', 'failed'].includes(fu.state)) {
-        said.addEventListener('click', () => {
+      const said = messageNode(task, queuedFu ? followupQueuedTag() : null, (el) => {
+        // Follow-ups v2: tap a follow-up for its options (long-press stays
+        // feedback) — only while it has any (a settled one is just a message).
+        if (!fu || !['new', 'deciding', 'decided', 'queued', 'redirect_waiting', 'failed'].includes(fu.state)) return;
+        el.addEventListener('click', () => {
           if (suppressClickOnce) { suppressClickOnce = false; return; }
           openFollowupSheet(task, conv);
         });
-      }
-      if (fu) {
-        const status = followupStatusNodes(task);
-        nodes.push(status.length > 0 ? h('div', { class: 'fu-msg' }, said, ...status) : said);
-      } else {
-        nodes.push(said);
-      }
-      if (!hideQuestion) nodes.push(...originalWordsNodes(task));
+      });
+      const status = fu ? followupStatusNodes(task) : [];
+      nodes.push(status.length > 0 ? h('div', { class: 'fu-msg' }, said, ...status) : said);
     }
   }
   // Follow-ups v2: until the worker picks it up, a follow-up is just the
@@ -14267,16 +14753,13 @@ function renderTurnContent(task, conv, newestAnswered, opts) {
   if (task.followup && (isPendingFollowup(task)
       || (task.state === 'done' && coveredFollowupOf(task) !== null)
       || ['removed', 'failed', 'answered_input'].includes(task.followup.state))) {
-    // A waiting voice message can still be played back.
-    if (task.source === 'voice') nodes.push(h('div', { class: 'turn-audio act-row' }, audioPlayer(task.task_id)));
     return nodes;
   }
-  // Compact toggle button, styled and grouped like the turn's other action
-  // buttons rather than a full-width native player occupying its own row —
-  // audioPlayer() itself never swaps out for an <audio controls> element.
-  if (task.source === 'voice') nodes.push(h('div', { class: 'turn-audio act-row' }, audioPlayer(task.task_id)));
+  for (const base of task.versions ? task.versions.files : []) nodes.push(attachmentsRow(base));
   if (task.attachments && task.attachments.length > 0) nodes.push(attachmentsRow(task));
 
+  const versionsRow = task.versions ? answerVersionsRow(task, conv) : null;
+  if (versionsRow) nodes.push(versionsRow);
   const wb = workBlock(task, conv);
   if (wb) nodes.push(wb);
   // Follow-ups v2: each Ask about this turn — the question with its answer
@@ -14337,10 +14820,12 @@ function renderTurnContent(task, conv, newestAnswered, opts) {
         onclick: () => startReplyCapture(conv),
       }, micMark(18, 'currentColor', 0))));
   }
-  // The turn's act-row: Copy beside the message-level flag — the flag is the
+  // The turn's act-row: Update first (when offered), then Copy, beside the message-level flag — the flag is the
   // "this response is wrong" affordance, placed where the answer is being read.
   if (answerParts.length || task.result_summary) {
-    const turnActs = task.result_summary ? [copyAnswerButton(task.result_summary, 'Copy this answer', true)] : [];
+    const updateBtn = typeof updateAnswerButton === 'function' ? updateAnswerButton(task, conv) : null;
+    const turnActs = updateBtn ? [updateBtn] : [];
+    if (task.result_summary) turnActs.push(copyAnswerButton(task.result_summary, 'Copy this answer'));
     // Notes and questions (2026-11-30): Save to notes beside Copy; the newest
     // answered turn also carries the sheet's own button. Both are null when
     // the server sent no notes summary.
@@ -14515,7 +15000,8 @@ function recapWindow(total, mode, shown) {
 function earlierRecapSection(tasks, conv, newestAnswered) {
   const convId = conv.conversation_id;
   const isOpen = state.expandedRecaps.has(convId);
-  const count = tasks.length;
+  const omitted = Math.max(0, Math.floor(Number(conv.omitted_count) || 0));
+  const count = tasks.length + omitted;
   const countLabel = count === 1 ? '1 earlier message' : count + ' earlier messages';
 
   const chevronIcon = chevron(12, 'currentColor', 'M9 6l6 6-6 6', 'recap-chevron tone-faint');
@@ -14528,6 +15014,12 @@ function earlierRecapSection(tasks, conv, newestAnswered) {
    *  Replaces (not appends) so clicks never duplicate rows; the bar's
    *  open/closed state still lives in expandedRecaps and hides the whole list. */
   function paintList() {
+    // Latest-first reads (2026-12-27): a sliced payload's older turns are
+    // not in hand — the bar loads the whole conversation on tap instead.
+    if (omitted > 0) {
+      list.replaceChildren(h('p', { class: 'meta recap-loading' }, 'Loading…'));
+      return;
+    }
     const page = recapWindow(count, paging.mode, paging.shown);
     const showAll = count <= RECAP_PAGE;
     const children = [];
@@ -14574,11 +15066,13 @@ function earlierRecapSection(tasks, conv, newestAnswered) {
     list.replaceChildren(...children);
   }
 
+  const countNode = h('span', { class: 'recap-count' }, countLabel);
   const bar = h('button', {
     class: 'recap-bar', type: 'button',
     'aria-expanded': isOpen ? 'true' : 'false',
     'aria-label': 'Toggle ' + countLabel,
     onclick: () => {
+      if (omitted > 0) { startOmittedLoad(); return; }
       const nowOpen = !state.expandedRecaps.has(convId);
       if (nowOpen) state.expandedRecaps.add(convId);
       else state.expandedRecaps.delete(convId);
@@ -14590,7 +15084,29 @@ function earlierRecapSection(tasks, conv, newestAnswered) {
     h('div', { class: 'recap-bar-lead' },
       chevronIcon,
       h('span', { class: 'recap-title' }, 'Earlier conversation')),
-    h('span', { class: 'recap-count' }, countLabel));
+    countNode);
+
+  /** Latest-first reads (2026-12-27): tapping the bar while turns are omitted
+   * loads the whole conversation; the re-render brings the bar back open. A
+   * failure leaves it closed and tappable again (the retry). */
+  function startOmittedLoad() {
+    if (typeof loadFullConversation !== 'function') return;
+    state.expandedRecaps.add(convId);
+    bar.setAttribute('aria-expanded', 'true');
+    list.hidden = false;
+    list.replaceChildren(h('p', { class: 'meta recap-loading' }, 'Loading…'));
+    bar.setAttribute('aria-label', 'Loading earlier messages');
+    countNode.textContent = 'Loading…';
+    const failed = () => {
+      state.expandedRecaps.delete(convId);
+      bar.setAttribute('aria-expanded', 'false');
+      list.hidden = true;
+      bar.setAttribute('aria-label', 'Toggle ' + countLabel);
+      countNode.textContent = countLabel;
+      paintList();
+    };
+    Promise.resolve(loadFullConversation(convId)).then((ok) => { if (!ok) failed(); }, failed);
+  }
 
   paintList();
 
@@ -14724,6 +15240,26 @@ async function annHydrateAnns(anns) {
     }
   } catch { /* memory-only */ }
   return n;
+}
+
+/** True when localStorage holds a non-empty annotation draft for a task id
+ * not in this (sliced) conversation payload — an older turn's draft
+ * (latest-first reads, 2026-12-27). */
+function annDraftsOutside(conv) {
+  try {
+    if (!conv || typeof localStorage === 'undefined' || typeof ANN_DRAFT_PREFIX === 'undefined') return false;
+    if (typeof annCoreReady === 'function' && !annCoreReady()) return false;
+    const have = new Set((conv.tasks || []).map((t) => t && t.task_id));
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (!key || key.indexOf(ANN_DRAFT_PREFIX) !== 0) continue;
+      const id = key.slice(ANN_DRAFT_PREFIX.length);
+      if (!id || have.has(id)) continue;
+      const list = typeof readAnnDraft === 'function' ? readAnnDraft(id) : null;
+      if (list && list.length) return true;
+    }
+  } catch { /* storage blocked */ }
+  return false;
 }
 
 /** Hydrate every voice annotation in the conversation's drafts. */
@@ -15799,7 +16335,7 @@ async function submitAnnotationReply(conv) {
   } catch (e) {
     // FAILURE KEEPS EVERYTHING (drafts + blobs) — annotations ARE the durability.
     if (e.status === 401) showNotice('Session expired — sign in again, then try again.');
-    else showNotice('Could not send: ' + e.message);
+    else showNotice('Could not send: ' + plainError(e));
   }
 }
 
@@ -15971,6 +16507,110 @@ function attachCoveredFollowups(conv) {
     out.task_count = Math.max(1, conv.task_count - (allTasks.length - kept.length));
   }
   return out;
+}
+
+/** The turn this one is a new version of (answer-versions.ts), or null. In a
+ *  combined turn any member may carry the link. */
+function turnRevises(turn) {
+  for (const t of [turn, ...(turn.turn_requests || [])]) if (t && t.revises && t.revises.task_id) return t.revises;
+  return null;
+}
+
+/**
+ * Answer versions (2026-12-25): a turn that replaces an earlier answer shows in
+ * that turn's place, one version at a time (the newest, until the arrows pick
+ * another; a newer version always comes to the front). An update adds to what was
+ * asked: it is listed after the turn's messages, which stay as sent, together
+ * with the updates before it (version_change = its number). A stopped version
+ * that never answered gives way to the one before it.
+ */
+function foldAnswerVersions(conv) {
+  const all = conv.tasks || [];
+  if (!all.some(turnRevises)) return conv;
+  const holder = new Map();
+  for (const t of all) for (const m of [t, ...(t.turn_requests || [])]) holder.set(m.task_id, t);
+  const rootOf = new Map();
+  const chains = new Map();
+  for (const t of [...all].sort((x, y) => Date.parse(x.created_at) - Date.parse(y.created_at))) {
+    const link = turnRevises(t);
+    const base = link && holder.get(link.task_id);
+    const root = base && base !== t && rootOf.get(base);
+    rootOf.set(t, root || t);
+    if (!root) chains.set(t, [t]);
+    else if (t.state !== 'cancelled' || t.result_summary) chains.get(root).push(t);
+  }
+  const bare = (t) => { const c = { ...t }; delete c.events; delete c.turn_requests; return c; };
+  const saidOf = (t) => {
+    const own = (t.turn_requests || [t]).map(bare);
+    const link = turnRevises(t);
+    const base = link && link.kind !== 'edit' ? holder.get(link.task_id) : null;
+    if (!base || base === t) return own;
+    const before = saidOf(base);
+    const n = 1 + Math.max(0, ...before.map((r) => r.version_change || 0));
+    return [...before.map((r) => ({ ...r, version_base: true })), ...own.map((r) => ({ ...r, version_change: n }))];
+  };
+  // A changed answer still stands on the files of the message it changed.
+  const filesOf = (t) => {
+    const link = turnRevises(t);
+    const base = link && link.kind !== 'edit' ? holder.get(link.task_id) : null;
+    return base && base !== t ? [...filesOf(base), ...((base.attachments || []).length ? [base] : [])] : [];
+  };
+  const tasks = [];
+  for (const t of all) {
+    if (rootOf.get(t) !== t) continue;
+    const versions = chains.get(t);
+    if (versions.length === 1) { tasks.push(t); continue; }
+    const picked = state.answerVersions.get(t.task_id);
+    const at = picked && picked.of === versions.length ? picked.at : versions.length - 1;
+    const shown = versions[at];
+    tasks.push({ ...shown, turn_requests: saidOf(shown), versions: { root: t.task_id, at, of: versions.length, link: turnRevises(shown), files: filesOf(shown) } });
+  }
+  return { ...conv, tasks };
+}
+
+/** "‹ Version 2 of 3 ›" over an answer that has earlier versions. */
+function answerVersionsRow(task, conv) {
+  const v = task.versions;
+  if (!v) return null;
+  const go = (at) => { state.answerVersions.set(v.root, { at, of: v.of }); if (state.conversation) renderConversationBody(state.conversation); };
+  const arrow = (label, d, at) => h('button', {
+    class: 'linkish icon-btn', type: 'button', 'aria-label': label, title: label,
+    disabled: at < 0 || at >= v.of, onclick: () => go(at),
+  }, chevron(16, 'currentColor', d, ''));
+  const newest = v.at === v.of - 1;
+  return h('div', { class: 'answer-versions', role: 'group', 'aria-label': 'Versions of this answer' },
+    arrow('Earlier version', 'M15 6l-6 6 6 6', v.at - 1),
+    h('span', { 'aria-live': 'polite' }, 'Version ' + (v.at + 1) + ' of ' + v.of),
+    arrow('Later version', 'M9 6l6 6-6 6', v.at + 1),
+    newest && v.link && v.link.kind !== 'edit' ? h('button', {
+      class: 'linkish', type: 'button',
+      onclick: async (e) => {
+        const b = e.currentTarget;
+        b.disabled = true;
+        const own = (task.turn_requests || []).find((r) => r.revises && r.revises.task_id === v.link.task_id) || task;
+        try {
+          await api('/tasks/' + encodeURIComponent(own.task_id) + '/detach', { method: 'POST' });
+          await refreshConversation();
+        } catch (err) {
+          b.disabled = false;
+          if (err.status !== 401) showNotice('That did not work: ' + plainError(err));
+        }
+      },
+    }, 'Show as a separate message') : null);
+}
+
+/** Work is finished here, so an earlier message can be changed. */
+function canChangeAnswers(conv) {
+  return !!conv && conv.answer_versions === true && !followupBusy(conv);
+}
+
+/** On every finished answer: add to what was asked. The messages stay as sent and the answer is redone in place. */
+function updateAnswerButton(task, conv) {
+  if (!canChangeAnswers(conv) || task.system_turn || !isTerminal(task.state) || !task.result_summary) return null;
+  return h('button', {
+    class: 'linkish icon-btn', type: 'button', 'aria-label': 'Update this answer', title: 'Update this answer',
+    onclick: () => openComposer({ conv, continuesTaskId: task.task_id, updates: task.task_id }),
+  }, pencilIcon(16, 'currentColor'));
 }
 
 /** WP-B5: group tasks that share a turn marker into one rendered turn. */
@@ -16156,6 +16796,7 @@ function stableAnswerParts(parts, members, anchor) {
 function conversationTurns(conv) {
   const allTasks = conv.tasks || [];
   if (!allTasks.length) return [];
+  const omitted = Math.max(0, Math.floor(Number(conv.omitted_count) || 0));
   const newestAnswered = newestAnsweredRequest(conv);
 
   // Phase B (UI-5): trailing WAITING messages always render in full, in send
@@ -16177,10 +16818,15 @@ function conversationTurns(conv) {
   if (firstFoldPass) foldHolder.ids = [];
   const tailNodes = [];
   for (const task of allTasks.slice(end)) tailNodes.push(...renderTurnContent(task, conv, newestAnswered, { hideQuestion: !!task.system_turn }));
-  if (!tasks.length) return tailNodes;
+  if (!tasks.length) {
+    // Latest-first reads: omitted turns still need the bar even when every
+    // returned turn is a trailing waiting/follow-up message.
+    return omitted > 0 ? [earlierRecapSection([], conv, newestAnswered), ...tailNodes] : tailNodes;
+  }
 
-  // If there is only one turn, show it directly in full.
-  if (tasks.length === 1) {
+  // If there is only one turn, show it directly in full (unless older turns
+  // are omitted: then the Earlier conversation bar still rides above it).
+  if (tasks.length === 1 && omitted === 0) {
     return [...renderTurnContent(tasks[0], conv, newestAnswered, { hideQuestion: !!tasks[0].system_turn }), ...tailNodes];
   }
 
@@ -16229,7 +16875,15 @@ function conversationTurns(conv) {
     // collapsed earlier-messages bar. An unanswered question is by definition
     // not seen — it renders expanded no matter how old its stamp is.
     const pendingAsk = (task.input_requests || []).some((r) => r && r.status === 'pending');
-    if (foldHolder && !firstFoldPass && foldHolder.ids.indexOf(task.task_id) === -1) seen = false;
+    // Latest-first reads (2026-12-27): an older-loaded turn was seeded into
+    // foldHolder.ids by refreshConversation, so being in the frozen set now
+    // also means "count as seen" (it folds like the rest, never renders as a
+    // newly added turn); a turn absent from the set still stays expanded.
+    if (foldHolder && !firstFoldPass) {
+      seen = foldHolder.ids.indexOf(task.task_id) !== -1;
+    }
+    // An older answer being redone stays in view while the work runs.
+    if (task.versions && ['done', 'failed', 'cancelled'].indexOf(task.state) === -1) seen = false;
     if (seen && !pendingAsk) {
       foldTasks.push(task);
       if (firstFoldPass) foldHolder.ids.push(task.task_id);
@@ -16237,7 +16891,7 @@ function conversationTurns(conv) {
   }
 
   const nodes = [];
-  if (foldTasks.length) nodes.push(earlierRecapSection(foldTasks, conv, newestAnswered));
+  if (foldTasks.length || omitted > 0) nodes.push(earlierRecapSection(foldTasks, conv, newestAnswered));
   for (const task of freshTasks) nodes.push(...renderTurnContent(task, conv, newestAnswered, { hideQuestion: !!task.system_turn }));
   for (const task of shownTasks) nodes.push(...renderTurnContent(task, conv, newestAnswered, { hideQuestion: !!task.system_turn }));
   nodes.push(...tailNodes);
@@ -16300,7 +16954,7 @@ function openStopConfirmSheet(conv) {
         }
       }
     } catch (e) {
-      if (e.status !== 401) showNotice('Could not stop it: ' + e.message);
+      if (e.status !== 401) showNotice('Could not stop it: ' + plainError(e));
     }
   }
   if (sheetEl) closeSheet();
@@ -16551,7 +17205,7 @@ function openModelSelectSheet(conv, opts) {
         // The sheet is already gone, so nothing can be picked again here: the
         // next message still goes to the model that was chosen.
         if (held && sheetEl !== mySheet && onPicked) onPicked(held);
-        const text = 'Could not save that: ' + ((e && e.message) || 'try again');
+        const text = 'Could not save that: ' + plainError(e);
         notice.textContent = text;
         notice.hidden = false;
         return text;
@@ -16895,6 +17549,10 @@ function conversationSignature(conv) {
     conv.result_summary || '', conv.pending_input_count,
     conv.title || '', conv.recap || '', conv.next_action || '',
     conv.share && conv.share.active ? 'shared:' + conv.share.token : 'unshared',
+    // Latest-first reads (2026-12-27): a sliced payload shows the omitted count
+    // in the Earlier conversation bar, and the full load drops the key.
+    ...(conv.omitted_count ? ['o' + conv.omitted_count] : []),
+    ...(typeof conv.revision_count === 'number' ? ['r' + conv.revision_count] : []),
     // Notes and questions (2026-11-30): the top-bar badge and the act-row
     // button read the notes summary. Added only when the server sent it, so a
     // conversation without notes keeps its exact signature.
@@ -16912,6 +17570,7 @@ function conversationSignature(conv) {
       // WP-L (2026-11-06): the trigger summary is rendered in the request
       // area, so a producer attaching one between polls must re-render.
       t.trigger || '',
+      ...(t.revises ? ['v' + t.revises.task_id] : []),
       (t.events || []).length,
       (t.input_requests || []).map((r) => r.request_id + ':' + r.status).join(','),
       // Glance lines (2026-11-10): the server hides the Glance task from tasks[],
@@ -17022,7 +17681,13 @@ function workLineText(ev) {
 
   if (kind === 'task.routed' || kind === 'task.rerouted') {
     const reason = payload ? payload.reason : undefined;
-    return { text: label, meta: typeof reason === 'string' && reason ? plainWorkText(reason) : null };
+    // task.rerouted also records a pause and a re-send to the same topic.
+    let text = label;
+    if (kind === 'task.rerouted' && payload) {
+      if (payload.parked === true) text = 'Paused, waiting for you';
+      else if (payload.from && payload.from === payload.to) text = 'Sent again';
+    }
+    return { text, meta: typeof reason === 'string' && reason ? plainWorkText(reason) : null };
   }
 
   return { text: plainWorkText((typeof summary === 'string' && summary) || label), meta: null };
@@ -17419,14 +18084,16 @@ function workBlock(task, conv) {
   const progress = events.filter(isWorkProgressEvent);
   // Span: a finished task measures its own work; a live one counts up.
   const startIso = progress.length ? progress[0].ts : task.created_at;
+  const idle = !progress.length && !isTerminal(task.state); // nothing done yet: no time to report
   const endMs = isTerminal(task.state) ? Date.parse(task.updated_at) : Date.now();
   const startMs = Date.parse(startIso);
   const span = Number.isNaN(startMs) || Number.isNaN(endMs) ? 0 : Math.max(0, endMs - startMs);
   let label = progress.length
     ? 'Worked for ' + duration(span) + ' · ' + progress.length + (progress.length === 1 ? ' update' : ' updates')
-    : 'Worked for ' + duration(span);
-  if (task.turn_requests && task.turn_requests.length >= 2) {
-    label += ' · ' + task.turn_requests.length + ' messages together';
+    : idle ? 'Starting' : 'Worked for ' + duration(span);
+  const together = (task.turn_requests || []).filter((r) => !r.version_base).length;
+  if (together >= 2) {
+    label += ' · ' + together + ' messages together';
   }
 
   const open = state.expanded.has(task.task_id);
@@ -17442,16 +18109,19 @@ function workBlock(task, conv) {
   const snapIds = new Set(task.snap_event_ids || []);
   const autoSnaps = recentSnapTaskIds(conv);
   // ONE start line (2026-11-03): the first bare 'started' event opens the
-  // log; every later bare start (one per hop) is a display-only skip — the
-  // event stream itself is untouched, so taskWorkerHops keeps its view.
-  const firstStart = events.find((e) => e && e.kind === 'task.progress'
-    && e.payload && typeof e.payload === 'object' && e.payload.step === 'started') || null;
+  // log; a later bare start (one per hop) is a display-only skip unless it is
+  // all a taking-over helper has to show (below) — the event stream itself is
+  // untouched, so taskWorkerHops keeps its view.
+  const isBareStart = (e) => !!(e && e.kind === 'task.progress'
+    && e.payload && typeof e.payload === 'object' && e.payload.step === 'started');
+  const firstStart = events.find(isBareStart) || null;
+  const shownStarts = new Set(firstStart ? [firstStart] : []);
+  const isPartEvent = (ev) => !!(ev && ev.kind === 'task.result_ready' && ev.payload
+    && typeof ev.payload === 'object' && ev.payload.part && typeof ev.payload.part === 'object');
   const renderWorkLine = (ev, idx) => {
     // Turn parts: a worker part's event is never its own line (its marker is, when answer_parts is present; its text is stripped server-side).
-    if (ev && ev.kind === 'task.result_ready' && ev.payload && typeof ev.payload === 'object'
-      && ev.payload.part && typeof ev.payload.part === 'object') return null;
-    if (ev && ev.kind === 'task.progress' && ev.payload
-      && typeof ev.payload === 'object' && ev.payload.step === 'started' && ev !== firstStart) return null;
+    if (isPartEvent(ev)) return null;
+    if (isBareStart(ev) && !shownStarts.has(ev)) return null;
     const { text, meta } = workLineText(ev);
     const kids = [];
     const rid = ev && ev.payload && typeof ev.payload === 'object' ? ev.payload.request_id : null;
@@ -17500,6 +18170,15 @@ function workBlock(task, conv) {
   // identity to decide between "Took over — …" and the plain fallback (plus its
   // label suffix) — annotate here (display only; taskWorkerHops stays untouched).
   for (let hi = 1; hi < hops.length; hi++) hops[hi].prevCli = hops[hi - 1].w.cli;
+  // A heading must never stand alone: until a taking-over helper reports a
+  // step, its own start is its line.
+  const firstIdx = (hop) => (hop.after ? hop.idx + 1 : hop.idx);
+  for (let hi = 1; hi < hops.length; hi++) {
+    const own = events.slice(firstIdx(hops[hi]), hi + 1 < hops.length ? firstIdx(hops[hi + 1]) : events.length);
+    if (own.some((e) => shownStarts.has(e) || (!isBareStart(e) && !isPartEvent(e)))) continue;
+    const start = own.filter(isBareStart).pop();
+    if (start) shownStarts.add(start);
+  }
   const hopMode = hops.length > 0;
   const laneMode = events.some((ev) => workEventSubWorker(ev) !== null);
   // Progress list (2026-12-18, operator requests, v369): the open log is part
@@ -18412,7 +19091,6 @@ case 'form': {
           answers[s.id] = s.preselected;
         }
       }
-      const attachments = {};  // stepId -> accepted File objects
       let progressEl = null;
       let submitBtn = null;
 
@@ -18432,7 +19110,9 @@ case 'form': {
       const hasVoice = (step) => voiceNotesHas(voiceKeyOf(step)) || stepRecActive.has(voiceKeyOf(step));
       const refreshProgress = () => {
         if (!progressEl) return;
-        const done = answerable.filter((s) => (answers[s.id] || '').length > 0 || hasVoice(s)).length;
+        const done = answerable.filter((s) => (s.type === 'file'
+          ? formSetFiles.has(voiceKeyOf(s))
+          : (answers[s.id] || '').length > 0 || hasVoice(s))).length;
         progressEl.replaceChildren(document.createTextNode(
           'Step ' + (currentStep + 1) + ' of ' + steps.length + ' · ' + done + ' answered'));
         if (submitBtn) submitBtn.disabled = done < answerable.length;
@@ -18457,13 +19137,27 @@ case 'form': {
           if (typeof answers[step.id] === 'string' && answers[step.id]) payload[step.id] = answers[step.id];
         }
         const spoken = answerable.filter(hasVoice);
-        if (Object.keys(payload).length === 0 && spoken.length === 0) return;
+        const fileSteps = answerable.filter((s) => s.type === 'file');
+        if (Object.keys(payload).length === 0 && spoken.length === 0 && fileSteps.length === 0) return;
         sendingForm = true;
         try {
           for (const step of spoken) {
             payload[step.id] = await voiceAnswerValue(voiceKeyOf(step), payload[step.id] || '', optionLabels(step));
           }
-          await submitAnswer(taskId, req, { kind: 'form', answers: payload });
+          if (fileSteps.length === 0) {
+            await submitAnswer(taskId, req, { kind: 'form', answers: payload });
+          } else {
+            // Files travel as uploads: one part per answer, named by its step.
+            const fd = new FormData();
+            for (const [id, value] of Object.entries(payload)) fd.append(id, value);
+            for (const s of fileSteps) {
+              const file = formSetFiles.get(voiceKeyOf(s));
+              if (file) fd.append(s.id, file, file.name);
+            }
+            await api('/tasks/' + encodeURIComponent(taskId) + '/inputs/' + encodeURIComponent(req.request_id),
+              { method: 'POST', body: fd });
+            for (const s of fileSteps) formSetFiles.delete(voiceKeyOf(s));
+          }
           for (const step of spoken) voiceNotes.delete(voiceKeyOf(step));
           clearFormDraft(req.request_id);
           markAnswered(card, req);
@@ -18484,6 +19178,9 @@ case 'form': {
         // Step title
         const titleEl = h('div', { class: 'wizard-step-title' }, String(step.title || ''));
         stepEl.append(titleEl);
+        if (typeof step.decide === 'string' && step.decide) {
+          stepEl.append(h('div', { class: 'formset-decide' }, step.decide));
+        }
 
         // Step content based on type
         if (step.locked === true) {
@@ -18552,122 +19249,19 @@ case 'form': {
             { about: () => voiceNotesAbout(answers[step.id], optionLabels(step) || []) });
           if (rec) escape.addEventListener('input', rec.paint);
           stepEl.append(...answerFieldRow(escape, rec));
-        } else if (type === 'text') {
-          const escape = h('input', {
-            class: 'field wizard-escape', type: 'text',
-            placeholder: 'Or type your own answer',
-            'aria-label': String(step.title || '') + ' — own answer',
-          });
-          escape.addEventListener('input', () => {
-            const text = escape.value.trim();
-            if (text) {
-              answers[step.id] = text;
-              for (const o of (optionEls[step.id] || [])) o.setAttribute('aria-checked', 'false');
-            } else {
-              delete answers[step.id];
-            }
-            syncStep(step, answers[step.id] || '');
-            // Inline update, not a full re-render: the re-render rebuilt the
-            // field mid-keystroke and dropped the visible text (the draft
-            // kept it; the DOM never showed it).
-            refreshProgress();
-          });
-          // A rebuilt step (Back, a finished recording) shows the words it holds.
-          if (answers[step.id]) escape.value = answers[step.id];
-          freeText[step.id] = escape;
-
-          // Record button (type-or-record, 2026-11-27): the recordings are the
-          // step's answer as they are, beside any typed words.
-          const rec = voiceAnswerControls(voiceKeyOf(step), 'Record voice answer', refreshProgress);
-          stepEl.append(...answerFieldRow(escape, rec));
         } else if (type === 'file') {
-          const accept = Array.isArray(step.accept) && step.accept.length
-            ? step.accept.join(',') : '';
-          const picker = h('input', {
-            class: 'field', type: 'file',
-            accept: accept || undefined,
-            'aria-label': step.prompt || req.prompt,
-          });
-          stepEl.append(picker);
-
-          // Attach control - show uploaded files
-          const filesList = h('div', { class: 'wizard-attach-list' });
-          stepEl.append(filesList);
-
-          // Attach button
-          const attachBtn = h('button', {
-            class: 'act act-quiet wizard-att', type: 'button',
-            'aria-label': 'Attach files',
-            title: 'Attach files',
-            onclick: () => picker.click(),
-          }, 'Attach');
-          stepEl.append(attachBtn);
-
-          // Drag-drop area
-          const dropZone = h('div', { class: 'wizard-drop-zone', 'aria-label': 'Drag and drop files here' });
-          stepEl.append(dropZone);
-
-          // Handle file pick
-          const handleFiles = (pickedFiles) => {
-            for (const f of pickedFiles) {
-              const ext = f.name.slice(f.name.lastIndexOf('.') + 1).toLowerCase();
-              const isImage = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'].includes(ext);
-              if (f.size > 26214400) {
-                showNotice('File ' + f.name + ' is too large (max 25 MB).');
-                continue;
-              }
-              // Read file for thumbnail
-              const reader = new FileReader();
-              reader.onload = (e) => {
-                const thumbnail = h('img', {
-                  class: 'wizard-attach-thumb',
-                  src: e.target.result,
-                  alt: f.name,
-                });
-                const chip = h('div', { class: 'wizard-attach-chip' },
-                  thumbnail,
-                  h('span', { class: 'wizard-attach-name' }, f.name),
-                  h('button', {
-                    class: 'wizard-attach-remove', type: 'button',
-                    'aria-label': 'Remove ' + f.name,
-                    title: 'Remove',
-                    onclick: () => {
-                      delete attachments[step.id].name;
-                      renderForm();
-                    },
-                  }, '×'));
-                filesList.append(chip);
-                if (!attachments[step.id]) attachments[step.id] = [];
-                attachments[step.id].push(f);
-              };
-              reader.readAsDataURL(f);
-            }
-            renderForm();
-          };
-
-          picker.addEventListener('change', (e) => handleFiles(Array.from(e.target.files || [])));
-          dropZone.addEventListener('click', () => picker.click());
-
-          // Handle drag-over and drop
-          dropZone.addEventListener('dragover', (e) => {
-            e.preventDefault();
-            dropZone.classList.add('wizard-drop-zone-active');
-          });
-          dropZone.addEventListener('dragleave', (e) => {
-            e.preventDefault();
-            dropZone.style.borderColor = '';
-          });
-          dropZone.addEventListener('drop', (e) => {
-            e.preventDefault();
-            dropZone.style.borderColor = '';
-            const files = Array.from(e.dataTransfer.files || []);
-            handleFiles(files);
-          });
+          stepEl.append(...fileAnswerControl({
+            key: voiceKeyOf(step),
+            label: String(step.title || ''),
+            accept: FORM_FILE_ACCEPT,
+            maxBytes: 10485760,
+            onChange: () => refreshProgress(),
+          }));
         } else {
           // Free-form text step with own answer
           const escape = h('input', {
             class: 'field wizard-escape', type: 'text',
-            placeholder: 'Or type your own answer',
+            placeholder: 'Type your answer',
             'aria-label': String(step.title || '') + ' — own answer',
           });
           escape.addEventListener('input', () => {
@@ -18818,7 +19412,7 @@ function newClientRequestId() {
   return '';
 }
 
-async function createTask({ text, blob, files, audioName, continuesTaskId, steer, intent, feedbackAbout, modelSelect, modelPin, forkOf, forkTitle }) {
+async function createTask({ text, blob, files, audioName, continuesTaskId, steer, intent, revises, reviseKind, feedbackAbout, modelSelect, modelPin, forkOf, forkTitle }) {
   // P6: the surface hint — which device class the operator ASKED from, read
   // once here because this is the only moment it is knowable. `<= 680` is the
   // CSS phone breakpoint (`@media (max-width: 680px)`), not a second number:
@@ -18851,6 +19445,8 @@ async function createTask({ text, blob, files, audioName, continuesTaskId, steer
       if (continuesTaskId) fd.append('continues', continuesTaskId);
       if (steer) fd.append('steer', steer);
       if (intent) fd.append('intent', intent);
+      if (revises) fd.append('revises', revises);
+      if (reviseKind) fd.append('revise_kind', reviseKind);
       if (modelSelect && typeof modelSelect === 'object' && modelSelect.cli) {
         fd.append('model_select', JSON.stringify(modelSelect));
         if (modelPin) fd.append('model_pin', 'true');
@@ -18881,6 +19477,8 @@ async function createTask({ text, blob, files, audioName, continuesTaskId, steer
     if (continuesTaskId) payload.continues = continuesTaskId;
     if (steer) payload.steer = steer;
     if (intent) payload.intent = intent;
+    if (revises) payload.revises = revises;
+    if (reviseKind) payload.revise_kind = reviseKind;
     if (modelSelect && typeof modelSelect === 'object' && modelSelect.cli) {
       payload.model_select = modelSelect;
       if (modelPin) payload.model_pin = true;
@@ -18919,7 +19517,7 @@ function replySteerMode(conv) {
 // ---------------------------------------------------------------------------
 
 const STEER_WAITING_LABEL = 'Waiting for the current task — next up';
-const STEER_NOTICE_QUEUED_INSTEAD = 'Couldn’t interrupt — queued instead';
+const STEER_NOTICE_QUEUED_INSTEAD = 'Couldn’t stop the current work, so this will wait';
 // Audit §4c-1 (2026-11-13, operator-approved): once "Redirect now" is a true
 // kill, the destructive edge gets one confirmation above this age threshold —
 // at pick time in steerControls and again at send time in sendComposer.
@@ -19161,7 +19759,7 @@ function scheduledCard(conv) {
  *  needs nothing from the operator, so only Delayed keeps the accent.
  *  Release timing stays honest (2026-10-28, vi-6265a925b245): once no sibling
  *  is running/transcribing/awaiting_input the waiting sweep starts this task
- *  within about a minute, so it reads "Starting soon". Scheduled-visibility
+ *  within about a minute, so it reads "Starting". Scheduled-visibility
  *  (2026-11-04): a stale waiting member with NO live sibling reads Delayed —
  *  the sweep that should have started it failed. STEER_WAITING_LABEL stays as
  *  the python marker-summary twin (task_steer.py) and the card's tooltip.
@@ -19174,7 +19772,7 @@ function waitingActions(task, conv) {
   const stale = Date.now() - Date.parse(task && task.updated_at) > DELAYED_WINDOW_MS;
   const delayed = !CANFAIL_S3_DELAYED_BRANCH_NEUTER && stale && !busy;
   const blockerGone = !busy;
-  const pill = delayed ? 'Delayed' : (blockerGone ? 'Starting soon' : 'Queued');
+  const pill = delayed ? 'Delayed' : (blockerGone ? 'Starting' : 'Waiting');
   const hint = delayed ? 'It hasn\u2019t started.' : null;
   return h('div', {
     class: 'turn-assistant waiting-turn-card waiting-compact' + (delayed ? ' waiting-delayed' : ''),
@@ -19226,7 +19824,7 @@ async function startWaitingNow(task, conv) {
       if (e.status !== 401) {
         // Count-aware (operator wording pass, round 2): the N=0 tap is the
         // unchanged single-prompt redirect and keeps its original wording.
-        showNotice((aboveCount > 0 ? 'Could not answer together now: ' : 'Could not start it now: ') + e.message);
+        showNotice((aboveCount > 0 ? 'Could not answer together now: ' : 'Could not start it now: ') + plainError(e));
       }
     }
   };
@@ -19245,14 +19843,15 @@ async function cancelWaiting(task) {
     await api('/tasks/' + encodeURIComponent(task.task_id) + '/cancel', { method: 'POST' });
     await refreshConversation();
   } catch (e) {
-    if (e.status !== 401) showNotice('Could not stop it: ' + e.message);
+    if (e.status !== 401) showNotice('Could not stop it: ' + plainError(e));
   }
 }
 
 /** A short tap on a suggest-chip (AI-234): send the chip's label as the reply
  *  outright, no composer — same continuesTaskId/steer path the composer's send
- *  uses. A failure surfaces via the same notice the composer shows;
- *  there is no draft to keep since the text was never editable here. */
+ *  uses. A failure surfaces via the same notice the composer shows and hands
+ *  the label to the composer prefilled, so the operator can retry without
+ *  retyping once the connection is back. */
 async function sendSuggestedReply(label, conv) {
   try {
     const body = await createTask({
@@ -19265,7 +19864,13 @@ async function sendSuggestedReply(label, conv) {
     if (body && body.steer_outcome === 'pending') trackSteer(body.task_id);
   } catch (e) {
     if (e.status === 401) showNotice('Session expired — sign in again, then try again.');
-    else showNotice('Could not send: ' + e.message);
+    else {
+      showNotice('Could not send: ' + plainError(e));
+      openComposer({
+        continuesTaskId: conv.latest_task_id,
+        prefill: label, steer: replySteerMode(conv), conv,
+      });
+    }
   }
 }
 
@@ -19315,6 +19920,16 @@ function waitingOnTypedAnswer(conv) {
     && t.input_requests.some((r) => r && r.status === 'pending' && r.kind === 'text'));
 }
 
+/** The ▾ menu on a finished conversation: what the message does to the last answer. */
+const VERSION_VERBS = { auto: 'Send', update: 'Update answer', separate: 'Send as new' };
+function versionMenuItems() {
+  return [
+    { intent: 'auto', label: 'Send', hint: 'The assistant works out what you mean' },
+    { intent: 'update', label: 'Update the answer', hint: 'Redoes the last answer in place; the earlier one stays' },
+    { intent: 'separate', label: 'New message', hint: 'Always gets an answer of its own' },
+  ];
+}
+
 /** The ▾ menu's four choices; Answer replaces Send after while the worker
  *  waits on a typed answer from the operator. */
 function followupMenuItems(conv) {
@@ -19330,14 +19945,14 @@ function followupMenuItems(conv) {
 }
 
 /** The ▾ menu over the composer's actions row; onPick(intent) runs on a choice. */
-function openIntentMenu(bar, holder, conv, onPick) {
+function openIntentMenu(bar, holder, conv, onPick, choices) {
   const existing = bar.querySelector('.fu-menu');
   if (existing) { existing.remove(); return; }
-  const items = followupMenuItems(conv);
+  const items = choices || followupMenuItems(conv);
   const menu = h('div', { class: 'fu-menu', role: 'menu' },
     ...items.map((it) => h('button', {
       class: 'menu-row', type: 'button', role: 'menuitemradio',
-      'aria-checked': holder.intent === it.intent ? 'true' : 'false',
+      'aria-checked': (choices ? holder.version : holder.intent) === it.intent ? 'true' : 'false',
       onclick: () => { menu.remove(); onPick(it.intent); },
     }, h('b', {}, it.label), h('span', {}, it.hint))));
   bar.append(menu);
@@ -19355,7 +19970,7 @@ function clockGlyph() {
 
 /** The one-word tag a queued follow-up carries at the end of its own line. */
 function followupQueuedTag() {
-  return h('span', { class: 'fu-tag' }, clockGlyph(), 'Queued');
+  return h('span', { class: 'fu-tag' }, clockGlyph(), 'Waiting');
 }
 
 function fuLine(tone, word, detail, action) {
@@ -19481,7 +20096,7 @@ async function followupAction(task, action, extra, opts) {
     });
     ok = true;
   } catch (e) {
-    if (e.status !== 401) showNotice(FU_ERRORS[e.serverError] || ('Could not do that: ' + e.message));
+    if (e.status !== 401) showNotice(FU_ERRORS[e.serverError] || ('Could not do that: ' + plainError(e)));
   }
   if (!(opts && opts.noRefresh)) await refreshConversation();
   return ok;
@@ -19847,33 +20462,38 @@ function followupAckLine(line) {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-navigate (E18, WP-5 §9, implemented exactly)
+// Open on send, then follow where the message is placed
 // ---------------------------------------------------------------------------
 
 /**
- * WP-5 §9: after a recording is sent, wait for ROUTING to settle, then open
- * the conversation. Never navigate on the create response's conversation_id:
- * a plain new recording starts self-rooted and the routing worker may merge it
- * into an existing conversation with --continues. The conversation_id that
- * matters is the one on the task AFTER routing.
+ * A sent message opens at once, in the conversation the create response names.
+ * Placing may still merge it into an existing conversation, so pollRoute keeps
+ * watching and moves the page there, unless the operator has gone elsewhere
+ * (renderView clears awaitRoute, hence the order here).
  */
+function followSentTask(body) {
+  navigate('conversation', body.conversation_id);
+  state.awaitRoute = { taskId: body.task_id, conversationId: body.conversation_id };
+  pollRoute();
+}
+
 async function pollRoute() {
   const pending = state.awaitRoute;
   if (!pending) return;
-  if (Date.now() - pending.startedAt > ROUTE_WAIT_MS) {
-    state.awaitRoute = null;
-    showNotice('Still finding a home for that one — it stays at the top of your list until it is placed.');
-    return;
-  }
   let task;
   try {
     const body = await api('/tasks/' + encodeURIComponent(pending.taskId));
     task = body.task;
-  } catch { return; } // transient; the next tick retries inside the 90 s cap
+  } catch (e) {
+    if (e.status === 404 && state.awaitRoute === pending) state.awaitRoute = null;
+    return; // anything else is transient: the next tick retries
+  }
   if (!task || state.awaitRoute !== pending) return;
   if (task.state === 'received' || task.state === 'transcribing') return;
   state.awaitRoute = null;
-  navigate('conversation', task.conversation_id);
+  if (task.conversation_id === pending.conversationId) return;
+  history.replaceState({ v: 'conversation', id: task.conversation_id }, '');
+  renderView('conversation', task.conversation_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -20192,6 +20812,7 @@ function composerModelChip(holder, onChange) {
  *   steer           the steer default (replySteerMode(conv) at every call site)
  *   feedback        { about, title } — a feedback capture, never a reply
  *   fork            { about, title } — a fork of another conversation: a NEW conversation, never a reply
+ *   updates         the task whose answer this message updates; its messages stay as sent
  *   files           File[] to pre-stage (the feedback sheet's "Record instead")
  *   prefill         text to put in the field (a suggested chip's long-press)
  *   picker          'media' | 'files' — open that picker in the same gesture
@@ -20211,6 +20832,13 @@ function openComposer(opts) {
   // Follow-ups v2: into busy work the send button names what will happen and
   // a ▾ beside it picks how (Send / Send after / Redirect now / Ask).
   const fuMode = !capture && isReply && followupsOn(o.conv) && followupBusy(o.conv);
+  // Answer versions: an update to an answer, or a reply after a finished answer
+  // (the ▾ then picks between changing that answer and a message of its own).
+  const updates = o.updates || null;
+  // Latest-first reads (2026-12-27): a finished answer may sit in the omitted
+  // older turns; conv.result_summary is computed over ALL turns.
+  const versionMode = !updates && !capture && isReply && canChangeAnswers(o.conv)
+    && (!!o.conv.result_summary || (o.conv.tasks || []).some((t) => t.state === 'done' && t.result_summary));
   const continuesTaskId = o.continuesTaskId || (!capture && isReply && o.conv ? o.conv.latest_task_id : undefined);
   const composer = {
     conv: o.conv || null,
@@ -20229,6 +20857,7 @@ function openComposer(opts) {
     creationPin: false, // keep the creation pick for the whole conversation
     steer: steerable ? (o.steer || replySteerMode(o.conv)) : undefined,
     intent: fuMode ? 'auto' : undefined,
+    version: versionMode ? 'auto' : undefined,
     steerPicked: false,
     confirmed: false, // audit c-1: a sheet-confirmed interrupt pick is not asked twice at send
     sendAfterStop: false,
@@ -20239,7 +20868,7 @@ function openComposer(opts) {
   state.composer = composer;
 
   const pillChildren = [h('span', { class: 'pill' },
-    fk ? 'Fork' : fb ? 'Feedback' : (isReply ? 'Reply' : 'New conversation'))];
+    fk ? 'Fork' : fb ? 'Feedback' : (updates ? 'Update' : isReply ? 'Reply' : 'New conversation'))];
   // What the message is about / goes into (2026-11-15 design review): never a
   // squeezed "into “Mi…”" crammed between the pill row's chips. When the
   // target conversation is already on screen (its title heads the page), the
@@ -20251,6 +20880,8 @@ function openComposer(opts) {
   let targetLine = null;
   if (fb || fk) {
     targetLine = h('p', { class: 'cap-bar-target clamp2' }, (fk ? 'Fork of: ' : 'About: ') + String((fk || fb).title || '').trim());
+  } else if (updates) {
+    targetLine = h('p', { class: 'cap-bar-target' }, 'Add what should change. Your messages stay as sent, and the answer is updated in place.');
   } else if (isReply && !replyTargetOnScreen) {
     targetLine = h('p', { class: 'cap-bar-target clamp2' }, 'Replying to: ' + String(conversationLines(o.conv).title || '').trim());
   }
@@ -20582,6 +21213,8 @@ function openComposer(opts) {
   const stopLabelFor = (m) => recordingStopLabels(m).stop;
   const sendLabelFor = (m) => (composer.intent !== undefined
     ? intentButtonLabel(composer.intent, !!state.capture)
+    : updates && !state.capture ? VERSION_VERBS.update
+    : composer.version && composer.version !== 'auto' && !state.capture ? VERSION_VERBS[composer.version]
     : (state.capture ? stopLabelFor(m) : sendButtonLabel(m)));
   function paintPrimary() {
     const label = sendLabelFor(composer.steer);
@@ -20598,7 +21231,12 @@ function openComposer(opts) {
   }
   // Follow-ups v2: the split button's ▾ replaces the cycling chip.
   if (fuMode) steerChip = null;
-  const caretBtn = fuMode
+  const caretBtn = versionMode
+    ? h('button', {
+        class: 'act act-primary fu-caret', type: 'button', 'aria-label': 'How to send', title: 'How to send',
+        onclick: () => openIntentMenu(sheetEl, composer, o.conv, (pick) => { composer.version = pick; paintPrimary(); }, versionMenuItems()),
+      }, '▾')
+    : fuMode
     ? h('button', {
         class: 'act act-primary fu-caret', type: 'button', 'aria-label': 'How to send', title: 'How to send',
         onclick: () => openIntentMenu(sheetEl, composer, o.conv, (intent) => { composer.intent = intent; paintPrimary(); }),
@@ -20776,6 +21414,8 @@ function openComposer(opts) {
         continuesTaskId: composer.continuesTaskId,
         steer,
         intent,
+        revises: updates || (composer.version === 'update' ? 'last' : composer.version === 'separate' ? 'none' : undefined),
+        reviseKind: updates ? 'tweak' : undefined,
         feedbackAbout: composer.feedback ? composer.feedback.about : undefined,
         // prompt-model-steering WP3 (SPEC §2.3): a held pick rides THIS send
         // only — the per-prompt pick on a reply, the creation pick on a new
@@ -20799,8 +21439,7 @@ function openComposer(opts) {
       if (wasFork) {
         // A fork is a NEW conversation: follow it to its own thread, like any new message.
         showNotice('Fork started.');
-        state.awaitRoute = { taskId: body.task_id, startedAt: Date.now() };
-        pollRoute();
+        followSentTask(body);
         return;
       }
       if (continues) {
@@ -20808,14 +21447,13 @@ function openComposer(opts) {
         showNotice('Sent.');
         if (body && body.steer_outcome === 'pending') trackSteer(body.task_id);
       } else {
-        state.awaitRoute = { taskId: body.task_id, startedAt: Date.now() };
-        pollRoute();
+        followSentTask(body);
       }
     } catch (e) {
       // The bar stays open: the parts ARE the durability. 401 already put the
       // login overlay up via api().
       if (e.status === 401) showNotice('Session expired — sign in again, then tap Send. Your message is still here.');
-      else showNotice('Could not send: ' + e.message);
+      else showNotice('Could not send: ' + plainError(e));
     } finally {
       if (composerUi) composerUi.updateSendState();
     }
@@ -21792,7 +22430,7 @@ function answerRewriteLine(task) {
         pollTick().catch(() => {});
       } catch (err) {
         b.disabled = false;
-        if (err.status !== 401) showNotice('That did not work: ' + err.message);
+        if (err.status !== 401) showNotice('That did not work: ' + plainError(err));
       }
     },
   }, label);
@@ -21912,7 +22550,7 @@ function openFeedbackSheet({ about, title, task }) {
         if (rewriting) pollTick().catch(() => {});
       } catch (e) {
         save.disabled = false; // the sheet stays open, so nothing typed is lost
-        if (e.status !== 401) showNotice('Could not save: ' + e.message);
+        if (e.status !== 401) showNotice('Could not save: ' + plainError(e));
       }
     });
   }
@@ -21930,7 +22568,7 @@ function openFeedbackSheet({ about, title, task }) {
       // This sheet already closed, so the staged files are gone — never tell the
       // operator the attachment was kept.
       if (e.status === 0 && staged.length > 0) showNotice('The upload did not go through. Reopen feedback and attach it again.');
-      else if (e.status !== 401) showNotice('Could not send: ' + e.message);
+      else if (e.status !== 401) showNotice('Could not send: ' + plainError(e));
     }
   });
   document.body.append(scrimEl, sheetEl);
@@ -22342,6 +22980,37 @@ function applyVisibility(hidden) {
   }
 }
 
+// vi-d3c66f9fa661: the browser's online event clears the offline flag and
+// resumes polling, the live pane and the stream; offline shows the same toast
+// api() shows, without tearing anything down.
+function applyOnlineChange(online) {
+  if (!getToken()) return;
+  if (!online) {
+    state.offline = true;
+    showNotice('You appear to be offline — showing the last known state.');
+    return;
+  }
+  if (!state.offline) return;
+  state.offline = false;
+  clearNotice();
+  if (typeof document !== 'undefined') {                             // the message is a toast, which clearNotice() does not reach
+    for (const t of document.querySelectorAll('#toast-layer .toast')) {
+      if (t.textContent.startsWith('You appear to be offline')) t.remove();
+    }
+  }
+  pollBusyAt = 0;                                                    // a fetch frozen while offline must not hold the guard
+  startPolling();                                                    // resume + immediate refresh
+  resumeLiveWatch();
+  connectStream();
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.getRegistration().then((reg) => reg && reg.update()).catch(() => {});
+  }
+  if (state.capture) keepScreenAwake();                              // the OS drops the lock on hide
+  if (state.view === 'conversation') refreshConversation().catch(() => {});
+  else if (state.view === 'list' || state.view === 'triage') refreshConversations().catch(() => {});
+  else if (state.view === 'system') startSystemPolling();            // resume + immediate refresh
+}
+
 // ---------------------------------------------------------------------------
 // Login (E22)
 // ---------------------------------------------------------------------------
@@ -22477,6 +23146,11 @@ function nativeBridgeCall(name, args) {
   // pending request for the reply sink).
   if (!nativeFrameVerified()) return undefined;
   if (typeof bridge[name] !== 'function') return undefined;
+  // A guarded app (bridgeGuarded) acts only on the key it gave this main frame.
+  if (typeof bridge.bridgeGuarded === 'function' && ['saveBlob', 'saveFailed', 'micFailed', 'setDictationBubbleEnabled',
+    'setLiveModeFullAccess', 'setWakeMode', 'signIn', 'openProfileSwitcher', 'switchToNextProfile'].includes(name)) {
+    try { return bridge[name].apply(bridge, (args || []).concat([window.__viBridgeKey || ''])); } catch { return undefined; }
+  }
   // Install the reply sink BEFORE the call, so native's evaluateJavascript
   // always finds it once the answer exists.
   if (window.__viNativeReply !== nativeReply) {
@@ -22818,6 +23492,8 @@ async function boot() {
     clientLogFailure('unhandled rejection');
   });
   document.addEventListener('visibilitychange', () => applyVisibility(document.hidden));
+  window.addEventListener('online', () => { try { applyOnlineChange(true); } catch { /* never throw out of the listener */ } });
+  window.addEventListener('offline', () => { try { applyOnlineChange(false); } catch { /* never throw out of the listener */ } });
   // Answer annotations (WP3): selection tracking + the draft sweep arm only
   // where a real document exists — the whole-app vm sandboxes stub window
   // without these APIs (guarded-init form).
@@ -22878,6 +23554,7 @@ async function boot() {
   try {
     const me = await api('/me');
     state.meRole = me && typeof me.role === 'string' ? me.role : null;
+    state.meExtras = !!me && me.extras === true;
     state.meInstanceLabel = me && typeof me.instance_label === 'string' && me.instance_label ? me.instance_label : null;
     // Where the page was before a reload (pagehide wrote it). A notification deep link always wins.
     const placeUsable = place && !isSplitViewport() && !(link && (link.conversationId || link.systemFocusId))

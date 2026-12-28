@@ -12,12 +12,12 @@
  *     benched worker's successor to the fresh goal with no worker pin (its successor has no
  *     `session`, so the two gates above never see it);
  *  4. claim-time batch recovery — `composeBatchRecoveryGoal` stays PURE/sync and takes
- *     `coolingSessionWorkers`, resolved by `claimThreadStarts` through a LAZY dynamic import of
+ *     `noPointer` (record ids), resolved by `claimThreadStarts` through a LAZY dynamic import of
  *     rate-limits (thread-store gains no module-cycle edge); a benched record's task block
  *     survives, only its child-resume pointer is withheld.
  * Byte-identical whenever no bench exists (S19's composed-goal pin holds). Residual: these gates
  * stop NEW pointers only — a goal text already composed with a resume pointer replays it.
- * Pins: WC1–WC3 (pa lane-continuation-cooling), RC1–RC3 + RA-C1/C2 (vi), BR-C1–C3 (here).
+ * Pins: WC1–WC3 (pa lane-continuation-cooling), RC1–RC3 + RA-C1/C2 (vi), BR-C1–C4 (here).
  */
 // WP2c F2 (2026-12-07, verifier pass) — the LAST resume-pointer composition
 // site: claim-time batch recovery (AI-480 wake arm). composeBatchRecoveryGoal
@@ -57,6 +57,7 @@ import {
   type ThreadRecord,
 } from '../src/lib/lane-engine/thread-store.js';
 import { recordRateLimit, isWorkerCoolingDown, clearRateLimitCache } from '../src/rate-limits.js';
+import { claudeSessionPath, _setSessionHomeDirForTest } from '../src/lib/lane-engine/session-resume.js';
 
 const PWA_KEY = '0_5';
 const C1 = 'conv-batch-cool';
@@ -113,6 +114,7 @@ describe('batch recovery consults worker availability (WP2c F2, caller)', () => 
 
   afterEach(async () => {
     clearRateLimitCache();
+    _setSessionHomeDirForTest(undefined);
     _setStoreDirForTest(undefined);
     _resetThreadStoreConfigForTest();
     _clearThreadsForTest();
@@ -148,6 +150,10 @@ describe('batch recovery consults worker availability (WP2c F2, caller)', () => 
   it('BR-C3 (byte-identity guard): with no bench the composed goal keeps today\'s pointer', async () => {
     assert.equal(await isWorkerCoolingDown('claude'), false, 'fixture sanity: no bench');
     const session = { session_id: SESSION_ID, worker: 'claude', started_at: new Date().toISOString() };
+    _setSessionHomeDirForTest(join(home, 'sess-home'));
+    const file = claudeSessionPath(SESSION_ID, '/tmp/nowhere');
+    mkdirSync(join(file, '..'), { recursive: true });
+    writeFileSync(file, '{"type":"assistant","message":{"model":"claude-x","content":[]}}\n', 'utf8');
     seedStore(join(home, 'pwa'), PWA_KEY, [
       rec(2, 'queued', { goal: 'first', voiceTaskIds: ['vi-0000000000f1'], session }),
       rec(3, 'queued', { goal: 'second', voiceTaskIds: ['vi-0000000000f2'] }),
@@ -156,6 +162,46 @@ describe('batch recovery consults worker availability (WP2c F2, caller)', () => 
     await claimThreadStarts(PWA_KEY, { serial: true, conversationKeyFor: () => C1 });
     const goal = (await getThread(PWA_KEY, 't-2'))?.goal ?? '';
     assert.match(goal, /\(Recovery: this task's earlier run was captured mid-work as CLI session sess-batch-cool-1 \(claude\) — if its work was already underway, resume that run as a child session \(claude --resume sess-batch-cool-1 "\.\.\."\) instead of starting over\.\)/, 'today\'s pointer is byte-identical');
+  });
+});
+
+describe('batch recovery offers only a session that answered', () => {
+  let home: string;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'lane-batch-answer-'));
+    process.env.PA_HOME = join(home, 'pa-home');
+    mkdirSync(join(home, 'pa-home'), { recursive: true });
+    clearRateLimitCache();
+    _resetThreadStoreConfigForTest();
+    _setStoreDirForTest(join(home, 'pwa'));
+    _setSessionHomeDirForTest(join(home, 'sess-home'));
+    _clearThreadsForTest();
+    pwaConfig(join(home, 'pwa'));
+  });
+
+  afterEach(async () => {
+    _setSessionHomeDirForTest(undefined);
+    _setStoreDirForTest(undefined);
+    _resetThreadStoreConfigForTest();
+    _clearThreadsForTest();
+    delete process.env.PA_HOME;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it('BR-C4: a session without one real answer gives no resume pointer', async () => {
+    const session = (id: string): ThreadRecord['session'] => ({ session_id: id, worker: 'claude', started_at: new Date().toISOString() });
+    const file = claudeSessionPath('sess-empty', '/tmp/nowhere');
+    mkdirSync(join(file, '..'), { recursive: true });
+    writeFileSync(file, '{"type":"user","message":{"content":"hi"}}\n', 'utf8');
+    seedStore(join(home, 'pwa'), PWA_KEY, [
+      rec(2, 'queued', { goal: 'first', voiceTaskIds: ['vi-0000000000e1'], session: session('sess-empty') }),
+      rec(3, 'queued', { goal: 'second', voiceTaskIds: ['vi-0000000000e2'] }),
+    ]);
+    await claimThreadStarts(PWA_KEY, { serial: true, conversationKeyFor: () => C1 });
+    const goal = (await getThread(PWA_KEY, 't-2'))?.goal ?? '';
+    assert.ok(goal.includes('first') && goal.includes('second'), goal);
+    assert.ok(!goal.includes('sess-empty'), goal);
   });
 });
 
@@ -177,7 +223,7 @@ describe('batch recovery composition consults the bench (WP2c F2, pure)', () => 
   }
 
   it('BR-C1: the benched record\'s block loses ONLY its pointer; the healthy sibling keeps its own', () => {
-    const goal = composeBatchRecoveryGoal(twoRecords(), { coolingSessionWorkers: new Set(['claude']) });
+    const goal = composeBatchRecoveryGoal(twoRecords(), { noPointer: new Set(['t-2']) });
     assert.ok(!goal.includes('sess-cool-a'), `no pointer for the benched session, got: ${goal}`);
     assert.ok(goal.includes('[Queued task 1 — vi-0000000000g1]\nfirst\n'), 'the benched record still contributes its task block, pointerless');
     assert.match(goal, /\(Recovery: this task's earlier run was captured mid-work as CLI session sess-ok-b \(zclaude\) — if its work was already underway, resume that run as a child session \(zclaude --resume sess-ok-b "\.\.\."\) instead of starting over\.\)/, 'the healthy sibling keeps its pointer');
@@ -186,7 +232,7 @@ describe('batch recovery composition consults the bench (WP2c F2, pure)', () => 
   it('BR-C2 (byte-identity): absent or empty fact composes exactly today\'s pointers (S19\'s shape)', () => {
     const recs = twoRecords();
     const absent = composeBatchRecoveryGoal(recs);
-    const empty = composeBatchRecoveryGoal(recs, { coolingSessionWorkers: new Set() });
+    const empty = composeBatchRecoveryGoal(recs, { noPointer: new Set() });
     assert.equal(empty, absent, 'an empty set is byte-identical to no fact');
     assert.match(absent, /\(Recovery: this task's earlier run was captured mid-work as CLI session sess-cool-a \(claude\) — if its work was already underway, resume that run as a child session \(claude --resume sess-cool-a "\.\.\."\) instead of starting over\.\)/);
     assert.match(absent, /\(Recovery: this task's earlier run was captured mid-work as CLI session sess-ok-b \(zclaude\)/);
@@ -197,7 +243,7 @@ describe('batch recovery composition consults the bench (WP2c F2, pure)', () => 
       serial: true,
       nowMs: Date.now(),
       conversationKeyFor: () => C1,
-      coolingSessionWorkers: new Set(['claude']),
+      noPointer: new Set(['t-2']),
     });
     assert.deepEqual(sel.claimed.map((r) => r.id), ['t-2']);
     const goal = map.get('t-2')?.goal ?? '';

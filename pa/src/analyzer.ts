@@ -1,8 +1,6 @@
-import { createReadStream } from 'fs';
-import { access, unlink } from 'fs/promises';
-import { createInterface } from 'readline';
+import { unlink } from 'fs/promises';
 import { join } from 'path';
-import { paHome } from './paths.js';
+import { readOperatorTurns } from './lib/operator-turns.js';
 import { listSkills } from './skills.js';
 import { listDrafts, isDuplicate, computeFingerprint } from './drafts.js';
 import { runWithFailover } from './workers.js';
@@ -41,81 +39,12 @@ export interface EvidenceTurn extends ConversationTurn {
 }
 
 export async function readRecentConversations(days: number): Promise<ConversationTurn[]> {
-  const filePath = join(paHome(), 'conversation-history.jsonl');
-
-  try {
-    await access(filePath);
-  } catch {
-    return [];
-  }
-
-  const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-  const turns: ConversationTurn[] = [];
-
-  const rl = createInterface({
-    input: createReadStream(filePath, { encoding: 'utf8' }),
-    crlfDelay: Infinity,
-  });
-
-  for await (const line of rl) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const turn = JSON.parse(trimmed) as ConversationTurn;
-      if (new Date(turn.timestamp) >= cutoff) turns.push(turn);
-    } catch {
-      // skip malformed
-    }
-  }
-
-  return turns;
+  return readOperatorTurns(new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString());
 }
 
-/**
- * USER turns strictly after `coversThrough` (all turns when null), oldest first.
- * Assistant turns never enter Pass 1 (D3.1) — filtered out here, not left to the
- * caller, so every consumer of this function gets the same guarantee.
- */
+/** Operator turns strictly after `coversThrough` (the last `maxDays` days when null), oldest first. */
 export async function readTurnsSince(coversThrough: string | null, maxDays: number): Promise<EvidenceTurn[]> {
-  const filePath = join(paHome(), 'conversation-history.jsonl');
-
-  try {
-    await access(filePath);
-  } catch {
-    return [];
-  }
-
-  const cutoff = coversThrough === null ? new Date(Date.now() - maxDays * 24 * 60 * 60 * 1000) : null;
-  const turns: EvidenceTurn[] = [];
-
-  const rl = createInterface({
-    input: createReadStream(filePath, { encoding: 'utf8' }),
-    crlfDelay: Infinity,
-  });
-
-  for await (const line of rl) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const turn = JSON.parse(trimmed) as EvidenceTurn;
-      if (turn.role !== 'user') continue;
-      if (coversThrough !== null) {
-        // Strict `>` — a turn AT the watermark was already processed by the run
-        // that set it.
-        if (!(turn.timestamp > coversThrough)) continue;
-      } else if (cutoff && new Date(turn.timestamp) < cutoff) {
-        continue;
-      }
-      turns.push(turn);
-    } catch {
-      // skip malformed
-    }
-  }
-
-  // The archive is append-ordered already; sort defensively so callers can
-  // rely on "oldest first" even if that ever stops being true upstream.
-  turns.sort((a, b) => (a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0));
-  return turns;
+  return readOperatorTurns(coversThrough ?? new Date(Date.now() - maxDays * 24 * 60 * 60 * 1000).toISOString());
 }
 
 /** Shared fence-stripping for both response parsers below. */
@@ -544,7 +473,7 @@ async function runAnalysisPasses(opts: {
       if (!turn) continue;
       const ref: CandidateTurnRef = {
         thread_id: turn.thread_id,
-        message_id: turn.message_id !== undefined ? Number(turn.message_id) : undefined,
+        message_id: turn.message_id,
         ts: turn.timestamp,
         run_id: turn.run_id,
       };

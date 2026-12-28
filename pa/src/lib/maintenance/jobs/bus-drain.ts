@@ -280,7 +280,7 @@ export async function runBusDrain(
       if (spawnAge < CURSOR_FRESH_MS) {
         try {
           const { launchAcpSession, deliverViaAcp } = await import('../../bus-acp.js');
-          const session = await launchAcpSession(workerName);
+          const session = await launchAcpSession(workerName, { config: worker });
           try {
             await deliverViaAcp(session, envelope);
             await ackBusMessage(address, envelope.id);

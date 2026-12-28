@@ -422,7 +422,7 @@ describe('createFailoverHopTracker + hopReasonFor (2026-10-30)', () => {
     start(t, 'agy');
     start(t, 'zclaude');
     assert.deepEqual(t.envFor('agy'), {});
-    assert.deepEqual(t.envFor('zclaude'), { PA_ROUTING_FAILOVERS: '1', PA_ROUTING_HOP_FROM: 'agy' });
+    assert.deepEqual(t.envFor('zclaude'), { PA_ROUTING_FAILOVERS: '1', PA_ROUTING_HOP_FROM: 'agy', PA_ROUTING_HOP_REASON: 'stopped' });
   });
 
   it('FT3: three hops; earlier hops stay frozen', () => {
@@ -432,7 +432,7 @@ describe('createFailoverHopTracker + hopReasonFor (2026-10-30)', () => {
     const hop2 = t.envFor('zclaude');
     start(t, 'claude');
     assert.deepEqual(t.envFor('zclaude'), hop2);
-    assert.deepEqual(t.envFor('claude'), { PA_ROUTING_FAILOVERS: '2', PA_ROUTING_HOP_FROM: 'zclaude' });
+    assert.deepEqual(t.envFor('claude'), { PA_ROUTING_FAILOVERS: '2', PA_ROUTING_HOP_FROM: 'zclaude', PA_ROUTING_HOP_REASON: 'stopped' });
   });
 
   it('FT4: non-starting phases, a repeat start and an empty name are ignored', () => {
@@ -442,7 +442,7 @@ describe('createFailoverHopTracker + hopReasonFor (2026-10-30)', () => {
     start(t, 'agy');
     start(t, 'agy');
     start(t, 'zclaude');
-    assert.deepEqual(t.envFor('zclaude'), { PA_ROUTING_FAILOVERS: '1', PA_ROUTING_HOP_FROM: 'agy' });
+    assert.deepEqual(t.envFor('zclaude'), { PA_ROUTING_FAILOVERS: '1', PA_ROUTING_HOP_FROM: 'agy', PA_ROUTING_HOP_REASON: 'stopped' });
   });
 
   it('FT5: envFor returns a copy', () => {
@@ -499,22 +499,22 @@ describe('createFailoverHopTracker + hopReasonFor (2026-10-30)', () => {
     }
   });
 
-  it('FT9: failure kind, unknown, a brand-new class and a missing classification all give NO reason', () => {
-    const inputs: Array<{ kind: string; classification?: string }> = [
-      { kind: 'failure', classification: 'quota-daily' },
-      { kind: 'rate-limit', classification: 'unknown' },
-      { kind: 'rate-limit', classification: 'brand-new-class' },
-      { kind: 'rate-limit' },
-      { kind: 'unavailable', classification: 'auth-error' },
-      { kind: 'proactive-warning', classification: 'quota-daily' },
+  it('FT9: there is always a word: stopped when nothing better is known, signin for every auth error', () => {
+    const rows: Array<[{ kind: string; classification?: string }, string]> = [
+      [{ kind: 'failure', classification: 'quota-daily' }, 'stopped'],
+      [{ kind: 'rate-limit', classification: 'unknown' }, 'stopped'],
+      [{ kind: 'rate-limit', classification: 'brand-new-class' }, 'stopped'],
+      [{ kind: 'rate-limit' }, 'stopped'],
+      [{ kind: 'unavailable', classification: 'auth-error' }, 'signin'],
+      [{ kind: 'proactive-warning', classification: 'quota-daily' }, 'stopped'],
     ];
-    for (const i of inputs) {
-      assert.equal(hopReasonFor(i.kind, i.classification), undefined, JSON.stringify(i));
+    for (const [i, word] of rows) {
+      assert.equal(hopReasonFor(i.kind, i.classification), word, JSON.stringify(i));
       const t = createFailoverHopTracker();
       start(t, 'agy');
       t.onWorkerSwitch({ from: 'agy', ...i });
       start(t, 'zclaude');
-      assert.ok(!('PA_ROUTING_HOP_REASON' in t.envFor('zclaude')), JSON.stringify(i));
+      assert.equal(t.envFor('zclaude').PA_ROUTING_HOP_REASON, word, JSON.stringify(i));
     }
   });
 
@@ -523,20 +523,55 @@ describe('createFailoverHopTracker + hopReasonFor (2026-10-30)', () => {
     start(t, 'agy');
     t.onWorkerSwitch({ from: 'devin', kind: 'rate-limit', classification: 'quota-daily' });
     start(t, 'zclaude');
-    assert.ok(!('PA_ROUTING_HOP_REASON' in t.envFor('zclaude')));
+    assert.equal(t.envFor('zclaude').PA_ROUTING_HOP_REASON, 'stopped');
   });
 
-  it('FT11: a later plain failure for the same from clears a stale reason', () => {
+  it('FT11: a later plain failure for the same from replaces a stale reason', () => {
     const t = createFailoverHopTracker();
     start(t, 'agy');
     t.onWorkerSwitch({ from: 'agy', kind: 'rate-limit', classification: 'quota-daily' });
     t.onWorkerSwitch({ from: 'agy', kind: 'failure' });
     start(t, 'zclaude');
-    assert.ok(!('PA_ROUTING_HOP_REASON' in t.envFor('zclaude')));
+    assert.equal(t.envFor('zclaude').PA_ROUTING_HOP_REASON, 'stopped');
   });
 
   it('FT12: the reason vocabulary is the shared literal list (WP-2 pins the same list against python)', () => {
-    assert.deepEqual([...HOP_REASON_WORDS], ['limit', 'signin', 'credit', 'busy']);
+    assert.deepEqual([...HOP_REASON_WORDS], ['limit', 'signin', 'credit', 'busy', 'stuck', 'resume', 'start', 'stopped']);
+  });
+
+  it('FT13: the error text names the reason; only pa\'s own stop kills read as stuck', () => {
+    const rows: Array<[string, string]> = [
+      ['exit:-1 — Killed: no sign of work for 12 min (it went quiet)', 'stuck'],
+      ['Killed: no activity for 300s (idle timeout)', 'stuck'],
+      ['exit:-1 — worker first-output deadline exceeded: no output after 90s', 'stuck'],
+      ['exit:-1 — lane worker idle ceiling - no output for 2700000ms', 'stuck'],
+      ['exit:-1 — Killed: agy-no-progress — no usable output for 600s', 'stuck'],
+      ['exit:137 — Killed: 9', 'stopped'],
+      ['exit:143 — Exited with code 143', 'stopped'],
+      ['exit:-1 — Killed: result-linger-defer-exhausted — background work still live', 'stopped'],
+      ['exit:-1 — Killed: exceeded max timeout of 3600s', 'stopped'],
+      ['exit:-1 — Killed: absolute timeout exceeded after 2 extensions', 'stopped'],
+      ['exit:-1 — Killed: LLM evaluator decided to stop (looping)', 'stopped'],
+      ['exit:1 — Failed to resume session: not there', 'resume'],
+      ['exit:1 — Settings file not found: D:/example/settings.json', 'start'],
+      ['exit:127 — Exited with code 127', 'start'],
+    ];
+    for (const [detail, word] of rows) {
+      assert.equal(hopReasonFor('failure', undefined, detail), word, detail);
+      const t = createFailoverHopTracker();
+      start(t, 'agy');
+      t.onWorkerSwitch({ from: 'agy', kind: 'failure', reasonText: detail });
+      start(t, 'zclaude');
+      assert.equal(t.envFor('zclaude').PA_ROUTING_HOP_REASON, word, detail);
+    }
+  });
+
+  it('FT14: a seeded tracker names the earlier attempt on hop 1 without a failover count', () => {
+    const t = createFailoverHopTracker({ worker: 'claude', reason: 'stuck' });
+    start(t, 'claude');
+    assert.deepEqual(t.envFor('claude'), { PA_ROUTING_HOP_FROM: 'claude', PA_ROUTING_HOP_REASON: 'stuck' });
+    start(t, 'codex');
+    assert.deepEqual(t.envFor('codex'), { PA_ROUTING_FAILOVERS: '1', PA_ROUTING_HOP_FROM: 'claude', PA_ROUTING_HOP_REASON: 'stopped' });
   });
 });
 

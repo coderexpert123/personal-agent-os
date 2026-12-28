@@ -673,6 +673,28 @@ describe('runWithFailover', () => {
     assert.equal(worker, 'backup');
   });
 
+  it('says the turn has to wait when the last helper tried is at its limit', async () => {
+    const limitScript = await writeScript('limited-last.js', 'process.stderr.write("rate limit exceeded"); process.exit(1);');
+    await createTempConfig(tempDir, [
+      { name: 'limited', command: 'node', args: [limitScript], check: 'echo ok', priority: 1, rate_limit_patterns: ['rate limit'] },
+    ]);
+    const { result } = await runWithFailover('unused', { timeout: 10 });
+    assert.equal(result.success, false);
+    assert.equal(result.limitWall, true);
+  });
+
+  it('does not say so when a later helper failed for another reason', async () => {
+    const limitScript = await writeScript('limited-first.js', 'process.stderr.write("rate limit exceeded"); process.exit(1);');
+    const brokenScript = await writeScript('broken-last.js', 'process.stderr.write("syntax error"); process.exit(1);');
+    await createTempConfig(tempDir, [
+      { name: 'limited', command: 'node', args: [limitScript], check: 'echo ok', priority: 1, rate_limit_patterns: ['rate limit'] },
+      { name: 'broken', command: 'node', args: [brokenScript], check: 'echo ok', priority: 2 },
+    ]);
+    const { result } = await runWithFailover('unused', { timeout: 10 });
+    assert.equal(result.success, false);
+    assert.equal(result.limitWall, undefined);
+  });
+
   it('stops on real error without trying next when noFallback is true', async () => {
     const brokenScript = await writeScript('broken.js', 'process.stderr.write("syntax error"); process.exit(1);');
     const backupScript = await writeScript('backup2.js', 'process.stdout.write("should not reach");');
@@ -1675,19 +1697,13 @@ describe('runWithFailover — P2-2 all-cooling wall alert', () => {
   describe('filterSecretsForWorker', async () => {
     const { filterSecretsForWorker } = await import('../src/workers.js');
 
-    it('passes through all secrets when secret_allowlist is absent (backward compatible)', () => {
-      const worker = makeWorker();
-      const allSecrets = { KEY1: 'val1', KEY2: 'val2', KEY3: 'val3' };
-      const filtered = filterSecretsForWorker(allSecrets, worker);
-      assert.deepEqual(filtered, allSecrets);
-    });
-
-    it('passes through all secrets when secret_allowlist is empty array', () => {
-      const worker = makeWorker({ secret_allowlist: [] });
-      const allSecrets = { KEY1: 'val1', KEY2: 'val2' };
-      const filtered = filterSecretsForWorker(allSecrets, worker);
-      assert.deepEqual(filtered, allSecrets);
-    });
+    for (const [label, overrides] of [['absent', {}], ['an empty array', { secret_allowlist: [] as string[] }]] as const) {
+      it(`keeps only what is not in secrets.env when secret_allowlist is ${label}`, async () => {
+        await createTempSecrets(tempDir, 'KEY1=val1\nKEY2=val2\n');
+        const bag = { KEY1: 'val1', KEY2: 'val2', PA_GIT_WORKFLOW_LOCK_HELD: '1' };
+        assert.deepEqual(filterSecretsForWorker(bag, makeWorker(overrides)), { PA_GIT_WORKFLOW_LOCK_HELD: '1' });
+      });
+    }
 
     it('filters to only the named secrets when secret_allowlist is present', () => {
       const worker = makeWorker({ secret_allowlist: ['KEY1', 'KEY3'] });
@@ -1712,13 +1728,6 @@ describe('runWithFailover — P2-2 all-cooling wall alert', () => {
       }
     });
 
-    it('handles empty allowlist by returning empty object', () => {
-      const worker = makeWorker({ secret_allowlist: [] });
-      const allSecrets = { KEY1: 'val1', KEY2: 'val2' };
-      const filtered = filterSecretsForWorker(allSecrets, worker);
-      assert.deepEqual(filtered, allSecrets); // Empty array treated as absent, so passthrough
-    });
-
     it('handles all secrets missing gracefully with warnings', () => {
       const cap = { warnings: [] as string[], original: console.warn };
       console.warn = (...args: unknown[]) => { cap.warnings.push(args.map(String).join(' ')); };
@@ -1732,6 +1741,42 @@ describe('runWithFailover — P2-2 all-cooling wall alert', () => {
         console.warn = cap.original;
       }
     });
+  });
+});
+
+describe('a worker with no secret_allowlist gets no secrets.env key', () => {
+  const keys = ['NL_API_KEY', 'NL_PLAIN_SETTING', 'PA_GIT_WORKFLOW_LOCK_HELD', 'CLAUDE_CODE_OAUTH_TOKEN'];
+  const probe = `process.stdout.write(JSON.stringify(${JSON.stringify(keys)}.filter((k) => process.env[k] !== undefined)));`;
+
+  it('through runWithFailover: framework keys and the signed-out claude token still arrive', async () => {
+    await createTempSecrets(tempDir, 'NL_API_KEY=k\nNL_PLAIN_SETTING=s\n');
+    await mkdir(join(tempDir, 'auth'), { recursive: true });
+    await writeFile(join(tempDir, 'auth', 'claude-signed-out'), 'x', 'utf8');
+    await writeFile(join(tempDir, 'claude-oauth-token'), 'long-lived', 'utf8');
+    const saved = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    try {
+      const script = await writeScript('nl-claude.js', probe);
+      await createTempConfig(tempDir, [{ name: 'claude', command: 'node', args: [script], check: 'echo ok', priority: 1 }]);
+      const { result } = await runWithFailover('unused', {
+        env: { NL_API_KEY: 'k', NL_PLAIN_SETTING: 's', PA_GIT_WORKFLOW_LOCK_HELD: '1' },
+      });
+      assert.deepEqual(JSON.parse(result.output.trim()), ['PA_GIT_WORKFLOW_LOCK_HELD', 'CLAUDE_CODE_OAUTH_TOKEN']);
+    } finally {
+      if (saved !== undefined) process.env.CLAUDE_CODE_OAUTH_TOKEN = saved;
+    }
+  });
+
+  it("the worker's check command gets no secrets.env key either", async () => {
+    await createTempSecrets(tempDir, 'NL_API_KEY=k\n');
+    const check = await writeScript('nl-check.js', 'process.exit(process.env.NL_API_KEY === undefined && process.env.NL_FRAMEWORK === "1" ? 0 : 1);');
+    process.env.NL_API_KEY = 'k';
+    try {
+      const worker = makeWorker({ check: `node "${check}"` });
+      assert.equal(await checkWorker(worker, { NL_API_KEY: 'k', NL_FRAMEWORK: '1' }), true);
+    } finally {
+      delete process.env.NL_API_KEY;
+    }
   });
 });
 

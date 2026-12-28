@@ -4,12 +4,13 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { writeFile, mkdir, rm } from 'fs/promises';
+import { writeFile, mkdir, rm, readFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { createTempPaHome, createTempSecrets, cleanup } from './helpers.js';
 import { executeWorker } from '../src/workers.js';
 import * as workerExec from '../src/worker-exec.js';
+import { flushLog } from '../src/lib/log.js';
 import type { WorkerConfig } from '../src/types.js';
 
 /**
@@ -160,6 +161,10 @@ describe('pool-router heartbeat E2E (replay of the 2026-10-30 freeze)', () => {
     };
   };
   const restoreChecks = () => { (process.stdout as any).write = origWrite; };
+
+  // The real process-list read can miss a just-started stub on a loaded machine.
+  beforeEach(() => workerExec._setLadderLivenessForTest({ hasChildProcesses: async () => true }));
+  afterEach(() => workerExec._setLadderLivenessForTest(null));
 
   it('fresh heartbeats buy free extensions, then the paid cap STILL kills (bounded rope)', async () => {
     const prevNp = process.env.PA_AGY_NO_PROGRESS_TIMEOUT_MS;
@@ -335,7 +340,7 @@ describe('pool-router zero-byte fail-fast + losing-attempt error snippet (2026-1
     });
   });
 
-  it('quota-killed attempt persists a bounded one-line lastErrorText on the failed pool (and markAlive clears the winner)', () => {
+  it('quota-killed attempt persists a bounded one-line lastErrorText on the failed pool (the winner has none)', () => {
     // >500-char quota text proves BOTH the capture and the 500-char/one-line
     // bounds; the 3p fallback answers so the pool file also proves markAlive.
     const quotaBase = 'RESOURCE_EXHAUSTED: quota exceeded for gemini-3.8-flash-high. Please retry later. ';
@@ -373,8 +378,114 @@ describe('pool-router zero-byte fail-fast + losing-attempt error snippet (2026-1
       assert.doesNotMatch(txt, /[\r\n]/, 'lastErrorText must be a single line');
       assert.match(txt, /RESOURCE_EXHAUSTED/);
       assert.match(txt, /^RESOURCE_EXHAUSTED: quota exceeded/, 'clipped text must start at the collapsed beginning');
-      assert.equal(health.pools['3p'].lastErrorText, '', 'markAlive on the winning fallback must clear lastErrorText');
+      assert.equal(health.pools['3p'].lastErrorText, '', 'the winning family never failed, so it has no text');
       assert.equal(health.pools['3p'].fails, 0);
     });
+  });
+});
+
+// A sign-in that the provider refused (or a CLI that is silent in both
+// families) must end the run and ask for a sign-in check, not bench a pool.
+describe('pool-router sign-in failures and pool error text (AI-604, AI-581)', () => {
+  const SIGNIN_401 = 'quota check failed: HTTP 401 unauthorized_client';
+  const HANG = 'setTimeout(() => process.exit(0), 60000); setInterval(() => {}, 1000);';
+  const say = (text: string, code: number) => `process.stderr.write(${JSON.stringify(text + '\n')}, () => process.exit(${code}));`;
+
+  async function agyThroughRouter(gemini: string, fallback: string, env: Record<string, string> = {}) {
+    await seedAgyCatalog(tempDir);
+    const count = `(await import('fs')).appendFileSync(${JSON.stringify(join(scriptDir, 'runs'))}, 'x');`;
+    const shim = await writeRouterShim('agy-signin', `${count}\n${gemini}`, `${count}\n${fallback}`);
+    const saved: Record<string, string | undefined> = {};
+    const all = { AGY_SHIM_PATH: shim, PA_AUTH_AUTO_RELOGIN: '0', ...env };
+    for (const [k, v] of Object.entries(all)) { saved[k] = process.env[k]; process.env[k] = v; }
+    try {
+      const t0 = Date.now();
+      const result = await executeWorker(makeWorker({ command: `"${process.execPath}"`, args: [AGY_ROUTER_SCRIPT, '--model', 'gemini-3.8-flash-high'] }), 'test prompt', { timeout: 40, idleTimeout: 40, suppressExitAlert: true });
+      return { result, wallMs: Date.now() - t0 };
+    } finally {
+      for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  }
+
+  async function skippedRelogin(): Promise<boolean> {
+    for (let i = 0; i < 20; i++) {
+      await flushLog();
+      const raw = await readFile(join(tempDir, 'app.log.jsonl'), 'utf8').catch(() => '');
+      if (raw.includes('auto relogin skipped: agy — disabled')) return true;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    return false;
+  }
+
+  const marked = (): number => {
+    try { const h = readHealthFile(tempDir); return h.pools.gemini.fails + h.pools['3p'].fails; } catch { return 0; }
+  };
+
+  it('a refused sign-in: one attempt, no family marked, a sign-in check is asked for', async () => {
+    const { result } = await agyThroughRouter(say(SIGNIN_401, 1), say(SIGNIN_401, 1));
+    assert.equal(result.success, false);
+    assert.equal(await skippedRelogin(), true, 'no sign-in check was asked for');
+    assert.equal(readFileSync(join(scriptDir, 'runs'), 'utf8'), 'x', 'a second attempt ran');
+    assert.equal(marked(), 0);
+  });
+
+  it('a turn that only read about a refused sign-in and then ran out of quota still moves to the other family', async () => {
+    const quote = 'the log says HTTP 401 unauthorized_client';
+    const events = [
+      { event: 'step_update', step_update: { text_delta: quote } },
+      { event: 'result', result: { status: 'ERROR', response: quote, error: 'Individual quota reached.' } },
+    ].map((e) => JSON.stringify(e) + '\n').join('');
+    const shim = await writeRouterShim('agy-quoted-signin',
+      `process.stdout.write(${JSON.stringify(events)}, () => process.exit(1));`,
+      "process.stdout.write('fallback-ok-stream\\n'); process.exit(0);");
+    await seedAgyCatalog(tempDir);
+    const res = runRouter(['--model', 'gemini-3.8-flash-high', 'test prompt'], { PA_HOME: tempDir, AGY_SHIM_PATH: shim });
+    assert.equal(res.status, 0, String(res.stderr));
+    assert.match(String(res.stdout), /fallback-ok-stream/);
+  });
+
+  it('both families silent: the run ends, and a sign-in check is asked for', async () => {
+    const { result, wallMs } = await agyThroughRouter(HANG, HANG, { PA_AGY_ZEROBYTE_FAIL_MS: '1500' });
+    assert.equal(result.success, false);
+    assert.ok(wallMs < 20000, `took ${wallMs}ms`);
+    assert.match(result.error ?? '', /AGY_SIGNIN_SUSPECT — every model family stayed silent/);
+    assert.equal(await skippedRelogin(), true, 'no sign-in check was asked for');
+    assert.equal(marked(), 0);
+  });
+
+  it('a family keeps the text of its last failure after it works again', async () => {
+    await seedAgyCatalog(tempDir);
+    const flag = join(scriptDir, 'quota-over');
+    const shim = await writeRouterShim(
+      'agy-recover',
+      `if ((await import('fs')).existsSync(${JSON.stringify(flag)})) process.exit(0); else ${say('RESOURCE_EXHAUSTED: first family spent', 1)}`,
+      'process.exit(0);',
+    );
+    const env = { PA_HOME: tempDir, AGY_SHIM_PATH: shim };
+    assert.equal(runRouter(['--model', 'gemini-3.8-flash-high', 'p'], env).status, 0);
+    await writeFile(flag, '');
+    const health = readHealthFile(tempDir);
+    health.pools.gemini.nextOkAt = 0;
+    await writeFile(join(tempDir, 'agy-model-health.json'), JSON.stringify(health), 'utf8');
+    assert.equal(runRouter(['--model', 'gemini-3.8-flash-high', 'p'], env).status, 0);
+    const after = readHealthFile(tempDir).pools.gemini;
+    assert.equal(after.fails, 0);
+    assert.match(after.lastErrorText, /first family spent/);
+  });
+
+  it('the second family that fails keeps its own text, with secrets masked', async () => {
+    await seedAgyCatalog(tempDir);
+    const secret = ['invented', '0123456789abcdef'].join('-');
+    await createTempSecrets(tempDir, `EXAMPLE_API_KEY=${secret}\n`);
+    const shim = await writeRouterShim(
+      'agy-second-fails',
+      say('RESOURCE_EXHAUSTED: first family spent', 1),
+      say(`second family broke with ${secret}`, 3),
+    );
+    const res = runRouter(['--model', 'gemini-3.8-flash-high', 'p'], { PA_HOME: tempDir, AGY_SHIM_PATH: shim });
+    assert.equal(res.status, 3);
+    const text = readHealthFile(tempDir).pools['3p'].lastErrorText;
+    assert.match(text, /second family broke with/);
+    assert.ok(!text.includes(secret), text);
   });
 });

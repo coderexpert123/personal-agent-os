@@ -20,10 +20,11 @@ import { spawn, type ChildProcess } from 'child_process';
 import { createHash } from 'crypto';
 import { readFile } from 'fs/promises';
 import { homedir } from 'os';
-import { join } from 'path';
+import { basename, join } from 'path';
 import { loadSecrets } from '../../secrets.js';
 import type { WorkerQuotaConfig } from '../../types.js';
 import { computeHeadroom, type QuotaStateFile, type QuotaWindow } from './quota-headroom.js';
+import { vendorCommandEnv } from '../vendor-env.js';
 
 const HTTP_TIMEOUT_MS = 15_000;
 const SPAWN_TIMEOUT_MS = 30_000;
@@ -524,6 +525,7 @@ function captureSpawn(argv: string[], spawnFn: typeof spawn, timeoutMs: number):
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
         shell: false,
+        env: vendorCommandEnv(basename(argv[0]).replace(/\.[^.]*$/, '')),
       });
     } catch {
       resolve({ ok: false, error: 'spawn-failed' });

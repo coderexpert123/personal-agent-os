@@ -10,4 +10,11 @@ section before touching the systemic stage or the drift self-heal.
 
 ## § ai-413 — quota-contract-drift self-heal (2026-10-11)
 
-- **AI-413 quota-contract-drift self-heal wired into `prepareSystemicStage` (2026-10-11)**: a D11 RCA `fix_class: 'code'` row re-derives drift over the census window and lands PENDING parser-fix drafts. Report-only — auto-apply needs `autoApplyFamilies` + code-fixer floors. **Worker stdout is UNREDACTED at the exec seam; worker-output text persisted into a draft must pass `redactSecrets` at the wiring.** Draft mechanics: `docs/self-improver-pipeline.md`.
+- **AI-413 quota-contract-drift (2026-12-28)**: no separate drafter. A D11 `fix_class: 'code'` row is approved with "Fix tonight", which lets the code fixer try the family once (unused, it lapses after 3 nights). The live probe of provider output is out of scope. Detail: `docs/self-improver-pipeline.md`.
+
+## § detector-wording — detectors that read another module's words
+
+- **D1 matches `voice-inbox-fallback`'s `task.rerouted` reasons and D15 matches the rate-limit parser's `reset time zone assumed:` log line.** Rewording either producer means changing its detector; the pinning tests run the real producer into the detector (D1 went blind for weeks while its own hand-typed fixtures stayed green).
+- **D3 does not count a first-judge failure that the backup judge answered** (the next decision-log line for that conversation is `rung2:…` and is not itself a failure).
+- **D3 files classify-failed only from two unrecovered failures inside its window.** One blip is not filed, and one request that failed at every rung counts once; nothing retries the judge.
+- **D12 counts a queued interrupt as a failure, by ruling**, although the app queues by design.

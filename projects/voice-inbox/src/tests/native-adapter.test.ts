@@ -303,3 +303,60 @@ describe('U-AND-ADAPTER NA5: legacy APK 2.0.4 sync fallback', () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// NA-G — the guarded app (page key) and the answer card on an unguarded one
+// ---------------------------------------------------------------------------
+
+describe('bridge guard: the page key, and no live card without it', () => {
+  it('a guarded app gets the key and no nonce; an older app gets the call it always got', () => {
+    const api = loadAdapter();
+    const calls: unknown[][] = [];
+    const record = (...args: unknown[]) => { calls.push(args); return true; };
+    const win = mainWindow({ bridgeGuarded: () => true, setLiveModeFullAccess: record, signIn: record, appVersion: record });
+    win.__viBridgeKey = 'k1';
+    withWindow(win, () => {
+      api.nativeBridgeCall('setLiveModeFullAccess', [true]);
+      api.nativeBridgeCall('signIn', []);
+    });
+    assert.deepEqual(calls, [[true, 'k1'], ['k1']]);
+    calls.length = 0;
+    withWindow(mainWindow({ setLiveModeFullAccess: record }), () => api.nativeBridgeCall('setLiveModeFullAccess', [true]));
+    assert.equal(calls[0].length, 2);
+    assert.match(String(calls[0][1]), /^vin-/, 'the older app still gets the reply nonce');
+  });
+
+  function renderCard(bridge: FakeWindow | null): { frames: Record<string, string>[]; notices: string[]; tickets: number } {
+    const src = appSrc();
+    const start = src.indexOf('function renderRawHtmlBlock');
+    const render = src.slice(start, src.indexOf('\n}', start) + 2);
+    let tickets = 0;
+    const h = (tag: string, attrs: Record<string, string>, ...kids: unknown[]) => ({ tag, attrs, kids });
+    const factory = new Function('h', 'rawHtmlFrameSrc', 'rawHtmlFrameSrcdoc', 'requestFrameTicket',
+      `${adapterBlock(src)}\n${render}\n; return renderRawHtmlBlock;`);
+    const card = factory(h, () => '/frames/raw?d=x', () => '<p>x</p>',
+      () => { tickets++; return { then: () => undefined }; }) as (b: unknown, n: unknown[]) => void;
+    const nodes: { tag: string; attrs: Record<string, string>; kids: unknown[] }[] = [];
+    withWindow(mainWindow(bridge), () => card({ html: '<p>x</p>' }, nodes));
+    return {
+      frames: nodes.filter((n) => n.tag === 'iframe').map((n) => n.attrs),
+      notices: nodes.filter((n) => n.tag === 'p').map((n) => String(n.kids[0])),
+      tickets,
+    };
+  }
+
+  it('an app without the guard shows the static copy with scripts off; guarded app and browser stay live', () => {
+    const old = renderCard({ setLiveModeFullAccess: () => true });
+    assert.equal(old.tickets, 0);
+    assert.equal(old.frames.length, 1);
+    assert.equal(old.frames[0].sandbox, '');
+    assert.equal(old.frames[0].src, undefined);
+    assert.deepEqual(old.notices, ['The interactive version of this view needs the newer app.']);
+    for (const bridge of [{ bridgeGuarded: () => true }, null]) {
+      const live = renderCard(bridge);
+      assert.equal(live.tickets, 1);
+      assert.equal(live.frames[0].sandbox, 'allow-scripts');
+      assert.deepEqual(live.notices, []);
+    }
+  });
+});

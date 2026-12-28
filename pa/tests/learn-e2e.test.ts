@@ -18,6 +18,7 @@ import { loadAnalyzerState, skillCandidatesPath } from '../src/lib/skill-candida
 import type { DraftProposal } from '../src/types.js';
 import type { RunMeta } from '../src/types.js';
 import { createTempPaHome, cleanup } from './helpers.js';
+import { seedOperatorTurns } from './operator-turns-fixture.js';
 
 // Fake runner that returns a canned JSON response — used only for the
 // analyzeFailurePatterns cases (a single-pass analyzer, unaffected by this
@@ -67,23 +68,19 @@ async function writeFixtureConversations(dir: string): Promise<void> {
   const day = 24 * 60 * 60 * 1000;
   const ago = (d: number) => new Date(Date.now() - d * day).toISOString();
   const turns = [
-    { role: 'user', text: 'summarize my unread emails', timestamp: ago(5), message_id: '1' },
+    { role: 'user', text: 'summarize my unread emails', timestamp: ago(5), message_id: 'vi-00000000000a' },
     { role: 'assistant', text: 'Here are your unread emails...', timestamp: ago(5) },
-    { role: 'user', text: 'check my unread emails please', timestamp: ago(4), message_id: '2' },
+    { role: 'user', text: 'check my unread emails please', timestamp: ago(4), message_id: 'vi-00000000000b' },
     { role: 'assistant', text: 'You have 5 unread emails.', timestamp: ago(4) },
-    { role: 'user', text: 'any unread emails today?', timestamp: ago(3), message_id: '3' },
+    { role: 'user', text: 'any unread emails today?', timestamp: ago(3), message_id: 'vi-00000000000c' },
     { role: 'assistant', text: '3 unread emails.', timestamp: ago(3) },
-    { role: 'user', text: 'summarize emails', timestamp: ago(2), message_id: '4' },
+    { role: 'user', text: 'summarize emails', timestamp: ago(2), message_id: 'vi-00000000000d' },
     { role: 'assistant', text: 'Email summary: ...', timestamp: ago(2) },
-    { role: 'user', text: 'what emails do I have', timestamp: ago(1), message_id: '5' },
+    { role: 'user', text: 'what emails do I have', timestamp: ago(1), message_id: 'vi-00000000000e' },
     { role: 'assistant', text: 'You have 2 emails.', timestamp: ago(1) },
   ];
 
-  await writeFile(
-    join(dir, 'conversation-history.jsonl'),
-    turns.map((t) => JSON.stringify(t)).join('\n'),
-    'utf8'
-  );
+  seedOperatorTurns(dir, turns);
 }
 
 async function writeFixtureFailures(dir: string): Promise<void> {
@@ -140,10 +137,16 @@ describe('learn end-to-end pipeline', () => {
 
   it('analyzeConversationPatterns returns proposals from mocked LLM', async () => {
     await _resetAnalyzerStateForTest();
-    const runner = makeTwoPassRunner({ key: 'email-summary', proposals: [emailSummaryProposal] });
+    const inner = makeTwoPassRunner({ key: 'email-summary', proposals: [emailSummaryProposal] });
+    let proposalPrompt = '';
+    const runner: typeof inner = async (prompt, opts) => {
+      if (opts?.resource === 'skill-learner-proposal') proposalPrompt = prompt;
+      return inner(prompt, opts);
+    };
     const proposals = await analyzeConversationPatterns(30, runner);
     assert.equal(proposals.length, 1);
     assert.equal(proposals[0].name, 'email-summary');
+    assert.match(proposalPrompt, /check my unread emails please/, 'the proposal step must see what was said');
   });
 
   it('analyzeFailurePatterns returns proposals from mocked LLM', async () => {

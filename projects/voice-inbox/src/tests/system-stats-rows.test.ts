@@ -143,6 +143,7 @@ function renderStatsRows(statsOpen: boolean): FakeEl {
     sliceFunction('systemAttentionSection'),
     sliceFunction('systemActivityRow'),
     sliceFunction('systemActivitySection'),
+    sliceFunction('shownSettingsSections'),
     sliceFunction('systemSettingsSection'),
     sliceFunction('renderSystemBody'),
     'renderSystemBody(STATUS, [], []);',
@@ -158,10 +159,10 @@ function renderStatsRows(statsOpen: boolean): FakeEl {
 }
 
 describe('System status stat rows', () => {
-  it('lists the Catch-up loop row and no Bot process row', () => {
+  it('lists the Scheduled jobs row and no Bot process row', () => {
     const body = renderStatsRows(true);
     const labels = findByClass(body, 'stat-row').map((r) => textOf(findByClass(r, 'meta')[0]).trim());
-    assert.ok(labels.includes('Catch-up loop'), `stat labels: ${labels.join(', ')}`);
+    assert.ok(labels.includes('Scheduled jobs'), `stat labels: ${labels.join(', ')}`);
     assert.ok(!labels.includes('Bot process'), 'the retired bot row must not render');
     assert.ok(!textOf(body).includes('Bot process'));
   });

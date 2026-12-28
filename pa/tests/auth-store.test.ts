@@ -93,6 +93,13 @@ describe('auth broker store — key order, 0600, delivered-once', () => {
     assert.deepEqual(Object.keys(rawScrambled), ROW_KEY_ORDER);
   });
 
+  it('a rewrite keeps the browser nonce the app set, which its sign-in return is checked against', () => {
+    const row = baseRow({ browser_nonce: 'nonce-example' });
+    writeRow(row);
+    writeRow({ ...readRow(row.request_id)!, status: 'pending', expires_at: '2026-09-11T18:00:00.000Z' });
+    assert.equal(readRow(row.request_id)!.browser_nonce, 'nonce-example');
+  });
+
   it('writes the file with mode 0600 on posix', () => {
     if (process.platform === 'win32') return; // Windows has no POSIX mode bits
     const row = baseRow();

@@ -353,7 +353,7 @@ An operator-typed secret answer sits in plaintext on disk only long enough to be
 Once the broker's own record shows a value was delivered, that answer file is deleted after
 1 hour. A secret answered by a widget the broker never tracked — created directly by a
 worker script rather than through `pa auth request` — is instead reaped 24 hours after the
-underlying task record shows it as answered, the only signal available for that path. The
+underlying task record shows it as answered or closed, the only signal for that path. The
 broker's own short-lived request rows are deleted 24 hours after they expire or are
 delivered; they are handoff state, not an audit trail.
 

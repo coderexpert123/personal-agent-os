@@ -9,7 +9,7 @@
 import { log } from './lib/log.js';
 import { noteQuotaBurst } from './lib/dynamic-slots.js';
 import { noteRateLimitClassification } from './lib/quota-contract-drift-hook.js';
-import { modelTag, noteModelRateLimit } from './lib/model-concurrency.js';
+import { heldSlotCounts, modelTag, noteModelRateLimit } from './lib/model-concurrency.js';
 // Static edge is safe: rate-limits-generic imports only this module's TYPES
 // (erased at compile), so no runtime require cycle — same shape as
 // rate-limits-devin.ts's type-only back-edge.
@@ -259,7 +259,7 @@ export async function alertWorkerAuthBench(worker: string, result: RateLimitPars
     raw: result.raw?.slice(0, 300),
   });
   const actionByWorker: Record<string, string> = {
-    codex: 'Run `pa auth relogin --provider codex` (phone-completable) or `codex login --device-auth` in a terminal; a signed-in run clears this bench automatically.',
+    codex: 'Open Settings, Models, Codex in the app and tap Sign in; it works again by itself after that.',
   };
   const action = actionByWorker[worker]
     ?? `Re-authenticate ${worker} in your terminal; a signed-in run clears this bench automatically.`;
@@ -493,6 +493,9 @@ async function classifyRateLimitInner(
   return { minutes: DEFAULT_COOLDOWN_MINUTES, classification: 'unknown', source: 'default' };
 }
 
+const CROWDING_CLASSES: ReadonlySet<RateLimitClassification | undefined> =
+  new Set([undefined, 'unknown', 'quota-per-minute', 'server-overload']);
+
 export async function recordRateLimit(
   worker: string,
   durationMinutes: number = DEFAULT_COOLDOWN_MINUTES,
@@ -609,7 +612,7 @@ export async function recordRateLimit(
     noteQuotaBurst();
   }
 
-  // WP-B governor learning (2026-10-30): a recorded rate limit is evidence the
+  // WP-B governor learning (2026-10-30): a rate limit can be evidence the
   // per-model concurrency cap should shed capacity. The drop lands on the tag
   // the dispatch CLAIMED (`modelCapTag`, stamped by executeWorker) — penalizing
   // any other tag leaves the admitted cap untouched (deep-recheck 2026-10-30:
@@ -618,10 +621,10 @@ export async function recordRateLimit(
   // fail-open: the governor must never wedge rate-limit recording. resetSecs
   // is parsed from the recorded cooldown duration (advisory; the drop itself is
   // event-driven per the governor state machine).
-  // An auth-error bench (the auth auto-bench reuses this store) is a refusal,
-  // not over-concurrency evidence — it never sheds capacity.
+  // Only refusals that can come from running too many at once count. A spent
+  // quota or a sign-in refusal says nothing about that; the cooldown covers it.
   try {
-    if (process.env.PA_MODEL_CONCURRENCY !== '0' && classification !== 'auth-error') {
+    if (process.env.PA_MODEL_CONCURRENCY !== '0' && CROWDING_CLASSES.has(classification)) {
       const resetSecs = effectiveMinutes > 0 ? Math.round(effectiveMinutes * 60) : undefined;
       void noteModelRateLimit(modelCapTag ?? modelTag(worker, undefined), resetSecs).catch(() => { });
     }
@@ -693,7 +696,18 @@ export async function getWorkerFaultStreak(worker: string): Promise<number> {
  * guard of the same class) with an escalating cooldown. Returns the applied
  * cooldown minutes so the caller can log them.
  */
-export async function recordWorkerFault(worker: string, reason: string): Promise<number> {
+export async function recordWorkerFault(worker: string, reason: string, modelCapTag?: string): Promise<number> {
+  // A hang while other runs share the model is evidence of crowding. Checked
+  // before any await: the dying run still holds its slot here. A lone hang is
+  // not such evidence, and a tool loop is the model's own fault.
+  try {
+    if (modelCapTag !== undefined && process.env.PA_MODEL_CONCURRENCY !== '0'
+      && !reason.includes('agy-tool-loop') && (heldSlotCounts()[modelCapTag] ?? 0) > 1) {
+      void noteModelRateLimit(modelCapTag).catch(() => { });
+    }
+  } catch {
+    // governor fail-open
+  }
   let appliedMinutes = 0;
   await withRateLimitLock(async () => {
     const streaks = await loadFaultStreaks();

@@ -5,7 +5,8 @@ import { stat } from 'fs/promises';
 import { loadSkill, listSkills } from '../skills.js';
 import { loadSecrets } from '../secrets.js';
 import { assertNotMemberRole } from '../lib/member-gate.js';
-import { runWithFailover, executeWorker } from '../workers.js';
+import { runWithFailover, executeWorker, NO_WORKERS_AVAILABLE_ERROR } from '../workers.js';
+import { workerReceivesSecret } from '../worker-exec.js';
 import { loadConfig } from '../config.js';
 import { constraintSetsAt, resolveConstraintRules } from '../lib/constraint-rules.js';
 import { writeLog } from '../logger.js';
@@ -495,16 +496,44 @@ function pushLandingGitOut(args: string[], cwd: string): { ok: boolean; out: str
   return { ok: true, out: (r.stdout || '').trim(), err: null };
 }
 
+/** The local HEAD sha, or null. A push run records it before its worker starts. */
+export function pushLandingHead(repoRoot: string): string | null {
+  const head = pushLandingGitOut(['rev-parse', 'HEAD'], repoRoot);
+  return head.ok ? head.out.split(/\r?\n/)[0].trim() : null;
+}
+
+/** True when the remote branch holds `commit`; fetches once when the tip is not known locally. */
+function remoteTipHolds(repoRoot: string, remoteName: string, branchName: string, commit: string, tip: string): boolean {
+  if (tip === commit) return true;
+  const ancestor = () => pushLandingGitOut(['merge-base', '--is-ancestor', commit, tip], repoRoot).ok;
+  if (ancestor()) return true;
+  return pushLandingGitOut(['fetch', '--quiet', remoteName, `refs/heads/${branchName}`], repoRoot).ok && ancestor();
+}
+
 /**
- * The landing check, mirroring push-cadence.mjs's lsRemoteTip/revParseHead
- * doctrine: `git rev-parse HEAD` (non-zero ⇒ unverifiable), then
- * `git ls-remote origin refs/heads/main` (non-zero ⇒ unverifiable). Tips
- * equal (including both resolving to the same 40-hex) ⇒ landed — this covers
- * both a real push AND a legitimate nothing-to-push run (equal tips). Both
- * ok but different, or the remote ref absent while a local HEAD exists ⇒
- * not-landed.
+ * Where a push run's upload is checked. The `git_workflow.refs` map describes
+ * the trunk repo only: a repo without the map's remotes (the data repo) goes to
+ * its own origin and current branch, as push-cadence's pairTarget does.
  */
-export function verifyPushLandingDetail(repoRoot: string, remoteName = 'origin', branchName = 'main'): PushLandingDetail {
+function pushLandingTarget(repoRoot: string, refs: TrunkRefs): { flow: boolean; remote: string; branch: string } {
+  const has = (remote: string) => pushLandingGitOut(['remote', 'get-url', remote], repoRoot).ok;
+  // Either map remote marks the trunk: a clone missing one still has to pass the flow check.
+  if (has(refs.private_remote) || has(refs.public_remote)) {
+    return { flow: !isDegenerate(refs), remote: refs.public_remote, branch: refs.merge_branch };
+  }
+  const current = pushLandingGitOut(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot);
+  return { flow: false, remote: 'origin', branch: current.ok && current.out !== 'HEAD' ? current.out : 'main' };
+}
+
+/**
+ * The landing check: `git rev-parse HEAD` (non-zero ⇒ unverifiable), then
+ * `git ls-remote <remote> refs/heads/<branch>` (non-zero ⇒ unverifiable).
+ * Landed when the remote tip is the current HEAD, or holds `startHead` (the
+ * HEAD the run began with): another session may commit while the run waits
+ * on CI, and that does not undo the upload. Otherwise, or when the remote ref
+ * is absent, not-landed.
+ */
+export function verifyPushLandingDetail(repoRoot: string, remoteName = 'origin', branchName = 'main', startHead?: string): PushLandingDetail {
   const head = pushLandingGitOut(['rev-parse', 'HEAD'], repoRoot);
   if (!head.ok) {
     return { verdict: 'unverifiable', localHead: null, remoteTip: null, gitError: head.err };
@@ -520,7 +549,7 @@ export function verifyPushLandingDetail(repoRoot: string, remoteName = 'origin',
     // Remote ref absent (never pushed) while a local HEAD exists = not-landed.
     return { verdict: 'not-landed', localHead, remoteTip: null, gitError: null };
   }
-  return remoteTip === localHead
+  return remoteTip === localHead || (startHead && remoteTipHolds(repoRoot, remoteName, branchName, startHead, remoteTip))
     ? { verdict: 'landed', localHead, remoteTip, gitError: null }
     : { verdict: 'not-landed', localHead, remoteTip, gitError: null };
 }
@@ -1299,6 +1328,7 @@ async function handleSkillResult(
   strictOutput = false,
   operatorOutputReceipts?: 'never',
   skillCwd?: string,
+  pushStartHead?: string,
 ): Promise<void> {
   // Silent no-op detection (see isSilentNoOp for the scope guard and why it matters).
   // Mutating `result` in place is deliberate: it IS the object runCommand returns, so
@@ -1383,7 +1413,8 @@ async function handleSkillResult(
     const repoRoot = await resolvePushLandingRepoRoot(skillCwd);
     let refs = resolveTrunkRefs(undefined);
     try { refs = resolveTrunkRefs((await loadConfig()).git_workflow); } catch { /* no readable config: degenerate defaults */ }
-    if (!isDegenerate(refs)) {
+    const target = pushLandingTarget(repoRoot, refs);
+    if (target.flow) {
       const flow = verifyFlowLanding(repoRoot, refs, result.output ?? '');
       if (flow.verdict === 'queued') {
         result.output = `${result.output ?? ''}\n${flow.detail}`.replace(/^\n/, '');
@@ -1396,9 +1427,9 @@ async function handleSkillResult(
         result.error = result.error ? `${result.error}\n${detail}` : detail;
       }
     } else {
-    const landing = verifyPushLandingDetail(repoRoot, refs.public_remote, refs.merge_branch);
+    const landing = verifyPushLandingDetail(repoRoot, target.remote, target.branch, pushStartHead);
     if (landing.verdict === 'not-landed') {
-      const detail = `push not-landed: worker reported success but ${refs.public_remote}/${refs.merge_branch} (${landing.remoteTip ?? 'absent'}) != local HEAD (${landing.localHead}); nothing was uploaded`;
+      const detail = `push not-landed: worker reported success but ${target.remote}/${target.branch} (${landing.remoteTip ?? 'absent'}) does not have local HEAD (${pushStartHead ?? landing.localHead}); nothing was uploaded`;
       log('error', 'run', `Skill ${skillName} ${detail}`, {
         skill: skillName,
         worker,
@@ -1586,26 +1617,28 @@ async function handleSkillResult(
     console.log('\n--- Output ---');
     console.log(result.output);
 
-    // Detect triggers: [pa run <skill-name> <extra-args>]
-    const triggerRegex = /\[pa run ([a-zA-Z0-9_-]+)(.*?)\]/g;
-    let match;
-    const triggers = new Map<string, string[]>();
-    while ((match = triggerRegex.exec(result.output)) !== null) {
-      const name = match[1];
-      const rawArgs = match[2].trim();
-      let triggeredArgs: string[] = [];
-      if (rawArgs) {
-        triggeredArgs = rawArgs.split(/\s+/);
-      }
-      triggers.set(name, triggeredArgs);
+    // Triggers: a whole line `[pa run <skill>]`, no arguments. Output can quote
+    // third-party text, so only targets the emitting skill lists in may_trigger run.
+    const named = new Set<string>();
+    for (const line of result.output.split('\n')) {
+      const match = /^\[pa run ([a-zA-Z0-9_-]+)\]\s*$/.exec(line);
+      if (match) named.add(match[1]);
     }
+    const allowed = named.size > 0
+      ? (await loadSkill(skillName).catch(() => undefined))?.frontmatter.may_trigger ?? []
+      : [];
+    const triggers = [...named].filter((t) => {
+      if (allowed.includes(t)) return true;
+      log('warn', 'run', `Skill ${skillName}: trigger for ${t} refused (not in may_trigger)`);
+      return false;
+    });
 
-    if (triggers.size > 0) {
-      console.log(`\nDetected ${triggers.size} triggers: ${Array.from(triggers.keys()).join(', ')}`);
-      for (const [t, tArgs] of triggers) {
-        console.log(`\nExecuting triggered skill: ${t}${tArgs.length > 0 ? ` with args: ${tArgs.join(' ')}` : ''}`);
+    if (triggers.length > 0) {
+      console.log(`\nDetected ${triggers.length} triggers: ${triggers.join(', ')}`);
+      for (const t of triggers) {
+        console.log(`\nExecuting triggered skill: ${t}`);
         try {
-          await runCommand(t, tArgs, depth + 1, preferredWorker);
+          await runCommand(t, [], depth + 1, preferredWorker);
         } catch (err: any) {
           console.error(`Failed to execute triggered skill '${t}': ${err.message}`);
         }
@@ -1659,11 +1692,16 @@ export function parseRunCliArgs(args: string[]): RunCliArgs {
       out[target] = args[++i];
       continue;
     }
+    // An option this parser does not know was meant for something: refuse it.
+    // Dropping it silently lost a `--message` typed on the wrong side of --.
+    if (tok.startsWith('-')) {
+      out.usageError = `Unknown option ${tok}. Options meant for the skill go after the -- separator`;
+      break;
+    }
     if (out.skillName === undefined) {
       out.skillName = tok;
     }
-    // Unrecognized tokens after the skill name but before -- are ignored,
-    // matching the previous dispatch's tolerance.
+    // Stray words after the skill name but before -- are still ignored.
   }
   return out;
 }
@@ -1714,8 +1752,10 @@ export async function runCommand(
   // If inject_triggers is set, find all other skills with trigger_descriptions
   if (skill.frontmatter.inject_triggers) {
     const allSkills = await listSkills();
+    // Offer only what a trigger line from this skill would be allowed to start.
+    const mayTrigger = skill.frontmatter.may_trigger ?? [];
     const roster = renderSkillRoster(
-      await listIndexEntries(allSkills.filter((s) => s.name !== skillName)),
+      (await listIndexEntries(allSkills)).filter((s) => s.name !== skillName && mayTrigger.includes(s.name)),
       { requireTriggerDescription: true },
     );
 
@@ -1770,7 +1810,8 @@ export async function runCommand(
   }
 
   // Load all secrets. For cmd: shell skills, filter to only declared secrets (security hardening).
-  // For LLM workers, pass all secrets (they need API keys injected via env).
+  // For LLM workers, pass all secrets (they need API keys injected via env); executeWorker
+  // then drops what that worker's secret_allowlist does not name (no list: all of it).
   const allSecrets = await loadSecrets();
   let secrets: Record<string, string>;
   if (skill.frontmatter.cmd) {
@@ -1941,6 +1982,11 @@ export async function runCommand(
   }
 
   async function runSkillBody(): Promise<CommandResult> {
+    // The landing gate compares against what was there when the work started.
+    let pushStartHead: string | undefined;
+    if (skillName === PUSH_LANDING_SKILL) {
+      try { pushStartHead = pushLandingHead(await resolvePushLandingRepoRoot(skill.frontmatter.cwd)) ?? undefined; } catch { /* the gate reports it */ }
+    }
   // AI-246 WP-D: a skill holding the browser-session lock drives the
   // operator-visible Chrome that PA launches — Playwright MCP attaches over
   // CDP via env instead of launching its own (the D1 registration is
@@ -1970,7 +2016,7 @@ export async function runCommand(
         exitCode: -1,
         output: '',
       };
-      await handleSkillResult(failResult, 'browser-launcher', skillName, Date.now() - browserPrepStart, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, allSecrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd);
+      await handleSkillResult(failResult, 'browser-launcher', skillName, Date.now() - browserPrepStart, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, allSecrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd, pushStartHead);
       return failResult;
     }
   }
@@ -2078,7 +2124,7 @@ export async function runCommand(
           error: collectedError.trim() || undefined,
           exitCode: code,
         };
-        await handleSkillResult(result, 'shell', skillName, Date.now() - start, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, allSecrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd);
+        await handleSkillResult(result, 'shell', skillName, Date.now() - start, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, allSecrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd, pushStartHead);
         resolve(result);
       });
 
@@ -2103,7 +2149,7 @@ export async function runCommand(
           exitCode: -1,
           output: normalizeCollectedText(output).trim(),
         };
-        await handleSkillResult(failResult, 'shell', skillName, Date.now() - start, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, allSecrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd);
+        await handleSkillResult(failResult, 'shell', skillName, Date.now() - start, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, allSecrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd, pushStartHead);
         resolve(failResult);
       });
     });
@@ -2167,7 +2213,7 @@ export async function runCommand(
         exitCode: 1,
       };
     }
-    await handleSkillResult(fpResult, 'fastpath', skillName, Date.now() - fpStart, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, allSecrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd);
+    await handleSkillResult(fpResult, 'fastpath', skillName, Date.now() - fpStart, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, allSecrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd, pushStartHead);
     return fpResult;
   }
 
@@ -2250,6 +2296,20 @@ export async function runCommand(
   };
   const workerPref = decision.preferredWorker;
   const willFailover = !skill.frontmatter.no_fallback;
+  // A worker that does not receive a secret this skill declares (and
+  // secrets.env holds) cannot do the job: it is excluded, not tried or benched.
+  const needed = Array.isArray(skill.frontmatter.secrets)
+    ? skill.frontmatter.secrets.filter((key) => allSecrets[key] !== undefined)
+    : [];
+  const blocked = new Set<string>();
+  for (const w of needed.length > 0 ? (await loadConfig()).workers : []) {
+    const lacks = needed.filter((key) => !workerReceivesSecret(w, key));
+    if (lacks.length === 0) continue;
+    blocked.add(w.name);
+    log('info', 'run', `skip: ${w.name} — its secret_allowlist lacks ${lacks.join(', ')}, which skill ${skillName} declares`, { skill: skillName, worker: w.name });
+  }
+  const noAllowedWorker = `No available worker is allowed what skill ${skillName} declares: ${needed.join(', ')}. `
+    + 'Add the name to secret_allowlist on a worker in config.yaml.';
   if (workerPref) {
     const config = await loadConfig();
     const workerConfig = config.workers.find((w) => w.name === workerPref);
@@ -2258,19 +2318,20 @@ export async function runCommand(
     // runWithFailover — without it a ban would be honored by the cascade and
     // silently ignored by the pin that normally precedes it.
     const bannedPref = constraintSetsAt(resolveConstraintRules(config), new Date()).banned.has(workerPref);
-    if (workerConfig && bannedPref) {
+    if (workerConfig && (bannedPref || blocked.has(workerPref))) {
       const banStart = Date.now();
+      const why = bannedPref ? 'is banned by a constraint rule right now' : 'is not allowed a secret this skill declares';
       console.warn(
-        `[run] preferred worker ${workerPref} is banned by a constraint rule right now; ${willFailover ? `falling back to failover for ${skillName}` : `not running ${skillName}`}`,
+        `[run] preferred worker ${workerPref} ${why}; ${willFailover ? `falling back to failover for ${skillName}` : `not running ${skillName}`}`,
       );
       if (!willFailover) {
         const banResult: CommandResult = {
           success: false,
           output: '',
-          error: `worker ${workerPref} is banned by a constraint rule`,
+          error: bannedPref ? `worker ${workerPref} is banned by a constraint rule` : noAllowedWorker,
           exitCode: -1,
         };
-        await handleSkillResult(banResult, workerPref, skillName, Date.now() - banStart, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, secrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd);
+        await handleSkillResult(banResult, workerPref, skillName, Date.now() - banStart, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, secrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd, pushStartHead);
         return banResult;
       }
     } else if (workerConfig) {
@@ -2296,7 +2357,7 @@ export async function runCommand(
         if (skill.frontmatter.operator_output === true && (!prefResult.output || !prefResult.output.trim()) && willFailover) {
           console.warn(`[run] preferred worker ${workerPref} exited 0 with empty output for ${skillName} (silent no-op), falling back to failover`);
         } else {
-          await handleSkillResult(prefResult, workerPref, skillName, Date.now() - start, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, secrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd);
+          await handleSkillResult(prefResult, workerPref, skillName, Date.now() - start, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, secrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd, pushStartHead);
           return prefResult;
         }
       }
@@ -2304,7 +2365,7 @@ export async function runCommand(
       if (willFailover) {
         console.warn(`[run] preferred worker ${workerPref} failed for ${skillName}, falling back to failover`);
       } else {
-        await handleSkillResult(prefResult, workerPref, skillName, Date.now() - start, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, secrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd);
+        await handleSkillResult(prefResult, workerPref, skillName, Date.now() - start, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, secrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd, pushStartHead);
         return prefResult;
       }
     } else {
@@ -2345,14 +2406,17 @@ export async function runCommand(
       : {}),
   };
   // When pinned worker failed and we're falling back, exclude it and record the prior attempt
-  if (workerPref && willFailover) {
-    failoverOpts.excludeWorkers = new Set([workerPref]);
+  if (blocked.size > 0) failoverOpts.excludeWorkers = new Set(blocked);
+  if (workerPref && willFailover && !blocked.has(workerPref)) {
+    failoverOpts.excludeWorkers = new Set([...blocked, workerPref]);
     failoverOpts.priorAttempts = [workerPref];
   }
   const { result, worker } = await runWithFailover(finalPrompt, failoverOpts);
   workFlag?.markSettled();
+  // Not after a pinned worker already ran: that failure is its own, not a missing name.
+  if (blocked.size > 0 && !failoverOpts.priorAttempts && result.error === NO_WORKERS_AVAILABLE_ERROR) result.error = noAllowedWorker;
 
-  await handleSkillResult(result, worker, skillName, Date.now() - start, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, secrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd);
+  await handleSkillResult(result, worker, skillName, Date.now() - start, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, secrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd, pushStartHead);
   return result;
   }
 }

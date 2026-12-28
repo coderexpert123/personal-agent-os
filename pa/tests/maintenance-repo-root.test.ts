@@ -38,10 +38,11 @@ describe('runRestoreDrill — module-anchored repo root', () => {
 });
 
 describe('runRedteamRecurring — module-anchored repo root', () => {
-  it('builds an absolute script path under the injected repo root (no ".." segments)', async () => {
+  it('builds an absolute script path under the injected repo root and uses the resolved interpreter', async () => {
     let capturedCmd: string | undefined;
     const result = await runRedteamRecurring({
       repoRootFn: async () => FAKE_REPO_ROOT,
+      pythonFn: () => 'python3',
       execFn: (async (cmd: string) => {
         capturedCmd = cmd;
         return { stdout: 'Failed: 0', stderr: '' };
@@ -50,11 +51,8 @@ describe('runRedteamRecurring — module-anchored repo root', () => {
 
     const expectedScriptPath = join(FAKE_REPO_ROOT, 'pa/scripts/redteam_injection.py');
     assert.ok(capturedCmd, 'execFn must have been called');
-    assert.equal(capturedCmd, `python "${expectedScriptPath}"`);
+    assert.equal(capturedCmd, `python3 "${expectedScriptPath}"`);
     assert.ok(!capturedCmd!.includes('..'), `command must not contain a relative ".." segment, got: ${capturedCmd}`);
-    // Unlike restore-drill, redteam-recurring's exec call was not given a cwd
-    // option by the spec's WP-A step 6 (only the scriptPath computation and
-    // the repoRootFn DI seam were in scope) — so no cwd assertion here.
     assert.equal(result.touched, 0);
   });
 });

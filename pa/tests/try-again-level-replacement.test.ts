@@ -61,6 +61,17 @@ describe('Try-again replacement by level (applyHopExclusions)', () => {
   it('d: no score anywhere -> the excluded model band midpoint (3.5) -> fable on the 1.5 tie', () => {
     assert.equal(replaced('claude-opus-5-5', deps()), 'claude-fable-5-2');
   });
+  it('without bands but with scores, the replacement is the pick by score, not the next in the list', () => {
+    const tests: Record<string, number> = { 'claude-haiku-5-5': 20, 'claude-sonnet-5-5': 30, 'claude-opus-5-5': 45, 'claude-fable-5-2': 60 };
+    const scored: ModelResolutionDeps = {
+      ...deps(false),
+      scores: {
+        own: null,
+        scores: { version: 1, at: 'x', sources: {}, models: Object.fromEntries(Object.entries(tests).map(([k, t]) => [k, { medium: { tests: t } }])) },
+      },
+    };
+    assert.equal(replaced('claude-opus-5-5', scored, 4), 'claude-fable-5-2');
+  });
   it('e: no bands anywhere -> today: the first non-excluded candidate in pool order', () => {
     assert.equal(replaced('claude-opus-5-5', deps(false), 4), 'claude-haiku-5-5');
     assert.equal(replaced('claude-opus-5-5', deps(false)), 'claude-haiku-5-5');

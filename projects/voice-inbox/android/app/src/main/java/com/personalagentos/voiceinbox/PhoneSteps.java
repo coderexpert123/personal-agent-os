@@ -151,6 +151,147 @@ final class PhoneSteps {
 
   private PhoneSteps() {}
 
+  /** Jev's "yes" that the screen shows what a step expects (measured 27 Dec 2026 on 46 made-up screens: right ones 0.89 up, wrong ones 0.68 down). */
+  static final double EXPECTED_BAR = 0.8;
+
+  /** Where a job's time on the phone goes (27 Dec 2026). Time inside a nested part counts for that part only. One thread. */
+  static final class Spent {
+    interface Clock {
+      long now();
+    }
+
+    private final Clock clock;
+    private final Map<String, Long> total = new LinkedHashMap<String, Long>();
+    private final List<String> open = new ArrayList<String>();
+    private long since;
+
+    Spent(Clock clock) {
+      this.clock = clock;
+    }
+
+    private void add() {
+      long now = clock.now();
+      if (!open.isEmpty()) {
+        String what = open.get(open.size() - 1);
+        Long was = total.get(what);
+        total.put(what, (was == null ? 0 : was) + now - since);
+      }
+      since = now;
+    }
+
+    void enter(String what) {
+      add();
+      open.add(what);
+    }
+
+    void exit() {
+      add();
+      open.remove(open.size() - 1);
+    }
+
+    /** Milliseconds by part. */
+    Map<String, Object> all() {
+      return new LinkedHashMap<String, Object>(total);
+    }
+  }
+
+  /** What the screen should show after a step, asked of Jev as one yes or no (27 Dec 2026). expect is hidden already. */
+  static Map<String, Object> expectedQuestion(String expect, boolean picture) {
+    return yes(picture ? " " + SEEN : "", "Is this what the screen shows now: \"" + expect + "\"? Judge by meaning: the same "
+        + "thing under other words counts. A page that only has a button, tab or row leading there is not there yet, and "
+        + "does not count. Nor does a page still loading, an error, a sign-in page, a pop-up that covers it, or another page "
+        + "of the same app.");
+  }
+
+  /** Why nothing of this screen may go to Jev, or null. Before every ask: a step's own and a check. */
+  private static String barred(Screen seen, Phone phone) {
+    if (phone.stopsAtPin() && LivePin.on(seen, phone.app()) != null) return LivePin.WHY;
+    if (phone.offLimits()) return "this app is private";
+    for (Item i : seen.items) {
+      if (i.password && !phone.fullAccess()) return "a password field is on screen";
+    }
+    return null;
+  }
+
+  /** A picture cannot hide a supplied value the way the text does. */
+  private static boolean showable(String screen, List<String> secrets) {
+    for (String value : secrets) {
+      if (screen.toLowerCase(java.util.Locale.ROOT).contains(value.toLowerCase(java.util.Locale.ROOT))) return false;
+    }
+    return true;
+  }
+
+  /** The screen a check left behind, and whether it was read again for it. */
+  private static final class Checked {
+    String screen;
+    boolean again;
+  }
+
+  /**
+   * Does the screen show what the step expects? null when it does; else the hand-back. A page that is still coming is
+   * waited for. A checkpoint only ever stops a job: it never makes a press allowed.
+   */
+  private static Map<String, Object> checkpoint(String expect, String step, Checked at, Phone phone, Asker jev,
+      Hider hider, List<String> secrets, Map<String, Object> progress) throws Stopped {
+    String asked = null; // the outline Jev said no to
+    for (int tries = 0; ; tries++) {
+      // With no screen at all, nothing says whether a password box or a supplied value is on it: nothing is sent, and
+      // it is waited for like a wrong page.
+      Screen seen = at.screen == null ? null : readScreen(at.screen);
+      String bar = seen == null ? null : barred(seen, phone);
+      // The step is done, so after the PIN live mode would go on with this check forgotten: the planner looks instead.
+      if (LivePin.WHY.equals(bar)) {
+        return back("handed_back", "after \"" + step + "\" a PIN or a finger was asked for, so what came up was not checked",
+            "step", step);
+      }
+      if (bar != null) return back("handed_back", bar, "step", step);
+      boolean wordless = seen != null && !seen.outline.contains("\"");
+      if (seen != null && (wordless || !seen.outline.equals(asked))) {
+        Map<String, Object> state = new LinkedHashMap<String, Object>();
+        state.put("app", phone.app());
+        byte[] picture = null;
+        if (wordless) {
+          // It may be the hidden PIN page of a bank or password app (LivePin.unseen): that is never in a picture.
+          if (LivePin.unseen(seen, phone.app(), "") != null) {
+            count(progress, "checks_failed");
+            return back("handed_back", "the screen after \"" + step + "\" could not be checked: this app hides it",
+                "step", step);
+          }
+          if (showable(at.screen, secrets)) {
+            picture = phone.picture();
+            count(progress, picture == null ? "pictures_refused" : "pictures");
+          }
+          if (picture == null) break;
+          state.put("screen_picture", "screen");
+        }
+        String text = hider.hide(seen.outline);
+        state.put("text", text.length() > MAX_TREE ? text.substring(0, MAX_TREE) : text);
+        Map<String, Object> question = new LinkedHashMap<String, Object>();
+        question.put("expected", expectedQuestion(hider.hide(expect), picture != null));
+        double shows;
+        try {
+          shows = noul(jev.ask(state, question, picture), "expected");
+        } catch (Unavailable e) {
+          break;
+        }
+        count(progress, "jev_calls");
+        count(progress, "checks");
+        if (shows >= EXPECTED_BAR) return null;
+        asked = seen.outline;
+      }
+      if (tries >= LOAD_TRIES) {
+        if (at.screen == null) break;
+        count(progress, "checks_failed");
+        return back("handed_back", "after \"" + step + "\" the screen does not show: " + expect, "step", step);
+      }
+      phone.pause(LOAD_WAIT_MS);
+      at.screen = phone.look();
+      at.again = true;
+    }
+    count(progress, "checks_failed");
+    return back("handed_back", "the screen after \"" + step + "\" could not be checked", "step", step);
+  }
+
   // --- The screen as text ----------------------------------------------------
 
   static final class Item {
@@ -271,6 +412,12 @@ final class PhoneSteps {
     int x = (box[0] + box[2]) / 2, y = (box[1] + box[3]) / 2;
     if (x >= banner[0] && x < banner[2] && y >= banner[1] && y < banner[3]) return true;
     return holdsOthers && box[0] < banner[2] && box[2] > banner[0] && box[1] < banner[3] && box[3] > banner[1];
+  }
+
+  /** The same for every window of ours that lies over the app: the banner, the floating notes, their orb (27 Dec 2026). */
+  static boolean underBanner(int[] box, int[][] areas, boolean holdsOthers) {
+    for (int[] area : areas) if (underBanner(box, area, holdsOthers)) return true;
+    return false;
   }
 
   static Screen readScreen(String xml) {
@@ -678,6 +825,11 @@ final class PhoneSteps {
       throw new Unable("only a real finger can press and hold there");
     }
 
+    /** Two quick touches at a spot, which zooms a map or a picture in where the app takes that. */
+    default String doubleTouch(int x, int y) throws Stopped, Unable {
+      throw new Unable(NO_LINK);
+    }
+
     /** A finger put down at the first spot and moved slowly to the second, as for the bar of a video. */
     default String slide(int x1, int y1, int x2, int y2, boolean quick) throws Stopped, Unable {
       throw new Unable("only a real finger can drag there");
@@ -739,6 +891,10 @@ final class PhoneSteps {
    * message to react to was asked for three times and never held, 19 Dec 2026). */
   static final Pattern HOLD = Pattern.compile("^\\s*(?:touch\\s+and\\s+hold|press\\s+and\\s+hold|long[- ]?press|hold)\\s+(?:at\\s+)?\\(?(\\d{1,5})\\s*,\\s*(\\d{1,5})\\)?\\s*:?\\s*(.*)$",
       Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+  /** "Double-tap 540,1260: the map", in the same pixels. */
+  static final Pattern DOUBLE = Pattern.compile("^\\s*double[-\\s]*(?:tap|click|touch)\\s+(?:at\\s+)?\\(?(\\d{1,5})\\s*,\\s*(\\d{1,5})\\)?\\s*:?\\s*(.*)$",
+      Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+  static final String NO_LINK = "only a real finger can do that, and this phone's link to the computer is down";
   /** Said to live mode for over a minute before it went (operator, 18 Dec 2026: "Close the YouTube video, please. It's distracting"). */
   static final Pattern FLOATING = Pattern.compile("^\\s*(?:close|dismiss|remove)\\s+(?:the|that|this)\\s+(?:(?:small|mini|little)\\s+floating|small|mini|little|floating)\\s+(?:[\\w.]+\\s+){0,2}?(?:video|window|player|bubble|widget)\\b.*$",
       Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
@@ -752,6 +908,13 @@ final class PhoneSteps {
     double part = (double) (right - left) * (bottom - top) / ((double) width * height);
     boolean bar = (right - left >= width && (top <= 0 || bottom >= height)) || (bottom - top >= height && (left <= 0 || right >= width));
     return !bar && part >= 0.005 && part <= 0.6;
+  }
+
+  /** Whether a window of this package, drawn over the others, is one a person would call floating. own: this app's. */
+  static boolean floatingApp(String pkg, String own) {
+    // The last is the game panel of Nothing phones: its edge handle was tapped as a floating window (28 Dec 2026).
+    return !pkg.isEmpty() && !"android".equals(pkg) && !pkg.startsWith("com.android.systemui") && !own.equals(pkg)
+        && !"com.nothing.ntgamedashboard".equals(pkg);
   }
 
   /** A small player can also be a part of the app in front. */
@@ -853,6 +1016,16 @@ final class PhoneSteps {
   static Map<String, Object> run(final String goal, final List<String> steps, Map<String, String> values,
       Map<String, String> notes, Set<String> plain, Phone phone, Asker jev, Map<String, Object> progress,
       Notes summariser) {
+    return run(goal, steps, Collections.<String>emptyList(), values, notes, plain, phone, jev, progress, summariser);
+  }
+
+  /** expect runs beside steps: what the screen should show after each, "" for no check. */
+  @SuppressWarnings("unchecked")
+  static Map<String, Object> run(final String goal, final List<String> steps, List<String> expect, Map<String, String> values,
+      Map<String, String> notes, Set<String> plain, Phone phone, Asker jev, Map<String, Object> progress,
+      Notes summariser) {
+    // A check beside the wrong step is worse than none.
+    boolean aligned = expect != null && expect.size() == steps.size();
     final List<String> secrets = new ArrayList<String>();
     for (Map.Entry<String, String> v : values.entrySet()) {
       if (!v.getValue().isEmpty() && !plain.contains(v.getKey())) secrets.add(v.getValue());
@@ -894,6 +1067,8 @@ final class PhoneSteps {
       Map<String, Object> carried = null;
       for (int number = 1; number <= steps.size(); number++) {
         String step = steps.get(number - 1);
+        String wanted = aligned ? expect.get(number - 1).trim() : "";
+        boolean passed = false; // its check rode along with the ask that ended it
         int here = 0; // this step's actions
         int waits = 0, loads = 0, unkept = 0;
         byte[] picture = null;
@@ -906,8 +1081,11 @@ final class PhoneSteps {
         Matcher held = HOLD.matcher(step);
         boolean holds = held.matches();
         if (holds) place = held;
+        Matcher twice = DOUBLE.matcher(step);
+        boolean doubles = twice.matches();
+        if (doubles) place = twice;
         boolean slides = drag.matches(), floats = FLOATING.matcher(step).matches();
-        if ((holds || place.matches() || back || slides || floats) && phone.guided()) {
+        if ((holds || doubles || place.matches() || back || slides || floats) && phone.guided()) {
           if (screen != null && phone.stopsAtPin() && LivePin.on(readScreen(screen), phone.app()) != null) {
             return back("handed_back", LivePin.WHY, "step", step);
           }
@@ -934,15 +1112,16 @@ final class PhoneSteps {
             if (commits >= OPENS_BAR) return back("needs_you", "this press may be final; press it yourself only if the yes covers it",
                 "step", step, "button", what, "x", x, "y", y);
           }
-          String made = back ? "back" : floats ? "close the floating video" : slides ? "drag" : holds ? "press and hold" : "tap";
-          did.add(spot ? (holds ? "hold " : "touch ") + what : slides ? "drag " + what : made);
+          String made = back ? "back" : floats ? "close the floating video" : slides ? "drag" : holds ? "press and hold" : doubles ? "double tap" : "tap";
+          did.add(spot ? (holds ? "hold " : doubles ? "double tap " : "touch ") + what : slides ? "drag " + what : made);
           String was = textOf(screen);
           String next = number < steps.size() ? steps.get(number) : "";
-          boolean quick = (spot || slides) && (PLACE.matcher(next).matches() || DRAG.matcher(next).matches());
+          boolean quick = (spot || slides) && (PLACE.matcher(next).matches() || DRAG.matcher(next).matches() || DOUBLE.matcher(next).matches());
           try {
             screen = back ? phone.act("back", null, null) : floats ? phone.closeFloating()
                 : slides ? phone.slide(Integer.parseInt(drag.group(1)), Integer.parseInt(drag.group(2)),
-                    Integer.parseInt(drag.group(3)), Integer.parseInt(drag.group(4)), quick) : holds ? phone.hold(x, y) : phone.touch(x, y, quick);
+                    Integer.parseInt(drag.group(3)), Integer.parseInt(drag.group(4)), quick) : holds ? phone.hold(x, y)
+                    : doubles ? phone.doubleTouch(x, y) : phone.touch(x, y, quick);
             // A place in a picture often changes only the picture, and the bar of a video is gone again after 3 s.
             if (!quick && !floats) screen = reacted(phone, was, screen, back ? 2 : 1);
           } catch (Unable e) {
@@ -957,27 +1136,22 @@ final class PhoneSteps {
           history.add(h);
           done.add(step);
           carried = null; // those answers were about the screen before
+          // Between two quick place steps there is no time to look: a video's bar hides after 3 s.
+          if (!wanted.isEmpty() && !quick) {
+            Checked at = new Checked();
+            at.screen = screen;
+            Map<String, Object> stop = checkpoint(wanted, step, at, phone, jev, hider, secrets, progress);
+            if (stop != null) return stop;
+            screen = at.screen;
+          }
           continue;
         }
         while (true) {
           if (screen == null) return back("handed_back", "this screen can only be read as a picture", "step", step);
           Screen seen = readScreen(screen);
-          if (phone.stopsAtPin() && LivePin.on(seen, phone.app()) != null) {
-            return back("handed_back", LivePin.WHY, "step", step);
-          }
-          if (phone.offLimits()) return back("handed_back", "this app is private", "step", step);
-          for (Item i : seen.items) {
-            if (i.password && !phone.fullAccess()) {
-              return back("handed_back", "a password field is on screen", "step", step);
-            }
-          }
-          // A picture cannot hide a supplied value the way the text does.
-          boolean showable = true;
-          for (String value : secrets) {
-            if (screen.toLowerCase(java.util.Locale.ROOT).contains(value.toLowerCase(java.util.Locale.ROOT))) {
-              showable = false;
-            }
-          }
+          String bar = barred(seen, phone);
+          if (bar != null) return back("handed_back", bar, "step", step);
+          boolean showable = showable(screen, secrets);
           if (phone.guided() && !seen.outline.contains("\"")) {
             if (loads++ < LOAD_TRIES) { // it may still be loading
               phone.pause(LOAD_WAIT_MS);
@@ -1018,9 +1192,14 @@ final class PhoneSteps {
             Map<String, Object> state = stateFor(phone.app(), seen.outline, goal, step, number, steps.size(), history,
                 hider, summariser);
             if (picture != null) state.put("screen_picture", "screen");
+            Map<String, Object> questions = questionsFor(seen.items, asNotes, hider, ahead, picture != null,
+                history.size() >= CIRCLES_AFTER);
+            // The step has acted, so this ask can check it too and costs no extra call.
+            if (!wanted.isEmpty() && here > 0 && picture == null) {
+              questions.put("expected", expectedQuestion(hider.hide(wanted), false));
+            }
             try {
-              answers = jev.ask(state, questionsFor(seen.items, asNotes, hider, ahead, picture != null,
-                  history.size() >= CIRCLES_AFTER), picture);
+              answers = jev.ask(state, questions, picture);
             } catch (Unavailable e) {
               // A refused picture is not the end of the step (operator, 18 Dec 2026): hand it
               // back as without one, so the assistant can still look with its own picture.
@@ -1056,6 +1235,10 @@ final class PhoneSteps {
               noError.put("noul", 0.0);
               carried.put("error", noError);
               count(progress, "carried");
+            }
+            if (answers.containsKey("expected")) {
+              count(progress, "checks");
+              passed = noul(answers, "expected") >= EXPECTED_BAR;
             }
             break;
           }
@@ -1359,6 +1542,14 @@ final class PhoneSteps {
           }
         }
         done.add(step);
+        if (!wanted.isEmpty() && !passed) {
+          Checked at = new Checked();
+          at.screen = screen;
+          Map<String, Object> stop = checkpoint(wanted, step, at, phone, jev, hider, secrets, progress);
+          if (stop != null) return stop;
+          screen = at.screen;
+          if (at.again) carried = null; // those answers were about the screen before
+        }
       }
       return back("done", "every step is done");
     } catch (Stopped e) {

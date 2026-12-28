@@ -2,9 +2,17 @@ import './test-env-guard.js';
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { findActiveWorkerEntry } from '../src/worker-exec.js';
+import { findActiveWorkerEntry, WORKER_ALREADY_ACTIVE_ERROR } from '../src/worker-exec.js';
 import type { WorkerPidEntry } from '../src/worker-pids.js';
 import { getProcessSnapshot, type ProcessRecord } from '../src/process-tree.js';
+import * as processTree from '../src/process-tree.js';
+import { executeWorker } from '../src/worker-exec.js';
+import * as identity from '../src/worker-pids.js';
+import { stopWorkerByResource } from '../src/lib/worker-stop-core.js';
+import { pidGone } from './helpers.js';
+import { createTempPaHome, createTempSecrets, cleanup, killPids, spawnSleeper } from './helpers.js';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
 // 2026-11-11 dispatch-self-adoption incident (plans/2026-11-11-dispatch-self-adoption-fix-briefs/WL-2.md):
 // findActiveWorkerEntry is the DDS-C gate — it refuses a dispatch when an entry
@@ -101,7 +109,22 @@ describe('worker-exec: findActiveWorkerEntry refuses only on verified live worke
   });
 
   it('wrapper pid created before the worker start window never keeps the entry active', () => {
-    assert.equal(wrapperCase(-1 * MIN), null, 'a process older than the run is not the wrapper');
+    assert.equal(wrapperCase(-5 * MIN), null, 'a process older than the run is not the wrapper');
+  });
+
+  it('a wrapper born 30 s before startedAt is still the worker, for the gate and for stop', async () => {
+    assert.ok(wrapperCase(-30_000), 'the gate');
+    const home = await createTempPaHome();
+    try {
+      const wrapper = spawnDummy();
+      // A stalled event loop between the spawn and the startedAt stamp.
+      await identity.addWorkerPid(entry({ pid: wrapper, startedAt: new Date(Date.now() + 30_000).toISOString() }));
+      processTree._resetSnapshotCacheForTest();
+      assert.equal(await stopWorkerByResource(RESOURCE), 1);
+      assert.equal(await pidGone(wrapper), true);
+    } finally {
+      await cleanup(home);
+    }
   });
 
   it('live wrapper with no createdMs, or no snapshot record, stays active (no evidence = fail open)', () => {
@@ -321,5 +344,85 @@ describe('worker-exec: findActiveWorkerEntry refuses only on verified live worke
       now,
     );
     assert.equal(active, null);
+  });
+});
+
+describe('worker-exec: the gate sees a worker that outlived its shell wrapper', () => {
+  const RESOURCE = 'topic--100_5-th9';
+  const MIN = 60_000;
+  const spawned: number[] = [];
+  let home: string;
+  afterEach(async () => {
+    killPids(spawned);
+    if (home) await cleanup(home);
+  });
+
+  it('a blank POSIX command line is read before the worker-image rule judges it (platform injected)', async () => {
+    const worker = spawnSleeper();
+    spawned.push(worker);
+    const deadWrapper = 2 ** 30;
+    const startedMs = Date.now() - 10 * MIN;
+    const entry = {
+      pid: deadWrapper, spawnedBy: deadWrapper, worker: 'claude', skill: RESOURCE, startedAt: new Date(startedMs).toISOString(),
+      heartbeatAt: Date.now(), descendants: [worker],
+    };
+    const blank = new Map([[worker, { parentPid: deadWrapper, cmdline: '', createdMs: startedMs + 1_000 }]]);
+    assert.equal(findActiveWorkerEntry(RESOURCE, [entry], Date.now(), { snapshot: blank }), null, 'blank: the image rule rejects it');
+    const read = async (): Promise<Map<number, string>> => new Map([[worker, 'node D:/example/worker.js']]);
+    const filled = await processTree.withCommandLines(blank, [worker], 'darwin', read);
+    assert.ok(findActiveWorkerEntry(RESOURCE, [entry], Date.now(), { snapshot: filled }));
+  });
+
+  it('a real worker left by its shell wrapper keeps a second worker from starting', {
+    skip: process.platform === 'win32' ? 'Windows snapshots already carry command lines; this is the POSIX blank-cmdline path' : false,
+  }, async () => {
+    home = await createTempPaHome();
+    await createTempSecrets(home, '');
+    const startedMs = Date.now();
+    const script = `"${process.execPath}" -e "setInterval(() => {}, 1000)" >/dev/null 2>&1 & echo $!`;
+    const wrapper = spawn('/bin/sh', ['-c', script], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    wrapper.stdout!.on('data', (d) => { out += String(d); });
+    await new Promise((r) => wrapper.once('close', r));
+    const worker = Number(out.trim());
+    spawned.push(worker);
+    // With its creation time recorded, as the heartbeat does, so a Linux
+    // subreaper parent (not pid 1) does not matter.
+    const created = (await processTree.getProcessSnapshot(undefined, true)).get(worker)!.createdMs!;
+    await identity.addWorkerPid({
+      descendantsCreatedMs: { [String(worker)]: created },
+      pid: wrapper.pid!, spawnedBy: 2 ** 30, worker: 'claude', skill: RESOURCE, startedAt: new Date(startedMs).toISOString(),
+      harvestUntil: new Date(startedMs + 10 * MIN).toISOString(), descendants: [worker],
+    });
+    const result = await executeWorker({
+      name: 'claude', command: 'node', args: ['-e', '0'], check: 'echo ok', rate_limit_patterns: [], priority: 1, input_mode: 'arg', check_timeout: 5,
+    }, '', { timeout: 10, resource: RESOURCE });
+    assert.equal(result.error, WORKER_ALREADY_ACTIVE_ERROR);
+  });
+
+  it('the heartbeat records creation times that the identity rule then accepts', async () => {
+    home = await createTempPaHome();
+    await createTempSecrets(home, '');
+    const script = join(home, 'tool.js');
+    await writeFile(script, "require('child_process').spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 8000)']);", 'utf8');
+    const running = executeWorker({
+      name: 'claude', command: 'node', args: [script], check: 'echo ok', rate_limit_patterns: [], priority: 1, input_mode: 'arg', check_timeout: 5,
+    }, '', { timeout: 40, resource: RESOURCE, _bgTaskHooks: { heartbeatIntervalMs: 250 } });
+    let seen: identity.WorkerPidEntry | undefined;
+    let accepted: number[] = [];
+    const end = Date.now() + 7_000;
+    while (!seen && Date.now() < end) {
+      await new Promise((r) => setTimeout(r, 200));
+      const entry = (await identity.listWorkerPids()).find((e) => e.skill === RESOURCE);
+      const times = entry?.descendantsCreatedMs;
+      if (entry && times && Object.keys(times).length > 0) {
+        seen = entry;
+        const snapshot = await processTree.getProcessSnapshot(undefined, true);
+        accepted = identity.verifiedEntryDescendants(entry, entry.descendants!, snapshot);
+      }
+    }
+    await running;
+    assert.ok(seen, 'the heartbeat stored descendantsCreatedMs');
+    assert.ok(accepted.length > 0, 'the real consumer accepts the real producer record');
   });
 });

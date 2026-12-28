@@ -4,7 +4,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { resolveBuildTarget } from './build-target.mjs';
+import { resolveBuildTarget, pruneStaleTests } from './build-target.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = join(__dirname, '..');
@@ -77,6 +77,7 @@ async function main() {
     const code = await spawnTsc();
     if (code !== 0) console.error(`build: FAILED (tsc exit ${code}) — ${target.dirName} and .build-stamp NOT updated; npm test will refuse this ${target.dirName} (AI-180)`);
     if (code === 0) {
+      pruneStaleTests(pkgRoot, target.dirName);
       writeBuildStamp(target.dirName);
       if (!target.live) {
         console.log('build: TEST COPY written to dist-test. The live app is unchanged and was not restarted. To put this code live: npm run build -- --live');

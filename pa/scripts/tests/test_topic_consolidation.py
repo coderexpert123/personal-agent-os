@@ -12,10 +12,13 @@ slots are occupied by the pair being tested and the guard, not the rule
 under test, decides the outcome.
 """
 
+import contextlib
+import io
 import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -57,6 +60,9 @@ class _FrozenDateTime(datetime):
         return NOW.astimezone(tz) if tz is not None else NOW
 
 
+TITLE_MERGES_ON = 'topics:\n  auto_title_merges: true\n'
+
+
 class TopicConsolidationTestBase(unittest.TestCase):
     """Shared PA_HOME-scoped fixture helpers."""
 
@@ -69,6 +75,11 @@ class TopicConsolidationTestBase(unittest.TestCase):
         os.environ['PA_HOME'] = self.pa_home
         self.prev_datetime = tc.datetime
         tc.datetime = _FrozenDateTime
+        write_ledger(self.pa_home, [], NOW)  # read, and empty
+        # Title merges are off by default; these tests are about their rules.
+        with open(os.path.join(self.pa_home, 'config.yaml'), 'w',
+                  encoding='utf-8') as f:
+            f.write(TITLE_MERGES_ON)
 
     def tearDown(self):
         tc.datetime = self.prev_datetime
@@ -141,17 +152,18 @@ def _fake_mint(registry_path):
     return fake
 
 
+# 'channel': 'pwa' keeps these rows off a retired channel, so title merges see them.
 REGISTRY = {
     '-100111': {
-        '1': {'name': 'whatsapp-drafts', 'description': 'drafts'},
-        '2': {'name': 'whatsapp-integration', 'description': 'integration',
+        '1': {'channel': 'pwa', 'name': 'whatsapp-drafts', 'description': 'drafts'},
+        '2': {'channel': 'pwa', 'name': 'whatsapp-integration', 'description': 'integration',
               'guide_message_id': 42},
-        '3': {'name': 'claude-support'},
-        '4': {'name': 'zclaude-support'},
-        '0': {'name': 'general-knowledge'},
-        '5': {'name': 'health'},
-        '6': {'name': 'travel'},
-        '7': {'name': 'equipment'},
+        '3': {'channel': 'pwa', 'name': 'claude-support'},
+        '4': {'channel': 'pwa', 'name': 'zclaude-support'},
+        '0': {'channel': 'pwa', 'name': 'general-knowledge'},
+        '5': {'channel': 'pwa', 'name': 'health'},
+        '6': {'channel': 'pwa', 'name': 'travel'},
+        '7': {'channel': 'pwa', 'name': 'equipment'},
     },
 }
 
@@ -161,6 +173,438 @@ REGISTRY = {
 
 # Guard filler: 5/6/7 are the day's busy topics so 1-4 sit outside top-3.
 GUARD_FILLER_CENSUS = {5: 12, 6: 11, 7: 10}
+
+
+LEDGER_TS = os.path.join(os.path.dirname(__file__), '..', '..', '..',
+                         'projects', 'voice-inbox', 'src', 'ledger.ts')
+
+
+def write_ledger(pa_home: str, rows, now: datetime):
+    """A real sqlite ledger whose tasks table is the app's own DDL (taken from
+    ledger.ts). rows: (topic_key, age_days, count[, request_text])."""
+    with open(LEDGER_TS, encoding='utf-8') as f:
+        ddl = re.search(r'CREATE TABLE IF NOT EXISTS tasks \(.*?\n\);',
+                        f.read(), re.S).group(0)
+    os.makedirs(os.path.join(pa_home, 'voice-inbox'), exist_ok=True)
+    conn = sqlite3.connect(os.path.join(pa_home, 'voice-inbox', 'ledger.sqlite'))
+    try:
+        conn.execute(ddl)
+        n = conn.execute('SELECT COUNT(*) FROM tasks').fetchone()[0]
+        for row in rows:
+            key, age_days, count = row[:3]
+            text = row[3] if len(row) > 3 else 'a request'
+            stamp = (now - timedelta(days=age_days)).isoformat().replace('+00:00', 'Z')
+            for _ in range(count):
+                n += 1
+                task_id = f'vi-{n:012x}'
+                conn.execute(
+                    'INSERT INTO tasks (task_id, tenant_id, source, request_text, '
+                    'state, routed_to, created_at, updated_at, conversation_id) '
+                    "VALUES (?, 't-op', 'text', ?, 'done', ?, ?, ?, ?)",
+                    (task_id, text, key, stamp, stamp, task_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def drop_ledger(pa_home: str):
+    path = os.path.join(pa_home, 'voice-inbox', 'ledger.sqlite')
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def app_row(name: str) -> dict:
+    return {'name': name, 'channel': 'pwa'}
+
+
+class AppActivityMergeTests(TopicConsolidationTestBase):
+    """PA-44: the nightly path must see app activity before it merges."""
+
+    def ledger(self, rows):
+        write_ledger(self.pa_home, rows, NOW)
+
+    def run_nightly(self, *extra):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tc.main(['--pa-home', self.pa_home, *extra])
+        line = [x for x in out.getvalue().splitlines()
+                if x.startswith('TOPIC_CONSOLIDATION_RESULT: ')][0]
+        return json.loads(line.split(': ', 1)[1])
+
+    def garden(self):
+        """Sources 1 and 2 overlap target 3; the target is busy in the
+        archive too, so the old census also saw a merge home. 5-7 fill the
+        top-3 guard."""
+        self.write_registry({'0': {
+            '1': app_row('garden-drip'), '2': app_row('garden-seeds'),
+            '3': app_row('garden'), '5': app_row('health'),
+            '6': app_row('travel'), '7': app_row('equipment')}})
+        self.write_archive([{'thread_id': t, 'timestamp': within(1)}
+                            for t, n in ((3, 4), (5, 12), (6, 11), (7, 10))
+                            for _ in range(n)])
+        for key in ('0_1', '0_2', '0_3'):
+            self.write_brain(key, f'# {key}\n')
+
+    def registry_threads(self):
+        with open(self.paths['topic_names'], encoding='utf-8') as f:
+            return set(json.load(f)['0'])
+
+    def test_live_topics_are_never_title_merge_sources(self):
+        self.garden()
+        self.ledger([('0_1', 0.1, 3), ('0_2', 3, 2), ('0_2', 10, 3)])
+        for _ in range(2):
+            self.assertEqual(self.run_nightly()['merged'], [])
+        self.assertLessEqual({'1', '2'}, self.registry_threads())
+
+    def test_quiet_pair_still_merges_on_app_activity(self):
+        self.write_registry({'0': {'1': app_row('garden-drip'),
+                                   '3': app_row('garden')}})
+        for key in ('0_1', '0_3'):
+            self.write_brain(key, f'# {key}\n')
+        self.ledger([('0_3', 0.1, 4), ('0_1', 20, 6)])
+        merged = self.run_nightly('--top-activity-guard', '0')['merged']
+        self.assertEqual([(m['source'], m['target'], m['target_turns'])
+                          for m in merged], [('0_1', '0_3', 4)])
+
+    def assert_no_merge_and_says_why(self):
+        self.garden()
+        result = self.run_nightly()
+        self.assertEqual(result['merged'], [])
+        self.assertLessEqual({'1', '2'}, self.registry_threads())
+        reasons = [s['reason'] for s in result['skipped'] if s['topic'] == '0_1']
+        self.assertIn('ledger unreadable', reasons[0])
+
+    def ledger_file(self):
+        os.makedirs(os.path.join(self.pa_home, 'voice-inbox'), exist_ok=True)
+        return os.path.join(self.pa_home, 'voice-inbox', 'ledger.sqlite')
+
+    def test_missing_ledger_no_merge(self):
+        drop_ledger(self.pa_home)
+        self.assert_no_merge_and_says_why()
+
+    def test_corrupt_ledger_no_merge(self):
+        drop_ledger(self.pa_home)
+        with open(self.ledger_file(), 'wb') as f:
+            f.write(b'this is not a database' * 200)
+        self.assert_no_merge_and_says_why()
+
+    def test_empty_file_ledger_no_merge(self):
+        drop_ledger(self.pa_home)
+        open(self.ledger_file(), 'wb').close()
+        self.assert_no_merge_and_says_why()
+
+    def test_locked_ledger_no_merge(self):
+        self.ledger([])
+        holder = sqlite3.connect(self.ledger_file())
+        try:
+            holder.execute('BEGIN EXCLUSIVE')
+            self.assert_no_merge_and_says_why()
+        finally:
+            holder.close()
+
+    def test_briefly_locked_ledger_is_read_on_a_later_try(self):
+        self.ledger([('0_1', 0.1, 4)])
+        holder = sqlite3.connect(self.ledger_file())
+        holder.execute('BEGIN EXCLUSIVE')
+        # The writer finishes while the reader pauses between two tries.
+        with mock.patch.object(tc.time, 'sleep', lambda _s: holder.close()):
+            self.assertEqual(tc.ledger_topic_requests(self.pa_home, 1, NOW), {'0_1': 4})
+
+    def test_dry_run_lists_a_source_in_one_path_only(self):
+        # 0_1 is due in both paths: its title and its conversations match 0_3.
+        self.write_registry({'0': {'1': app_row('garden-drip'),
+                                   '3': app_row('garden')}})
+        text = 'shared common topic extra'
+        self.ledger([('0_3', 0.1, 4, text), ('0_1', 20, 1, text)])
+        with open(os.path.join(self.pa_home, tc.TAXONOMY_STATE_FILE), 'w',
+                  encoding='utf-8') as f:
+            json.dump({'version': 1, 'observed': {
+                'merge:0_1<>0_3': {'kind': 'merge', 'runs': 1}}}, f)
+        result = self.run_nightly('--top-activity-guard', '0', '--dry-run')
+        self.assertEqual([m['source'] for m in result['merged']], ['0_1'])
+        self.assertNotIn('merge', [d['decision'] for d in result['taxonomy']['decisions']])
+
+    def test_telegram_row_does_not_inherit_app_count(self):
+        # -100111_3 shares its number with app topic 0_3, which is busy; the
+        # telegram row must not become a merge target because of it.
+        # (Marked pwa, so the retired-channel rule does not decide the case.)
+        self.write_registry({'0': {'1': app_row('garden-drip')},
+                             '-100111': {'3': app_row('garden')}})
+        self.ledger([('0_3', 0.1, 9)])
+        for key in ('0_1', '-100111_3'):
+            self.write_brain(key, f'# {key}\n')
+        self.assertEqual(self.run_nightly('--top-activity-guard', '0',
+                                          '--dry-run')['merged'], [])
+
+    def test_operator_merge_not_blocked_and_reports_app_count(self):
+        self.write_registry({'0': {'1': app_row('garden-drip'),
+                                   '3': app_row('garden')}})
+        for key in ('0_1', '0_3'):
+            self.write_brain(key, f'# {key}\n')
+        self.ledger([('0_1', 0.1, 4)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tc.main(['--pa-home', self.pa_home, 'merge',
+                                      '--from', '0_1', '--into', '0_3', '--yes']), 0)
+        with open(self.paths['consolidation_audit'], encoding='utf-8') as f:
+            self.assertIn('(4 turns)', f.read())
+
+
+    def _would_merge(self, source_chat, source_thread, source=None, target=None):
+        """A quiet source overlapping a busy app topic: merges unless a rule
+        refuses it. source/target: extra registry fields for that row."""
+        registry = {'0': {'3': {**app_row('garden'), **(target or {})}}}
+        registry.setdefault(source_chat, {})[source_thread] = {
+            **(app_row('garden-drip') if source_chat == '0'
+               else {'name': 'garden-drip'}), **(source or {})}
+        self.write_registry(registry)
+        for key in (f'{source_chat}_{source_thread}', '0_3'):
+            self.write_brain(key, f'# {key}\n')
+        self.ledger([('0_3', 0.1, 4)])
+
+    def write_config(self, text):
+        """text plus the title-merge switch, in one topics: block."""
+        with open(os.path.join(self.pa_home, 'config.yaml'), 'w',
+                  encoding='utf-8') as f:
+            f.write(TITLE_MERGES_ON + text.removeprefix('topics:\n'))
+
+    def assert_skipped(self, key, word):
+        result = self.run_nightly('--top-activity-guard', '0')
+        self.assertEqual(result['merged'], [])
+        reasons = {s['topic']: s['reason'] for s in result['skipped']}
+        self.assertIn(word, reasons[key])
+
+    def test_retired_channel_source_is_not_title_merged(self):
+        self._would_merge('-100111', '8')
+        self.assert_skipped('-100111_8', 'retired-channel')
+
+    def test_operator_merge_of_retired_channel_row_still_works(self):
+        self._would_merge('-100111', '8')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tc.main(['--pa-home', self.pa_home, 'merge',
+                                      '--from=-100111_8', '--into', '0_3', '--yes']), 0)
+        with open(self.paths['topic_names'], encoding='utf-8') as f:
+            self.assertNotIn('8', json.load(f).get('-100111', {}))
+
+    def test_support_topic_source_is_not_title_merged(self):
+        self._would_merge('0', '1')
+        self.write_config('topics:\n  support: "0_1"\n')
+        self.assert_skipped('0_1', 'support topic')
+
+    def test_support_topic_target_is_not_title_merged_into(self):
+        self._would_merge('0', '1')
+        self.write_config('topics:\n  support: "0_3"\n')
+        self.assert_skipped('0_1', 'support topic')
+
+    def test_default_conversation_is_not_a_title_merge_source(self):
+        self._would_merge('0', '1')
+        self.write_config('channels:\n  pwa:\n    default_conversation: "0_1"\n')
+        self.assert_skipped('0_1', 'default conversation')
+
+    def test_flags_and_config_follow_a_topic_to_its_new_key(self):
+        # EXEMPT.json and topics.support still hold the key a topic had on
+        # telegram (area_id) or before it was merged away (lineage).
+        moved = {'area_id': '-100111_8'}
+        absorbed = {'lineage': {'parent': '0_6', 'splitAt': NOW.isoformat()}}
+        exempt = self.paths['exempt_registry']
+        os.makedirs(os.path.dirname(exempt), exist_ok=True)
+        for rows, config, word in (
+                ({'source': moved}, '', 'operator-flagged'),
+                ({'target': moved}, '', 'operator-flagged'),
+                ({'source': absorbed}, 'topics:\n  support: "0_6"\n', 'support topic'),
+                ({'target': absorbed}, 'topics:\n  support: "0_6"\n', 'support topic')):
+            with self.subTest(rows=rows):
+                self._would_merge('0', '1', **rows)
+                with open(exempt, 'w', encoding='utf-8') as f:
+                    json.dump({'-100111_8': 'output-only'}, f)
+                self.write_config(config)
+                self.assert_skipped('0_1', word)
+
+    def test_seed_and_moved_catch_all_are_not_title_merge_sources(self):
+        for extra, word in (({'seed_id': 'pets'}, 'seed-areas-never-a-source'),
+                            ({'kind': 'bucket'}, 'general-topic')):
+            with self.subTest(extra=extra):
+                self._would_merge('0', '1', source=extra)
+                self.assert_skipped('0_1', word)
+
+    def test_immune_area_is_not_title_merged(self):
+        # E.g. an area an operator undo just brought back.
+        for immune in ('0_1', '0_3'):
+            with self.subTest(immune=immune):
+                self._would_merge('0', '1')
+                if os.path.exists(self.paths['consolidation_audit']):
+                    os.remove(self.paths['consolidation_audit'])
+                tc.taxonomy_audit_row(self.paths, NOW, 'undo-of', 'add', None,
+                                      immune, set(), {}, 'undo', immune_days=90)
+                self.assert_skipped('0_1', 'immunity')
+
+    def test_requests_left_under_an_absorbed_key_keep_the_survivor_live(self):
+        # The merge of 0_9 into 0_1 did not rewrite routed_to.
+        self._would_merge('0', '1', source={
+            'lineage': {'parent': '0_9', 'splitAt': NOW.isoformat()}})
+        self.ledger([('0_9', 2, 3)])
+        self.assert_skipped('0_1', 'not-quiet')
+
+    def test_requests_under_an_absorbed_key_do_not_make_a_target_busy(self):
+        self._would_merge('0', '1', target={
+            'lineage': {'parent': '0_9', 'splitAt': NOW.isoformat()}})
+        drop_ledger(self.pa_home)
+        self.ledger([('0_9', 0.1, 9)])
+        self.assert_skipped('0_1', 'no-overlapping-larger-topic')
+
+    def test_busy_telegram_row_is_not_a_title_merge_target(self):
+        self.write_registry({'0': {'1': app_row('garden-drip')},
+                             '-100111': {'8': {'name': 'garden'}}})
+        for key in ('0_1', '-100111_8'):
+            self.write_brain(key, f'# {key}\n')
+        self.ledger([('-100111_8', 0.1, 9)])
+        self.assert_skipped('0_1', 'retired-channel')
+
+    def test_unreadable_stamp_is_unknown_activity_not_quiet(self):
+        self._would_merge('0', '1')
+        self.ledger([('0_1', 0.1, 1)])
+        conn = sqlite3.connect(self.ledger_file())
+        conn.execute("UPDATE tasks SET created_at = 'garbage' WHERE routed_to = '0_1'")
+        conn.commit()
+        conn.close()
+        self.assert_skipped('0_1', 'ledger unreadable')
+
+
+class TitleMergeSwitchTests(TopicConsolidationTestBase):
+    """topics.auto_title_merges: the nightly run performs no title merge (they
+    have no undo) unless the operator switches them on."""
+
+    OFF = 'title-merges-off (would merge into 0_3)'
+
+    def setUp(self):
+        super().setUp()
+        os.remove(os.path.join(self.pa_home, 'config.yaml'))  # the default
+
+    def write_config(self, text):
+        with open(os.path.join(self.pa_home, 'config.yaml'), 'w',
+                  encoding='utf-8') as f:
+            f.write(text)
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = tc.main(['--pa-home', self.pa_home, *argv])
+        self.assertEqual(rc, 0, err.getvalue())
+        return out.getvalue(), err.getvalue()
+
+    def nightly(self, *extra):
+        out, _ = self.main(*extra)
+        line = [x for x in out.splitlines()
+                if x.startswith('TOPIC_CONSOLIDATION_RESULT: ')][0]
+        return json.loads(line.split(': ', 1)[1])
+
+    def registry(self):
+        with open(self.paths['topic_names'], encoding='utf-8') as f:
+            return json.load(f)
+
+    def reasons(self, result):
+        return {s['topic']: s['reason'] for s in result['skipped']}
+
+    def new_topic(self):
+        """0_1 was made today with one request; its name overlaps the busy
+        0_3. 0_5 to 0_7 fill the top-3 guard. Each topic has its own subject,
+        so the area merge has no evidence."""
+        names = {'1': 'Garden Drip', '3': 'Garden', '5': 'Health',
+                 '6': 'Travel', '7': 'Equipment'}
+        self.write_registry({'0': {k: app_row(n) for k, n in names.items()}})
+        for key in names:
+            self.write_brain(f'0_{key}', f'# {names[key]}\n')
+        write_ledger(self.pa_home, [
+            ('0_1', 0.1, 1, 'pipe pressure'), ('0_3', 0.1, 4, 'tomato seedlings'),
+            ('0_5', 0.1, 12, 'blood report'), ('0_6', 0.1, 12, 'train tickets'),
+            ('0_7', 0.1, 12, 'drill machine')], NOW)
+
+    def test_default_new_topic_is_reported_not_merged(self):
+        self.new_topic()
+        before = self.registry()
+        for extra in (['--dry-run'], [], []):  # a dry run and two nights
+            with self.subTest(extra=extra):
+                result = self.nightly(*extra)
+                self.assertEqual((result['merged'], result['failed']), ([], []))
+                self.assertEqual(
+                    [s for s in result['skipped'] if s['topic'] == '0_1'],
+                    [{'topic': '0_1', 'name': 'Garden Drip', 'turns': 1,
+                      'reason': self.OFF}])
+        self.assertEqual(self.registry(), before)
+        self.assertEqual(self.read_brain('0_1'), '# Garden Drip\n')
+        self.assertEqual(self.read_brain('0_3'), '# Garden\n')
+        self.assertFalse(os.path.exists(self.paths['consolidation_audit']))
+
+    def test_switched_on_new_topic_is_merged(self):
+        self.new_topic()
+        off_keys = set(self.nightly('--dry-run'))
+        self.write_config(TITLE_MERGES_ON)
+        result = self.nightly()
+        self.assertEqual([(m['source'], m['target']) for m in result['merged']],
+                         [('0_1', '0_3')])
+        self.assertNotIn('1', self.registry()['0'])
+        self.assertIn('## Absorbed from Garden Drip (', self.read_brain('0_3'))
+        self.assertEqual(set(result), off_keys)
+
+    def test_invalid_switch_warns_once_and_stays_off(self):
+        self.new_topic()
+        self.write_config('topics:\n  auto_title_merges: maybe\n')
+        out, err = self.main()
+        self.assertIn(self.OFF, out)
+        self.assertIn('1', self.registry()['0'])
+        self.assertEqual(err.count('[WARN] topics.auto_title_merges'), 1, err)
+
+    def test_default_area_merge_still_happens_and_can_be_undone(self):
+        # 0_1 is due in both paths: its title and its conversations match 0_3.
+        self.write_registry({'0': {'1': app_row('Garden Drip'),
+                                   '3': app_row('Garden')}})
+        for key in ('0_1', '0_3'):
+            self.write_brain(key, f'# {key}\n')
+        text = 'shared common topic extra'
+        write_ledger(self.pa_home, [('0_3', 0.1, 4, text), ('0_1', 20, 1, text)], NOW)
+        tc.save_taxonomy_state(self.paths, {
+            'merge:0_1<>0_3': {'kind': 'merge', 'runs': 1}})
+
+        # The dry run must not tell the taxonomy pass that 0_1 is absorbed.
+        dry = self.nightly('--dry-run')
+        self.assertEqual(self.reasons(dry)['0_1'], self.OFF)
+        self.assertEqual([d['decision'] for d in dry['taxonomy']['decisions']], ['merge'])
+
+        result = self.nightly()
+        self.assertEqual(result['merged'], [])
+        self.assertEqual(self.reasons(result)['0_1'], self.OFF)
+        decisions = result['taxonomy']['decisions']
+        self.assertEqual([(d['decision'], d['from'], d['to']) for d in decisions],
+                         [('merge', '0_1', '0_3')])
+        self.assertNotIn('1', self.registry()['0'])
+
+        self.main('taxonomy', '--undo', decisions[0]['refId'])
+        self.assertEqual(self.registry()['0']['1']['name'], 'Garden Drip')
+
+    def test_a_broken_flag_file_blocks_every_automatic_merge(self):
+        self.new_topic()
+        self.write_config(TITLE_MERGES_ON)
+        with open(self.paths['exempt_registry'], 'w', encoding='utf-8') as f:
+            f.write('{"0_1": "pinned-guide",}')  # one stray comma
+        before = self.registry()
+        result = self.nightly()
+        self.assertEqual(result['merged'], [])
+        self.assertEqual(self.reasons(result)['0_1'], tc.FLAGS_UNREADABLE)
+        self.assertIn('merge-blocked: ' + tc.FLAGS_UNREADABLE,
+                      [r['reason'] for r in result['taxonomy']['refused']])
+        self.assertEqual(self.registry(), before)
+
+    def test_a_flag_of_the_wrong_type_still_protects(self):
+        self.new_topic()
+        self.write_config(TITLE_MERGES_ON)
+        with open(self.paths['exempt_registry'], 'w', encoding='utf-8') as f:
+            f.write('{"0_1": true}')
+        self.assertEqual(self.nightly()['merged'], [])
+
+    def test_default_operator_merge_still_works(self):
+        self.new_topic()
+        self.main('merge', '--from', '0_1', '--into', '0_3', '--yes')
+        self.assertNotIn('1', self.registry()['0'])
+        self.assertIn('## Absorbed from Garden Drip (', self.read_brain('0_3'))
 
 
 class CensusTests(TopicConsolidationTestBase):
@@ -303,11 +747,11 @@ class PlanTests(TopicConsolidationTestBase):
 
     def test_thread_collision_blocks_both(self):
         registry = {
-            '-100111': {'1': {'name': 'whatsapp-drafts'},
-                        '2': {'name': 'whatsapp-integration'},
-                        '5': {'name': 'health'}},
-            '-100222': {'2': {'name': 'other-chat-topic'},
-                        '5': {'name': 'other-filler'}},
+            '-100111': {'1': {'channel': 'pwa', 'name': 'whatsapp-drafts'},
+                        '2': {'channel': 'pwa', 'name': 'whatsapp-integration'},
+                        '5': {'channel': 'pwa', 'name': 'health'}},
+            '-100222': {'2': {'channel': 'pwa', 'name': 'other-chat-topic'},
+                        '5': {'channel': 'pwa', 'name': 'other-filler'}},
         }
         census = {5: 12, 2: 9, 1: 1}
         merges, skipped = self.plan(registry=registry, census=census)
@@ -358,16 +802,16 @@ class PlanTests(TopicConsolidationTestBase):
 
     def test_target_pick_highest_overlap_then_turns(self):
         registry = {'-100111': {
-            '1': {'name': 'farm-visits'},
-            '2': {'name': 'farm-plans'},        # overlap 0.5, 9 turns
-            '3': {'name': 'farm-visits-log'},   # overlap 1.0, 4 turns
-            '9': {'name': 'unrelated-stuff'},   # guard filler, no overlap
+            '1': {'channel': 'pwa', 'name': 'farm-visits'},
+            '2': {'channel': 'pwa', 'name': 'farm-plans'},        # overlap 0.5, 9 turns
+            '3': {'channel': 'pwa', 'name': 'farm-visits-log'},   # overlap 1.0, 4 turns
+            '9': {'channel': 'pwa', 'name': 'unrelated-stuff'},   # guard filler, no overlap
         }}
         census = {9: 12, 2: 9, 3: 4, 1: 1}
         merges, _ = self.plan(registry=registry, census=census)
         self.assertEqual(merges[0]['target'], '-100111_3')  # overlap outranks turns
 
-        registry['-100111']['4'] = {'name': 'farm-visits-archive'}  # 1.0 too, more turns
+        registry['-100111']['4'] = {'channel': 'pwa', 'name': 'farm-visits-archive'}  # 1.0 too, more turns
         census[4] = 12
         merges, _ = self.plan(registry=registry, census=census)
         self.assertEqual(merges[0]['target'], '-100111_4')  # tie broken by turns
@@ -898,7 +1342,7 @@ class MergeTests(TopicConsolidationTestBase):
         self.assertNotIn('1', registry['-100111'])
         # Sibling entries and their non-name fields survive verbatim.
         self.assertEqual(registry['-100111']['2'],
-                         {'name': 'whatsapp-integration',
+                         {'channel': 'pwa', 'name': 'whatsapp-integration',
                           'description': 'integration', 'guide_message_id': 42})
 
         with open(self.paths['consolidation_audit'], encoding='utf-8') as f:

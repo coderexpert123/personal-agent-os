@@ -57,6 +57,13 @@ ping -n 2 127.0.0.1 >nul
 echo some ordinary candidate output
 EOT
 cp "$SCR/fakebin-stuck/kgzclaude.cmd" "$SCR/fakebin-stuck/kgqclaude.cmd"
+. "$(dirname "${BASH_SOURCE[0]}")/test-lane-fakes.sh"
+lane_posix_fakes "$SCR/fakebin" 'echo PROBE_OK
+sleep 1
+if [ -n "${FAIL_BRIEF:-}" ]; then case "$*" in *"$FAIL_BRIEF"*) echo "VERDICT: FAIL"; exit 0;; esac; fi
+echo "VERDICT: PASS"'
+lane_posix_fakes "$SCR/fakebin-stuck" 'sleep 1
+echo some ordinary candidate output'
 
 printf 'noop brief\n' > "$SCR/briefs/zz-fin-pass.md"
 printf 'noop brief\n' > "$SCR/briefs/zz-fin-fail.md"
@@ -115,7 +122,7 @@ for LANE in $LANES; do
       f4)
         run_lane "$LANE" "f4-$tag" "$SCR/q-fin-esc.txt" LANE_TASK_ID=vi-aaaaaaaaaaaa PATH="$FAKEBIN_STUCK:$PATH"; rc=$?
         [ "$rc" -eq 0 ] || fail "$LANE F4a: an escalated run failed outright (rc $rc)"
-        grep -qF "Stuck: zz fin esc could not get free capacity — every free helper is rate-limited or down. Flagged for a different approach." "$tel" \
+        grep -qF "Stuck: zz fin esc could not get a free helper — 2 no reply. Flagged for a different approach." "$tel" \
           || fail "$LANE F4b: no Stuck line"
         grep -qF "All queued background work has finished." "$tel" \
           && fail "$LANE F4c: an ESCALATED run still claimed all work finished"

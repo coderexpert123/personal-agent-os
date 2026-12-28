@@ -961,7 +961,7 @@ describe('S3 - scheduled/delayed PWA rendering (scheduled-visibility spec §0)',
   });
 
   // ---------------------------------------------------------------- S3-6
-  it('S3-6: waitingActions — one compact line: Delayed (stale, no blocker) / Queued (blocker live) / Starting soon (fresh, no blocker)', () => {
+  it('S3-6: waitingActions — one compact line: Delayed (stale, no blocker) / Waiting (blocker live) / Starting (fresh, no blocker)', () => {
     const { waitingActions } = helpers(['workingOnText', 'bulkRedirectCount', 'waitingActions']);
     const act = waitingActions as (t: unknown, c: unknown) => FakeEl;
     const waitingTask = (ageMs: number) => ({
@@ -998,7 +998,7 @@ describe('S3 - scheduled/delayed PWA rendering (scheduled-visibility spec §0)',
     };
     for (const ageMs of [20 * MIN, 2 * MIN]) {
       const busy = act(waitingTask(ageMs), busyConv);
-      assert.equal(pillOf(busy), 'Queued', 'a live blocker keeps it Queued, never Delayed');
+      assert.equal(pillOf(busy), 'Waiting', 'a live blocker keeps it Waiting, never Delayed');
       assert.equal(withClass(busy, 'waiting-label').length, 0, 'no sentence beside a Queued pill');
       assert.ok(!textOf(busy).includes('fix the login gate'), 'the running task title is not repeated');
       assert.ok(!textOf(busy).includes('behind'), 'no "behind:" label');
@@ -1006,7 +1006,7 @@ describe('S3 - scheduled/delayed PWA rendering (scheduled-visibility spec §0)',
     }
     // Fresh + no blocker → Starting soon, pill only.
     const fresh = act(waitingTask(2 * MIN), { state: 'done', tasks: [waitingTask(2 * MIN)] });
-    assert.equal(pillOf(fresh), 'Starting soon');
+    assert.equal(pillOf(fresh), 'Starting');
     assert.equal(withClass(fresh, 'waiting-label').length, 0);
   });
 

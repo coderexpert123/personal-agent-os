@@ -7,10 +7,10 @@ An arrow is a move the ledger accepts, labelled with the events allowed to recor
 
 ```mermaid
 stateDiagram-v2
-    received : Recorded
-    transcribing : Transcribing
-    routed : Routed
-    running : Running
+    received : Received
+    transcribing : Received
+    routed : Starting
+    running : Working
     awaiting_input : Needs You
     transcribe_failed : Couldn’t hear that
     done : Done

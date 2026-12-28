@@ -111,6 +111,10 @@ export interface ExecResult {
   timedOut?: boolean;
   /** the spawned python PID, when spawn succeeded. */
   pid?: number;
+  /** the signal that ended the script; its `code` then reads 1. */
+  signal?: string;
+  /** the script never started. */
+  spawnFailed?: true;
 }
 
 export type RunScriptFn = (
@@ -187,6 +191,14 @@ export interface DeviceMetaInput {
   device_locale: string | null;
 }
 
+/** voice-inbox's FeedbackRef, as the fallback passes it back to the builder. */
+export interface VoiceInboxFeedbackRef {
+  about: string;
+  title: string | null;
+  level: 'conversation' | 'task';
+  conversationId: string;
+}
+
 export interface VoiceInboxBridgeWriterModule {
   appendRouteEntry(
     queuePath: string,
@@ -208,6 +220,12 @@ export interface VoiceInboxBridgeWriterModule {
     repoRoot: string;
     conversationBriefing?: string;
     device?: DeviceMetaInput;
+    /** The unmarked feedback-shape verdict (`false` for a system-written
+     *  turn). Absent = the builder detects on the wording it is given. */
+    feedbackShaped?: boolean;
+    /** Present on a feedback turn: the builder renders its framing and the
+     *  diagnose-only work contract. */
+    feedback?: VoiceInboxFeedbackRef;
     /** WP-7 (member-tenant leak fence): the caller-passed tenant role —
      *  'member' renders the pinned §3.2 frame + member wording. Absent =
      *  operator (byte-identical to HEAD). An unwired caller renders the
@@ -237,7 +255,12 @@ export interface VoiceInboxBriefingModule {
       role?: 'operator' | 'member';
     }
   ): string;
-  briefingBudget(baseLength: number, cap?: number): number;
+  briefingBudget(baseLength: number, cap?: number, textMax?: number): number;
+  /** The feedback-turn members (2026-12-25). Optional: a dist built before
+   *  them renders as it did. */
+  effectiveFeedbackRef?(db: Database.Database, tenantId: string, taskId: string): VoiceInboxFeedbackRef | undefined;
+  detectFeedbackShape?(db: Database.Database, tenantId: string, taskId: string, requestText: string): boolean;
+  feedbackRouteTextMax?(): number;
   ledgerPathOf(db: Database.Database): string;
   /** WP3 (2026-10-19): the three members the fallback's WP-2 composer reads,
    *  real exports of vi's compiled conversation-briefing.js since vi WP-2
@@ -450,7 +473,7 @@ export function defaultRunScript(
         detached: process.platform !== 'win32',
       });
     } catch (err) {
-      finish({ stdout: '', stderr: errText(err), code: 1 });
+      finish({ stdout: '', stderr: errText(err), code: 1, spawnFailed: true });
       return;
     }
     const pid = child.pid;
@@ -462,8 +485,11 @@ export function defaultRunScript(
     child.stderr?.on('data', (chunk: string) => {
       if (stderr.length < MAX_CAPTURE_CHARS) stderr += chunk;
     });
-    child.on('error', (err) => finish({ stdout, stderr: stderr || err.message, code: 1, pid }));
-    child.on('close', (code) => finish({ stdout, stderr, code: typeof code === 'number' ? code : 1, pid }));
+    // `error` also reports a failed kill, so only a child without a pid never started.
+    child.on('error', (err) =>
+      finish({ stdout, stderr: stderr || err.message, code: 1, pid, ...(pid === undefined ? { spawnFailed: true as const } : {}) }));
+    child.on('close', (code, signal) =>
+      finish({ stdout, stderr, code: typeof code === 'number' ? code : 1, pid, ...(signal ? { signal } : {}) }));
     timer = setTimeout(() => {
       if (typeof pid === 'number') {
         try {

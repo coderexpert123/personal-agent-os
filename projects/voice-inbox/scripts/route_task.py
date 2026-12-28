@@ -271,12 +271,22 @@ def set_conversation_meta(conn, conversation_id: str, tenant_id: str, ts: str,
     params: list[object] = []
     if title is not None:
         value = title.strip()[:TITLE_MAX]
-        suppressed = bool(stored_title) and not force and (
+        # A provisional feedback name ("Feedback: …" never stamped) takes one
+        # curated "Feedback: …" name past every gate; the write stamps it.
+        names_feedback = (not title_if_absent and "title_updated_at" in cols
+                          and not values.get("title_updated_at")
+                          and stored_title.startswith("Feedback: ")
+                          and value.startswith("Feedback: ") and value.strip() != stored_title)
+        # The placeholder sent back is not a name, not even under force.
+        echo = (value.strip() == stored_title and stored_title.startswith("Feedback: ")
+                and "title_updated_at" in cols and not values.get("title_updated_at"))
+        suppressed = bool(stored_title) and (echo or not force) and not names_feedback and (
             title_if_absent
             or summary_containment(summary_tokens(value), summary_tokens(stored_title))
             >= TITLE_STICKY_MIN_OVERLAP
             or title_age_h < TITLE_STICKY_MIN_AGE_HOURS)
-        if not suppressed and bool(stored_title) and not force and not title_if_absent:
+        if (not suppressed and bool(stored_title) and not force and not title_if_absent
+                and not names_feedback):
             title_overlap = summary_containment(summary_tokens(value), summary_tokens(stored_title))
             if (task_count >= FLIP_GUARD_MIN_CONVERSATION_TASKS
                     and title_overlap < TITLE_FLIP_MAX_OVERLAP):
@@ -560,6 +570,65 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 # END SHARED LEDGER HELPER
 
+# Feedback thread names (2026-12-28). The routing seed is PROVISIONAL (title
+# starts "Feedback: ", title_updated_at NULL); the worker replaces it once with
+# a curated name (set_conversation_meta's bypass, task_complete.py's guard).
+FEEDBACK_TITLE_PREFIX = "Feedback: "
+FEEDBACK_TITLE_SEP = " \u2014 "
+FEEDBACK_TITLE_MIN_REQUEST = 12
+# The extra {framing} sentence of a feedback ROOT turn, ahead of
+# FEEDBACK_TURN_CONTRACT (which must stay the framing's tail). Ends in one
+# trailing space.
+FEEDBACK_TITLE_RULE = (
+    "Name this thread in the --title of your answer (and of any question you ask first): \"Feedback: <topic> \u2014 <what the operator is complaining about or asking for>\", 60 characters at most. Someone scanning the list must understand it at first glance: write it yourself in plain words after reading both the message and the thread it points at; name the real subject even when the old title or the message is vague (\"fix this\", \"why is this stuck\"), and never copy or cut off the message. Example: \"Feedback: Sunday lunch \u2014 done but shows Delayed\". This overrides the rule that a title moves only when the whole conversation changes. "
+)
+
+
+def _collapse_ws(text):
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def _truncate_words(text, limit):
+    text = _collapse_ws(text)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    if " " in cut:
+        cut = cut[:cut.rfind(" ")]
+    return cut.rstrip()
+
+
+def compose_feedback_title(topic, request):
+    """A feedback thread's title: the original topic and the feedback request."""
+    topic = re.sub(r"^(?:feedback:\s*)+", "", _collapse_ws(topic), flags=re.IGNORECASE)
+    request = _collapse_ws(request)
+    room = TITLE_MAX - len(FEEDBACK_TITLE_PREFIX)
+    if not topic:
+        return FEEDBACK_TITLE_PREFIX + _truncate_words(request, room)
+    if not request:
+        return FEEDBACK_TITLE_PREFIX + _truncate_words(topic, room)
+    topic_cap = room - len(FEEDBACK_TITLE_SEP) - FEEDBACK_TITLE_MIN_REQUEST
+    topic_part = _truncate_words(topic, topic_cap)
+    req_room = room - len(FEEDBACK_TITLE_SEP) - len(topic_part)
+    req_part = _truncate_words(request, req_room)
+    return FEEDBACK_TITLE_PREFIX + topic_part + FEEDBACK_TITLE_SEP + req_part
+
+
+def seed_feedback_title(conn, conversation_id: str, tenant_id: str, ts: str,
+                        title: str) -> None:
+    """Initial-only title write that leaves the name provisional: the stamp is
+    cleared only when THIS call wrote the title, never for an existing one."""
+    row = conn.execute("SELECT title FROM conversation_meta WHERE conversation_id = ?",
+                       (conversation_id,)).fetchone()
+    had_title = row is not None and bool((row[0] or "").strip())
+    set_conversation_meta(conn, conversation_id, tenant_id, ts,
+                          title=title, title_if_absent=True)
+    cols = {c[1] for c in conn.execute("PRAGMA table_info(conversation_meta)").fetchall()}
+    if not had_title and "title_updated_at" in cols:
+        conn.execute("UPDATE conversation_meta SET title_updated_at = NULL"
+                     " WHERE conversation_id = ?", (conversation_id,))
+
+
 
 # ---------------------------------------------------------------------------
 # Supersede-unify join (2026-11-12 incident, operator directive: only one
@@ -751,11 +820,21 @@ FEEDBACK_SHAPE_SYSTEM_WORDS = ("thread", "conversation", "worker", "assistant",
                                "topic", "prompt", "routing")
 
 
+# Turns the system writes itself (follow-ups, resumes, background-finished
+# notices) are never operator feedback, whatever words they carry. Same
+# pattern in src/bridge-writer.ts and pa/src/lib/model-router/glance.ts,
+# pinned by sync-twins.test.ts.
+MACHINE_TEXT_RE = re.compile(
+    r"^(?:(?:Automatic follow-up|Condition-gated resume)(?: \[cr-|:)|The background work you started has finished|Your earlier reply on this task was a holding note)")
+
+
 def is_feedback_shaped_text(text: str | None) -> bool:
     """True when `text` is shaped as operator feedback about the system's own
     work: the word 'feedback' AND any FEEDBACK_SHAPE_SYSTEM_WORDS word, each at
     case-insensitive word boundaries."""
     if not isinstance(text, str) or not text:
+        return False
+    if MACHINE_TEXT_RE.match(text.strip()):
         return False
     lower = text.lower()
     if not re.search(r"\bfeedback\b", lower):
@@ -763,6 +842,39 @@ def is_feedback_shaped_text(text: str | None) -> bool:
     return any(
         re.search(r"\b" + word + r"\b", lower)
         for word in FEEDBACK_SHAPE_SYSTEM_WORDS)
+
+
+def received_payload(conn, task_id: str) -> dict:
+    """The task's newest task.received payload; {} when the row is missing or
+    the payload is malformed or not a JSON object."""
+    row = conn.execute(
+        "SELECT payload_json FROM events WHERE task_id = ? AND kind = 'task.received'"
+        " ORDER BY event_id DESC LIMIT 1", (task_id,)).fetchone()
+    if row is None:
+        return {}
+    try:
+        payload = json.loads(row[0])
+    except (TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def is_machine_turn(conn, task_id: str) -> bool:
+    """True when the task's newest task.received payload has origin "system"."""
+    return received_payload(conn, task_id).get("origin") == "system"
+
+
+def is_feedback_turn_shaped(conn, task_id: str, request_text: str | None) -> bool:
+    """The unmarked feedback-shape verdict for one stored turn (TS twin:
+    detectFeedbackShape): a system turn is never feedback; a mixed bundle
+    carrier follows the `feedback_shaped` stamp ledger.ts createTask judged
+    per message; else (and when unreadable) the wording decides."""
+    if is_machine_turn(conn, task_id):
+        return False
+    stamp = received_payload(conn, task_id).get("feedback_shaped")
+    if isinstance(stamp, bool):
+        return stamp
+    return is_feedback_shaped_text(request_text)
 
 
 STATUS_CHASE_PHRASES = (
@@ -791,6 +903,16 @@ STATUS_CHASE_PHRASES = (
     "hello",
     "how is it going",
     "how's it going",
+    "this still looks stuck",
+    "still looks stuck",
+    "this looks stuck",
+    "looks stuck",
+    "still stuck",
+    "is this stuck",
+    "are you stuck",
+    "show me the status",
+    "give me the status",
+    "what is the status",
 )
 STATUS_CHASE_PHRASES_NORMALIZED = frozenset(
     _normalize_chase_text(phrase) for phrase in STATUS_CHASE_PHRASES)
@@ -817,6 +939,15 @@ ANSWER_NOT_GOOD_FRAMING = (
     "The operator already got a quick answer to this message and was not happy with it: it was wrong, thin or missed the point. Check properly and give a full, correct answer, doing any work it needs; do not repeat the quick answer. ")
 
 
+# A turn the system wrote (origin "system"): the worker must not read it as the
+# operator's words or approval. Byte-twins of the bridge-writer.ts constants
+# (sync-twins.test.ts pins both pairs equal).
+MACHINE_TURN_FRAMING = (
+    "This message was written by the assistant system itself (an automatic follow-up or resume); nobody typed it. Do what it asks, but do not treat its wording as the words, a decision or an approval of the person you work for. ")
+MACHINE_WORK_CONTRACT = (
+    "Execute exactly the request text — it is the task. The lane briefing and conversation history are context only: never substitute them for the ask, and when the ask references earlier work, investigate that work first instead of redoing it. ")
+
+
 def action_framing(conn, task) -> str:
     """The framing a quick-answer choice asks for: redo_now gets the answer
     framing, work/work_now the act framing, anything else ''. Fail-open."""
@@ -833,6 +964,59 @@ def action_framing(conn, task) -> str:
     if row[0] in ("work", "work_now"):
         return ACT_NOT_ANSWER_FRAMING
     return ""
+
+
+# Answer versions (2026-12-25, vi-05f584e47363): the framing of a message that
+# replaces an earlier answer. Python only: every version is placed by this script.
+REVISION_CONTRACT = (
+    "Your answer takes the place of the earlier one on screen; the earlier one stays one tap away. Read the earlier request and answer in the conversation record, keep what still holds and redo only what this changes. An outside action already done for it (a message sent, a booking, a payment, a file changed) is not repeated unless this asks for it. Write the whole answer so it reads on its own, without mentioning an earlier version. ")
+
+
+def revision_link(conn, task_id: str) -> dict | None:
+    """Python twin of answer-versions.ts revisionLinkOf: the newest `revises`
+    on the task's events; None = never set, {"task_id": None} = its own message."""
+    for (raw,) in conn.execute(
+            "SELECT payload_json FROM events WHERE task_id = ? AND payload_json LIKE '%\"revises\"%'"
+            " ORDER BY event_id DESC", (task_id,)):
+        try:
+            link = json.loads(raw).get("revises")
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if isinstance(link, dict):
+            return link
+    return None
+
+
+def revised_prompts(conn, task_id: str) -> list:
+    """What an update adds to, in the order sent: every message of the turn that
+    `task_id` answered, and the updates already made to it. Python twin of
+    answer-versions.ts editedMessages; an edit starts afresh, so the walk ends there."""
+    found, at = {}, task_id
+    while at and at not in found:
+        members = conn.execute(
+            "SELECT task_id, created_at, request_text FROM tasks WHERE task_id = ? OR ("
+            "conversation_id = (SELECT conversation_id FROM tasks WHERE task_id = ?) AND EXISTS ("
+            "SELECT 1 FROM events e WHERE e.task_id = tasks.task_id AND e.kind = 'task.completed'"
+            " AND json_extract(e.payload_json, '$.answered_in') = ?))", (at, at, at)).fetchall()
+        found.update({m[0]: (m[1], m[0], m[2] or "") for m in members})
+        links = [l for l in (revision_link(conn, m[0]) for m in members) if l]
+        at = next((l.get("task_id") for l in links if l.get("kind") != "edit" and l.get("task_id")), None)
+    texts = [" ".join(text.split()) for _, _, text in sorted(found.values())]
+    return [t if len(t) <= 400 else t[:400] + "… (full text in the conversation record)" for t in texts if t]
+
+
+def revision_framing(link: dict | None, prompts=()) -> str:
+    """The framing of an answer version, '' for any other message."""
+    if not link or not link.get("task_id"):
+        return ""
+    lead = ("The text above is the operator's edited version of their earlier message {id}: it replaces that message. "
+            if link.get("kind") == "edit" else
+            "The text above is an update to the request in message {id}: it adds to that request and does not replace it. "
+            "Answer everything asked in that turn together: its messages, then every update to it, in the order sent, this one last. "
+            "Where two of them conflict, the later one wins; whatever does not conflict still stands. ")
+    asked = ("Asked so far, oldest first: " + " ".join(f"({n}) {p}" for n, p in enumerate(prompts, 1)) + " (end of list) "
+             if prompts and link.get("kind") != "edit" else "")
+    return lead.format(id=link["task_id"]) + asked + REVISION_CONTRACT
 
 
 def wants_action(conn, task) -> bool:
@@ -982,6 +1166,8 @@ OPERATOR_AUTH_CLAUSE = (
     "If a tool needs authorization (URL, code, key, password, or an "
     "unanswerable yes/no): pa auth request with the shape, pa auth wait, "
     "then re-run non-interactively — never stall or ask in chat. "
+    "Look for a saved login first: pa/scripts/credential_vault.py list; "
+    "codes: totp_code.py. "
 )
 MEMBER_AUTH_CLAUSE = (
     "If something needs a sign-in, password or code you don't have, ask the "
@@ -1515,6 +1701,8 @@ def work_contract_for_framing(framing: str | None, role: str = "operator") -> st
         return FEEDBACK_TURN_CONTRACT
     if role == "member":
         return MEMBER_WORK_CONTRACT
+    if framing and framing.endswith(MACHINE_TURN_FRAMING):
+        return MACHINE_WORK_CONTRACT
     return ORIGINAL_WORK_CONTRACT
 
 
@@ -1527,13 +1715,16 @@ def route_text_max_for_framing(framing: str | None,
     under the floor and the F1 gate refuses every feedback route (the
     route-queue entry is a worker prompt, not a Telegram message; only steer
     entries hit the consumer's hard STEER_MESSAGE_LIMIT)."""
+    if framing and framing.endswith(MACHINE_TURN_FRAMING):
+        return max_text + len(MACHINE_TURN_FRAMING)
     if framing and framing.endswith(FORK_TURN_CONTRACT):
         # The fork contract appears once (framing only) and earns back its own
         # bytes, so the parent briefing keeps its budget.
         return max_text + len(FORK_TURN_CONTRACT)
     if framing and framing.endswith(FEEDBACK_TURN_CONTRACT):
+        name_rule = len(FEEDBACK_TITLE_RULE) if FEEDBACK_TITLE_RULE in framing else 0
         return (max_text + 2 * len(FEEDBACK_TURN_CONTRACT)
-                - len(ORIGINAL_WORK_CONTRACT))
+                - len(ORIGINAL_WORK_CONTRACT) + name_rule)
     if framing and framing.endswith(STATUS_CHASE_FRAMING):
         # The chase sentence earns its own bytes by the same rule: it is
         # additive framing in a worker prompt, and its 184 chars otherwise eat
@@ -1545,6 +1736,8 @@ def route_text_max_for_framing(framing: str | None,
         return max_text + len(STATUS_CHASE_FRAMING)
     if framing and framing.endswith(ACT_NOT_ANSWER_FRAMING):
         return max_text + len(ACT_NOT_ANSWER_FRAMING)
+    if framing and framing.endswith(REVISION_CONTRACT):
+        return max_text + len(framing)
     if framing and framing.endswith(ANSWER_NOT_GOOD_FRAMING):
         return max_text + len(ANSWER_NOT_GOOD_FRAMING)
     return max_text
@@ -1713,17 +1906,22 @@ def _resolve_feedback_about(conn, tenant_id: str, about: str) -> tuple[str, str,
     return level, target_conv, (title_row["title"] if title_row is not None else None)
 
 
-def effective_feedback_about(task) -> str:
+def effective_feedback_about(task, conn=None) -> str:
     """2026-11-24 feedback-inherit fix: the feedback framing, the diagnose-only
     work contract and the target-conversation briefing apply ONLY to the turn
-    that carried the marker — `feedback_about` non-empty AND
-    task_id == conversation_id (the root row). A follow-up turn inherits the
+    that carried the marker — `feedback_about` non-empty AND either
+    task_id == conversation_id (the root row) or the task's task.received
+    payload says `carries_feedback` (a retry or redirect carrier of such a
+    turn, stamped by ledger.ts createTask; read through `conn`, which every
+    render path passes). A follow-up turn inherits the
     root's `feedback_about` in the stored data (routes.ts keeps writing it so
     the client's origin banner works) but routes like any normal turn: no
     framing, the standing work contract, its own conversation's briefing.
     `task` is a sqlite3.Row or dict with task_id / conversation_id /
     feedback_about keys."""
-    if task["task_id"] != task["conversation_id"]:
+    if task["task_id"] != task["conversation_id"] and not (
+            conn is not None
+            and received_payload(conn, task["task_id"]).get("carries_feedback") is True):
         return ""
     return (task["feedback_about"] or "").strip()
 
@@ -3258,6 +3456,11 @@ def main(argv: list[str] | None = None) -> None:
                              "line as the entry's 'resume' key (contract v7; never on steer "
                              "entries) so the destination's continuation applies the answer; "
                              "never valid with --self-reroute")
+    parser.add_argument("--revises",
+                        help="the routing brain read this message as a change to the answer of "
+                             "that task (answer versions, 2026-12-25): recorded on task.routed, "
+                             "and the worker is told its answer replaces that one; ignored when "
+                             "the operator already chose; never valid with --self-reroute")
     args = parser.parse_args(normalize_argv(argv))
 
     if args.title is not None and not args.title.strip():
@@ -3278,7 +3481,8 @@ def main(argv: list[str] | None = None) -> None:
                             ("--decision-json", args.decision_json),
                             ("--router-decline", args.router_decline),
                             ("--close-call", args.close_call),
-                            ("--resume-answer", args.resume_answer)):
+                            ("--resume-answer", args.resume_answer),
+                            ("--revises", args.revises)):
             if value:
                 parser.error(f"--self-reroute cannot be combined with {flag}")
 
@@ -3343,15 +3547,15 @@ def main(argv: list[str] | None = None) -> None:
                 tenant_role = tenant_role_for(conn, task["tenant_id"])
                 role_slot_kwargs = injection_slots_for_role(tenant_role, task["tenant_id"])
                 # 2026-10-25 feedback-turn contract: a reroute must not strip a
-                # feedback turn's contract — byte-parity with the API reroute
+                # feedback turn's contract — contract parity with the API reroute
                 # path (rerouteHandler → buildTargetInjectionTextWithBriefing),
                 # which renders the same framing + work_contract for the same
-                # task row. Only the turn that CARRIED the marker routes as a
+                # task row, but carries no FEEDBACK_TITLE_RULE. Only the turn that CARRIED the marker routes as a
                 # feedback turn (2026-11-24: effective_feedback_about — an
                 # inherited follow-up routes as a normal turn); an unmarked
                 # feedback-shaped request carries the bare contract.
                 fork_from_r = forked_from_of(conn, task)
-                fb_about_r = effective_feedback_about(task)
+                fb_about_r = effective_feedback_about(task, conn)
                 if fork_from_r:
                     # A reroute must not strip a fork's framing (parity with
                     # the API reroute). The hand-off carries no parent
@@ -3366,9 +3570,15 @@ def main(argv: list[str] | None = None) -> None:
                 elif fb_about_r:
                     rr_level, _rr_conv, rr_title = _resolve_feedback_about(
                         conn, task["tenant_id"], fb_about_r)
+                    name_rule = (FEEDBACK_TITLE_RULE
+                                 if task["task_id"] == task["conversation_id"] else "")
                     reroute_framing = (build_feedback_framing(fb_about_r, rr_title, rr_level)
-                                       + " " + FEEDBACK_TURN_CONTRACT)
-                elif is_feedback_shaped_text(task["request_text"]):
+                                       + " " + name_rule + FEEDBACK_TURN_CONTRACT)
+                elif revision_framing(rr_link := revision_link(conn, args.task)):
+                    reroute_framing = revision_framing(rr_link, revised_prompts(conn, rr_link["task_id"]))
+                elif is_machine_turn(conn, args.task):
+                    reroute_framing = MACHINE_TURN_FRAMING
+                elif is_feedback_turn_shaped(conn, args.task, task["request_text"]):
                     reroute_framing = FEEDBACK_TURN_CONTRACT
                 else:
                     reroute_framing = ""
@@ -3890,7 +4100,18 @@ def main(argv: list[str] | None = None) -> None:
             # marker (task_id == conversation_id) routes as a feedback turn;
             # an inherited follow-up keeps the standing work contract and is
             # briefed from its OWN conversation.
-            fb_about = effective_feedback_about(task)
+            fb_about = effective_feedback_about(task, conn)
+            # A move into another conversation ends the root rule for this
+            # message: stamp the mark so later replays still read it.
+            if fb_about and conversation_id != task["conversation_id"]:
+                received = received_payload(conn, args.task)
+                if received:
+                    received["carries_feedback"] = True
+                    conn.execute(
+                        "UPDATE events SET payload_json = ? WHERE event_id ="
+                        " (SELECT MAX(event_id) FROM events"
+                        "   WHERE task_id = ? AND kind = 'task.received')",
+                        (json.dumps(received, ensure_ascii=False), args.task))
             briefing_conversation_id = conversation_id
             feedback_default_title: str | None = None
             if fb_about:
@@ -3900,26 +4121,20 @@ def main(argv: list[str] | None = None) -> None:
                 target_task_row = conn.execute(
                     "SELECT request_text FROM tasks WHERE task_id = ?", (fb_about,)
                 ).fetchone()
-                framing = build_feedback_framing(
-                    fb_about, fb_title, level) + " " + FEEDBACK_TURN_CONTRACT
+                name_rule = FEEDBACK_TITLE_RULE if conversation_id == args.task else ""
+                framing = (build_feedback_framing(fb_about, fb_title, level)
+                           + " " + name_rule + FEEDBACK_TURN_CONTRACT)
 
                 # Compute feedback_default_title for feedback threads
                 fb_target_title = (fb_title if fb_title is not None else "").strip()
                 if fb_target_title:
-                    # "Feedback: " + target title, truncated at word boundary to TITLE_MAX
-                    prefix = "Feedback: "
-                    max_title_len = TITLE_MAX - len(prefix)
-                    if len(fb_target_title) > max_title_len:
-                        # Truncate at word boundary
-                        truncated = fb_target_title[:max_title_len]
-                        truncated = re.sub(r"\s+\S*$", "", truncated)
-                        fb_target_title = truncated
-                    feedback_default_title = prefix + fb_target_title
+                    feedback_default_title = compose_feedback_title(
+                        fb_target_title, task["request_text"] or "")
                 elif target_task_row is not None and target_task_row["request_text"]:
-                    # Fallback: "Feedback: " + first 40 chars of request_text (collapsed whitespace)
+                    # Fallback topic: first 40 chars of the target's request_text
                     req_text = re.sub(r"\s+", " ", target_task_row["request_text"]).strip()
-                    fallback_text = req_text[:40]
-                    feedback_default_title = "Feedback: " + fallback_text
+                    feedback_default_title = compose_feedback_title(
+                        req_text[:40], task["request_text"] or "")
 
                 # Feedback is about a prior conversation: brief the worker
                 # from THAT conversation's turns so it has the context the
@@ -3943,11 +4158,26 @@ def main(argv: list[str] | None = None) -> None:
             # diagnose-only and status framings would both answer again.
             if not framing:
                 framing = action_framing(conn, task)
+            # Answer versions: the operator's own pick (already on the task)
+            # wins; else the brain's --revises, when it names a finished task
+            # of this same conversation.
+            revision = revision_link(conn, args.task)
+            brain_revises = None
+            if revision is None and args.revises and not framing and conn.execute(
+                    "SELECT 1 FROM tasks WHERE task_id = ? AND tenant_id = ? AND conversation_id = ?"
+                    " AND state = 'done' AND task_id != ?",
+                    (args.revises, task["tenant_id"], conversation_id, args.task)).fetchone():
+                brain_revises = {"task_id": args.revises, "kind": "tweak", "by": "brain"}
+            if not framing:
+                link = revision or brain_revises
+                framing = revision_framing(link, revised_prompts(conn, link["task_id"]) if link and link.get("task_id") else ())
             # WP-3: a chase-shaped turn (no feedback framing in the way — the
             # explicit feedback link is the more specific contract) renders the
             # pinned progress line in the existing {framing} slot; the worker
             # reports status instead of restarting or cancelling anything.
-            if not framing and is_feedback_shaped_text(task["request_text"]):
+            if not framing and is_machine_turn(conn, args.task):
+                framing = MACHINE_TURN_FRAMING
+            if not framing and is_feedback_turn_shaped(conn, args.task, task["request_text"]):
                 framing = FEEDBACK_TURN_CONTRACT
             elif not framing and is_status_chase_text(task["request_text"]):
                 framing = STATUS_CHASE_FRAMING
@@ -3977,6 +4207,8 @@ def main(argv: list[str] | None = None) -> None:
                 chat_id, thread_id = int(o_chat), int(o_thread)
 
             payload = {"routed_to": effective_topic, "reason": reason}
+            if brain_revises is not None:
+                payload["revises"] = brain_revises
             # Routing dispatch identity (2026-09-27, routed-ask loopback
             # enforcement): recorded on the task.routed event itself because
             # transition_task() clears tasks.worker_dispatch_id on entry into
@@ -4024,8 +4256,8 @@ def main(argv: list[str] | None = None) -> None:
                 f"{chat_id}_{thread_id}")
             if fb_about and feedback_default_title is not None:
                 # Feedback threads: use computed feedback title instead of caller's --title
-                set_conversation_meta(conn, conversation_id, task["tenant_id"], ts,
-                                      title=feedback_default_title, title_if_absent=True)
+                seed_feedback_title(conn, conversation_id, task["tenant_id"], ts,
+                                    feedback_default_title)
             elif args.title:
                 set_conversation_meta(conn, conversation_id, task["tenant_id"], ts,
                                       title=args.title, title_if_absent=True)

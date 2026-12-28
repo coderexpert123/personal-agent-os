@@ -83,6 +83,15 @@ export function createDictation(dictationDir: string, tenantId: string, audioExt
   return record;
 }
 
+/** The words as heard: the drain's cleanup note keeps them; without a note the record's text was never changed. */
+export function dictationRawText(dir: string, record: DictationRecord): string | null {
+  try {
+    const raw: unknown = JSON.parse(readFileSync(`${dir}/cleanup.json`, 'utf8')).raw_text;
+    if (typeof raw === 'string') return raw;
+  } catch { /* no note */ }
+  return record.text;
+}
+
 export function readDictation(dir: string, id: string): DictationRecord | undefined {
   // Validate id format
   const idRegex = /^dic-[0-9a-f]{12}$/;

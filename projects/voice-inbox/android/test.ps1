@@ -68,7 +68,18 @@ $sources = @(
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveText.java'),
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LivePin.java'),
   # backup touch (2026-12-23): the pure policy for the app's own touch on "no-link"
-  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\TouchBackupPolicy.java')
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\TouchBackupPolicy.java'),
+  # 2026-12-26: the bridge's page key and what an assistant may ask of the phone
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\BridgeKey.java'),
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\PhoneLinkPolicy.java'),
+  # 2026-12-27: live mode's floating notes - their state and movement
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LivePanels.java'),
+  # 2026-12-28: "Hey buddy" - when sound is decoded and when the microphone may be held
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\WakeGate.java'),
+  # 2026-12-28: the server voice - the queue and when the phone's own voice speaks
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveVoiceStream.java'),
+  # 2026-12-28: "Work, ..." - which dictations are cleaned by another profile
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\DictationCallout.java')
 )
 $sources += @(Get-ChildItem -Recurse -Filter *.java (Join-Path $root 'test\java') | ForEach-Object FullName)
 
@@ -124,7 +135,17 @@ $testClasses = @(
   'PhonePortsTest',
   'LiveModeTest',
   # backup touch (2026-12-23): policy cases + declaration/lifecycle/fallback pins
-  'TouchBackupTest'
+  'TouchBackupTest',
+  # 2026-12-26: bridge page key, sub-frame rule, phone-control permission
+  'BridgeAndPhoneGuardTest',
+  # 2026-12-27: floating notes
+  'LivePanelsTest',
+  # 2026-12-28: "Hey buddy"
+  'WakeTest',
+  # 2026-12-28: the server voice
+  'LiveVoiceTest',
+  # 2026-12-28: the dictation call-out
+  'DictationCalloutTest'
 )
 # GatewayContractPinTest reads <vi package>/relay/gateway-protocol.js (the WP-04
 # codec) through this property; the other suites ignore it.

@@ -325,7 +325,8 @@ describe('appendRouteEntry — steer entries (auth broker)', () => {
   const AUTH_SENTENCE =
     'If a tool needs authorization (URL, code, key, password, or an unanswerable ' +
     'yes/no): pa auth request with the shape, pa auth wait, then re-run ' +
-    'non-interactively — never stall or ask in chat. ';
+    'non-interactively — never stall or ask in chat. ' +
+    'Look for a saved login first: pa/scripts/credential_vault.py list; codes: totp_code.py. ';
 
   it('a steer append yields exactly the 11 keys in order', async () => {
     const fx = makeFixture();
@@ -367,6 +368,18 @@ describe('appendRouteEntry — steer entries (auth broker)', () => {
     assert.ok(text.includes(AUTH_SENTENCE), text);
     const occurrences = text.split(AUTH_SENTENCE).length - 1;
     assert.equal(occurrences, 1);
+  });
+
+  it('the operator prompt teaches the password vault; the member prompt does not', () => {
+    const base = {
+      taskId: 'vi-0123456789ab',
+      requestText: 'Sign in to the library site',
+      reason: 'operator reroute',
+      repoRoot: '<repo>',
+    };
+    assert.ok(buildTargetInjectionText(base).includes('credential_vault.py list'));
+    const member = buildTargetInjectionText({ ...base, role: 'member', tenantId: 't-x' });
+    assert.ok(!member.includes('credential_vault.py list'), member);
   });
 
   it('v7 type twins: steer_by/resume are tail keys this writer NEVER writes', async () => {
@@ -705,6 +718,10 @@ describe('feedback-turn contract (2026-10-25, vi-c98d2401f334)', () => {
       ['feedbackful thread', false],
       ['is it done?', false],
       ['', false],
+      // System-written turns are never operator feedback (cr-5f3ee448).
+      ['Automatic follow-up [cr-5f3ee448]: Rohan reply on review feedback. It resumes on its own once its waiting condition is met. If you are the resumed worker, run: python "/Users/example/pa-framework/projects/reminders/condition_resume.py" check --id cr-5f3ee448 and follow the printed instructions.', false],
+      ['The background work you started has finished. feedback for the worker', false],
+      ['feedback on the automatic follow-up in this thread', true],
     ];
     for (const [text, expected] of cases) {
       assert.equal(isFeedbackShapedText(text), expected, text);

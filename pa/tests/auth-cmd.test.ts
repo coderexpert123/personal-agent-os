@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { createTempPaHome, cleanup } from './helpers.js';
 import { authCommand, type AuthCommandDeps } from '../src/commands/auth.js';
-import { writeRow, readStanding, type AuthRequestRow } from '../src/lib/auth/store.js';
+import { writeRow, readRow, readStanding, type AuthRequestRow } from '../src/lib/auth/store.js';
 
 const SENTINEL_VALUE = 'zqx-CANARY-9f31a7-value';
 
@@ -34,6 +34,7 @@ function openFakeLedger(path: string): any {
       tenant_id TEXT NOT NULL,
       state TEXT NOT NULL,
       conversation_id TEXT NOT NULL,
+      request_text TEXT,
       routed_to TEXT,
       worker_resource TEXT
     );
@@ -70,11 +71,12 @@ function fakeLedgerModule() {
     createTask(db: any, tenantId: string, input: any): any {
       const taskId = `vi-task${String(++taskCounter).padStart(6, '0')}`;
       const conversationId = input.conversationId ?? taskId;
-      db.prepare('INSERT INTO tasks (task_id, tenant_id, state, conversation_id) VALUES (?,?,?,?)').run(
+      db.prepare('INSERT INTO tasks (task_id, tenant_id, state, conversation_id, request_text) VALUES (?,?,?,?,?)').run(
         taskId,
         tenantId,
         'received',
-        conversationId
+        conversationId,
+        input.requestText
       );
       return getTask(db, tenantId, taskId);
     },
@@ -489,7 +491,8 @@ describe('pa auth — subcommands, exit codes, and value silence', () => {
     const fixedDeps: Partial<AuthCommandDeps> = {
       repoRootFn: async () => '/fake/repo',
       loadVoiceInboxModules: async () => ({
-        ledger: { ...modules.ledger, openLedger: () => db },
+        // The command opens the ledger again to close the question; a shared handle must survive that.
+        ledger: { ...modules.ledger, openLedger: () => Object.assign(db, { close: () => {} }) },
         config: modules.config,
         bridgeWriter: modules.bridgeWriter,
         answerResume: modules.answerResume,
@@ -723,5 +726,146 @@ describe('pa auth request --url marks the link caller-owned', () => {
     assert.equal(seen.length, 2, 'the request path goes through the injected mint');
     assert.equal(seen[0].linkOwnedByCaller, true);
     assert.notEqual(seen[1].linkOwnedByCaller, true);
+  });
+});
+
+describe('pa auth — one-time codes (AI-476)', () => {
+  const TENANT = 't-code01';
+  let ledgerFile: string;
+
+  function codeDeps(): Partial<AuthCommandDeps> {
+    const base = fakeConfigModule();
+    return {
+      repoRootFn: async () => '/fake/repo',
+      loadVoiceInboxModules: async () => ({
+        ledger: fakeLedgerModule(),
+        config: { ...base, ledgerPath: () => ledgerFile },
+        bridgeWriter: fakeBridgeWriterModule(),
+        answerResume: fakeAnswerResumeModule(),
+      }),
+    };
+  }
+  const ledger = (): Database.Database => openFakeLedger(ledgerFile) as Database.Database;
+  function seedTask(taskId: string, conversationId: string): void {
+    const db = ledger();
+    db.prepare('INSERT INTO tasks (task_id, tenant_id, state, conversation_id, request_text) VALUES (?,?,?,?,?)')
+      .run(taskId, TENANT, 'running', conversationId, 'Book the table');
+    db.close();
+  }
+  const ask = (taskId: string, provider: string): Promise<number> =>
+    authCommand(['request', '--shape', 'S3', '--provider', provider, '--task', taskId, '--tenant', TENANT, '--expires', '600'], codeDeps());
+  const count = (table: string): number => {
+    const db = ledger();
+    const row = db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number };
+    db.close();
+    return row.n;
+  };
+
+  beforeEach(async () => {
+    dir = await createTempPaHome();
+    ledgerFile = join(dir, 'fake-ledger.sqlite');
+    logs = [];
+    errs = [];
+    originalLog = console.log;
+    originalError = console.error;
+    console.log = (...args: unknown[]) => { logs.push(args.map(String).join(' ')); };
+    console.error = (...args: unknown[]) => { errs.push(args.map(String).join(' ')); };
+  });
+
+  afterEach(async () => {
+    console.log = originalLog;
+    console.error = originalError;
+    await cleanup(dir);
+  });
+
+  it('refuses a second conversation asking for a code from the same website, and only that', async () => {
+    seedTask('vi-first', 'conv-a');
+    seedTask('vi-again', 'conv-a');
+    seedTask('vi-second', 'conv-b');
+    seedTask('vi-third', 'conv-b');
+    assert.equal(await ask('vi-first', 'example.com'), 0);
+    const tasksBefore = count('tasks');
+    const questionsBefore = count('input_requests');
+
+    assert.equal(await ask('vi-second', 'https://www.example.com/login'), 3);
+    assert.match(errs.join('\n'), /another conversation is already waiting for a code/);
+    assert.equal(count('tasks'), tasksBefore);
+    assert.equal(count('input_requests'), questionsBefore);
+
+    assert.equal(await ask('vi-again', 'example.com'), 0, 'the same conversation may ask again');
+    assert.equal(await ask('vi-third', 'other.example.net'), 0, 'another website is allowed');
+    const db = ledger();
+    db.prepare("UPDATE input_requests SET status = 'expired'").run();
+    db.close();
+    assert.equal(await ask('vi-second', 'example.com'), 0, 'a closed question blocks nobody');
+  });
+
+  async function waitOnLapsedRequest(answerFirst: boolean): Promise<{ question: string; task: string }> {
+    seedTask('vi-lapsed', 'conv-a');
+    assert.equal(await ask('vi-lapsed', 'example.com'), 0);
+    const requestId = JSON.parse(logs[0]).request_id as string;
+    if (answerFirst) {
+      const db = ledger();
+      db.prepare("UPDATE input_requests SET status = 'answered' WHERE request_id = ?").run(requestId);
+      db.close();
+    }
+    writeRow({ ...readRow(requestId)!, expires_at: new Date(Date.now() - 1000).toISOString() });
+    assert.equal(await authCommand(['wait', requestId, '--timeout', '5', '--json'], codeDeps()), answerFirst ? 0 : 4);
+    const db = ledger();
+    const question = db.prepare('SELECT status FROM input_requests WHERE request_id = ?').get(requestId) as { status: string };
+    const task = db.prepare("SELECT state FROM tasks WHERE task_id = 'vi-lapsed'").get() as { state: string };
+    db.close();
+    return { question: question.status, task: task.state };
+  }
+
+  it('a wait that expires closes the question and puts the task back to work', async () => {
+    assert.deepEqual(await waitOnLapsedRequest(false), { question: 'expired', task: 'running' });
+  });
+
+  it('an answer typed in time is handed over by a wait that runs after the time is up', async () => {
+    // Told "expired", the worker would ask the operator for a second code.
+    assert.equal((await waitOnLapsedRequest(true)).question, 'answered');
+  });
+
+  it('an answer that lands while the wait closes the question is handed over', async () => {
+    seedTask('vi-photo', 'conv-a');
+    assert.equal(await ask('vi-photo', 'example.com'), 0);
+    const requestId = JSON.parse(logs[0]).request_id as string;
+    writeRow({ ...readRow(requestId)!, expires_at: new Date(Date.now() - 1000).toISOString() });
+    const deps = codeDeps();
+    const modules = await deps.loadVoiceInboxModules!('/fake/repo');
+    let opened = 0;
+    deps.loadVoiceInboxModules = async () => ({
+      ...modules,
+      ledger: {
+        ...modules.ledger,
+        openLedger: (path: string) => {
+          const db = modules.ledger.openLedger(path);
+          if (++opened === 2) db.prepare("UPDATE input_requests SET status = 'answered' WHERE request_id = ?").run(requestId);
+          return db;
+        },
+      },
+    });
+    assert.equal(await authCommand(['wait', requestId, '--timeout', '5', '--json'], deps), 0);
+  });
+
+  it('two conversations asking at the same moment open one question', async () => {
+    seedTask('vi-left', 'conv-a');
+    seedTask('vi-right', 'conv-b');
+    const codes = await Promise.all([ask('vi-left', 'example.com'), ask('vi-right', 'example.com')]);
+    assert.deepEqual(codes.sort(), [0, 3]);
+    assert.equal(count('input_requests'), 1);
+  });
+
+  it('a lapsed question on a task made only to carry it ends that task: no helper works on it', async () => {
+    assert.equal(await authCommand(
+      ['request', '--shape', 'S3', '--provider', 'example.com', '--tenant', TENANT, '--prompt', 'The code?'], codeDeps()), 0);
+    const { request_id: requestId, task_id: taskId } = JSON.parse(logs[0]) as { request_id: string; task_id: string };
+    writeRow({ ...readRow(requestId)!, expires_at: new Date(Date.now() - 1000).toISOString() });
+    assert.equal(await authCommand(['wait', requestId, '--timeout', '5', '--json'], codeDeps()), 4);
+    const db = ledger();
+    const task = db.prepare('SELECT state FROM tasks WHERE task_id = ?').get(taskId) as { state: string };
+    db.close();
+    assert.equal(task.state, 'cancelled');
   });
 });

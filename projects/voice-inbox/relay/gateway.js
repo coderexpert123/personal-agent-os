@@ -418,10 +418,19 @@ export async function handleGateway(request, env, nowMs = Date.now()) {
   }
 
   if (path === '/callback' && request.method === 'GET') {
+    // A connect state never belongs on the sign-in path: forwarding it from
+    // here would hand a sign-in code to whoever rewrote `state`.
+    if ((url.searchParams.get('state') || '').startsWith('inst.')) return errorPage();
     if (!hmacBytes || !aesBytes) return notConfigured();
     const passKey = await passKeyOf(env);
     if (!passKey) return notConfigured();
     return handleCallback(request, env, { origin, url, nowSec, hmacBytes, aesBytes, passKey, fetchFn });
+  }
+
+  if (path === '/connect' && request.method === 'GET') {
+    // A connect redirect (never a sign-in) needs no gateway secret.
+    if (!(url.searchParams.get('state') || '').startsWith('inst.')) return errorPage();
+    return handleConnectForward(url, env);
   }
 
   if (path === '/app/return' && request.method === 'GET') return handleAppReturn(url, env);
@@ -452,6 +461,43 @@ export async function handleGateway(request, env, nowMs = Date.now()) {
   }
 
   return jsonResponse(404, { ok: false, error: 'not found' });
+}
+
+// §8b connect forward. One registered Google redirect URI serves every
+// instance: `state` = inst.<instance_id>.<nonce> names the instance, and the
+// target comes ONLY from the enrol index's pinned origins and that instance's
+// own descriptor, never from the request. The code is passed on, never
+// exchanged or stored here; the instance holds the PKCE verifier.
+const CONNECT_NONCE_RE = /^[A-Za-z0-9_-]{16,256}$/;
+
+async function handleConnectForward(url, env) {
+  const parts = url.searchParams.get('state').split('.');
+  if (parts.length !== 3) return errorPage();
+  const [, instanceId, nonce] = parts;
+  if (!INSTANCE_ID_RE.test(instanceId) || !CONNECT_NONCE_RE.test(nonce)) return errorPage();
+  if (!env.DIRECTORY) return errorPage();
+  let target;
+  try {
+    const origins = enrolledOriginsOf(await enrolIndexText(env, env.DIRECTORY), instanceId);
+    if (!origins) return errorPage();
+    const d = JSON.parse(await env.DIRECTORY.get('desc:' + instanceId));
+    target = [d?.relay_origin, d?.direct_origin].find((o) => typeof o === 'string' && origins.includes(o));
+  } catch {
+    return errorPage();
+  }
+  if (!target) return errorPage();
+  const q = new URLSearchParams();
+  for (const name of ['state', 'code', 'error']) {
+    if (url.searchParams.has(name)) q.set(name, url.searchParams.get(name));
+  }
+  return new Response(null, {
+    status: 302,
+    headers: [
+      ['location', `${target}/api/v1/auth/callback?${q}`],
+      ['cache-control', 'no-store'],
+      ['referrer-policy', 'no-referrer'],
+    ],
+  });
 }
 
 // §9 descriptor route (contract 3): enrol token = constant-time compare of

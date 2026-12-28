@@ -56,11 +56,21 @@ public final class DictationTextCleaner {
    */
   public static String combinedInsertText(String existing, String hint, String newText) {
     if (newText == null) return existing;
-    String ex = existing == null ? "" : existing.trim();
-    if (ex.isEmpty()) return newText;
-    if (hint != null && !hint.trim().isEmpty() && ex.equalsIgnoreCase(hint.trim())) return newText;
-    if (ex.equalsIgnoreCase("message")) return newText;
-    return existing + newText;
+    return fieldText(existing, hint, false) + newText;
+  }
+
+  /**
+   * What a field really holds (2026-12-24: typing on the phone kept WhatsApp's
+   * "Message" and typed after it). Returns "" when the field shows its hint, is
+   * null/blank, equals its hint, or is exactly "message" (WhatsApp's empty box,
+   * which does not report it as a hint); otherwise existing, untouched.
+   */
+  public static String fieldText(String existing, String hint, boolean showingHint) {
+    if (showingHint || existing == null) return "";
+    String ex = existing.trim();
+    if (ex.isEmpty() || ex.equalsIgnoreCase(MESSAGE)) return "";
+    if (hint != null && ex.equalsIgnoreCase(hint.trim())) return "";
+    return existing;
   }
 
   private static boolean isLowercaseAsciiLetter(char c) {

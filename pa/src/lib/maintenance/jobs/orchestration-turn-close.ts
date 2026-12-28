@@ -48,7 +48,8 @@
  * Without that the app answers "Nothing was running to stop" while a run
  * builds — the exact lie this job exists to prevent. The kill is gated on the
  * registry's own `live` flag: a cancelled turn whose run is already dead has
- * nothing to stop, and a stale row's recycled pid must never be killed.
+ * nothing to stop. `live` does not prove who holds the pid, so a holder born
+ * after the row's newest record is left alone.
  *
  * WHAT IT WRITES. The ledger, through `task_complete.py --task` — the same
  * spawn `decision-card.ts`'s `completeDecisionTask` uses, generalized into
@@ -82,7 +83,8 @@ import Database from 'better-sqlite3';
 import { log } from '../../log.js';
 import { paHome } from '../../../paths.js';
 import { killProcessTree } from '../../../process-tree.js';
-import { isDurableAwaitingHost, isProcessAlive, listWorkerPids, type WorkerPidEntry } from '../../../worker-pids.js';
+import { durableRunAwaitsHost, isProcessAlive, listWorkerPids, type WorkerPidEntry } from '../../../worker-pids.js';
+import { getProcessSnapshot, type ProcessRecord } from '../../../process-tree.js';
 import { collectDispatchAliveTargets, freshestSupervisionAgeMs } from './voice-inbox-fallback.js';
 import { voiceInboxLedgerPath, VOICE_INBOX_TERMINAL_STATES } from '../../voice-inbox-ledger.js';
 import { openReadonly } from '../../voice-inbox-transcribe.js';
@@ -101,6 +103,10 @@ export const JOB_EVERY_MS = DEAD_GRACE_MS;
  *  within the awareness window (2 h) of the lane's last write, so 24 h is
  *  comfortably past the point where a remembered close could matter. */
 export const CLOSED_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+/** How much later than a run's newest record its process may read as created. */
+const KILL_BORN_AFTER_SLACK_MS = 5_000;
+
 /** The served turn's worker counts as running only while its executor heartbeat
  *  is younger than this, so lingering children of a finished worker never hold
  *  a turn open forever. */
@@ -223,6 +229,8 @@ export function readTurnStates(
 
 export interface ServedWorkerLiveDeps {
   areProcessesAliveFn?: (pids: number[]) => Promise<Map<number, boolean>>;
+  /** Read only for a left run past the finished-run bound. */
+  getSnapshot?: () => Promise<ReadonlyMap<number, ProcessRecord>>;
 }
 
 /** Signal 0 per pid. Not `areProcessesAlive`: its Windows process query reads
@@ -244,7 +252,9 @@ export async function servedWorkerIsLive(
   if (!dispatchId) return false;
   const own = entries.filter((entry) => entry.dispatchId === dispatchId);
   if (own.length === 0) return false;
-  if (own.some((entry) => isDurableAwaitingHost(entry, now))) return true;
+  for (const entry of own) {
+    if (await durableRunAwaitsHost(entry, now, deps.getSnapshot ?? getProcessSnapshot)) return true;
+  }
   const alive = await collectDispatchAliveTargets(
     dispatchId,
     own,
@@ -369,6 +379,8 @@ export interface OrchestrationTurnCloseDeps {
   isServedWorkerLive?: (dispatchId: string | null, now: number) => Promise<boolean>;
   /** The stop-request kill. Default: `killProcessTree`. */
   killTree?: KillTreeFn;
+  /** Read before the stop-request kill. Default: a fresh process snapshot. */
+  getKillSnapshot?: () => Promise<ReadonlyMap<number, ProcessRecord>>;
   /** State file path for the close arm. Resolved at call time. */
   statePath?: () => string;
   /** State file path for the completion arm. Resolved at call time. */
@@ -399,6 +411,7 @@ export async function runOrchestrationTurnClose(
   const read = deps.readLiveAsyncWork ?? readLiveAsyncWork;
   const closeTask = deps.closeTask ?? defaultCloseTask;
   const killTree = deps.killTree ?? killProcessTree;
+  const getKillSnapshot = deps.getKillSnapshot ?? (() => getProcessSnapshot(undefined, true));
   const isServedWorkerLive = deps.isServedWorkerLive ?? defaultIsServedWorkerLive;
   const queueVerificationTurn = deps.queueVerificationTurn ?? defaultQueueVerificationTurn;
 
@@ -476,18 +489,29 @@ export async function runOrchestrationTurnClose(
     if (turn.state === 'cancelled') {
       // §2.5's cancel binding: the stop control POSTs the cancel, so a
       // cancelled served turn IS a stop request. Kill before anything
-      // else — and only when the registry itself proved the run live, so a
-      // stale row's recycled pid is never killed.
+      // else, and only on a live row. `live` says no more than that the pid is
+      // alive, so the holder is checked: the run wrote its newest record
+      // (`lastTransitionAt`, the one `pid` comes from) while alive, and a
+      // process born after that is somebody else.
       if (row.live === true && typeof row.pid === 'number' && row.pid > 0) {
-        try {
-          killTree(row.pid);
-          killedPids.push(row.pid);
-        } catch (err) {
-          log('warn', MODULE, 'failed to stop the run behind a cancelled served turn', {
+        const createdMs = (await getKillSnapshot().catch(() => undefined))?.get(row.pid)?.createdMs;
+        if (createdMs !== undefined && createdMs > Date.parse(row.lastTransitionAt) + KILL_BORN_AFTER_SLACK_MS) {
+          log('warn', MODULE, 'not stopping a pid that another process holds now', {
             taskId,
             pid: row.pid,
-            error: err instanceof Error ? err.message : String(err),
+            lastTransitionAt: row.lastTransitionAt,
           });
+        } else {
+          try {
+            killTree(row.pid);
+            killedPids.push(row.pid);
+          } catch (err) {
+            log('warn', MODULE, 'failed to stop the run behind a cancelled served turn', {
+              taskId,
+              pid: row.pid,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
       }
       if (state.deadSince[taskId] !== undefined) {
@@ -765,7 +789,7 @@ export const orchestrationTurnCloseJob: MaintenanceJob = {
   host: 'pa',
   everyMs: JOB_EVERY_MS,
   description:
-    'Closes the OPERATOR turn a detached free stack waterfall run serves when the run DIED (async-work-visibility WP-2, SPEC §2.5; reattached 2026-10-28 when the dedicated orchestration turn retired). A waterfall run is an internal construct of the operator turn: its progress posts into that turn\'s task id (LANE_TASK_ID) and it closes nothing itself — a turn left open behind a dead run would show "working" forever. Every 5 minutes this job reads the async-work registry (readLiveAsyncWork over ~/.pa/observations/*.jsonl) and closes the turn every dead row names (row.taskId = LANE_TASK_ID = the operator turn the run belongs to) — the registry proves liveness from the run dispatch file\'s freshness and its pid, never from the executor\'s own say-so. The row must read dead on TWO consecutive passes at least 5 minutes apart (~/.pa/orchestration-turn-close-state.json), because lane-silence-watchdog kills and RELAUNCHES a silent lane and a relaunch writes a new pid; a row that reads live again clears the window. A turn whose ledger state is already cancelled is the app\'s stop control (recordFooter POSTs /tasks/<id>/cancel), so the job kills the row\'s pid before anything else — gated on the registry\'s live flag so a stale row\'s recycled pid is never killed. A turn whose own worker is still running (worker_dispatch_id in the worker-pids registry) is never closed, and the dead-reading window belongs to one run. A turn already terminal is skipped (the orchestrating worker\'s own answer is history), and a closed turn is remembered for 24 h so a registry row outliving its close is not re-closed. The close text comes from the row alone (finished / finished-but-escalated / stopped before it finished, plus the last brief\'s display name) and is written through task_complete.py --task, the same spawn decision-card.ts uses (completeVoiceTask); task mode resolves the tenant from the row. Non-destructive (it writes the ledger, deletes no data), sheddable.',
+    'Closes the OPERATOR turn a detached free stack waterfall run serves when the run DIED (async-work-visibility WP-2, SPEC §2.5; reattached 2026-10-28 when the dedicated orchestration turn retired). A waterfall run is an internal construct of the operator turn: its progress posts into that turn\'s task id (LANE_TASK_ID) and it closes nothing itself — a turn left open behind a dead run would show "working" forever. Every 5 minutes this job reads the async-work registry (readLiveAsyncWork over ~/.pa/observations/*.jsonl) and closes the turn every dead row names (row.taskId = LANE_TASK_ID = the operator turn the run belongs to) — the registry proves liveness from the run dispatch file\'s freshness and its pid, never from the executor\'s own say-so. The row must read dead on TWO consecutive passes at least 5 minutes apart (~/.pa/orchestration-turn-close-state.json), because lane-silence-watchdog kills and RELAUNCHES a silent lane and a relaunch writes a new pid; a row that reads live again clears the window. A turn whose ledger state is already cancelled is the app\'s stop control (recordFooter POSTs /tasks/<id>/cancel), so the job kills the row\'s pid before anything else — on a live row, and never a process born after the row\'s newest record (the number has been reused). A turn whose own worker is still running (worker_dispatch_id in the worker-pids registry) is never closed, and the dead-reading window belongs to one run. A turn already terminal is skipped (the orchestrating worker\'s own answer is history), and a closed turn is remembered for 24 h so a registry row outliving its close is not re-closed. The close text comes from the row alone (finished / finished-but-escalated / stopped before it finished, plus the last brief\'s display name) and is written through task_complete.py --task, the same spawn decision-card.ts uses (completeVoiceTask); task mode resolves the tenant from the row. Non-destructive (it writes the ledger, deletes no data), sheddable.',
   destructive: false,
   shedWhenDegraded: true,
   targets: [],

@@ -18,6 +18,8 @@ export interface JwtSessionClaims {
   iss: 'voice-inbox';
   sub: string;
   iat: number;
+  /** Issue time in ms: orders a sign-in against a revocation inside one second. */
+  iat_ms?: number;
   exp: number;
   jti?: string;
 }
@@ -96,5 +98,6 @@ export function verifyJwt(
   if (c.exp + EXPIRY_LEEWAY_SECONDS < nowSeconds) return undefined;
   const out: JwtSessionClaims = { iss: 'voice-inbox', sub: c.sub, iat: c.iat, exp: c.exp };
   if (typeof c.jti === 'string') out.jti = c.jti;
+  if (typeof c.iat_ms === 'number' && Number.isFinite(c.iat_ms)) out.iat_ms = c.iat_ms;
   return out;
 }

@@ -16,6 +16,7 @@ public final class SetupPromptTest {
     testShouldShowToggleOnBlocked();
     testShouldShowNeverSet();
     testDeferForA11yBind();
+    testWantsSignInCard();
 
     System.out.println((failures == 0 ? "PASS" : "FAIL") + " - " + checks + " checks, " + failures + " failed");
     if (failures > 0) System.exit(1);
@@ -44,6 +45,14 @@ public final class SetupPromptTest {
     check("toggle on + overlay missing + a11y granted", SetupPrompt.shouldShow(true, true, false, true));
     check("toggle on + a11y missing + overlay granted", SetupPrompt.shouldShow(true, true, true, false));
     check("toggle on + both missing", SetupPrompt.shouldShow(true, true, false, false));
+  }
+
+  private static void testWantsSignInCard() {
+    check("no current profile, in front, idle -> card", SetupPrompt.wantsSignInCard(true, true, false, false));
+    check("a current profile -> no card", !SetupPrompt.wantsSignInCard(false, true, false, false));
+    check("not in front -> no card", !SetupPrompt.wantsSignInCard(true, false, false, false));
+    check("a hand-off running -> no card", !SetupPrompt.wantsSignInCard(true, true, true, false));
+    check("the picker or a sub-dialog open -> no card", !SetupPrompt.wantsSignInCard(true, true, false, true));
   }
 
   private static void testDeferForA11yBind() {

@@ -524,7 +524,8 @@ const RAW_HTML_ESTIMATE_LINES = 12;
 // (attributeFilter now covers the nav attributes) apply the same rewrite —
 // setAttributeNode is closed by the MO attribute backstop. Location itself
 // is UNFORGEABLE (the ruling says do not try): location.href/assign/
-// replace are a measured residual.
+// replace cannot be patched in the page; the route's connection-allowlist
+// header stops them in Chrome 152+, not in Firefox or Safari.
 // Every step is individually try/catch'd and
 // every patch lands FROZEN (non-configurable, non-writable — the ruling's
 // anti-tamper clause); re-entry is refused when the realm's own

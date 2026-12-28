@@ -87,6 +87,21 @@ describe('watch origin task (WP-01)', () => {
     );
   });
 
+  it('a lane worker must name the conversation; outside a worker nothing changes', async () => {
+    const priorTask = process.env.PA_TASK_ID;
+    delete process.env.PA_TASK_ID;
+    try {
+      const args = ['add', '--desc', 'the build', '--type', 'file_exists', '--path', join(dir, 'done.txt'), '--chat-id', '999'];
+      assert.equal(await watchCommand(args, { PA_WORKER_RESOURCE: 'pwa-0_1-th2' }), 2);
+      assert.equal((await listWatchJobs()).length, 0);
+      assert.equal(await watchCommand([...args, '--origin-task', ORIGIN], { PA_WORKER_RESOURCE: 'pwa-0_1-th2' }), 0);
+      assert.equal(await watchCommand(args, {}), 0);
+      assert.equal((await listWatchJobs()).length, 2);
+    } finally {
+      if (priorTask !== undefined) process.env.PA_TASK_ID = priorTask;
+    }
+  });
+
   it('an origin-less watch writes a store row with no originTaskId field', async () => {
     await addWatchJob(baseInput(dir));
     const raw = await readFile(watchJobsPath(), 'utf8');

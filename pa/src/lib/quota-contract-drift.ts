@@ -4,8 +4,8 @@
  *
  * Provider contract drift degrades a worker's rate-limit parsing to silent
  * misses (`rate-limit-unparseable.jsonl` rows) — fail-closed and safe, but
- * invisible. This module carries the three pieces of the self-heal loop that
- * stay deterministic:
+ * invisible. This module carries the deterministic pieces of the self-heal
+ * loop:
  *
  *  1. **Catalog** — `rate-limit-classification-catalog.json`, per worker the
  *     last time `classifyRateLimit` produced a REAL classification
@@ -18,24 +18,13 @@
  *     classifications in the window for a catalog that previously
  *     classified). Pure function; the D11 detector in systemic-log-detectors
  *     feeds it the parsed ledger rows.
- *  3. **Draft seam** — `draftQuotaContractPatch` turns a drifted worker plus
- *     an LLM-drafted parser patch into a `DraftProposal` via drafts.ts's
- *     saveDraft, PENDING, target_kind 'subsystem', family
- *     'quota-contract-drift', code_target 'pa/src/rate-limits.ts'. It NEVER
- *     applies anything: subsystem proposals are report-only unless the family
- *     is allowlisted in self-improver `autoApplyFamilies` (empty by default),
- *     and even an allowlisted apply runs the code-fixer's validation floor
- *     (build + scoped suites + revert-on-regression). The LLM drafts; the
- *     deterministic floor commits (spec hard constraint).
- *
- * The nightly live-probe/diff/draft invocation (spec WP-2) wires the
- * self-improver RCA path to `draftQuotaContractPatch`; the detectors and the
- * review flow above it are shared machinery this module does not duplicate.
+ *  3. **Fix** — there is no separate drafter. The family goes through the same
+ *     root-cause step as every systemic family; when that names a code defect,
+ *     the operator's "Fix tonight" lets the code fixer try the family once,
+ *     under its build, test and revert floor.
  */
 import { readFile } from 'fs/promises';
 import { join } from 'path';
-import type { DraftProposal } from '../types.js';
-import { uniqueDraftName, saveDraft, isDuplicate } from '../drafts.js';
 import { writeJsonAtomic } from './atomic-write.js';
 
 /** Catalog file under PA_HOME — the "previously classified" baseline. */
@@ -163,63 +152,4 @@ export function evaluateQuotaContractDrift(opts: {
     });
   }
   return drifted;
-}
-
-export interface QuotaContractPatchDraftInput {
-  worker: string;
-  misses: number;
-  lastClassifiedAt: string;
-  evidence: string[]; // redacted raw excerpts of the miss samples
-  /** The LLM-drafted parser patch text (diagnosis + patch + can-fail tests +
-   *  spec §12 amendment). Passed in by the caller — this module never runs an
-   *  LLM and never writes the live tree. */
-  draftedPatch: string;
-}
-
-export interface QuotaContractPatchDraftResult {
-  name: string;
-  status: 'saved' | 'duplicate-skipped';
-  /** The full proposal, for the caller to hand straight to gateAndApprove (the
-   *  proposal's target metadata lives in memory — DraftMeta on disk does not
-   *  carry target_kind/family/code_target). */
-  proposal: DraftProposal;
-}
-
-/**
- * Land an LLM-drafted parser patch as a PENDING DraftProposal. Behind the
- * validation floor by construction: nothing here deploys, approves or applies
- * — the self-improver's gates (report-only unless the family is allowlisted,
- * code-fixer floors on apply) and the operator's existing review flow decide.
- */
-export async function draftQuotaContractPatch(input: QuotaContractPatchDraftInput): Promise<QuotaContractPatchDraftResult> {
-  const name = await uniqueDraftName(`quota-contract-${input.worker}-parser-fix`);
-  const prompt = [
-    `Quota contract drift: worker '${input.worker}' classified rate-limit output normally until`,
-    `${input.lastClassifiedAt}, then produced ${input.misses} consecutive unparseable misses`,
-    `(family ${QUOTA_CONTRACT_DRIFT_FAMILY}). The provider's error contract likely changed.`,
-    '',
-    'Miss evidence (redacted raw excerpts, oldest first):',
-    ...(input.evidence.length > 0 ? input.evidence.map((e) => `- ${e}`) : ['- (none captured)']),
-    '',
-    'LLM-drafted parser patch (apply ONLY via the validation floor — never by hand):',
-    input.draftedPatch,
-  ].join('\n');
-
-  const proposal: DraftProposal = {
-    name,
-    reason: `${QUOTA_CONTRACT_DRIFT_FAMILY}: ${input.worker} parser produced 0 classifications for ${input.misses} ledger misses (last classified ${input.lastClassifiedAt})`,
-    source_message_ids: [],
-    frontmatter: {},
-    prompt,
-    target_skill: 'rate-limits',
-    target_kind: 'subsystem',
-    family: QUOTA_CONTRACT_DRIFT_FAMILY,
-    code_target: 'pa/src/rate-limits.ts',
-  };
-
-  if (await isDuplicate(proposal)) {
-    return { name, status: 'duplicate-skipped', proposal };
-  }
-  await saveDraft(proposal, 'failure');
-  return { name, status: 'saved', proposal };
 }

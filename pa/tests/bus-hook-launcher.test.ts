@@ -34,6 +34,8 @@ function runLauncher(args: string[], env: Record<string, string | undefined>, st
     // Python's text-mode stdio writes CRLF on Windows; the notice text itself is what is asserted.
     child.on('close', (code) => resolve({ code: code ?? -1, stdout: stdout.replace(/\r\n/g, '\n'), stderr: stderr.replace(/\r\n/g, '\n') }));
     child.on('error', (err) => resolve({ code: -1, stdout, stderr: stderr + String(err) }));
+    // A launcher with nothing to run exits without reading its input.
+    child.stdin.on('error', () => {});
     child.stdin.write(stdin);
     child.stdin.end();
   });

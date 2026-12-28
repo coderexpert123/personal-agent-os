@@ -12,6 +12,8 @@ name = "voice-inbox-relay"
 main = "worker.js"
 compatibility_date = "2026-09-01"
 workers_dev = true
+# Preview addresses stay off: each version would get an extra public door to the same data.
+preview_urls = false
 
 [[durable_objects.bindings]]
 name = "MAILBOX"

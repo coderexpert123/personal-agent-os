@@ -15,12 +15,12 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { paHome } from '../../../paths.js';
-import { loadConfig } from '../../../config.js';
 import { writeFileAtomic } from '../../atomic-write.js';
 import { resolvePythonCommand } from '../../python.js';
 import { addOwnResults, buildModelScores } from '../../model-router/model-scores-build.js';
 import type { FetchJson } from '../../model-router/model-scores-build.js';
 import { modelScoresPath, ownResultsPath, readScoreBook } from '../../model-router/model-scores.js';
+import { shadowLogPath } from '../../model-router/shadow.js';
 import { frameworkRootSync } from '../../roots.js';
 import type { MaintenanceJob, MaintenanceJobContext, MaintenanceJobResult } from '../types.js';
 
@@ -55,11 +55,6 @@ async function vaultKey(): Promise<string | undefined> {
   }
 }
 
-async function shadowLog(): Promise<string> {
-  const fallback = join(paHome(), 'model-router-shadow.jsonl');
-  try { return (await loadConfig()).model_router?.shadow_path ?? fallback; } catch { return fallback; }
-}
-
 async function readLines(path: string): Promise<string[]> {
   const out: string[] = [];
   try {
@@ -74,7 +69,7 @@ export async function runModelScoresRefresh(ctx: MaintenanceJobContext, deps: Mo
   const scores = await buildModelScores({ previous: book.scores, get: deps.get ?? getJson, ...(apiKey ? { apiKey } : {}), now: ctx.now });
   const models = Object.keys(scores.models).length;
   if (models > 0) await writeFileAtomic(modelScoresPath(), JSON.stringify(scores));
-  const own = addOwnResults(book.own, await readLines(await (deps.shadowPath ?? shadowLog)()), ctx.now);
+  const own = addOwnResults(book.own, await readLines(await (deps.shadowPath ?? shadowLogPath)()), ctx.now);
   if (own.added > 0) await writeFileAtomic(ownResultsPath(), JSON.stringify(own.file));
   return { touched: models > 0 ? 1 : 0, detail: { models, sources: scores.sources, ownAdded: own.added } };
 }

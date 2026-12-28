@@ -164,6 +164,13 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at   TEXT NOT NULL,
   last_seen_at TEXT
 );
+-- v36: revoked sessions. token_hash NULL = every token of the tenant issued up to revoked_at.
+CREATE TABLE IF NOT EXISTS session_revocations (
+  tenant_id  TEXT NOT NULL,
+  token_hash TEXT,
+  revoked_at TEXT NOT NULL                   -- ISO-8601 Z, millisecond
+);
+CREATE INDEX IF NOT EXISTS session_revocations_tenant ON session_revocations(tenant_id);
 CREATE TABLE IF NOT EXISTS pairing_codes (
   code_hash        TEXT PRIMARY KEY,           -- sha256 hex of the 8-char code
   telegram_user_id INTEGER NOT NULL,
@@ -222,7 +229,7 @@ CREATE TABLE IF NOT EXISTS followups (
   tenant_id       TEXT NOT NULL,
   conversation_id TEXT NOT NULL,
   seq             INTEGER NOT NULL,        -- send order within the conversation
-  requested       TEXT NOT NULL,           -- auto | queue | redirect | ask | answer (the operator's pick)
+  requested       TEXT NOT NULL,           -- auto | queue | redirect | ask | answer | work | work_now | redo_now (the operator's pick)
   kind            TEXT,                    -- queue | redirect | ask | answer (decided)
   decided_by      TEXT,                    -- operator | brain | fallback
   rung            TEXT,                    -- typesafe | model | groq (which model answered)
@@ -342,6 +349,8 @@ EXPECTED_TARGET_TEXT = (
     "If a tool needs authorization (URL, code, key, password, or an "
     "unanswerable yes/no): pa auth request with the shape, pa auth wait, "
     "then re-run non-interactively — never stall or ask in chat. "
+    "Look for a saved login first: pa/scripts/credential_vault.py list; "
+    "codes: totp_code.py. "
     "Choose the topic autonomously — never ask which (torn: the closest "
     "match; state the reason); if it proves wrong mid-task, move it "
     "silently: "
@@ -4071,7 +4080,16 @@ def test_input_form_validator_mirror():
         ("step not an object", bad(None)),
         ("step array", bad([42])),
         ("step with non-string id", bad({"id": {}})),
+        ("unknown step type", bad({"id": "x", "title": "t", "decide": "d", "type": "date"})),
+        ("text step with options", bad({**plain, "type": "text"})),
+        ("locked with type", bad({**locked, "type": "text"})),
     ]
+    typed = [{"id": "w", "title": "t", "decide": "d", "type": "text"},
+             {"id": "f", "title": "t", "decide": "d", "type": "file"},
+             {**plain, "type": "choice"}]
+    assert task_input.validate_request("form", "p", {"steps": typed}) is None
+    assert task_input.validate_form_steps([{"id": "x", "title": "t", "decide": "d", "type": "date"}]) == \
+        "params.steps[0].type must be one of choice, text, file"
     for name, params in cases:
         error = task_input.validate_request("form", "p", params)
         assert error is not None, f"case {name!r} was accepted"
@@ -6428,7 +6446,7 @@ def test_route_feedback_conversation_framing(tmp_path, monkeypatch):
     assert len(entries) == 1
     framing = (route_task.build_feedback_framing(
         "vi-aaaaaaaaaaaa", "Strava caption", "conversation")
-        + " " + route_task.FEEDBACK_TURN_CONTRACT)
+        + " " + route_task.FEEDBACK_TITLE_RULE + route_task.FEEDBACK_TURN_CONTRACT)
     # Feedback now carries the referenced conversation's briefing (a lookup
     # reference, not inlined turns) so the worker has context about what the
     # feedback is about. Computed dynamically (see _expected_route_briefing):
@@ -6476,7 +6494,7 @@ def test_route_feedback_task_framing(tmp_path, monkeypatch):
     assert len(entries) == 1
     framing = (route_task.build_feedback_framing(
         "vi-bbbbbbbbbbbb", "Say \"hi\" <again>", "task")
-        + " " + route_task.FEEDBACK_TURN_CONTRACT)
+        + " " + route_task.FEEDBACK_TITLE_RULE + route_task.FEEDBACK_TURN_CONTRACT)
     # Feedback now carries the referenced conversation's briefing (a lookup
     # reference, not inlined turns) so the worker has context about what the
     # feedback is about. Computed dynamically (see _expected_route_briefing):
@@ -7679,9 +7697,87 @@ def test_is_feedback_shaped_text_vectors():
         ("is it done?", False),
         ("", False),
         (None, False),
+        # System-written turns are never operator feedback (cr-5f3ee448).
+        ("Automatic follow-up [cr-5f3ee448]: Rohan reply on review feedback. It resumes on its own once its waiting condition is met. If you are the resumed worker, run: python \"/Users/example/pa-framework/projects/reminders/condition_resume.py\" check --id cr-5f3ee448 and follow the printed instructions.", False),
+        ("The background work you started has finished. feedback for the worker", False),
+        ("feedback on the automatic follow-up in this thread", True),
     ]
     for text, expected in cases:
         assert route_task.is_feedback_shaped_text(text) is expected, text
+
+
+# Brief 02: a turn the SYSTEM wrote (task.received origin "system") is never
+# feedback-shaped, whatever it says. Rows come from the real producer,
+# create_conversation_task.py, not a hand-inserted event.
+ORIGIN_PARENT = "vi-" + "7c" * 6
+ORIGIN_TEXT = "Check the feedback on this thread"
+
+
+def _origin_turn(tmp_path, monkeypatch, origin):
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    monkeypatch.delenv("PA_WORKER_DISPATCH_ID", raising=False)
+    db_path = make_ledger(tmp_path)
+    seed_task(db_path, task_id=ORIGIN_PARENT, state="done",
+              conversation_id=ORIGIN_PARENT, request_text="earlier work",
+              created_at="2026-09-01T00:00:00.000Z")
+    seed_two_topics(tmp_path)
+    result = create_conversation_task.create_conversation_task(
+        ORIGIN_PARENT, ORIGIN_TEXT, origin=origin)
+    assert result["ok"], result
+    return db_path, result["task_id"]
+
+
+def _sql(db_path, statement, *params):
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute(statement, params)
+    conn.close()
+
+
+def _routed_text(tmp_path, task_id, self_reroute=False, db_path=None):
+    extra = []
+    if self_reroute:
+        _sql(db_path, "UPDATE tasks SET state = 'running', routed_to = ? WHERE task_id = ?",
+             TOPIC_KEY_A, task_id)
+        extra = ["--self-reroute"]
+    proc = run_script("route_task.py", "--task", task_id, "--topic", TOPIC_KEY_B,
+                      "--reason", "origin case", *extra, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    entries = read_queue(tmp_path)
+    assert len(entries) == 1
+    return entries[0]["text"]
+
+
+@pytest.mark.parametrize("self_reroute", [False, True])
+@pytest.mark.parametrize("origin", ["system", "operator"])
+def test_feedback_shape_honours_turn_origin(tmp_path, monkeypatch, origin, self_reroute):
+    db_path, task_id = _origin_turn(tmp_path, monkeypatch, origin)
+    text = _routed_text(tmp_path, task_id, self_reroute, db_path)
+    if origin == "system":
+        assert route_task.FEEDBACK_TURN_CONTRACT not in text
+        assert route_task.MACHINE_TURN_FRAMING in text
+        assert route_task.MACHINE_WORK_CONTRACT in text
+        assert "operator's request text" not in text
+    else:
+        assert text.count(route_task.FEEDBACK_TURN_CONTRACT) == 2
+
+
+def test_feedback_shape_unreadable_origin_payload_fails_open(tmp_path, monkeypatch):
+    db_path, task_id = _origin_turn(tmp_path, monkeypatch, "system")
+    _sql(db_path, "UPDATE events SET payload_json = 'not json'"
+                  " WHERE task_id = ? AND kind = 'task.received'", task_id)
+    text = _routed_text(tmp_path, task_id)
+    assert text.count(route_task.FEEDBACK_TURN_CONTRACT) == 2
+
+
+@pytest.mark.parametrize("self_reroute", [False, True])
+def test_explicit_feedback_keeps_contract_on_system_turn(tmp_path, monkeypatch, self_reroute):
+    db_path, task_id = _origin_turn(tmp_path, monkeypatch, "system")
+    # The marker counts only on a conversation root (effective_feedback_about).
+    _sql(db_path, "UPDATE tasks SET conversation_id = task_id, feedback_about = ?"
+                  " WHERE task_id = ?", ORIGIN_PARENT, task_id)
+    text = _routed_text(tmp_path, task_id, self_reroute, db_path)
+    assert text.count(route_task.FEEDBACK_TURN_CONTRACT) == 2
 
 
 def test_work_contract_for_framing():
@@ -7785,9 +7881,9 @@ def test_resume_feedback_request_keeps_execute_order(tmp_path, monkeypatch):
 
 def test_self_reroute_preserves_feedback_turn_contract(tmp_path, monkeypatch):
     """A mid-task --self-reroute must not silently downgrade a feedback turn
-    back into a work order — byte-parity with the API reroute path
-    (rerouteHandler → buildTargetInjectionText), which renders the same
-    parenthetical framing + contract for the same task row."""
+    back into a work order. The API reroute path (rerouteHandler →
+    buildTargetInjectionText) renders the same parenthetical framing + contract
+    for the same task row; only this script adds FEEDBACK_TITLE_RULE."""
     monkeypatch.setenv("PA_HOME", str(tmp_path))
     db_path = make_ledger(tmp_path)
     seed_task(db_path, state="running", routed_to=TOPIC_KEY_A,
@@ -7804,7 +7900,7 @@ def test_self_reroute_preserves_feedback_turn_contract(tmp_path, monkeypatch):
     text = entries[0]["text"]
     contract = route_task.FEEDBACK_TURN_CONTRACT
     assert ("(operator feedback about voice-inbox conversation vi-aaaaaaaaaaaa) "
-            + contract
+            + route_task.FEEDBACK_TITLE_RULE + contract
             + "[Voice task vi-abababababab routed from inbox — reason: better fit (task moved here mid-task — continue the running work, do not start over)] This task arrives") in text
     assert contract + "Run first:" in text
     assert "Execute exactly" not in text
@@ -7862,6 +7958,23 @@ def test_notif_latest_answer_with_short(tmp_path, monkeypatch):
     assert body.startswith("Go with the Hyundai Creta"), f"body must start with answer, got: {body!r}"
     assert "Comparing three SUVs" in body, f"body must contain recap, got: {body!r}"
     assert len(body) <= 140, f"body must be <=140 chars, got {len(body)}"
+
+
+def test_untitled_completion_ping_opens_its_own_conversation(tmp_path, monkeypatch):
+    """`pa ping` groups notifications by link, else by title: two untitled
+    completions share the title Ready, so without the link the second one would
+    silently replace the first."""
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    log_file = tmp_path / "attention.log"
+    monkeypatch.setenv("PA_ATTENTION_LOG", str(log_file))
+    db_path = make_case(tmp_path, monkeypatch, task_state="running")
+    conn = sqlite3.connect(db_path)
+    (conversation,) = conn.execute("SELECT conversation_id FROM tasks WHERE task_id = ?", (TASK_ID,)).fetchone()
+    conn.close()
+    proc = run_script("task_complete.py", "--task", TASK_ID, "--summary", "The cab is booked.", pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    logged = json.loads(log_file.read_text(encoding="utf-8").splitlines()[-1])
+    assert (logged["title"], logged.get("url")) == ("Ready", f"./#c={conversation}")
 
 
 def test_notif_latest_answer_long_short_with_recap(tmp_path, monkeypatch):
@@ -7953,3 +8066,121 @@ def test_route_clamp_incident_2026_11_04_voice_ask_rides_in_full():
         # (d) no STEER_REQUEST_POINTER in the clamped request
         pointer = route_task.STEER_REQUEST_POINTER.format(repo=repo, task_id=task_id)
         assert pointer not in clamped, f"{task_id}: pointer leaked into clamped request"
+
+
+# --- feedback mark survives retries and replays (brief 03, 2026-12-25) -------
+
+def _stamped_retry(tmp_path, monkeypatch, *, stamped: bool, state: str = "received",
+                   routed_to: str | None = None) -> tuple[Path, str]:
+    """A failed root feedback turn and its retry. createTask is TS-only, so the
+    stamp is seeded here under the key ledger.ts writes (pinned below)."""
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    monkeypatch.delenv("PA_WORKER_DISPATCH_ID", raising=False)
+    db_path = make_ledger(tmp_path)
+    root, about = "vi-" + "1a" * 6, "vi-" + "2b" * 6
+    seed_task(db_path, task_id=root, state="failed", feedback_about=about,
+              created_at="2026-09-01T00:00:00.000Z")
+    seed_task(db_path, state=state, conversation_id=root, feedback_about=about,
+              routed_to=routed_to)
+    payload = {"source": "text", "retry_of": root}
+    if stamped:
+        payload["carries_feedback"] = True
+    _sql(db_path, "INSERT INTO events (tenant_id, task_id, ref_id, kind, summary, payload_json, ts)"
+                  " VALUES (?, ?, 's-0000000000fb', 'task.received', NULL, ?, ?)",
+         TENANT_ID, TASK_ID, json.dumps(payload), iso_now())
+    seed_conversation_meta(db_path, root, title="Printer setup")
+    seed_two_topics(tmp_path)
+    return db_path, about
+
+
+def test_feedback_stamp_key_matches_ledger_ts():
+    assert "receivedPayload.carries_feedback = true" in LEDGER_TS.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("self_reroute", [False, True])
+def test_feedback_stamped_retry_keeps_framing_and_work_contract(tmp_path, monkeypatch, self_reroute):
+    db_path, about = _stamped_retry(
+        tmp_path, monkeypatch, stamped=True,
+        state="running" if self_reroute else "received",
+        routed_to=TOPIC_KEY_A if self_reroute else None)
+    argv = ["--task", TASK_ID, "--topic", TOPIC_KEY_B, "--reason", "replay"]
+    if self_reroute:
+        argv.append("--self-reroute")
+    proc = run_script("route_task.py", *argv, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    text = read_queue(tmp_path)[-1]["text"]
+    assert f"(operator feedback about voice-inbox conversation {about}" in text
+    assert text.count(route_task.FEEDBACK_TURN_CONTRACT) == 2
+    assert "Execute exactly" not in text
+    # A retry never renames the conversation it retries in.
+    meta = fetch_one(db_path, "SELECT title FROM conversation_meta")
+    assert meta["title"] == "Printer setup"
+
+
+def test_feedback_unstamped_retry_is_a_work_order(tmp_path, monkeypatch):
+    _stamped_retry(tmp_path, monkeypatch, stamped=False)
+    proc = run_script("route_task.py", "--task", TASK_ID, "--topic", TOPIC_KEY_B,
+                      "--reason", "replay", pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    text = read_queue(tmp_path)[-1]["text"]
+    assert route_task.FEEDBACK_TURN_CONTRACT not in text
+    assert "Execute exactly" in text
+
+
+@pytest.mark.parametrize("marker", [True, False])
+def test_feedback_mark_survives_a_continues_move(tmp_path, monkeypatch, marker):
+    """--continues moves a root feedback message into an older conversation: it
+    stops being a root, so a later replay needs the stamp. A follow-up that only
+    inherited feedback_about must not gain it."""
+    monkeypatch.delenv("PA_WORKER_DISPATCH_ID", raising=False)
+    db_path = make_case(tmp_path, monkeypatch)
+    seed_two_topics(tmp_path)
+    parent, about = "vi-" + "11" * 6, "vi-" + "2b" * 6
+    seed_task(db_path, task_id=parent, state="done", request_text="parent request")
+    _sql(db_path, "UPDATE tasks SET feedback_about = ?, conversation_id = ? WHERE task_id = ?",
+         about, TASK_ID if marker else "vi-" + "3c" * 6, TASK_ID)
+    _sql(db_path, "INSERT INTO events (tenant_id, task_id, ref_id, kind, summary, payload_json, ts)"
+                  " VALUES (?, ?, 's-0000000000fc', 'task.received', NULL, ?, ?)",
+         TENANT_ID, TASK_ID, json.dumps({"source": "text"}), iso_now())
+
+    proc = run_script("route_task.py", "--task", TASK_ID, "--topic", TOPIC_KEY_A,
+                      "--reason", "joins", "--continues", parent, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert fetch_one(db_path, "SELECT conversation_id FROM tasks WHERE task_id = ?",
+                     (TASK_ID,))["conversation_id"] == parent
+
+    _sql(db_path, "UPDATE tasks SET state = 'running' WHERE task_id = ?", TASK_ID)
+    proc = run_script("route_task.py", "--task", TASK_ID, "--topic", TOPIC_KEY_B,
+                      "--reason", "replay", "--self-reroute", pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    text = read_queue(tmp_path)[-1]["text"]
+    assert text.count(route_task.FEEDBACK_TURN_CONTRACT) == (2 if marker else 0)
+    assert ("Execute exactly" in text) is not marker
+
+
+# --- a bundle is judged only on the operator's words (brief 04, 2026-12-25) --
+
+@pytest.mark.parametrize("self_reroute", [False, True])
+@pytest.mark.parametrize("words,stamp", [
+    ("[Batched: 2 messages]\n\nCheck the feedback on this worker\n\nbook the cab", False),
+    ("[Batched: 2 messages]\n\nfeedback: your worker got this wrong\n\nthe run finished", True),
+])
+def test_feedback_shape_reads_the_bundle_stamp(tmp_path, monkeypatch, words, stamp, self_reroute):
+    """createTask is TS-only, so the stamp is seeded under the key it writes."""
+    assert "receivedPayload.feedback_shaped = " in LEDGER_TS.read_text(encoding="utf-8")
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    monkeypatch.delenv("PA_WORKER_DISPATCH_ID", raising=False)
+    db_path = make_ledger(tmp_path)
+    seed_task(db_path, request_text=words, state="running" if self_reroute else "received",
+              routed_to=TOPIC_KEY_A if self_reroute else None)
+    _sql(db_path, "INSERT INTO events (tenant_id, task_id, ref_id, kind, summary, payload_json, ts)"
+                  " VALUES (?, ?, 's-0000000000fc', 'task.received', NULL, ?, ?)",
+         TENANT_ID, TASK_ID, json.dumps({"source": "text", "feedback_shaped": stamp}), iso_now())
+    seed_two_topics(tmp_path)
+    argv = ["--task", TASK_ID, "--topic", TOPIC_KEY_B, "--reason", "bundle"]
+    if self_reroute:
+        argv.append("--self-reroute")
+    proc = run_script("route_task.py", *argv, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    text = read_queue(tmp_path)[-1]["text"]
+    assert text.count(route_task.FEEDBACK_TURN_CONTRACT) == (2 if stamp else 0)

@@ -121,6 +121,8 @@ export interface RestartAdoptionDeps {
   /** Optional: the machine's boot instant in ms (tests inject a fixed value;
    *  production leaves it undefined → machineBootTimeMs() at compose time). */
   bootTimeMs?: number;
+  /** Injectable for tests; see redispatchLaneRecord. */
+  sessionHasAnswer?: (session: NonNullable<ThreadRecord['session']>, cwd?: string) => Promise<boolean>;
 }
 
 export interface RestartAdoptionOutcome {
@@ -195,26 +197,11 @@ function rebootNoteForRecord(rec: ThreadRecord, bootTimeMs: number): string | un
   return undefined;
 }
 
-/** The in-flight note (2026-12-18, vi-f4dfa12b8f79). A lane record is reused
- *  for the conversation's later messages: they arrive as queued input, so the
- *  record's goal stays its FIRST turn while voiceTaskIds moves on. A restart
- *  then handed the resumed worker that first message (already answered, with
- *  its task id) and nothing about the one in flight; twice in one morning the
- *  worker had to find the real message in the ledger by itself. When the goal
- *  the worker will read names none of the record's task ids, this sentence
- *  names them and says where their text is. Undefined otherwise, so a
- *  first-turn record's goal stays byte-identical. */
-export function inFlightNote(rec: ThreadRecord, shownGoal: string): string | undefined {
-  const ids = (rec.voiceTaskIds ?? []).filter((id) => typeof id === 'string' && id !== '');
-  if (ids.length === 0 || ids.some((id) => shownGoal.includes(id))) return undefined;
-  return (
-    `The messages this run was working on are voice tasks ${ids.join(', ')}. ` +
-    'The text below is this session\'s first turn, kept as background; when it names a different message or task id, do not answer that one again: ' +
-    'read the messages in flight from the ledger\'s tasks table (request_text and state, by task_id), answer the ones still open, ' +
-    'and use their task ids for task_telemetry.py and task_complete.py.'
-  );
+/** A restart head without its resume pointer, for a turn that resumes the
+ *  session itself: it must not be told to resume itself. */
+export function withoutResumePointer(head: string): string {
+  return head.replace(/This task's earlier run was captured as CLI session .*?instead of starting over\. ?/, '');
 }
-
 /** The resume record's goal: the restart fact, the resume pointer (the same
  *  phrasing composeBatchRecoveryGoal uses for recovery goals), the reboot fact
  *  when the run spans the machine's current boot, and the one-shot guard —
@@ -237,15 +224,7 @@ export function composeResumeGoal(rec: ThreadRecord, opts?: { bootTimeMs?: numbe
     (note !== undefined ? ` ${note}` : '') +
     ` ${ONE_SHOT_GUARD}`;
   const goal = stripRestartHead(rec.goal);
-  const cut = (head: string): string => {
-    const budget = 4000 - head.length - 1;
-    return goal.length > budget ? goal.slice(0, Math.max(0, budget)) : goal;
-  };
-  // Judged on the text the worker will actually read (after the tail cut); a
-  // longer head only cuts more, so the verdict holds for the final goal.
-  const inFlight = inFlightNote(rec, cut(baseHead));
-  const head = inFlight !== undefined ? `${baseHead} ${inFlight}` : baseHead;
-  return `${head}\n${cut(head)}`;
+  return `${baseHead}\n${goal.slice(0, Math.max(0, 4000 - baseHead.length - 1))}`;
 }
 
 /** OS pid liveness: signal 0 — ESRCH means dead, EPERM means alive-but-foreign. */
@@ -307,7 +286,13 @@ export async function redispatchLaneRecord(
   log: LaneLog,
   key: string,
   rec: ThreadRecord,
-  opts: { cause: string; titlePrefix: 'restart resume: ' | 're-dispatch: '; bootTimeMs?: number }
+  opts: {
+    cause: string;
+    titlePrefix: 'restart resume: ' | 're-dispatch: ';
+    bootTimeMs?: number;
+    /** Injectable for tests; production reads pa's laneSessionHasAnswer. */
+    sessionHasAnswer?: (session: NonNullable<ThreadRecord['session']>, cwd?: string) => Promise<boolean>;
+  }
 ): Promise<{ ok: true; newId: string } | { ok: false; reason: string }> {
   const cancelled = await store.settleOrphanedThread(key, rec.id, rec.runSeq, {
     status: 'cancelled',
@@ -338,7 +323,18 @@ export async function redispatchLaneRecord(
   if (sessionWorkerCooling) {
     log('info', `restart re-dispatch: ${rec.session?.worker} has an active bench — the successor forks fresh, no resume pointer (WP2c F1)`, { key, id: rec.id, worker: rec.session?.worker });
   }
-  const hasSession = rec.session !== undefined && !sessionWorkerCooling;
+  // A session that never answered has nothing to resume (a failed check keeps it).
+  let answered = true;
+  if (rec.session !== undefined && !sessionWorkerCooling) {
+    try {
+      const hasAnswer = opts.sessionHasAnswer
+        ?? (await import('../../../pa/dist/src/lib/lane-engine/session-resume.js')).laneSessionHasAnswer;
+      answered = await hasAnswer(rec.session, rec.workdir);
+    } catch {
+      answered = true;
+    }
+  }
+  const hasSession = rec.session !== undefined && !sessionWorkerCooling && answered;
   const bootTimeMs = opts.bootTimeMs ?? machineBootTimeMs();
   let goal: string;
   if (hasSession) {
@@ -346,22 +342,21 @@ export async function redispatchLaneRecord(
   } else {
     const base = stripRestartHead(rec.goal);
     const note = rebootNoteForRecord(rec, bootTimeMs);
-    const inFlight = inFlightNote(rec, base);
-    goal =
-      note !== undefined || inFlight !== undefined
-        ? 'The app server restarted while this run was in flight.' +
-          (note !== undefined ? ` ${note} ${ONE_SHOT_GUARD}` : '') +
-          (inFlight !== undefined ? ` ${inFlight}` : '') +
-          `\n${base}`
-        : base;
+    goal = note !== undefined
+      ? `The app server restarted while this run was in flight. ${note} ${ONE_SHOT_GUARD}\n${base}`
+      : base;
   }
   const title = stripTitlePrefixes(rec.title);
   const newTitle = (opts.titlePrefix + title).slice(0, 80);
+  // Read again: a message or follow-up item may have landed before the cancel.
+  const old = (await store.getThread(key, rec.id).catch(() => undefined)) ?? rec;
 
   const created = await store.createThread(key, {
     title: newTitle,
     goal,
     workdir: rec.workdir,
+    // The text the dead turn had taken goes first, then what arrived since.
+    pendingInput: store.owedInput(old),
     ...(rec.voiceTaskIds !== undefined ? { voiceTaskIds: rec.voiceTaskIds } : {}),
     ...(rec.conversationId !== undefined ? { conversationId: rec.conversationId } : {}),
     // WP2c F1: a cooling captured session drops the pin too — the successor
@@ -384,19 +379,20 @@ export async function redispatchLaneRecord(
       lastError: `superseded: ${opts.cause} — re-dispatched as ${created.thread.id}`.slice(0, 300),
     })
     .catch(() => {});
-  // Follow-ups v2: the operator's waiting follow-up items and the CLI session
-  // lineage move with the work — a re-dispatch must never strand a queued
-  // message on the cancelled record. Taken items keep their stamp: the new
-  // record's START take re-delivers them while their tasks are still open.
-  if ((rec.pendingItems ?? []).length > 0 || (rec.lineage ?? []).length > 0) {
+  // Follow-ups v2: the waiting follow-up items and the CLI session lineage move
+  // with the work. Taken items keep their stamp: the new record's START take
+  // re-delivers them while their tasks are still open.
+  const items = old.pendingItems ?? [];
+  const lineage = old.lineage ?? [];
+  if (items.length > 0 || lineage.length > 0) {
     await store
       .updateThread(key, created.thread.id, {
-        ...((rec.pendingItems ?? []).length > 0 ? { pendingItems: rec.pendingItems } : {}),
-        ...((rec.lineage ?? []).length > 0 ? { lineage: rec.lineage } : {}),
+        ...(items.length > 0 ? { pendingItems: items } : {}),
+        ...(lineage.length > 0 ? { lineage } : {}),
       })
       .catch((err: unknown) => log('warn', `restart adoption: could not carry follow-up items to ${created.thread.id}: ${(err as Error).message}`, { key, id: rec.id }));
-    await store.updateThread(key, rec.id, { pendingItems: [] }).catch(() => {});
   }
+  await store.updateThread(key, rec.id, { pendingInput: [], takenInput: undefined, pendingItems: [] }).catch(() => {});
   return { ok: true, newId: created.thread.id };
 }
 
@@ -594,6 +590,7 @@ async function resumeDeadRecord(deps: RestartAdoptionDeps, key: string, rec: Thr
       cause: 'voice-inbox server restarted mid-run',
       titlePrefix: rec.session !== undefined ? 'restart resume: ' : 're-dispatch: ',
       bootTimeMs: deps.bootTimeMs,
+      sessionHasAnswer: deps.sessionHasAnswer,
     });
     if (!result.ok) return false;
     // The superseded record's final lastError for arm (b) stays byte-identical

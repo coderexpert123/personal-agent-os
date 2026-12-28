@@ -134,8 +134,8 @@ export interface WorkerConfig {
   /**
    * Optional allowlist of secret names this LLM worker receives.
    *
-   * SEMANTICS (backward compatible):
-   * - Field ABSENT: worker receives ALL secrets (current behavior).
+   * SEMANTICS:
+   * - Field ABSENT or empty: worker receives NO secret from secrets.env.
    * - Field PRESENT: worker receives ONLY the named secrets.
    *
    * LLM workers (agy, claude, codex, zclaude): this field controls which secrets
@@ -695,6 +695,14 @@ export interface RunOptions {
   /** Pick up the run an earlier host left (its worker-pids entry) instead of
    *  starting one: same files, same process, same result. */
   reattach?: WorkerPidEntry & { durable: DurableRun };
+  /** Stop this run when it shows no sign of work (lib/stall-watch.ts). Set by the
+   *  lane engine for conversation turns only. hold() is asked right before the
+   *  stop: a returned reason keeps the helper. A throw also keeps it. */
+  stallStop?: { heartbeatFile?: string; hold: () => Promise<string | undefined> };
+  /** Text added after the prompt of one candidate: what the helper before it did.
+   *  ranBefore = the last candidate of this cascade that really ran. '' or a
+   *  throw leaves the prompt byte-identical. */
+  handoverSection?: (ranBefore: string | undefined) => string | Promise<string>;
   bgTasksConfig?: BgTasksConfig; // BG-task alert thresholds; defaults to 300s/1800s if absent
   _bgTaskHooks?: { // injectable for tests
     getDescendantPids?: (pid: number) => Promise<Array<{ pid: number; parentPid: number }>>;
@@ -730,6 +738,7 @@ export interface SkillFrontmatter {
   trigger_description?: string;  // LLM-readable description of when to fire this skill from a brief
   description?: string;         // Human-readable one-liner shown in /skills and pa surfaces
   inject_triggers?: boolean;     // if true, inject all other skills' trigger_descriptions into this skill's prompt
+  may_trigger?: string[];        // the only skills a `[pa run <name>]` output line may start, and the only ones inject_triggers offers; absent = none
   worker?: string;               // preferred worker for this skill (e.g. "claude", "agy", "zclaude")
   worker_pin?: 'hard' | 'hint';  // unified-routing-brain WP-A7: 'hard' = worker: decides outright (no routing ask, never re-routed — capability pins); 'hint'/absent = with a model_router block, worker: is only the incumbent hint the router keeps while it fits. loadSkill stores only these two values.
   no_fallback?: boolean;         // when true, don't failover to other workers on failure
@@ -861,4 +870,6 @@ export interface CommandResult {
    *  noFallback immediate-refusal path, or for an unstamped refusal (an
    *  ordinary worker fault). */
   workerHoldExpired?: boolean;
+  /** The last helper tried refused because of its limit, so the turn has to wait: the lane parks it instead of closing it failed. */
+  limitWall?: boolean;
 }

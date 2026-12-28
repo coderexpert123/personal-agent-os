@@ -96,9 +96,9 @@ describe('findLiveWorkerPid', () => {
     assert.equal(pid, 101);
   });
 
-  it('returns null when pid present but createdMs older than startedAt - 5s', () => {
+  it('returns null when pid present but createdMs older than startedAt - 2 min', () => {
     const oldEntry = makeEntry(100, { startedAt: new Date(Date.now() + 10000).toISOString() });
-    const oldProc = makeProc(100, { createdMs: Date.now() - 20000 });
+    const oldProc = makeProc(100, { createdMs: Date.now() - 5 * 60_000 });
     const snapshotOld = new Map<number, ProcessRecord>([[100, oldProc]]);
     const pid = findLiveWorkerPid('pwa-0_5-th1', undefined, [oldEntry], snapshotOld);
     assert.equal(pid, null);

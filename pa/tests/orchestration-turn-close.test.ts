@@ -26,7 +26,7 @@
 import './test-env-guard.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { createTempPaHome, cleanup } from './helpers.js';
@@ -48,6 +48,8 @@ import type { AsyncWorkRow } from '../src/lib/observations.js';
 import { selectRunningWithoutDispatch } from '../src/lib/maintenance/jobs/voice-inbox-fallback.js';
 import { findJob } from '../src/lib/maintenance/registry.js';
 import type { WorkerPidEntry } from '../src/worker-pids.js';
+import { spawnSleeper, killPids } from './helpers.js';
+import { pidGone } from './helpers.js';
 
 let tempDir: string;
 
@@ -191,6 +193,8 @@ function makeHarness(
       killTree: (pid) => {
         killCalls.push(pid);
       },
+      // The kills here are recorded, on made-up pids: no real holder to judge.
+      getKillSnapshot: async () => new Map(),
       statePath: () => statePath,
       ledgerPath: () => ledgerPath,
     });
@@ -614,5 +618,115 @@ describe('selectRunningWithoutDispatch: the orchestration exclusion (§2.7, can-
     seedOne('orchestration');
     const rows = selectRunningWithoutDispatch(dbPath(), '2026-10-28T16:30:00.000Z');
     assert.deepEqual(rows, [], 'nothing past the cutoff either way');
+  });
+});
+
+describe('servedWorkerIsLive: a left run whose pid was reused (real processes)', () => {
+  const spawned: number[] = [];
+  afterEach(() => killPids(spawned));
+
+  const ask = (startedMs: number): Promise<boolean> => {
+    const pid = spawnSleeper();
+    spawned.push(pid);
+    const now = Date.now();
+    return servedWorkerIsLive('abc123def456', [{
+      pid, spawnedBy: 2 ** 30, worker: 'claude', skill: 'pwa-0_0-th1', dispatchId: 'abc123def456',
+      startedAt: new Date(startedMs).toISOString(), heartbeatAt: now - 11 * 60_000,
+      durable: { stdoutPath: 'o', stdoutOffset: 0, stderrPath: 'e', exitPath: 'x', promptPath: 'p', spawnedAtMs: startedMs },
+    }], now);
+  };
+
+  it('a recycled pid past 10 minutes is not live; a genuine run is', async () => {
+    assert.equal(await ask(Date.now() - 30 * 60_000), false);
+    assert.equal(await ask(Date.now()), true);
+  });
+});
+
+describe('orchestration-turn-close: the cancel kill and a reused pid (real processes, default kill)', () => {
+  const spawned: number[] = [];
+  afterEach(() => killPids(spawned));
+
+  async function cancel(recordedAgoMs: number): Promise<{ pid: number; detail?: Record<string, unknown> }> {
+    const pid = spawnSleeper();
+    spawned.push(pid);
+    const ledgerPath = join(tempDir, 'voice-inbox', 'ledger.sqlite');
+    seedLedger(ledgerPath, [{ taskId: TASK, state: 'cancelled' }]);
+    const res = await runOrchestrationTurnClose(Date.now(), {
+      readLiveAsyncWork: async () => [row({ live: true, pid, lastTransitionAt: new Date(Date.now() - recordedAgoMs).toISOString() })],
+      closeTask: async () => true,
+      queueVerificationTurn: async () => true,
+      statePath: () => join(tempDir, 'orchestration-turn-close-state.json'),
+      ledgerPath: () => ledgerPath,
+    });
+    return { pid, detail: res.detail };
+  }
+
+  it('a process born after the run\'s latest record survives', async () => {
+    const r = await cancel(10 * 60_000);
+    assert.equal(await pidGone(r.pid, 2_000), false);
+  });
+
+  it('a genuine run is stopped', async () => {
+    const r = await cancel(0);
+    assert.equal(await pidGone(r.pid), true);
+  });
+});
+
+describe('orchestration-turn-close: the cancel kill over the real registry reader', () => {
+  const spawned: number[] = [];
+  afterEach(() => killPids(spawned));
+  const LANE = 'relaunched';
+
+  /** One line in the lane writer's shape; no `pid` key when none is given. */
+  function line(note: string, ts: string, repo: string, pid?: number): string {
+    return JSON.stringify({
+      ts, kind: 'observed', source: 'window', provider: 'lane', session: `lane:${LANE}`, repo,
+      ...(pid !== undefined ? { pid } : {}),
+      dispatchId: `lane-${LANE}`, note, paths: [`@dispatch:lane-${LANE}`],
+    }) + '\n';
+  }
+
+  async function writeLane(records: Array<{ agoMs: number; pid?: number }>): Promise<string[]> {
+    const { observationFilePath, writerForDispatch, busRepoSlug } = await import('../src/lib/observations.js');
+    const { repoRootFromModule } = await import('../src/lib/git-root.js');
+    const repo = busRepoSlug(await repoRootFromModule(__filename));
+    const now = Date.now();
+    const stamps = records.map((r) => new Date(now - r.agoMs).toISOString());
+    const file = observationFilePath(writerForDispatch(`lane-${LANE}`));
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, records.map((r, i) => line(`running:${TASK}:brief`, stamps[i]!, repo, r.pid)).join(''));
+    return stamps;
+  }
+
+  it('a relaunch in the same state moves pid and lastTransitionAt together, so the new run is stopped', async () => {
+    const { readLiveAsyncWork } = await import('../src/lib/observations.js');
+    const pid = spawnSleeper();
+    spawned.push(pid);
+    // The first launch is 30 min old: judged against it, the new run would look like a stranger.
+    const stamps = await writeLane([{ agoMs: 30 * 60_000, pid: 999_999 }, { agoMs: 0, pid }]);
+
+    const rows = await readLiveAsyncWork(Date.now());
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.pid, pid);
+    assert.equal(rows[0]!.lastTransitionAt, stamps[1]);
+    assert.equal(rows[0]!.startedAt, stamps[0]);
+
+    const ledgerPath = join(tempDir, 'voice-inbox', 'ledger.sqlite');
+    seedLedger(ledgerPath, [{ taskId: TASK, state: 'cancelled' }]);
+    await runOrchestrationTurnClose(Date.now(), {
+      closeTask: async () => true,
+      queueVerificationTurn: async () => true,
+      statePath: () => join(tempDir, 'orchestration-turn-close-state.json'),
+      ledgerPath: () => ledgerPath,
+    });
+    assert.equal(await pidGone(pid), true);
+  });
+
+  it('a newest line with no pid yields no pid, so an older pid is never judged against a newer time', async () => {
+    const { readLiveAsyncWork } = await import('../src/lib/observations.js');
+    await writeLane([{ agoMs: 30 * 60_000, pid: 999_999 }, { agoMs: 0 }]);
+    const rows = await readLiveAsyncWork(Date.now());
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.pid, null);
   });
 });

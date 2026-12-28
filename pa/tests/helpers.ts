@@ -1,5 +1,6 @@
 import { mkdtemp, mkdir, writeFile, rm } from 'fs/promises';
 import { mkdtempSync } from 'fs';
+import { spawn } from 'child_process';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { stringify as yamlStringify } from 'yaml';
@@ -96,4 +97,52 @@ export async function cleanup(dir: string): Promise<void> {
   try {
     await rm(dir, { recursive: true, force: true });
   } catch {}
+}
+
+const SLEEPER = 'setInterval(() => {}, 1000)';
+// Spawns a detached sleeper, prints its pid, then exits or stays.
+const parentScript = (stay: boolean): string =>
+  "const c = require('child_process').spawn(process.execPath, ['-e', " + JSON.stringify(SLEEPER) + "], { detached: true, stdio: 'ignore', windowsHide: true });" +
+  "c.unref(); process.stdout.write(String(c.pid) + '\\n');" + (stay ? SLEEPER + ';' : '');
+
+/** A real detached process that only sleeps. Kill it by pid. */
+export function spawnSleeper(): number {
+  const child = spawn(process.execPath, ['-e', SLEEPER], { detached: true, stdio: 'ignore', windowsHide: true });
+  child.unref();
+  return child.pid!;
+}
+
+/** A real parent and its real child. With `stay: false` the parent has exited
+ *  when this resolves, so the child is a genuine orphan. Kill both by pid. */
+export async function spawnFamily(stay: boolean): Promise<{ parent: number; child: number }> {
+  const parent = spawn(process.execPath, ['-e', parentScript(stay)], { detached: true, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  const exited = new Promise((r) => parent.once('exit', r));
+  const child = await new Promise<number>((resolve, reject) => {
+    let out = '';
+    parent.stdout!.on('data', (d) => { out += String(d); if (out.includes('\n')) resolve(Number(out.trim())); });
+    parent.once('error', reject);
+  });
+  if (stay) { parent.stdout!.destroy(); parent.unref(); } else await exited;
+  return { parent: parent.pid!, child };
+}
+
+export function killPids(pids: number[]): void {
+  for (const pid of pids.splice(0)) {
+    try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+  }
+}
+
+export async function pidGone(pid: number, ms = 10_000): Promise<boolean> {
+  const alive = (): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const end = Date.now() + ms;
+  while (alive() && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
+  return !alive();
+}
+
+/** What the platform's process query prints, for a stubbed raw exec. */
+export function processTableStdout(rows: Array<{ pid: number; parentPid: number; createdMs: number }>): string {
+  if (process.platform === 'win32') {
+    return JSON.stringify(rows.map((r) => ({ ProcessId: r.pid, ParentProcessId: r.parentPid, CommandLine: 'node', CreatedMs: r.createdMs })));
+  }
+  return rows.map((r) => `${r.pid} ${r.parentPid} ${Math.max(0, Math.round((Date.now() - r.createdMs) / 1000))}`).join('\n');
 }

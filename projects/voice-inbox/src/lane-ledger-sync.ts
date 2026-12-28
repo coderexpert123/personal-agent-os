@@ -43,7 +43,7 @@ import type { LaneLog } from './lane-executor.js';
 /** The canonical ledger task id shape — anything else is skipped, never thrown on. */
 const VI_TASK_ID_RE = /^vi-[0-9a-f]{12}$/;
 
-const EVENT_SUMMARY = "Picked up by the conversation's lane session";
+const EVENT_SUMMARY = 'Picked up';
 
 /** WP-4 can-fail neuter flag (vi can-fail neuter technique): a runtime flag
  *  the compiler cannot fold. true ONLY for the WP-4 can-fail proof — it

@@ -24,6 +24,9 @@ import type { VoiceInboxConfig } from '../config.js';
 import { createTask, openLedger, upsertTenant, type TaskRow } from '../ledger.js';
 import { createSession } from '../identity.js';
 import { createScreencastStore, type ScreencastStore } from '../screencast-store.js';
+import { sendBuffer } from '../server.js';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 
 const INGEST_TOKEN = 'screencast-ingest-test-token-9f2b7c';
 
@@ -536,6 +539,104 @@ describe('GET /api/v1/live/:taskId (status)', () => {
         404
       );
     } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+// --- displays and unchanged frames ---------------------------------------------
+
+describe('a computer with several screens', () => {
+  async function setup(now?: () => number) {
+    const fx = makeFixture({ now });
+    const { tenantId, bearer } = seedSession(fx, 1001, 'A');
+    const task = makeTask(fx, tenantId);
+    const base = `/api/v1/live/${task.task_id}`;
+    const post = (header?: string) => {
+      const req = makeReq('POST', `${base}/frame`, { auth: ingestAuth, body: fakeJpeg(8, 4), contentType: 'image/jpeg' });
+      if (header !== undefined) req.headers['x-live-displays'] = header;
+      return fx.handle(req);
+    };
+    const status = async () =>
+      (await fx.handle(makeReq('GET', base, { auth: bearer }))).body as Record<string, unknown>;
+    const frame = (query = '') => fx.handle(makeReq('GET', `${base}/frame${query}`, { auth: bearer }));
+    return { fx, post, status, frame };
+  }
+
+  it('the status carries the frame\'s displays, and the next frame without the header drops them', async () => {
+    const { fx, post, status } = await setup();
+    try {
+      await post('2;1');
+      assert.deepEqual((await status())['displays'], { count: 2, current: 1 });
+      await post('9;0');
+      assert.deepEqual((await status())['displays'], { count: 9, current: 0 });
+      await post();
+      assert.deepEqual(Object.keys(await status()), ['ok', 'live', 'ts', 'width', 'height']);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a malformed header is treated as absent', async () => {
+    const { fx, post, status } = await setup();
+    try {
+      for (const bad of ['1;0', '3;4', 'x', '2', '10;1']) {
+        await post('3;3');
+        assert.deepEqual((await status())['displays'], { count: 3, current: 3 });
+        await post(bad);
+        assert.equal('displays' in (await status()), false, bad);
+      }
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a stale frame answers no displays', async () => {
+    let nowMs = 1_000_000;
+    const { fx, post, status } = await setup(() => nowMs);
+    try {
+      await post('2;1');
+      assert.ok((await status())['displays']);
+      nowMs += 60_000;
+      assert.equal('displays' in (await status()), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('?since= answers 204 for the frame already held and 200 for a newer one', async () => {
+    let nowMs = 1_000_000;
+    const { fx, post, frame } = await setup(() => nowMs);
+    try {
+      await post();
+      const first = await frame();
+      assert.equal(first.buffer?.headers?.['x-frame-ts'], '1000000');
+      assert.equal((await frame('?since=1000000')).status, 204);
+      nowMs += 500;
+      await post();
+      const newer = await frame('?since=1000000');
+      assert.equal(newer.status, 200);
+      assert.equal(newer.buffer?.headers?.['x-frame-ts'], '1000500');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('sendBuffer puts the frame\'s own header on the wire', async () => {
+    const { fx, post, frame } = await setup(() => 1_000_000);
+    const server = createServer((_req, res) => {
+      void frame().then((r) => sendBuffer(res, r.status, r.buffer!));
+    });
+    try {
+      await post();
+      await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+      const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
+      assert.equal(res.headers.get('x-frame-ts'), '1000000');
+      assert.equal(res.headers.get('content-type'), 'image/jpeg');
+      assert.ok(Buffer.from(await res.arrayBuffer()).equals(fakeJpeg(8, 4)));
+    } finally {
+      server.closeAllConnections();
+      server.close();
       fx.cleanup();
     }
   });

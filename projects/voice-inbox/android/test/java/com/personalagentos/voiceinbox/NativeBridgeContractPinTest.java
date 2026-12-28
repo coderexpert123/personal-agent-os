@@ -60,11 +60,11 @@ public final class NativeBridgeContractPinTest {
     // 2. NativeBridge declares each as a @JavascriptInterface public method
     //    with the contract 13.7 return types (String / void / void / int).
     pinBridgeMethod(nb, "nativeSession", "String");
-    pinBridgeMethod(nb, "signIn", "void");
-    pinBridgeMethod(nb, "openProfileSwitcher", "void");
+    pinBridgeMethod(nb, "signIn", "void", "String key");
+    pinBridgeMethod(nb, "openProfileSwitcher", "void", "String key");
     pinBridgeMethod(nb, "profileCount", "int");
     // one-tap profile switch (2026-11-23) — app.js references for these two are pinned by the web side's own suite (profile-chip-ui.test.ts)
-    pinBridgeMethod(nb, "switchToNextProfile", "boolean");
+    pinBridgeMethod(nb, "switchToNextProfile", "boolean", "String key");
     pinBridgeMethod(nb, "currentProfileLabel", "String");
 
     // 3. app.js still posts to /api/v1/auth/pass (the pass door): the API
@@ -117,9 +117,13 @@ public final class NativeBridgeContractPinTest {
     }
   }
 
-  /** Asserts NativeBridge.java declares `@JavascriptInterface public <type> <name>()`. */
   private static void pinBridgeMethod(String nb, String name, String type) {
-    Pattern p = Pattern.compile("@JavascriptInterface\\s+public " + type + " " + name + "\\(\\)");
+    pinBridgeMethod(nb, name, type, "");
+  }
+
+  /** Asserts NativeBridge.java declares `@JavascriptInterface public <type> <name>(<args>)`. */
+  private static void pinBridgeMethod(String nb, String name, String type, String args) {
+    Pattern p = Pattern.compile("@JavascriptInterface\\s+public " + type + " " + name + "\\(" + args + "\\)");
     checks++;
     if (!p.matcher(nb).find()) {
       failures++;

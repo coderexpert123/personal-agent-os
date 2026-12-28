@@ -332,6 +332,21 @@ describe('redactSecrets — stored auth tokens (auth broker)', () => {
     assert.equal(result, 'conversation vi-abcdef012345 here');
   });
 
+  it('leaves a field marked ordinary readable in logs, and still masks the token beside it', () => {
+    const authDir = join(TEST_PA_HOME, 'auth');
+    mkdirSync(authDir, { recursive: true });
+    writeFileSync(
+      join(authDir, 'relogin-runs.json'),
+      JSON.stringify({ codex: { requested_by: 'garden-planner', detail: 'zq7fake-token-9kd2x' } })
+    );
+    resetRedactCache();
+
+    assert.equal(
+      redactSecrets('garden-planner asked, got zq7fake-token-9kd2x'),
+      'garden-planner asked, got <redacted:auth:relogin-runs>'
+    );
+  });
+
   it('a file named like an Object.prototype member is still masked and blocked', () => {
     const authDir = join(TEST_PA_HOME, 'auth');
     mkdirSync(authDir, { recursive: true });
@@ -780,11 +795,12 @@ describe('containsCredential', () => {
       if (row.twice) assert.equal(containsCredential(row.value), row.expected, `${row.label} (second call)`);
     }
 
-    // Masking in logs is unchanged: ordinary values are still redacted.
+    // In logs an ordinary secrets.env setting is still masked; an auth-file
+    // field marked ordinary is left readable.
     cleanHome();
     writeSecrets(['PA_USER_NAME=Marigolda']);
     writeAuth('relogin-runs.json', { runs: [{ requested_by: 'voice-inbox' }] });
     resetRedactCache();
-    assert.equal(redactSecrets('Marigolda voice-inbox'), '<redacted:PA_USER_NAME> <redacted:auth:relogin-runs>');
+    assert.equal(redactSecrets('Marigolda voice-inbox'), '<redacted:PA_USER_NAME> voice-inbox');
   });
 });

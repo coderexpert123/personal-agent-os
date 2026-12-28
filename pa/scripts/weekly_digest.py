@@ -12,7 +12,7 @@ Sections, in order, each present ONLY when it has content:
                             seen in the trailing 7 local days
 5. Health                — unreliable delivery, paused background checks,
                             skills disabled after repeated failures
-6. Rules                 — new/escalated violations + pending accepts
+6. Rules                 — pending accepts
 7. Feature line          — new features shipped this month
 
 A quiet week renders the title, the all-clear line and the feature line and
@@ -26,7 +26,7 @@ Sources (all deterministic, no LLM):
 - ~/.pa/alert-census.json (alert families)
 - ~/.pa/systemic-findings.json (systemic-failure filing state; the self-improver
   process is the sole writer — this script only reads it)
-- pa rules weekly --json, pa slo report --json (injected-runner subprocesses)
+- pa rules list --json, pa slo report --json (injected-runner subprocesses)
 - plans/INDEX.md (new-feature count)
 
 Stdout relay only — this script NEVER imports telegram_notify (2026-08-17
@@ -455,9 +455,9 @@ def read_secrets_due(runner=None) -> list[str] | None:
 
 def get_rules_summary(runner=None) -> dict | None:
     """
-    Get standing rules summary from `pa rules weekly --json`.
+    Get the rules waiting for approval from `pa rules list --json`.
 
-    Calls `pa rules weekly --json` and returns the parsed dict or None on any
+    Returns {"ok": True, "pending_rules": [...]} or None on any
     failure (the pa CLI at <repo root>/pa/dist/bin/pa.js). Mirrors
     get_slo_summary()'s subprocess pattern with injectable runner for tests.
 
@@ -470,7 +470,7 @@ def get_rules_summary(runner=None) -> dict | None:
     import subprocess
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     pa_js = os.path.join(repo_root, "pa", "dist", "bin", "pa.js")
-    cmd = ["node", pa_js, "rules", "weekly", "--json"]
+    cmd = ["node", pa_js, "rules", "list", "--json"]
 
     def _default_runner(cmd):
         return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
@@ -480,17 +480,19 @@ def get_rules_summary(runner=None) -> dict | None:
     try:
         result = run(cmd)
     except Exception as e:
-        _trace_note(f"rules summary (pa rules weekly) failed: {type(e).__name__}: {e}")
+        _trace_note(f"rules summary (pa rules list) failed: {type(e).__name__}: {e}")
         return None
 
     if result.returncode != 0:
-        _trace_note(f"rules summary (pa rules weekly) exited {result.returncode}: "
+        _trace_note(f"rules summary (pa rules list) exited {result.returncode}: "
                     f"{(getattr(result, 'stderr', '') or '')[:200]}")
         return None
 
     try:
-        return json.loads(result.stdout)
-    except (json.JSONDecodeError, TypeError):
+        return {"ok": True, "pending_rules": [
+            r for r in json.loads(result.stdout)
+            if r.get("status") == "pending" and r.get("superseded_by") is None]}
+    except (json.JSONDecodeError, TypeError, AttributeError):
         return None
 
 
@@ -939,34 +941,18 @@ def health_bullets(slo_line: str, maintenance_summary: dict, parked_skills: list
 
 def rules_lines(rules_summary: dict | None) -> list[str]:
     """Section 5 — standing rules. Omitted entirely when the source failed or
-    everything is zero. Pending keeps show plain text. (The bot-era
+    nothing is waiting for approval. Pending keeps show plain text. (The bot-era
     accept/reject keyboard was removed 2026-11-18 — resolve via `pa rules accept` /
     `pa rules supersede`.)"""
     data = rules_summary
     if data is None or not data.get("ok", False):
         return []
 
-    new_violations = data.get("new_violations", 0)
-    violations_7d = data.get("violations_7d", [])
     pending_rules = data.get("pending_rules", [])
-    escalated = [v for v in violations_7d if v.get("count", 0) >= 2]
-
-    if new_violations == 0 and not escalated and not pending_rules:
+    if not pending_rules:
         return []
 
     lines = ["## Rules"]
-    if new_violations > 0:
-        lines.append(
-            f"{new_violations} new rule violations this week."
-            if new_violations != 1 else
-            "1 new rule violation this week."
-        )
-    for v in escalated:
-        count = v.get("count", 0)
-        key = v.get("key", "unknown")
-        lines.append(
-            f"- `{key}` broke {count} times this week — consider replacing the rule."
-        )
     for r in pending_rules:
         key = r.get("key", "unknown")
         text = (r.get("text", "") or "").replace("\n", " ")[:80]

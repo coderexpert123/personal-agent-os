@@ -264,7 +264,7 @@ describe('live-pane honesty (source invariants)', () => {
     const catchAt = fn.indexOf('} catch (e) {', sendAt);
     assert.ok(catchAt > sendAt, 'the send path must catch a failed createTask');
     const catchBody = fn.slice(catchAt, catchAt + 800);
-    assert.match(catchBody, /showNotice\('Could not send: ' \+ e\.message\)/,
+    assert.match(catchBody, /showNotice\('Could not send: ' \+ plainError\(e\)\)/,
       'the catch must surface the failure as a notice');
     assert.match(catchBody, /composerUi\) composerUi\.updateSendState\(\)/,
       'the finally must re-enable Send for the retry');

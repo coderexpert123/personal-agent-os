@@ -1,4 +1,5 @@
-"""E2E: get_credentials() must load the token with its OWN granted scopes.
+"""E2E: get_credentials() must load the token with its OWN granted scopes,
+minus the rights to send or draft mail (those belong to pa/scripts/mail_gate.py).
 
 Red-first test for the ALL_SCOPES override defect: passing ALL_SCOPES to
 from_authorized_user_file replaces the scopes the token was actually
@@ -17,24 +18,31 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import google_auth_httplib2
+import httplib2
 from google.oauth2 import credentials as gcredentials
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 EXPIRED = "2000-01-01T00:00:00Z"
+GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
 
 _GOOGLE_AUTH = Path(__file__).resolve().parent / "google_auth.py"
 
 
 def _token_json(scopes, token="x", expiry=EXPIRED):
-    return {
+    info = {
         "token": token,
         "refresh_token": "r",
         "token_uri": "https://oauth2.googleapis.com/token",
         "client_id": "c",
         "client_secret": "s",
-        "scopes": list(scopes),
         "expiry": expiry,
     }
+    if scopes is not None:
+        info["scopes"] = list(scopes)
+    return info
 
 
 class GoogleAuthScopesTest(unittest.TestCase):
@@ -96,11 +104,115 @@ class GoogleAuthScopesTest(unittest.TestCase):
         self.assertEqual(self.refresh_calls, [[DRIVE_SCOPE]])
         self.assertEqual(creds.scopes, [DRIVE_SCOPE])
 
-    def test_full_scope_token_still_gets_all_scopes(self):
+    def _without_mail_write(self):
+        return [
+            s for s in self.ga.ALL_SCOPES
+            if not s.endswith(("/gmail.send", "/gmail.compose"))
+        ]
+
+    def _saved_scopes(self):
+        return json.loads(self.ga.TOKEN_FILE.read_text(encoding="utf-8"))["scopes"]
+
+    def test_expired_full_token_is_refreshed_without_mail_write(self):
         self._write_token(self.ga.ALL_SCOPES)
+        self.ga.get_credentials()
+        self.assertEqual(self.refresh_calls, [self._without_mail_write()])
+        self.assertEqual(self._saved_scopes(), self._without_mail_write())
+
+    def test_valid_full_token_is_replaced_at_once(self):
+        # What a fresh sign-in leaves behind: valid for an hour, with send rights.
+        self._write_token(self.ga.ALL_SCOPES, token="wide", expiry="2999-01-01T00:00:00Z")
         creds = self.ga.get_credentials()
-        self.assertEqual(self.refresh_calls, [list(self.ga.ALL_SCOPES)])
-        self.assertEqual(creds.scopes, list(self.ga.ALL_SCOPES))
+        self.assertEqual(creds.token, "fresh-token")
+        self.assertEqual(self._saved_scopes(), self._without_mail_write())
+        self.ga.get_credentials()
+        self.assertEqual(len(self.refresh_calls), 1)
+
+    def test_failed_narrowing_keeps_reading_and_still_refuses_to_send(self):
+        self._write_token(self.ga.ALL_SCOPES, token="wide", expiry="2999-01-01T00:00:00Z")
+
+        def fail(creds_self):
+            raise ValueError("invalid_client")
+
+        self.refresh_side_effect = fail
+        creds = self.ga.get_credentials()
+        self.assertEqual(creds.token, "wide")
+        with self.assertRaisesRegex(RuntimeError, "mail_gate.py"):
+            creds.before_request(None, "POST", GMAIL + "/messages/send", {})
+
+    def test_only_mail_writes_are_refused(self):
+        self._write_token([DRIVE_SCOPE], token="t", expiry="2999-01-01T00:00:00Z")
+        creds = self.ga.get_credentials()
+        for method, url in (
+            ("POST", GMAIL + "/messages/send?alt=json"),
+            ("POST", GMAIL.replace("/gmail/", "/upload/gmail/") + "/messages/send"),
+            ("POST", GMAIL + "/drafts"),
+            ("PUT", GMAIL + "/drafts/r1"),
+        ):
+            with self.subTest(refused=url), self.assertRaisesRegex(RuntimeError, "mail_gate.py"):
+                creds.before_request(None, method, url, {})
+        for method, url in (
+            ("GET", GMAIL + "/messages?q=in:sent"),
+            ("GET", GMAIL + "/drafts"),
+            ("POST", "https://www.googleapis.com/drive/v3/files?alt=json"),
+        ):
+            with self.subTest(allowed=url):
+                headers = {}
+                creds.before_request(None, method, url, headers)
+                self.assertEqual(headers["authorization"], "Bearer t")
+
+    def _batch(self, creds):
+        """Read one mail through a real Gmail batch request; returns the addresses it posted to."""
+        posted = []
+
+        class Wire:
+            def request(self, uri, method="GET", body=None, headers=None, **kwargs):
+                posted.append(uri)
+                return httplib2.Response({"status": "503"}), b""
+
+        http = google_auth_httplib2.AuthorizedHttp(creds, http=Wire())
+        gmail = build("gmail", "v1", http=http, static_discovery=True)
+        batch = gmail.new_batch_http_request()
+        batch.add(gmail.users().messages().get(userId="me", id="m1"))
+        try:
+            batch.execute(http=http)
+        except HttpError:  # the 503 above: it got as far as the wire
+            pass
+        return posted
+
+    def test_batch_waits_for_a_token_that_cannot_send(self):
+        # A batch hides the addresses inside it, so only the token can stop a send in there.
+        self._write_token(self.ga.ALL_SCOPES, token="wide", expiry="2999-01-01T00:00:00Z")
+
+        def fail(creds_self):
+            raise ValueError("invalid_client")
+
+        self.refresh_side_effect = fail
+        wide = self.ga.get_credentials()
+        self.assertEqual(wide.token, "wide")
+        with self.assertRaisesRegex(RuntimeError, "batch.*mail_gate.py"):
+            self._batch(wide)
+        for path in ("/batch", "/batch/gmail/v1", "/batch?x=1"):
+            with self.subTest(refused=path), self.assertRaisesRegex(RuntimeError, "batch"):
+                wide.before_request(None, "POST", "https://www.googleapis.com" + path, {})
+        wide.before_request(None, "POST", "https://www.googleapis.com/batch/drive/v3", {})
+
+        self.refresh_side_effect = None
+        narrow = self.ga.get_credentials()
+        self.assertEqual(self._batch(narrow), ["https://gmail.googleapis.com/batch"])
+        self.assertEqual(len(self._batch(self.ga.get_credentials())), 1)
+
+    def test_batch_is_refused_when_the_file_names_no_rights(self):
+        # Without a list Google answers a refresh with everything that was ever granted.
+        self._write_token(None, token="t", expiry="2999-01-01T00:00:00Z")
+        with self.assertRaisesRegex(RuntimeError, "batch"):
+            self._batch(self.ga.get_credentials())
+
+    def test_token_with_only_mail_write_is_refused_plainly(self):
+        self._write_token([s for s in self.ga.ALL_SCOPES if s.endswith(("/gmail.send", "/gmail.compose"))])
+        with self.assertRaisesRegex(RuntimeError, "only the rights to send or draft mail.*mail_gate.py"):
+            self.ga.get_credentials()
+        self.assertEqual(self.refresh_calls, [])
 
     def test_reread_fallback_uses_token_file_scopes(self):
         # Concurrent-refresh fallback: our refresh fails (non-transient)

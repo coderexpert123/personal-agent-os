@@ -29,6 +29,7 @@ import type { PaConfig } from '../src/types.js';
 import {
   runGlancePreCheck,
   isStatusChaseText,
+  isFeedbackShapedText,
   readWorkerTranscriptTail,
   buildWriterPrompt,
   toPlainGlanceText,
@@ -240,6 +241,13 @@ describe('isStatusChaseText', () => {
   it('rejects non-chase text', () => {
     assert.equal(isStatusChaseText('fix the bug in routing'), false);
     assert.equal(isStatusChaseText(''), false);
+  });
+});
+
+describe('isFeedbackShapedText', () => {
+  it('a system-written follow-up is never operator feedback (cr-5f3ee448)', () => {
+    assert.equal(isFeedbackShapedText('Automatic follow-up [cr-5f3ee448]: Rohan reply on review feedback. It resumes on its own once its waiting condition is met. If you are the resumed worker, run: python "/Users/example/pa-framework/projects/reminders/condition_resume.py" check --id cr-5f3ee448 and follow the printed instructions.'), false);
+    assert.equal(isFeedbackShapedText('feedback on the thread'), true);
   });
 });
 
@@ -509,6 +517,23 @@ describe('runGlancePreCheck', () => {
       assert.ok(outHigh, 'expected an outcome');
       assert.equal(outHigh!.verdict, 'answer', 'high-confidence side-answer must return answer');
       assert.equal(outHigh!.answerSummary, 'The bank payment went through this morning.', 'the writer composes the answer');
+    } finally {
+      await restoreWriter();
+    }
+  });
+
+  it('a stated decision goes to a helper even when the judge says side-answer; a question is still answered', async () => {
+    setupLedger([
+      { id: 'vi-decide0000001', state: 'received', request: "I'll stick with the signed ones" },
+      { id: 'vi-run0000000005', state: 'running', request: 'collect the forms' },
+    ]);
+    const restoreWriter = await useMockWriter('It is collecting the forms.');
+    try {
+      mockJudgeResponse = { choice: 'side-answer', confidence: 0.9 };
+      const decision = await runGlancePreCheck({ taskId: 'vi-decide0000001', conversationId: CONV, requestText: "I'll stick with the signed ones" });
+      assert.equal(decision!.verdict, 'dispatch');
+      const question = await runGlancePreCheck({ taskId: 'vi-decide0000001', conversationId: CONV, requestText: 'how far along is it' });
+      assert.equal(question!.verdict, 'answer');
     } finally {
       await restoreWriter();
     }

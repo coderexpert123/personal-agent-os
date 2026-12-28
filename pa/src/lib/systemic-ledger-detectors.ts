@@ -103,11 +103,12 @@ function queryReroutedEvents(db: Database.Database, ctx: DetectorContext): { row
 // D1 — route never picked up (§4)
 // ---------------------------------------------------------------------------
 
+// The words voice-inbox-fallback writes on `task.rerouted`; its own test drives this detector.
 const D1_CLASSES: Array<[string, RegExp]> = [
-  ['noPickup', /without a worker picking up the route/],
-  ['noLiveWorker', /minutes running with no live worker process/],
-  ['awaitingNoWorker', /minutes awaiting input with no live worker process/],
-  ['runKilled', /previous run's worker processes were killed/],
+  ['noPickup', /^No helper picked this up for \d+ minutes/],
+  ['noLiveWorker', /minutes running with no live helper process/],
+  ['awaitingNoWorker', /minutes waiting for input with no helper process left running/],
+  ['runKilled', /previous run's helper processes were killed/],
 ];
 
 function classifyD1(reason: string): string | null {
@@ -759,10 +760,22 @@ export const detectD12: DetectorFactory = (ctx) => ({
           }
         }
       }
+      // A request that was cancelled or finished stopped waiting then, not at the check.
+      const { sinceIso: endSince, untilIso: endUntil } = widen(ctx);
+      const { rows: endRows, partial: endPartial } = collectRows<{ task_id: string; ts: string }>(
+        db.prepare(`SELECT task_id, ts FROM events WHERE kind IN ('task.cancelled','task.completed','task.failed') AND ts >= ? AND ts <= ? ORDER BY event_id`),
+        [endSince, endUntil], ctx,
+      );
+      anyPartial ||= endPartial;
+      const firstEndAfter = new Map<string, string>();
+      for (const row of endRows) {
+        const routedTs = firstRouted.get(row.task_id);
+        if (routedTs !== undefined && row.ts >= routedTs && inWindow(row.ts, ctx) && !firstEndAfter.has(row.task_id)) firstEndAfter.set(row.task_id, row.ts);
+      }
       const waits: Array<{ taskId: string; routedTs: string; waitSec: number }> = [];
       for (const [taskId, routedTs] of firstRouted) {
-        const progressTs = firstProgressAfter.get(taskId);
-        const waitSec = ((progressTs !== undefined ? Date.parse(progressTs) : ctx.untilMs) - Date.parse(routedTs)) / 1000;
+        const ends = [firstProgressAfter.get(taskId), firstEndAfter.get(taskId)].filter((t): t is string => t !== undefined).map((t) => Date.parse(t));
+        const waitSec = ((ends.length > 0 ? Math.min(...ends) : ctx.untilMs) - Date.parse(routedTs)) / 1000;
         if (waitSec > D12_QUEUE_WAIT_MAJOR_SECS) waits.push({ taskId, routedTs, waitSec });
       }
       if (waits.length > 0) {
@@ -872,6 +885,19 @@ export function isD13Correction(text: string): boolean {
   return D13_START_CUES.some((re) => re.test(t)) || D13_CONTAINS_CUES.some((re) => re.test(t));
 }
 
+/** The answer a follow-up message replies to: the last one finished before it. Answers stamped with the
+ *  same finishing time go to the one asked last, so one message is never counted against two. */
+export function latestAnswerBefore<T extends { task_id: string; created_at: string; updated_at: string }>(answers: T[], beforeMs: number): T | undefined {
+  let best: T | undefined;
+  for (const a of answers) {
+    const done = Date.parse(a.updated_at);
+    if (!(done < beforeMs)) continue;
+    const diff = best === undefined ? 1 : done - Date.parse(best.updated_at) || Date.parse(a.created_at) - Date.parse(best.created_at) || (a.task_id > best.task_id ? 1 : -1);
+    if (diff > 0) best = a;
+  }
+  return best;
+}
+
 interface D13Row { task_id: string; state: string; created_at: string; updated_at: string; request_text: string | null; worker_model: string | null; conv: string }
 
 export const detectD13: DetectorFactory = (ctx) => ({
@@ -905,6 +931,7 @@ export const detectD13: DetectorFactory = (ctx) => ({
       const stat = new Map<string, { n: number; c: number }>();
       const corrections: Array<{ model: string; answerId: string; at: string; text: string }> = [];
       for (const convRows of byConv.values()) {
+        const answers = convRows.filter((r) => r.state === 'done' && !!r.worker_model);
         for (const a of convRows) {
           if (a.state !== 'done' || !a.worker_model || a.worker_model.trim() === '') continue;
           const answerMs = Date.parse(a.updated_at);
@@ -917,14 +944,8 @@ export const detectD13: DetectorFactory = (ctx) => ({
             if (f.task_id === a.task_id || f.createdMs <= answerMs || f.createdMs > answerMs + D13_FOLLOWUP_MS) continue;
             if (follow === undefined || f.createdMs < follow.createdMs) follow = f;
           }
-          // A follow-up belongs only to the LATEST answer before it: another answer finishing in
-          // between owns it (verify 2026-12-14 — one message was counted against two answers).
-          if (follow !== undefined) {
-            const fMs = follow.createdMs;
-            const owned = convRows.some((b) => b.task_id !== a.task_id && b.state === 'done' && !!b.worker_model
-              && Date.parse(b.updated_at) > answerMs && Date.parse(b.updated_at) < fMs);
-            if (owned) follow = undefined;
-          }
+          // A follow-up belongs only to the LATEST answer before it (verify 2026-12-14).
+          if (follow !== undefined && latestAnswerBefore(answers, follow.createdMs) !== a) follow = undefined;
           if (follow !== undefined && isD13Correction(follow.request_text ?? '')) {
             s.c += 1;
             corrections.push({ model, answerId: a.task_id, at: follow.created_at, text: follow.request_text ?? '' });

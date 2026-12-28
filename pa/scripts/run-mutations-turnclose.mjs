@@ -25,7 +25,8 @@ async function runTest() {
     child.stdout.on('data', (d) => output += d.toString());
     child.stderr.on('data', (d) => output += d.toString());
     child.on('close', (code) => {
-      const passed = output.includes('# pass 19') && code === 0;
+      // no hard-coded test count: the suite grows, and a stale number fails every run at step one
+      const passed = code === 0 && /^# fail 0$/m.test(output) && /^# pass [1-9]/m.test(output);
       resolve({ passed, code, output });
     });
   });

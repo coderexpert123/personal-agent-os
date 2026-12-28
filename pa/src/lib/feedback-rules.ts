@@ -5,7 +5,7 @@
  * - Deterministic check evaluator (forbidden_phrase, must_include, max_length)
  * - Reaction compiler from decisions.sqlite 👎 rows
  * - Audit trail (feedback-rules-audit.jsonl) for every mutation
- * - Violation record path (rules-violations.jsonl) written by bot critic and weekly grader
+ * - Violation record path (rules-violations.jsonl) written by lib/build-tier-deferral.ts and its Python twin; no report reads it
  *
  * All writes serialized under proper-lockfile on the yaml path with tmp-file + renameSync
  * atomic replace. Never-throws surface: failures log and return {ok:false,error}.

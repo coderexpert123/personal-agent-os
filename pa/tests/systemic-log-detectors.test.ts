@@ -29,12 +29,18 @@ describe('systemic-log-detectors (the 2026-09-28 systemic-failure spec, §4/§5.
   });
 
   describe('D3 — router fail-open', () => {
-    it('flags one classify-failed routed turn', async () => {
+    it('files only from two unrecovered failures in the window', async () => {
+      await writeShadow(ph, [{ at: isoAgo(NOW, 2 * H), reason: 'classify-failed' }, { at: isoAgo(NOW, 30 * H), reason: 'error' }]);
+      assert.deepEqual((await detectD3(detectorCtx(ph, NOW)).finish()).findings, []);
+    });
+
+    it('flags two classify-failed routed turns', async () => {
       const rows = [];
       for (let i = 0; i < 50; i++) {
         rows.push({ at: isoAgo(NOW, H / 2), reason: i % 2 === 0 ? 'table-rank' : 'sticky-keep' });
       }
-      rows.push({ at: isoAgo(NOW, 5 * 60_000), reason: 'classify-failed' });
+      rows.push({ at: isoAgo(NOW, 5 * 60_000), reason: 'classify-failed', topicKey: '0_1' });
+      rows.push({ at: isoAgo(NOW, 4 * 60_000), reason: 'fallback-empty', topicKey: '0_2' });
       await writeShadow(ph, rows);
       const ctx = detectorCtx(ph, NOW);
       const out = await detectD3(ctx).finish();
@@ -42,7 +48,7 @@ describe('systemic-log-detectors (the 2026-09-28 systemic-failure spec, §4/§5.
       const f = out.findings[0];
       assert.equal(f.family, 'sys-router-fail-open');
       assert.equal(f.majorRule, 'router-fail-open');
-      assert.equal(f.count, 1);
+      assert.equal(f.count, 2);
       assert.equal(f.stats?.routedTurns, 51);
     });
 

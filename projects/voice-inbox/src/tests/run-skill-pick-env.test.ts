@@ -16,7 +16,7 @@
 //   RSE-4  the spawn shape is otherwise byte-identical (pa / ['run', skill] /
 //          detached / stdio ignore / the repo cwd).
 //
-// Harness idioms are promise-critic-lane.test.ts's (the fake spawn child with
+// Harness idioms: a fake spawn child with
 // chained `.on` + `unref`; no live system touched).
 
 import { describe, it, beforeEach, afterEach } from 'node:test';

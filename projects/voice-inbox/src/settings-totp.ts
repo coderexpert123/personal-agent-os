@@ -32,7 +32,7 @@ const B32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 export function computeTotp(secretB32: string, nowMs: number): string {
   const cleaned = secretB32
     .trim()
-    .replace(/\s+/g, '')
+    .replace(/[\s-]+/g, '')
     .toUpperCase()
     .replace(/=/g, '');
   for (const ch of cleaned) {
@@ -52,7 +52,7 @@ export function computeTotp(secretB32: string, nowMs: number): string {
     }
   }
   const key = Buffer.from(keyBytes);
-  if (key.length < 16) throw new Error('totp secret shorter than 16 bytes');
+  if (key.length < 10) throw new Error('totp secret shorter than 10 bytes');
   const counter = Math.floor(nowMs / 30_000);
   const msg = Buffer.alloc(8);
   msg.writeBigUInt64BE(BigInt(counter));

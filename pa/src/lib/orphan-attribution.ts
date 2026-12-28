@@ -11,8 +11,8 @@
  *
  * The PURE core (`attributePath`) decides over pre-fetched data; the I/O
  * wrapper (`scanTranscriptsForPaths`) scans Claude transcripts under
- * `~/.claude/projects/<derived>` (PA_CLAUDE_PROJECTS_DIR env override for
- * portability/tests), time-boxed — a shortfall reads as unattributed, the
+ * `<Claude folder>/projects/<derived>`: the configured Claude folder and
+ * `~/.claude` (PA_CLAUDE_PROJECTS_DIR replaces both), time-boxed — a shortfall reads as unattributed, the
  * fail-safe direction: no false auto-dispatch. CommonJS module —
  * __filename, never the ESM meta-url form.
  */
@@ -23,6 +23,7 @@ import { homedir } from 'os';
 import { join } from 'path';
 import { pathsOverlap } from './reservations.js';
 import { log } from './log.js';
+import { claudeConfigRoot } from './session-discovery.js';
 
 /** transcript-mtime liveness window (C1). */
 export const LIVE_ACTIVITY_MS = 15 * 60 * 1000;
@@ -92,8 +93,7 @@ export interface ScanTranscriptsResult {
 
 export interface ScanTranscriptsDeps {
   now?: number;
-  /** Overrides the whole projects root (tests); default honors
-   *  PA_CLAUDE_PROJECTS_DIR, else ~/.claude/projects. */
+  /** Overrides the projects folders with this one (tests). */
   projectsDirFn?: () => string;
   /** Lines of one transcript file, in order. Default streams via readline —
    *  transcripts are MBs, never read whole into memory. */
@@ -101,10 +101,10 @@ export interface ScanTranscriptsDeps {
   budgetMs?: number;
 }
 
-function defaultProjectsDir(): string {
+function defaultProjectsDirs(): string[] {
   const override = process.env.PA_CLAUDE_PROJECTS_DIR;
-  if (override && override.trim()) return override.trim();
-  return join(homedir(), '.claude', 'projects');
+  if (override && override.trim()) return [override.trim()];
+  return [...new Set([join(claudeConfigRoot(), 'projects'), join(homedir(), '.claude', 'projects')])];
 }
 
 /** `C:/path/to/repo` → `C--path-to-repo` — every non-alphanumeric
@@ -150,31 +150,32 @@ export async function scanTranscriptsForPaths(
   deps: ScanTranscriptsDeps = {},
 ): Promise<ScanTranscriptsResult> {
   const now = deps.now ?? Date.now();
-  const projectsDir = deps.projectsDirFn ? deps.projectsDirFn() : defaultProjectsDir();
+  const projectsDirs = deps.projectsDirFn ? [deps.projectsDirFn()] : defaultProjectsDirs();
   const lineReader = deps.lineReaderFn ?? defaultLineReader;
   const budgetMs = deps.budgetMs ?? TRANSCRIPT_SCAN_BUDGET_MS;
-  const dir = join(projectsDir, deriveTranscriptDirName(repoRoot));
   const result: ScanTranscriptsResult = { hitsByPath: new Map(), budgetExhausted: false, scannedFiles: 0 };
   if (paths.length === 0) return result;
 
-  let files: string[];
-  try {
-    files = (await readdir(dir)).filter((f) => f.endsWith('.jsonl'));
-  } catch {
-    return result; // no transcript dir for this repo — nothing is attributed from transcripts
-  }
-
   // Scan-window filter needs mtimes — stat first, serialized (D: HDD rule).
   const recent: Array<{ file: string; mtimeMs: number }> = [];
-  for (const f of files) {
-    const full = join(dir, f);
+  for (const projectsDir of projectsDirs) {
+    const dir = join(projectsDir, deriveTranscriptDirName(repoRoot));
+    let files: string[];
     try {
-      const s = await stat(full);
-      if (now - s.mtimeMs <= TRANSCRIPT_SCAN_DAYS * 24 * 60 * 60 * 1000) {
-        recent.push({ file: full, mtimeMs: s.mtimeMs });
-      }
+      files = (await readdir(dir)).filter((f) => f.endsWith('.jsonl'));
     } catch {
-      // vanished mid-scan — skip
+      continue; // no transcripts of this repo here
+    }
+    for (const f of files) {
+      const full = join(dir, f);
+      try {
+        const s = await stat(full);
+        if (now - s.mtimeMs <= TRANSCRIPT_SCAN_DAYS * 24 * 60 * 60 * 1000) {
+          recent.push({ file: full, mtimeMs: s.mtimeMs });
+        }
+      } catch {
+        // vanished mid-scan — skip
+      }
     }
   }
 

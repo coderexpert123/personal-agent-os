@@ -29,6 +29,7 @@ import {
 
 // Import test helpers
 import { createTempPaHome } from './helpers.js';
+import { rulesCommand } from '../src/commands/rules.js';
 import { resetRedactCache } from '../src/lib/redact.js';
 // @ts-ignore — red-first accommodation (WP-04 G1): standingRulesSectionFor does
 // not exist on this module until WP-04 adds it; TS2305 suppressed so the red
@@ -36,6 +37,24 @@ import { resetRedactCache } from '../src/lib/redact.js';
 import { standingRulesSectionFor } from '../src/lib/feedback-rules.js';
 
 const ORIGINAL_PA_HOME = process.env.PA_HOME!;
+
+describe('pa rules list --json (the weekly digest reads pending rules from it)', () => {
+  test('prints the rules as JSON', async () => {
+    const home = await createTempPaHome();
+    await addRule({ key: 'plain-words', text: 'Use plain words.', scope: 'global', origin: { ts: new Date().toISOString(), decision_ids: [] } } as never);
+    const out: string[] = [];
+    const orig = console.log;
+    console.log = (s: unknown) => { out.push(String(s)); };
+    try {
+      assert.strictEqual(await rulesCommand(['list', '--json']), 0);
+    } finally {
+      console.log = orig;
+      process.env.PA_HOME = ORIGINAL_PA_HOME;
+      rmSync(home, { recursive: true, force: true });
+    }
+    assert.strictEqual(JSON.parse(out.join('\n'))[0].key, 'plain-words');
+  });
+});
 
 /**
  * Create a fresh temp PA_HOME for a test, returning the cleanup function.

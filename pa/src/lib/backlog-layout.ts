@@ -93,13 +93,14 @@ export function fileForSection(files: SectionFile[], sectionSlug: string): Secti
  *  construction — parseBacklog models open items only); >1 ⇒ 'ambiguous'. */
 export function fileForTargetId(
   files: SectionFile[],
-  targetId: number
+  targetId: number,
+  targetPrefix: string = DEFAULT_BACKLOG_PREFIX
 ):
   | { kind: 'file'; file: SectionFile }
   | { kind: 'none' }
   | { kind: 'ambiguous'; files: SectionFile[] } {
   const hits = files.filter((f) =>
-    f.model.sections.some((s) => s.entries.some((e) => e.id === targetId))
+    f.model.sections.some((s) => s.entries.some((e) => e.id === targetId && e.prefix === targetPrefix))
   );
   if (hits.length === 0) return { kind: 'none' };
   if (hits.length > 1) return { kind: 'ambiguous', files: hits };

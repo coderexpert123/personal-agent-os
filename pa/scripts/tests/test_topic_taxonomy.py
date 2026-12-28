@@ -15,11 +15,13 @@ import sys
 import tempfile
 import pathlib
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import topic_consolidation as tc  # noqa: E402
+from test_topic_consolidation import TITLE_MERGES_ON, drop_ledger, write_ledger  # noqa: E402
 
 # Date.now()-relative anchor: every fixture window is computed from this.
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
@@ -49,6 +51,7 @@ class TaxonomyTestBase(unittest.TestCase):
         os.environ['PA_HOME'] = self.pa_home
         self._saved_modules = {}
         self._saved_env = {}
+        write_ledger(self.pa_home, [], NOW)  # read, and empty
 
     def tearDown(self):
         for name, value in self._saved_modules.items():
@@ -128,8 +131,9 @@ class TaxonomyTestBase(unittest.TestCase):
 
     def set_ledger_stub(self, convos_by_key: dict):
         """convos_by_key: topic key -> [(conversation_id, text), ...]."""
-        self._saved_modules['ledger_area_conversations'] = \
-            tc.ledger_area_conversations
+        # setdefault: a second stub in one test must not "restore" the first.
+        self._saved_modules.setdefault('ledger_area_conversations',
+                                       tc.ledger_area_conversations)
 
         def stub(pa_home, topic_key, window_days, now_utc,
                  _data=convos_by_key):
@@ -175,6 +179,157 @@ def _fake_mint(registry_path):
         return 'minted', f'0_{seq}'
     fake.calls = []
     return fake
+
+
+class AreaMergeGuardTests(TaxonomyTestBase):
+    """PA-44: the area-merge arm over a real app ledger (no stubs)."""
+
+    TEXT = 'shared common topic extra'
+
+    def setup_areas(self, activity, keys=('0_10', '0_20'), ledger=True):
+        """activity: key -> [(age_days, count)]. Every area also has one old
+        conversation on the same subject, which is the merge evidence."""
+        self.write_registry({'0': {k.split('_')[1]: {
+            'name': f'Area {k}', 'channel': 'pwa'} for k in keys}})
+        for key in keys:
+            self.write_brain(key, f'# {key}\n')
+        if not ledger:
+            drop_ledger(self.pa_home)
+        else:
+            write_ledger(self.pa_home,
+                         [(k, 20, 1, self.TEXT) for k in keys] +
+                         [(k, age, n, self.TEXT)
+                          for k, spans in activity.items() for age, n in spans],
+                         NOW)
+        self.write_state({
+            'merge:' + '<>'.join(sorted((a, b))): {'kind': 'merge', 'runs': 1}
+            for i, a in enumerate(keys) for b in keys[i + 1:]})
+
+    def nightly(self, dry=False):
+        return self.run_pass(self.load_registry(), dry=dry)
+
+    def merges(self, result):
+        return [d['from'] for d in result['decisions'] if d['decision'] == 'merge']
+
+    def reasons(self, result):
+        return ' | '.join(r['reason'] for r in result['refused'])
+
+    def test_quiet_pair_still_merges(self):
+        self.setup_areas({'0_10': [(0.1, 5)]})
+        self.nightly()
+        self.assertEqual(set(self.load_registry()['0']), {'10'})
+
+    def test_busy_today_and_busy_fortnight_are_never_sources(self):
+        self.setup_areas({'0_10': [(0.1, 3)], '0_20': [(3, 2), (10, 3)]})
+        for _ in range(2):
+            self.assertEqual(self.merges(self.nightly()), [])
+        self.assertEqual(set(self.load_registry()['0']), {'10', '20'})
+
+    def _three_targets(self):
+        self.setup_areas({k: [(0.1, 5)] for k in ('0_20', '0_30', '0_40')},
+                         keys=('0_10', '0_20', '0_30', '0_40'))
+
+    def test_one_source_three_targets_merges_once(self):
+        self._three_targets()
+        result = self.nightly()
+        self.assertEqual(self.merges(result), ['0_10'])
+        self.assertEqual(set(self.load_registry()['0']), {'20', '30', '40'})
+        self.assertEqual(self.reasons(result).count('dropped:'), 2, result)
+
+    def test_one_source_three_targets_dry_run_lists_one(self):
+        self._three_targets()
+        result = self.nightly(dry=True)
+        self.assertEqual(self.merges(result), ['0_10'])
+        self.assertEqual(self.reasons(result).count('dropped:'), 2, result)
+
+    def _assert_unreadable(self):
+        result = self.nightly()
+        self.assertEqual(self.merges(result), [])
+        self.assertEqual(set(self.load_registry()['0']), {'10', '20'})
+        self.assertIn('ledger unreadable', self.reasons(result))
+
+    def test_missing_ledger_no_area_merge(self):
+        self.setup_areas({}, ledger=False)
+        self.set_ledger_stub({'0_10': [('c', self.TEXT)], '0_20': [('d', self.TEXT)]})
+        self._assert_unreadable()
+
+    def test_corrupt_ledger_no_area_merge(self):
+        self.setup_areas({}, ledger=False)
+        self.set_ledger_stub({'0_10': [('c', self.TEXT)], '0_20': [('d', self.TEXT)]})
+        os.makedirs(os.path.join(self.pa_home, 'voice-inbox'), exist_ok=True)
+        with open(os.path.join(self.pa_home, 'voice-inbox', 'ledger.sqlite'), 'wb') as f:
+            f.write(b'not a database' * 300)
+        self._assert_unreadable()
+
+    def _assert_refused(self, word):
+        result = self.nightly()
+        self.assertEqual(self.merges(result), [], result)
+        self.assertEqual(set(self.load_registry()['0']), {'10', '20'})
+        self.assertIn(word, self.reasons(result))
+
+    def _source_target(self):
+        # 0_10 is quiet (the source), 0_20 busy (the target).
+        self.setup_areas({'0_20': [(0.1, 5)]})
+
+    def _exempt(self, key):
+        os.makedirs(os.path.dirname(self.paths['exempt_registry']), exist_ok=True)
+        with open(self.paths['exempt_registry'], 'w', encoding='utf-8') as f:
+            json.dump({key: 'operator'}, f)
+
+    def test_exempt_source_refused(self):
+        self._source_target()
+        self._exempt('0_10')
+        self._assert_refused('operator-flagged')
+
+    def test_exempt_target_refused(self):
+        self._source_target()
+        self._exempt('0_20')
+        self._assert_refused('operator-flagged')
+
+    def test_live_lane_thread_refused(self):
+        self._source_target()
+        os.makedirs(self.paths['pwa_lane_threads_dir'], exist_ok=True)
+        with open(os.path.join(self.paths['pwa_lane_threads_dir'], '0_10.json'),
+                  'w', encoding='utf-8') as f:
+            json.dump({'t': {'id': 't', 'status': 'running'}}, f)
+        self._assert_refused('live records')
+
+    def test_support_topic_source_refused(self):
+        self._source_target()
+        self.write_config('topics:\n  support: "0_10"\n')
+        self._assert_refused('support topic')
+
+    def test_support_topic_target_refused(self):
+        self._source_target()
+        self.write_config('topics:\n  support: "0_20"  # help desk\n')
+        self._assert_refused('support topic')
+
+    def test_default_conversation_source_refused(self):
+        self._source_target()
+        self.write_config('channels:\n  telegram:\n    enabled: false\n'
+                          '  pwa:\n    enabled: true\n'
+                          '    default_conversation: "0_10"\nother: 1\n')
+        self._assert_refused('default conversation')
+
+    def test_moved_exempt_topic_refused(self):
+        self._source_target()
+        registry = self.load_registry()
+        registry['0']['10']['area_id'] = f'{CHAT}_8'
+        self.write_registry(registry)
+        self._exempt(f'{CHAT}_8')
+        self._assert_refused('operator-flagged')
+
+    def test_busy_telegram_areas_are_never_sources(self):
+        keys = (f'{CHAT}_10', f'{CHAT}_20')
+        self.write_registry({CHAT: {k.rpartition('_')[2]: {'name': f'Area {k}'}
+                                    for k in keys}})
+        for key in keys:
+            self.write_brain(key, f'# {key}\n')
+        write_ledger(self.pa_home, [(k, 2, 4, self.TEXT) for k in keys], NOW)
+        self.write_state({'merge:' + '<>'.join(sorted(keys)):
+                          {'kind': 'merge', 'runs': 1}})
+        self.assertEqual(self.merges(self.nightly()), [])
+        self.assertEqual(set(self.load_registry()[CHAT]), {'10', '20'})
 
 
 def split_row_fixture(from_key=A, to_key=B, ts=None, tokens=('gamma', 'delta'),
@@ -246,6 +401,23 @@ class ConfigScannerTests(TaxonomyTestBase):
         self.assertAlmostEqual(cfg['merge_overlap'], 0.9)
         self.assertIn('[WARN]', err.getvalue())
         self.assertIn('mint_policy', err.getvalue())
+
+    def test_auto_title_merges_values(self):
+        import io
+        from unittest.mock import patch
+        for raw, want, warns in (('true', True, False), ('"true"  # on', True, False),
+                                 ('false', False, False), ('yes', False, True),
+                                 ('1', False, True)):
+            with self.subTest(raw=raw):
+                self.write_config(f'topics:\n  auto_title_merges: {raw}\n')
+                err = io.StringIO()
+                with patch('sys.stderr', err):
+                    self.assertIs(self.cfg()['auto_title_merges'], want)
+                self.assertEqual('[WARN] topics.auto_title_merges' in err.getvalue(),
+                                 warns)
+        # It is a top-level key, not a numeric consolidation knob.
+        self.write_config('topics:\n  consolidation:\n    auto_title_merges: 1\n')
+        self.assertIs(self.cfg()['auto_title_merges'], False)
 
     def test_missing_file_is_all_defaults(self):
         import shutil
@@ -521,6 +693,35 @@ class CadenceWitnessTests(TaxonomyTestBase):
                    if r['action'] == 'area-retired']
         self.assertEqual(len(retired), 5)
 
+    def test_area_with_requests_is_not_retired_without_conversations(self):
+        # The conversation reader returns [] for a conversation that moved on
+        # to another area, and for any failed read.
+        self._retire_fixture(threads=('50', '51'), preseed_runs=1)
+        write_ledger(self.pa_home, [(f'{CHAT}_50', 40, 1)], NOW)
+        self.run_pass(self.load_registry())
+        self.assertEqual(set(self.load_registry()[CHAT]) & {'50', '51'}, {'50'})
+
+    def test_unread_retire_window_blocks_merge_and_retire(self):
+        # The ledger was readable for the activity counts and is lost after.
+        self._retire_fixture(threads=('50',), preseed_runs=1)
+        real = tc.ledger_topic_requests
+        with mock.patch.object(
+                tc, 'ledger_topic_requests',
+                lambda home, days, now: None if days == 90 else real(home, days, now)):
+            result = self.run_pass(self.load_registry())
+        self.assertEqual(result['decisions'], [])
+        self.assertIn('ledger unreadable',
+                      ' | '.join(r['reason'] for r in result['refused']))
+
+    def test_unreadable_ledger_retires_nothing(self):
+        self._retire_fixture(threads=('50',), preseed_runs=1)
+        drop_ledger(self.pa_home)
+        result = self.run_pass(self.load_registry())
+        self.assertEqual(result['decisions'], [])
+        self.assertIn('50', self.load_registry()[CHAT])
+        self.assertIn('ledger unreadable',
+                      ' | '.join(r['reason'] for r in result['refused']))
+
     def test_t7_cooldown_refuses_second_decision_at_10_days(self):
         registry = {'0': {'name': 'General'},
                     '50': {'name': 'Mango Area'},
@@ -696,6 +897,27 @@ class FoldAndHideTests(TaxonomyTestBase):
         self.assertNotIn('area-hidden',
                          [d['action'] for d in result['decisions']])
         self.assertNotIn('hidden', self.load_registry()[CHAT]['30'])
+
+    def test_t8_unreadable_ledger_hides_nothing(self):
+        self._seeded_pets(90 + 1)
+        drop_ledger(self.pa_home)  # traffic unknown, not zero
+        result = self.run_pass(self.load_registry())
+        self.assertNotIn('area-hidden',
+                         [d['action'] for d in result['decisions']])
+        self.assertNotIn('hidden', self.load_registry()[CHAT]['30'])
+
+    def test_t8_a_busy_seed_area_stays_visible(self):
+        for request_key, extra in ((f'{CHAT}_30', {}),
+                                   (f'{CHAT}_31', {'lineage': {'parent': f'{CHAT}_31'}})):
+            with self.subTest(request_key):
+                drop_ledger(self.pa_home)  # else the first case's requests linger
+                self._seeded_pets(90 + 1)
+                registry = self.load_registry()
+                registry[CHAT]['30'].update(extra)
+                self.write_registry(registry)
+                write_ledger(self.pa_home, [(request_key, 2, 1)], NOW)
+                self.run_pass(registry)
+                self.assertNotIn('hidden', self.load_registry()[CHAT]['30'])
 
     def test_t8_seed_area_hides_after_hide_days(self):
         self._seeded_pets(90 + 1)
@@ -1451,12 +1673,13 @@ class MigrateTests(TaxonomyTestBase):
 class NightlyResultTests(TaxonomyTestBase):
     def test_bare_run_emits_taxonomy_block(self):
         registry = {'0': {'name': 'General'},
-                    '1': {'name': 'whatsapp-drafts'},
-                    '2': {'name': 'whatsapp-integration'},
+                    '1': {'name': 'whatsapp-drafts', 'channel': 'pwa'},
+                    '2': {'name': 'whatsapp-integration', 'channel': 'pwa'},
                     '5': {'name': 'Filler Five'},
                     '6': {'name': 'Filler Six'},
                     '7': {'name': 'Filler Seven'}}
         self.write_registry(registry)
+        self.write_config(TITLE_MERGES_ON)
         self.write_brain(f'{CHAT}_1', '# whatsapp-drafts\n\n- note\n')
         self.write_brain(f'{CHAT}_2', '# whatsapp-integration\n\n- note\n')
         turns = [{'thread_id': 1, 'timestamp': iso(NOW - timedelta(hours=2)),

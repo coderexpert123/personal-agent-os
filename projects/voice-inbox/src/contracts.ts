@@ -104,19 +104,24 @@ export interface FileParams {
   max_bytes?: number;
 }
 
-/** One form step. Non-locked steps carry options (exact keys
- * {id,title,decide,options} + optional preselected); a locked step carries
- * exactly {id,title,decide,locked:true,answer} and NO options — the server
- * composes its recorded answer itself, so a client can never alter it. */
+/** One form step. A non-locked step is a `choice` (the default; exact keys
+ * {id,title,decide,type,options,preselected}) or a `text` / `file` step
+ * (exactly {id,title,decide,type}; one file per file step, and only a file);
+ * a locked step carries exactly {id,title,decide,locked:true,answer} — the
+ * server composes its recorded answer itself, so a client can never alter it. */
 export interface FormStepOption {
   label: string;
   note: string;
 }
 
+export const FORM_STEP_TYPES = ['choice', 'text', 'file'] as const;
+export type FormStepType = (typeof FORM_STEP_TYPES)[number];
+
 export interface FormStep {
   id: string;
   title: string;
   decide: string;
+  type?: FormStepType;
   options?: FormStepOption[];
   preselected?: string;
   locked?: true;
@@ -210,7 +215,12 @@ function checkFormSteps(value: unknown): string | null {
         if (!allowed.includes(key)) return `${where}: unknown field "${key}" for a locked step`;
       }
     } else {
-      const allowed = ['id', 'title', 'decide', 'options', 'preselected'];
+      if (step['type'] !== undefined && !(FORM_STEP_TYPES as readonly unknown[]).includes(step['type'])) {
+        return `${where}.type must be one of ${FORM_STEP_TYPES.join(', ')}`;
+      }
+      const allowed = (step['type'] ?? 'choice') === 'choice'
+        ? ['id', 'title', 'decide', 'type', 'options', 'preselected']
+        : ['id', 'title', 'decide', 'type'];
       for (const key of stepKeys) {
         if (!allowed.includes(key)) return `${where}: unknown field "${key}"`;
       }
@@ -237,6 +247,7 @@ function checkFormSteps(value: unknown): string | null {
       }
       continue;
     }
+    if ((step['type'] ?? 'choice') !== 'choice') continue;
     const options = step['options'];
     if (!Array.isArray(options) || options.length < 1 || options.length > INPUT_LIMITS.CHOICE_OPTIONS_MAX) {
       return `${where}.options must be an array of 1..${INPUT_LIMITS.CHOICE_OPTIONS_MAX} options`;
@@ -427,6 +438,7 @@ function stepName(step: FormStep | undefined): string {
 }
 
 function unansweredStep(step: FormStep | undefined): string {
+  if (step?.type === 'file') return `Choose a file for “${step.title}”.`;
   return `Please answer ${stepName(step)} before sending.`;
 }
 
@@ -460,6 +472,7 @@ export function validateInputAnswer(
     const stepIds = new Set(steps.map((s) => s.id));
     for (const key of Object.keys(answers)) {
       if (!stepIds.has(key)) return { ok: false, error: `unknown step "${key}" in form answers` };
+      if (steps.find((s) => s.id === key)?.type === 'file') return { ok: false, error: `step "${key}" takes a file` };
       if (typeof answers[key] !== 'string' || (answers[key] as string).length < 1 ||
         (answers[key] as string).length > INPUT_LIMITS.FORM_ANSWER_MAX) {
         const given = answers[key];
@@ -480,6 +493,9 @@ export function validateInputAnswer(
       if (!isPlainObject(filesRaw)) return { ok: false, error: 'files must be an object' };
       for (const key of Object.keys(filesRaw)) {
         if (!stepIds.has(key)) return { ok: false, error: `unknown step "${key}" in form files` };
+        if (steps.find((s) => s.id === key)?.type !== 'file') {
+          return { ok: false, error: `step "${key}" does not take a file` };
+        }
         if (typeof (filesRaw as Record<string, unknown>)[key] !== 'string' ||
           ((filesRaw as Record<string, string>)[key] as string).length < 1) {
           return { ok: false, error: `form file pointer for step "${key}" must be a non-empty string` };
@@ -598,17 +614,17 @@ export function isTaskEventKind(value: unknown): value is TaskEventKind {
  * string. Owned here so renderer and ledger cannot disagree.
  */
 export const EVENT_FALLBACK: Record<TaskEventKind, string> = {
-  'task.received': 'Task received',
-  'task.routed': 'Task routed to a topic',
-  'task.progress': 'Progress update',
-  'task.input_needed': 'Waiting for your input',
-  'task.input_received': 'Your input was received',
-  'task.result_ready': 'Result ready',
-  'task.completed': 'Task completed',
-  'task.failed': 'Task failed',
-  'task.cancelled': 'Task cancelled',
-  'task.rerouted': 'Task rerouted to another topic',
-  'task.transcribed': 'Voice transcribed',
+  'task.received': 'Received',
+  'task.routed': 'Sent to a worker',
+  'task.progress': 'Update',
+  'task.input_needed': 'Needs your answer',
+  'task.input_received': 'Your answer was received',
+  'task.result_ready': 'Ready',
+  'task.completed': 'Done',
+  'task.failed': 'Didn’t work',
+  'task.cancelled': 'Cancelled',
+  'task.rerouted': 'Moved to another worker',
+  'task.transcribed': 'Heard your voice',
 };
 
 /** `summary` cap (§3 events table) — writers truncate to this. */
@@ -651,6 +667,13 @@ export interface TaskReceivedPayload {
    *  message came from when it joined this app conversation; task_complete.py
    *  posts the answer back there too. */
   origin_topic?: string;
+  /** 2026-12-25: this task retries, or carries the words of, a feedback turn
+   *  and is one itself (createTask stamps it; the root rule alone would not). */
+  carries_feedback?: true;
+  /** 2026-12-25: a carrier mixing system and operator messages (and its
+   *  retry): the unmarked feedback-shape verdict, judged per message. Readers
+   *  use it instead of judging the joined text. */
+  feedback_shaped?: boolean;
 }
 
 export interface TaskRoutedPayload {
@@ -669,12 +692,14 @@ export interface WorkerAttribution {
 
 /** The ONE line task_telemetry.py writes when a running task's worker
  *  changes: the new worker posts it, and `from_model`/`from_effort` snapshot
- *  the closing hop's recorded model/effort (the served model, D12). */
+ *  the closing hop's recorded model/effort (the served model, D12).
+ *  `from === to` happens only with `reason: 'stuck'`: the same helper,
+ *  started again. */
 export interface WorkerSwitch {
   from: string;
   to: string;
   failover?: true;
-  reason?: 'limit' | 'signin' | 'credit' | 'busy';
+  reason?: 'limit' | 'signin' | 'credit' | 'busy' | 'stuck' | 'resume' | 'start' | 'stopped' | 'rerouted';
   from_model?: string;
   from_effort?: string;
 }
@@ -839,11 +864,11 @@ export const ANSWER_STEER_MODE = 'answer';
 export const STEER_OUTCOME_SUMMARIES: Readonly<Record<SteerOutcome, string>> = {
   redirected: 'Took over from your earlier message',
   queued: 'Waiting for the current task — next up',
-  'queued-instead': 'Couldn’t interrupt — queued instead',
+  'queued-instead': 'Couldn’t stop the current work, so this will wait',
   started: 'The earlier work had already finished — started right away',
 };
 export const REDIRECTED_CANCEL_SUMMARY = 'Redirected by your next message';
-export const SUPERSEDED_CANCEL_SUMMARY = 'Superseded by a newer request in this conversation.';
+export const SUPERSEDED_CANCEL_SUMMARY = 'Replaced by a newer message';
 export const BATCH_LANDED_SUMMARY = 'Picked up together with your other messages';
 export const SINGLE_LANDED_SUMMARY = 'Picked up — the earlier task finished';
 export const TURN_GROUP_SUMMARY = 'Answered together with your other messages in one reply';

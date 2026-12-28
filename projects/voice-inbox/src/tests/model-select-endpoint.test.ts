@@ -457,7 +457,7 @@ describe('detail and share payloads (v24 fields)', () => {
           'on_todo_list', // linked to-dos: every summary row says whether a to-do stands for it
         ].sort();
         assert.deepEqual(
-          Object.keys(conv).filter((k) => k !== 'manual_select').sort(),
+          Object.keys(conv).filter((k) => k !== 'manual_select' && k !== 'answer_versions').sort(),
           PRE_WAVE_KEYS,
           'the detail conversation shape gains exactly manual_select',
         );

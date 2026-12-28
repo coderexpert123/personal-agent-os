@@ -201,6 +201,34 @@ describe('pwa continuation on the inbox lane (BUGWAVE-CONTINUATION replay)', () 
     assert.ok(deps.logs.some((l) => l.includes('conversation continued into t-1 (wake)')), deps.logs.join('\n'));
   });
 
+  for (const answered of [false, true]) {
+    it(`a session file ${answered ? 'with one real answer is resumed' : 'without a single real answer is not offered'}`, async () => {
+      await seedIncumbent();
+      ledger();
+      const file = sessionResume.claudeSessionPath(SESSION.session_id, WORKDIR());
+      const line = (model: string): string => JSON.stringify({ type: 'assistant', message: { model, content: [] } });
+      writeFileSync(file, [JSON.stringify({ type: 'user', message: { content: 'hi' } }), line(answered ? 'claude-x' : '<synthetic>'), ''].join('\n'), 'utf8');
+      const seen: Array<{ prompt: string; options: Record<string, unknown> }> = [];
+      const deps = makeDeps({}, makeSurface({
+        laneSessionHasAnswer: sessionResume.laneSessionHasAnswer,
+        runWithFailover: async (prompt: string, options: Record<string, unknown>) => {
+          seen.push({ prompt, options });
+          return { result: { success: true, output: 'ok', exitCode: 0 }, worker: 'claude' };
+        },
+      }));
+      await enqueueRouteRecord(entry(VI_FOLLOW, 'Do it on my behalf.', carryFor(['claude'])), deps);
+      await engine._waitForThreadExecutionsForTest();
+      assert.ok(seen.length >= 1, deps.logs.join('\n'));
+      const args = (seen[0].options.getExtraArgs as ((w: { name: string }) => string[] | undefined) | undefined)?.({ name: 'claude' });
+      assert.ok(seen[0].prompt.includes('Do it on my behalf.'), seen[0].prompt);
+      if (answered) assert.deepEqual(args, ['--resume', SESSION.session_id]);
+      else {
+        assert.ok(!(args ?? []).includes('--resume'), JSON.stringify(args));
+        assert.ok(seen[0].prompt.includes('What platforms can I trade the 44 ABC on?'), seen[0].prompt);
+      }
+    });
+  }
+
   it('IR2: on the spawn path the minted inbox-lane record still carries NO conversationId (a18e6cc preserved)', async () => {
     // No incumbent in the store -> the decider declines (no-incumbent-in-lane)
     // even though the ledger vouches for the conversation.

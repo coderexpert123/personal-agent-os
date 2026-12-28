@@ -10,6 +10,13 @@ REPO="$(cygpath -m "$REPO" 2>/dev/null || printf '%s' "$REPO")"
 # /tmp: `pa` is a native node process and must resolve the same directory bash writes.
 export PA_HOME="$REPO/scratch/mv-home-$$-$(date +%s)"
 mkdir -p "$PA_HOME"
+# POSIX: an installed `pa` may reset PATH and run another checkout (the Mac's ~/.local/bin/pa does
+# both), so the test runs THIS checkout's build through a shim that leaves PATH alone.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ;; *)
+  mkdir -p "$TD/bin"
+  printf '#!/usr/bin/env bash\nexec node "%s/pa/dist/bin/pa.js" "$@"\n' "$REPO" > "$TD/bin/pa"
+  chmod +x "$TD/bin/pa"; export PATH="$TD/bin:$PATH";;
+esac
 . "$REPO/pa/scripts/free-stack/model-verdicts.sh"
 
 fail() { echo "FAIL: $1"; exit 1; }
@@ -47,6 +54,9 @@ if command -v pa >/dev/null 2>&1; then
   # pass 1's ${4:-$key} default-to-key penalize removed).
   verdict_write_dead "$(verdict_key kilo m13)" "$lf13" "t13"; c13c=$(pa model-cap --cap kilo-m13 2>/dev/null); [ "$c13c" = 3 ] || fail "13c: no-arg write must not penalize (cap '$c13c', want default 3)"
   pa model-cap --list 2>/dev/null | grep -q '"kilo-m13"' && fail "13c2: no-arg write learned a kilo-m13 row nobody claims"
+  lfq="$TD/r13q.log"; echo "Free usage limit reached" > "$lfq"
+  verdict_write_dead "$(verdict_key kilo mq)" "$lfq" "t13q" "kilo-mq"
+  c13e=$(pa model-cap --cap kilo-mq 2>/dev/null); [ "$c13e" = 3 ] || fail "13e: a spent quota must not shed capacity (cap '$c13e', want 3)"
   # isolation: every penalize above landed in THIS scratch PA_HOME (the claimed-tag drop from 13a —
   # the c-m1 row the old default-to-key penalize created no longer exists under pass-2 semantics)
   [ -f "$PA_HOME/model-concurrency.json" ] && grep -q '"kgzclaude-default"' "$PA_HOME/model-concurrency.json" || fail "13d: penalize writes did not land in the scratch PA_HOME"
@@ -145,7 +155,26 @@ grep -q 'nooutput_clear "$tag"' "$REPO/pa/scripts/free-stack/lane-v2.sh" || fail
 grep -q 'model-verdicts.sh' "$REPO/pa/scripts/free-stack/lane-v2.sh" || fail "26d5: lane-v2.sh must source model-verdicts.sh"
 echo "case 26: ok (no-output strikes: 3 strikes => dead 4h; success clears)"
 
-k11=$(verdict_key c m11); echo x > "$PA_MODEL_VERDICT_DIR/old.json"; touch -d "25 hours ago" "$PA_MODEL_VERDICT_DIR/old.json" 2>/dev/null || true; echo y > "$PA_MODEL_VERDICT_DIR/new.json"; verdict_prune; [ -f "$PA_MODEL_VERDICT_DIR/old.json" ] && fail 11a || true; [ -f "$PA_MODEL_VERDICT_DIR/new.json" ] || fail 11b
+k11=$(verdict_key c m11); echo x > "$PA_MODEL_VERDICT_DIR/old.json"; python3 -c 'import os,sys,time; t=time.time()-90000; os.utime(sys.argv[1],(t,t))' "$PA_MODEL_VERDICT_DIR/old.json" || fail 11pre; echo y > "$PA_MODEL_VERDICT_DIR/new.json"; verdict_prune; [ -f "$PA_MODEL_VERDICT_DIR/old.json" ] && fail 11a || true; [ -f "$PA_MODEL_VERDICT_DIR/new.json" ] || fail 11b
+
+# case 27 (2026-12-28): fail_class names why a candidate failed; the dead verdict stores it last.
+fc() { printf '%s\n' "$2" > "$TD/fc.log"; local got; got=$(fail_class "$TD/fc.log"); [ "$got" = "$1" ] || fail "27: '$2' classed '$got' (want $1)"; }
+fc limit "Free usage limit reached"
+fc limit "Rate limit exceeded"
+fc not-running "kgclaude: the session (stub/kernel) has posted no events yet - it may still be queued"
+fc not-running "kgclaude: endpoint https://example.invalid is not reachable - the kernel may have died."
+fc no-reply "kgclaude: warning - could not refresh session state"
+for t in 'Invalid value for flag --log-level: "ERROR".' "Unknown argument: --x" "opencode: command not found" \
+  "bash: x: No such file or directory" "spawn x ENOENT" "authentication token is invalid" "please sign in again" \
+  "Model not found: a/b" "Model is unavailable"; do fc setup "$t"; done
+fc no-reply "hello, not the probe reply"
+fc limit "$(printf 'ENOENT\nToo Many Requests')"
+k27=$(verdict_key c m27); printf 'kgclaude: the session (s) has posted no events yet\n' > "$TD/fc.log"; verdict_write_dead "$k27" "$TD/fc.log" "t27"
+grep -q ',"class":"not-running"}$' "$PA_MODEL_VERDICT_DIR/$k27.json" || fail "27b: class not stored at the end of the verdict ($(cat "$PA_MODEL_VERDICT_DIR/$k27.json"))"
+[ "$(verdict_class "$k27")" = not-running ] || fail "27c: verdict_class"
+printf '{"state":"dead","until":9999999999,"checked":1,"reset":null,"writer":"x","evidence":""}\n' > "$PA_MODEL_VERDICT_DIR/$k27.json"
+[ "$(verdict_class "$k27")" = no-reply ] || fail "27d: a verdict without a class must read no-reply"
+echo "case 27: ok (fail classes; class stored in the dead verdict)"
 
 # case 12: REAL double-lane E2E through the patched lane.sh. Isolated briefs/log dirs;
 # verdicts stay in this test's PA_MODEL_VERDICT_DIR (the lane child inherits it).
@@ -153,7 +182,10 @@ k11=$(verdict_key c m11); echo x > "$PA_MODEL_VERDICT_DIR/old.json"; touch -d "2
 # Direction B (candidate dead): run 1 probe fails + writes a dead verdict; run 2 skips via the
 # shared-verdict line without probing. Either direction proves the cache; record which fired.
 LANE="$REPO/pa/scripts/free-stack/lane.sh"
-if ! grep -q verdict_write_dead "$LANE" 2>/dev/null; then
+E2ED=""
+if ! command -v kilo >/dev/null 2>&1; then
+  echo "E2E: SKIP (needs a real free kilo model; kilo is not installed on this machine)"
+elif ! grep -q verdict_write_dead "$LANE" 2>/dev/null; then
   echo "E2E: SKIP (lane not yet patched)"
 else
   # Windows-visible path (NOT Git Bash /tmp): the worker CLIs resolve /tmp/... as D:\tmp\...
@@ -178,7 +210,7 @@ else
     grep -qaE "END +zz-mv-e2e" "$r2" 2>/dev/null || fail "E2E-A: run 2 did not END"
     echo "E2E: PASS (direction A: probe then alive-reuse)"
   else
-    grep -qa "probe failed/rate-limited" "$r1" 2>/dev/null || fail "E2E-B: run 1 neither started nor probe-failed — inspect $r1"
+    grep -qaE "probe (rate-limited|failed:)" "$r1" 2>/dev/null || fail "E2E-B: run 1 neither started nor probe-failed — inspect $r1"
     k=$(verdict_key kilo kilo_liquid_lfm-2.5-2.6b_free)
     verdict_dead_fresh "$k" >/dev/null 2>&1 || fail "E2E-B: dead verdict missing after probe failure"
     run_e2e_lane logs2
@@ -186,7 +218,7 @@ else
     echo "E2E: PASS (direction B: dead verdict then shared-verdict skip)"
   fi
 fi
-rm -rf "$E2ED" 2>/dev/null || true
+[ -z "$E2ED" ] || rm -rf "$E2ED" 2>/dev/null || true
 rm -rf "$PA_HOME" 2>/dev/null || true
 
 echo "ALL TESTS PASSED"

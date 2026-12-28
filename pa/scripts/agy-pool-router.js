@@ -24,7 +24,10 @@
  *     (`RESOURCE_EXHAUSTED` + `QUOTA_EXHAUSTED` retry delay) instead of
  *     spawning a doomed attempt, so pa benches the worker until its reset;
  *   - an instant quota failure falls back ONCE to the other pool's default,
- *     so pa sees a normal successful turn instead of a dead worker.
+ *     so pa sees a normal successful turn instead of a dead worker;
+ *   - a rejected sign-in (both families share it) ends the run at once with no
+ *     pool marked, and two silent families print AGY_SIGNIN_SUSPECT: pa turns
+ *     either into a phone sign-in check.
  *
  * Mirrors `opencode-free-models.js`: argv passthrough, health json under
  * PA_HOME, instant-fail detection, verbatim replay, bounded attempts.
@@ -34,7 +37,8 @@
  *
  * Attempt 1 is BUFFERED so pa never sees the losing attempt's quota text: a
  * heartbeat line keeps pa's first-output deadline and idle timer satisfied
- * while it runs, and the winner's bytes are replayed verbatim.
+ * while it runs, and the winner's bytes are replayed verbatim. Attempt 2 is
+ * passed through live.
  */
 'use strict';
 
@@ -93,6 +97,14 @@ function zeroByteFailMs() {
 // so a failure is a mid-turn death, not an instant quota rejection.
 const STREAM_STARTED_BYTES = 8 * 1024 * 1024;
 const QUOTA_RE = /resource_exhausted|429|quota|rate limit/i;
+// The sign-in itself was refused, or the CLI is asking for one. Both families
+// share it, and "quota check failed: HTTP 401" also matches QUOTA_RE.
+const SIGNIN_RE = /\bunauthorized_client\b|\binvalid_grant\b|antigravity\.google(?:\/|%2F)oauth-callback/i;
+const SIGNIN_SUSPECT_LINE = 'agy-pool-router: AGY_SIGNIN_SUSPECT — every model family stayed silent\n';
+// What an attempt keeps of both streams to explain its own failure.
+const TAIL_BYTES = 8 * 1024;
+// A grandchild can hold the pipes open after the shim itself has ended.
+const PIPE_DRAIN_MS = 2000;
 
 function poolOf(model) {
   if (typeof model !== 'string' || model === '') return undefined;
@@ -139,12 +151,21 @@ function emptyPoolEntry() {
   return { fails: 0, lastLimitAt: null, nextOkAt: 0, lastErrorText: '' };
 }
 
-/** Bounded one-line diagnostic for a pool death: newlines collapse to spaces,
- *  trimmed, hard cap 500 chars. Never holds secrets-shaped bytes by
- *  construction — it is the shim's own quota-rejection text. */
-function clampErrorText(text) {
-  if (typeof text !== 'string') return '';
-  return text.replace(/\r?\n/g, ' ').trim().slice(0, 500);
+/** Bounded one-line diagnostic for a pool death: secrets masked, newlines
+ *  collapsed to spaces, at most 500 chars. It is whatever the child printed, so
+ *  it is masked BEFORE it is cut; without the filter nothing is stored.
+ *  `fromEnd` keeps the last chars of a truncated tail, where the error is and
+ *  a value split by the truncation is not. */
+function clampErrorText(text, fromEnd = false) {
+  if (typeof text !== 'string' || text === '') return '';
+  let masked;
+  try {
+    masked = require('../dist/src/lib/redact.js').redactSecrets(text);
+  } catch {
+    return '(error text withheld: the secret filter could not be loaded)';
+  }
+  const line = masked.replace(/\r?\n/g, ' ').trim();
+  return fromEnd ? line.slice(-500) : line.slice(0, 500);
 }
 
 function readHealth() {
@@ -186,19 +207,22 @@ function isAlive(health, pool) {
   return !entry || entry.nextOkAt <= Date.now();
 }
 
-function markDead(health, pool, lastErrorText) {
+function markDead(health, pool, lastErrorText, fromEnd) {
   const entry = health.pools[pool] || emptyPoolEntry();
   entry.fails = (entry.fails || 0) + 1;
   entry.lastLimitAt = new Date().toISOString();
   entry.nextOkAt = Date.now() + COOLDOWN_DEFAULT_MS;
   // The losing attempt's own text, bounded to one line — pool deaths must be
   // diagnosable after the fact ("what was the actual error?").
-  entry.lastErrorText = clampErrorText(lastErrorText);
+  entry.lastErrorText = clampErrorText(lastErrorText, fromEnd);
   health.pools[pool] = entry;
 }
 
+/** The last failure's time and text stay: they are the record of why the pool
+ *  was out. */
 function markAlive(health, pool) {
-  health.pools[pool] = { fails: 0, lastLimitAt: health.pools[pool] ? health.pools[pool].lastLimitAt : null, nextOkAt: 0, lastErrorText: '' };
+  const prev = health.pools[pool] || emptyPoolEntry();
+  health.pools[pool] = { fails: 0, lastLimitAt: prev.lastLimitAt, nextOkAt: 0, lastErrorText: prev.lastErrorText };
 }
 
 /**
@@ -346,8 +370,13 @@ function killTree(child) {
   }
 }
 
-/** Attempt 1: buffered, with a heartbeat so pa never sees a silent worker. */
-function runBuffered(args) {
+/**
+ * One run of the shim. `live: false` buffers the output (with a heartbeat so pa
+ * never sees a silent worker) for the caller to replay; `live: true` passes it
+ * straight through — its bytes ARE the turn pa records, and a heartbeat could
+ * split a line. Either way an attempt with no output at all is killed.
+ */
+function runAttempt(args, { live }) {
   return new Promise((resolve) => {
     const { cmd, args: argv, verbatim } = shimArgv(args);
     const t0 = Date.now();
@@ -355,59 +384,77 @@ function runBuffered(args) {
     const child = spawn(cmd, argv, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: verbatim });
     let out = '';
     let err = '';
+    let text = '';
+    let truncated = false;
     let started = false;
     let settled = false;
     let gotAny = false;
     let zeroByteTimeout = false;
+    let drain;
 
-    const heartbeat = setInterval(() => {
+    const beat = () => {
       try { process.stdout.write(JSON.stringify({ type: 'agy-pool-attempt', at: new Date().toISOString() }) + '\n'); } catch { /* pa gone */ }
-    }, HEARTBEAT_MS);
-    heartbeat.unref?.();
-    // One heartbeat up front: the first-output deadline is 120 s, and a cold
-    // shim + token refresh can be slow before the first real event.
-    try { process.stdout.write(JSON.stringify({ type: 'agy-pool-attempt', at: new Date().toISOString() }) + '\n'); } catch { /* pa gone */ }
+    };
+    let heartbeat;
+    if (!live) {
+      // One heartbeat up front: the first-output deadline is 120 s, and a cold
+      // shim + token refresh can be slow before the first real event.
+      beat();
+      heartbeat = setInterval(beat, HEARTBEAT_MS);
+      heartbeat.unref?.();
+    }
 
     // Zero-byte watchdog: a hung generation emits nothing on either stream
-    // while every pa deadline stays satisfied by the heartbeats — kill it and
-    // record why, instead of burning the whole worker-run ceiling.
+    // while every pa deadline stays satisfied — kill it and say why, instead
+    // of burning the whole worker-run ceiling.
     const zeroByteWatch = setInterval(() => {
       if (settled || gotAny) return;
       if (Date.now() - t0 < failMs) return;
       zeroByteTimeout = true;
       killTree(child);
-      err += `${err ? '\n' : ''}agy-pool-router: attempt produced no output in ${Math.round(failMs / 1000)}s — treating as a dead attempt`;
+      const why = `agy-pool-router: attempt produced no output in ${Math.round(failMs / 1000)}s — treating as a dead attempt`;
+      if (live) process.stderr.write(`${why}\n`);
+      else err += `${err ? '\n' : ''}${why}`;
       finish(1);
     }, ZEROBYTE_POLL_MS);
-    zeroByteWatch.unref?.();
 
     const finish = (code) => {
       if (settled) return;
       settled = true;
       clearInterval(heartbeat);
       clearInterval(zeroByteWatch);
-      resolve({ code, out, err, started, zeroByteTimeout });
+      clearTimeout(drain);
+      resolve({ code, out, err, text, truncated, started, zeroByteTimeout });
     };
 
-    child.stdout.on('data', (d) => {
-      out += d.toString();
+    const take = (stream, d) => {
+      if (settled) return;
       gotAny = true;
-      if (out.length > STREAM_STARTED_BYTES) started = true;
+      const s = d.toString();
+      text += s;
+      if (text.length > TAIL_BYTES) { text = text.slice(-TAIL_BYTES); truncated = true; }
+      if (live) process[stream === 'out' ? 'stdout' : 'stderr'].write(d);
+      else if (stream === 'err') err += s;
+      else {
+        out += s;
+        if (out.length > STREAM_STARTED_BYTES) started = true;
+      }
+    };
+    child.stdout.on('data', (d) => take('out', d));
+    child.stderr.on('data', (d) => take('err', d));
+    child.on('error', (e) => {
+      const why = String(e && e.message ? e.message : e);
+      take('err', Buffer.from(why));
+      finish(1);
     });
-    child.stderr.on('data', (d) => { err += d.toString(); gotAny = true; });
-    child.on('error', (e) => { err += String(e && e.message ? e.message : e); finish(1); });
-    child.on('exit', (code) => finish(code === null ? 1 : code));
+    child.on('exit', (code) => { drain = setTimeout(() => finish(code === null ? 1 : code), PIPE_DRAIN_MS); });
+    child.on('close', (code) => finish(code === null ? 1 : code));
   });
 }
 
-/** Fallback attempt: straight through — its bytes ARE the turn pa records. */
-function runThrough(args) {
-  return new Promise((resolve) => {
-    const { cmd, args: argv, verbatim } = shimArgv(args);
-    const child = spawn(cmd, argv, { stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true, windowsVerbatimArguments: verbatim });
-    child.on('error', () => resolve(1));
-    child.on('exit', (code) => resolve(code === null ? 1 : code));
-  });
+/** End the process only once everything written has left it. */
+function exitFlushed(code) {
+  process.stdout.write('', () => process.stderr.write('', () => process.exit(code)));
 }
 
 function truncateTee() {
@@ -423,6 +470,21 @@ function truncateTee() {
 function replay(result) {
   if (result.out) process.stdout.write(result.out);
   if (result.err) process.stderr.write(result.err);
+}
+
+/** The CLI's own words only: of its events just a result's `error`. Steps and
+ *  the answer carry the model's words and tool output, which may merely quote a
+ *  refused sign-in; a cut first line may be the rest of one. */
+function signinRefused(text, truncated = false) {
+  const lines = text.split('\n');
+  if (truncated) lines.shift();
+  return lines.some((line) => {
+    if (!SIGNIN_RE.test(line)) return false;
+    let event;
+    try { event = JSON.parse(line); } catch { return !line.includes('"step_update"'); }
+    if (!event || typeof event.event !== 'string') return true;
+    return event.event === 'result' && SIGNIN_RE.test(String((event.result && event.result.error) || ''));
+  });
 }
 
 function looksLikeQuota(result) {
@@ -454,12 +516,12 @@ function looksLikeQuota(result) {
         // spawning a doomed attempt: pa then benches this worker until the
         // reset, rather than replaying the same dead dispatch on every turn.
         process.stderr.write(quotaWallText(quota, pool, nowMs));
-        process.exit(1);
+        return exitFlushed(1);
       }
     }
   }
 
-  const first = await runBuffered(model === undefined ? args : withModel(args, model));
+  const first = await runAttempt(model === undefined ? args : withModel(args, model), { live: false });
   if (first.code === 0) {
     replay(first);
     const usedPool = poolOf(model);
@@ -467,16 +529,18 @@ function looksLikeQuota(result) {
       markAlive(health, usedPool);
       writeHealth(health);
     }
-    process.exit(0);
+    return exitFlushed(0);
   }
 
-  if (first.started) {
-    // A live turn died mid-stream: not retryable, and not proof of exhaustion.
+  // A live turn that died mid-stream is not retryable and not proof of
+  // exhaustion; a refused sign-in fails the other family the same way.
+  if (first.started || signinRefused(`${first.out}\n${first.err}`)) {
     replay(first);
-    process.exit(first.code);
+    return exitFlushed(first.code);
   }
 
   const failedPool = poolOf(model);
+  let targetPool;
 
   if (first.zeroByteTimeout) {
     // A hung generation is POOL-SPECIFIC, not quota evidence: a zero-byte
@@ -485,74 +549,49 @@ function looksLikeQuota(result) {
     // so no markDead and no replay (the losing attempt produced nothing).
     if (failedPool === undefined) {
       replay(first);
-      process.exit(1);
+      return exitFlushed(1);
     }
-    truncateTee();
-    const targetPool = otherPool(failedPool);
-    const targetModel = poolDefault(live, targetPool);
-    if (targetModel === undefined) {
-      // The other family has no live model: nothing to fall through to.
+    targetPool = otherPool(failedPool);
+    if (poolDefault(live, targetPool) === undefined) {
       replay(first);
-      process.exit(1);
+      process.stderr.write(`\n${SIGNIN_SUSPECT_LINE}`);
+      return exitFlushed(1);
     }
-    const fallbackCode = await runThrough(withModel(args, targetModel));
-    if (fallbackCode === 0) {
-      markAlive(health, targetPool);
-      writeHealth(health);
-      process.exit(0);
-    }
-    // Nothing was capturable from the losing attempt (runThrough inherits
-    // stdio), so pass the target pool's PREVIOUS error snippet through — a
-    // bare markDead would clamp it to '' and leave the pool's death
-    // undiagnosable after the fact (deep-recheck F6, 2026-11-14). The quota
-    // path's contracts (markAlive's wipe; its own markDead shape) stay as-is.
-    const prevErrorText = health.pools[targetPool] ? health.pools[targetPool].lastErrorText : undefined;
-    markDead(health, targetPool, prevErrorText);
-    writeHealth(health);
-    process.exit(fallbackCode);
-  }
-
-  if (!looksLikeQuota(first)) {
-    // Not a quota rejection (bad flag, auth, crash): another model will not fix it.
+  } else if (!looksLikeQuota(first)) {
+    // Not a quota rejection (bad flag, crash): another model will not fix it.
     replay(first);
-    process.exit(first.code);
-  }
-
-  if (failedPool === undefined) {
+    return exitFlushed(first.code);
+  } else if (failedPool === undefined) {
     // No pinned model, so nothing tells us which family ran: fall back to the
     // healthier family's default without marking either pool dead.
-    const targetPool = poolUsable(health, 'gemini', quota, live) || !poolUsable(health, '3p', quota, live) ? 'gemini' : '3p';
-    const targetModel = poolDefault(live, targetPool);
-    truncateTee();
-    if (targetModel === undefined) {
-      replay(first);
-      process.exit(1);
-    }
-    process.exit(await runThrough(withModel(args, targetModel)));
+    targetPool = poolUsable(health, 'gemini', quota, live) || !poolUsable(health, '3p', quota, live) ? 'gemini' : '3p';
+  } else {
+    markDead(health, failedPool, `${first.out}\n${first.err}`);
+    writeHealth(health);
+    targetPool = otherPool(failedPool);
   }
 
-  markDead(health, failedPool, `${first.out}\n${first.err}`);
-  writeHealth(health);
-
-  const targetPool = otherPool(failedPool);
   truncateTee();
   const targetModel = poolDefault(live, targetPool);
   if (targetModel === undefined) {
     replay(first);
-    process.exit(1);
+    return exitFlushed(1);
   }
-  const fallbackCode = await runThrough(withModel(args, targetModel));
-  if (fallbackCode === 0) {
+  const second = await runAttempt(withModel(args, targetModel), { live: true });
+  if (second.code === 0) {
     markAlive(health, targetPool);
     writeHealth(health);
-    process.exit(0);
+    return exitFlushed(0);
   }
-
-  // Both families are out; pa must bench the worker, so report both as dead.
-  markDead(health, targetPool);
+  if (signinRefused(second.text, second.truncated)) return exitFlushed(second.code);
+  if (second.zeroByteTimeout) {
+    if (first.zeroByteTimeout) process.stderr.write(SIGNIN_SUSPECT_LINE);
+    return exitFlushed(1);
+  }
+  markDead(health, targetPool, second.text, second.truncated);
   writeHealth(health);
-  process.exit(fallbackCode);
+  return exitFlushed(second.code);
 })().catch((err) => {
   process.stderr.write(`agy-pool-router: ${err && err.message ? err.message : String(err)}\n`);
-  process.exit(1);
+  exitFlushed(1);
 });

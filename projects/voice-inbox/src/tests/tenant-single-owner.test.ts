@@ -76,7 +76,7 @@ afterEach(() => {
   else process.env.PA_HOME = savedHome;
 });
 
-function writePairingFile(fx: Fx, telegramUserId: number, code = 'ABCD2345'): void {
+function writePairingFile(fx: Fx, telegramUserId: number | string, code = 'ABCD2345'): void {
   const created = new Date(); // now-relative TTL — a fixed stamp would already be expired at run time
   writeFileSync(
     fx.pairingPath,
@@ -519,6 +519,54 @@ describe('single-owner install convergence — SSO and pairing land on ONE owner
       assert.equal(tenantRow(fx.db, 't-777').google_sub, null, 'the member row never receives a binding');
       assert.equal(tenantRow(fx.db, `t-${PRINCIPAL}`).google_email, 'owner-new@example.com');
       assert.deepEqual(tenantIds(fx.db).sort(), [`t-${PRINCIPAL}`, 't-777']);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('SO-16: a named owner id (not digits) is adopted by the first Google sign-in, so pairing lands on the same one owner', () => {
+    setPrincipalEnv('me');
+    const fx = makeFx();
+    try {
+      const sso = resolveSsoTenant(fx.db, { sub: OWNER_SUB, email: OWNER_EMAIL }, 'operator');
+      writePairingFile(fx, 'me');
+      const paired = exchangePairingCode(fx.db, 'ABCD2345', { pairingCodesPath: fx.pairingPath, sessionTtlHours: 168 });
+      assert.ok(paired.ok);
+      assert.equal(sso, 't-me');
+      if (paired.ok) assert.equal(paired.tenantId, 't-me');
+      assert.deepEqual(tenantIds(fx.db), ['t-me'], 'exactly ONE owner tenant');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('SO-16b: a named owner id already held by a member row is not taken over', () => {
+    setPrincipalEnv('me');
+    const fx = makeFx();
+    try {
+      fx.db.prepare(
+        `INSERT INTO tenants (tenant_id, telegram_user_id, telegram_chat_id, display_name, created_at, role)
+         VALUES ('t-me', 5, 0, 'Member', '2026-11-01T00:00:00.000Z', 'member')`
+      ).run();
+      const sso = resolveSsoTenant(fx.db, { sub: OWNER_SUB, email: OWNER_EMAIL }, 'operator');
+      assert.notEqual(sso, 't-me');
+      assert.equal(tenantRow(fx.db, 't-me').google_sub, null);
+      assert.equal(tenantRow(fx.db, 't-me').role, 'member');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('SO-16c: an owner bound under another id keeps a second operator account off the named owner id', () => {
+    setPrincipalEnv(null);
+    const fx = makeFx();
+    try {
+      const owner = resolveSsoTenant(fx.db, { sub: OWNER_SUB, email: OWNER_EMAIL }, 'operator');
+      setPrincipalEnv('me');
+      const second = resolveSsoTenant(fx.db, { sub: 'sub-second-op', email: 'second@example.com' }, 'operator');
+      assert.notEqual(second, 't-me');
+      assert.notEqual(second, owner);
+      assert.equal(resolveSsoTenant(fx.db, { sub: OWNER_SUB, email: OWNER_EMAIL }, 'operator'), owner);
     } finally {
       fx.cleanup();
     }

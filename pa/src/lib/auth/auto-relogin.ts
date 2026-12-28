@@ -76,6 +76,8 @@ export interface AutoReloginDeps {
    *  asking (a card tap), so the three sleep-protection gates are skipped.
    *  The failure-trigger path leaves it unset, which is unattended. */
   attended?: boolean;
+  /** Sign in again although the current sign-in still works. */
+  force?: boolean;
   spawnFn?: (argv0: string, argv: string[], opts: object) => { pid?: number; unref(): void };
   repoRootFn?: () => Promise<string>;
   snapshotFn?: RunSnapshotFn;
@@ -120,7 +122,8 @@ export interface AutoReloginCtx {
    *  sign-in-card "Get a new link" spawner), not the unattended failure
    *  trigger. It skips exactly the gates that protect a sleeping operator:
    *  the quiet window, the 30-min spacing mark, and the 2-unanswered/24h cap.
-   *  Every other gate still binds — `autoEligible`, the
+   *  In `maybeAutoRelogin` it also admits every profile the phone can finish
+   *  (not `local-only`), opted in or not. Every other gate still binds — the
    *  `PA_AUTH_AUTO_RELOGIN === '0'` kill switch, `no-profile`, the fresh-creds
    *  veto, the live-request dedup (the tapped row is still the one exemption,
    *  via `exceptRequestId`) and `run-active` — so one tap can cost a refused
@@ -131,9 +134,9 @@ export interface AutoReloginCtx {
   /** The resolved run-key provider (credential-family driver or self).
    *  Injected by the caller so the pure function stays file-IO-free. */
   provider: string;
-  /** Whether the resolved provider is eligible for auto-relogin
-   *  (profile.auto_relogin === true). Injected so the pure function
-   *  stays file-IO-free. */
+  /** Whether the resolved provider is eligible for this ask: opted in
+   *  (profile.auto_relogin === true), or any profile when the operator tapped.
+   *  Injected so the pure function stays file-IO-free. */
   autoEligible: boolean;
 }
 
@@ -221,8 +224,11 @@ export async function maybeAutoRelogin(
   const now = (deps.now ?? (() => Date.now()))();
   const hour = (deps.hour ?? (() => new Date().getHours()))();
   const profile = resolveCliAuthProfile(provider);
-  const profileOk = profile !== undefined && profile.driver === 'stdin-answer';
-  const autoEligible = profile?.auto_relogin === true;
+  // A tap may start any sign-in the phone can finish; an unattended failure
+  // only the ones opted in for it.
+  const attended = deps.attended === true;
+  const profileOk = profile !== undefined && (attended ? profile.driver !== 'local-only' : profile.driver === 'stdin-answer');
+  const autoEligible = profile !== undefined && (attended || profile.auto_relogin === true);
   const pending = (deps.pendingRequests ?? (() => listRows()))();
   const credFresh = (deps.credProbe ?? defaultCredProbe)(provider) === 'fresh';
 
@@ -285,7 +291,7 @@ export async function maybeAutoRelogin(
   try {
     const repoRootFn = deps.repoRootFn ?? (() => repoRootFromModule(__filename));
     const repoRoot = await repoRootFn();
-    const child = spawnFn(process.execPath, [join(repoRoot, 'pa', 'dist', 'bin', 'pa.js'), 'auth', 'relogin', '--provider', provider, '--source', 'auto', '--requested-by', workerName], {
+    const child = spawnFn(process.execPath, [join(repoRoot, 'pa', 'dist', 'bin', 'pa.js'), 'auth', 'relogin', '--provider', provider, '--source', 'auto', '--requested-by', workerName, ...(deps.force ? ['--force'] : [])], {
       detached: true,
       windowsHide: true,
       stdio: 'ignore',

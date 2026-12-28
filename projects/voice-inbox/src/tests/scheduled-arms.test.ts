@@ -8,7 +8,7 @@
  *    python ... check --id cr-<8hex>" → label from the message bracket, crId
  *    from the bracketed id in the prompt, condition null (the ledger marker
  *    carries it), source 'condition-resume'.
- *  - bare two-step reminders (add_reminder --resume-action-json): label = the
+ *  - bare two-step reminders (records made before 28 Dec 2026): label = the
  *    message (trim, 120 cap), condition = resume_action.prompt (160 cap),
  *    crId null, source 'reminder'.
  *
@@ -60,7 +60,7 @@ function crRow(over: Record<string, unknown> = {}): Record<string, unknown> {
   };
 }
 
-/** The bare two-step recipe shape (add_reminder --resume-action-json). */
+/** The bare two-step shape (records made before 28 Dec 2026). */
 function bareRow(over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     due_at: '2026-11-04T21:45:00+00:00',

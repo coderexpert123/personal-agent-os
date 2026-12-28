@@ -31,6 +31,7 @@
  * transcript file, and an injected ledger reader. No process is spawned, no
  * service is touched, no live state is written.
  */
+import './test-env-setup.js'; // one better-sqlite3 image for the ledger legs
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -41,15 +42,21 @@ import {
   pumpPwaThreads,
   type PwaThreadDeps,
 } from '../pwa-thread-adapter.js';
+import { buildLeanEntryText } from '../bridge-writer.js';
+import { redispatchLaneRecord } from '../restart-adoption.js';
+import { createTask, openLedger, transitionTask, upsertTenant } from '../ledger.js';
 import type { LaneExecutorPa } from '../lane-executor.js';
 
 const store = await import('../../../../pa/dist/src/lib/lane-engine/thread-store.js');
 const engine = await import('../../../../pa/dist/src/lib/lane-engine/executor.js');
 const pwaLanes = await import('../../../../pa/dist/src/lib/lane-engine/pwa-lanes.js');
+const { buildCloseResumeNudge } = await import('../../../../pa/dist/src/lib/lane-engine/close-resume.js');
 const continuation = await import('../../../../pa/dist/src/lib/lane-engine/conversation-continuation.js');
 const sessionResume = await import('../../../../pa/dist/src/lib/lane-engine/session-resume.js');
 const brain = await import('../../../../pa/dist/src/lib/model-router/brain.js');
 const paLog = await import('../../../../pa/dist/src/lib/log.js');
+const paLedger = await import('../../../../pa/dist/src/lib/voice-inbox-ledger.js');
+const entries = await import('../../../../pa/dist/src/lib/voice-inbox-entries.js');
 
 type ThreadRecord = import('../../../../pa/dist/src/lib/lane-engine/thread-store.js').ThreadRecord;
 
@@ -117,12 +124,16 @@ function releaseAllGates(): void {
 interface CapturedDispatch { resource: string; prompt: string; options: Record<string, unknown> }
 
 let dispatches: CapturedDispatch[] = [];
+/** Results of the next worker hops, in order; empty = the answer below. */
+let refusals: Record<string, unknown>[] = [];
 
 /** The LLM hop: capture exactly what the executor handed over, then hold. */
 async function runWithFailover(prompt: string, options: Record<string, unknown>) {
   const resource = String(options.resource ?? '');
   dispatches.push({ resource, prompt, options });
   await holdGates.get(resource)?.promise;
+  const refusal = refusals.shift();
+  if (refusal !== undefined) return { worker: 'claude', result: { success: false, output: '', exitCode: -1, ...refusal } };
   return {
     worker: 'claude',
     result: { success: true, output: '44 ABC is 17.60 USD', exitCode: 0, sessionId: SESSION_2 } as unknown as Record<string, unknown>,
@@ -282,6 +293,7 @@ describe('pwa continuation E2E (WP-3) — the whole wired path', () => {
     });
     writeClaudeTranscript(SESSION_1, KEY);
     dispatches = [];
+    refusals = [];
     holdGates.clear();
     pumpHeld = false;
     LEDGER[CONV_1].open.clear();
@@ -411,5 +423,440 @@ describe('pwa continuation E2E (WP-3) — the whole wired path', () => {
 
     releaseAllGates();
     await engine._waitForThreadExecutionsForTest();
+  });
+
+  /** Every parked record is due again: the fleet-return wake, then the claim. */
+  async function revive(deps: Harness): Promise<void> {
+    await store.wakeWallParked();
+    await pumpPwaThreads(KEY, deps);
+    await engine._waitForThreadExecutionsForTest();
+  }
+
+  it('a follow-up that waits for a busy helper reaches it once, with what arrived meanwhile', async () => {
+    const deps = makeDeps(makeSurface({ extractVoiceInboxTaskIds: entries.extractVoiceInboxTaskIds }));
+    await seedDoneIncumbent(KEY, VI_A, `[Voice inbox task ${VI_A}] what is 4 ABC in USD?`, '4 ABC is about 1.60 USD');
+    const first = buildLeanEntryText({ taskId: VI_B, requestText: TEXT_B, repoRoot: 'D:/example/repo' });
+    const second = buildLeanEntryText({ taskId: VI_C, requestText: TEXT_C, repoRoot: 'D:/example/repo' });
+    refusals = [{ error: 'model cap full', modelCapHoldExpired: true }, { error: 'worker already active on this resource', workerHoldExpired: true }];
+
+    markOpen(CONV_1, VI_B);
+    await enqueueRouteRecord(routeEntry(KEY, VI_B, first, 'rq-B'), deps);
+    await engine._waitForThreadExecutionsForTest();
+    assert.equal((await store.getThread(KEY, 't-1'))!.parkKind, 'cap', 'the follow-up is waiting for a helper');
+
+    // A second message sent during the wait joins the same record.
+    markOpen(CONV_1, VI_C);
+    await enqueueRouteRecord(routeEntry(KEY, VI_C, second, 'rq-C'), deps);
+    await revive(deps);
+    assert.equal((await store.getThread(KEY, 't-1'))!.parkKind, 'contention', 'the second try waits too');
+    await revive(deps);
+
+    assert.equal(dispatches.length, 3);
+    assert.equal((await store.listThreads(KEY)).length, 1, 'still one record for the conversation');
+    const last = dispatches[2];
+    assert.ok(last.prompt.includes('## Your turn\n'), `the revival is a resumed turn:\n${last.prompt}`);
+    const turn = last.prompt.slice(last.prompt.indexOf('## Your turn\n'));
+    assert.ok(turn.includes(`${first}\n\n${second}`), `both messages, in order:\n${turn}`);
+    for (const text of [TEXT_B, TEXT_C]) assert.equal(last.prompt.split(text).length - 1, 1, `"${text}" is asked once`);
+    assert.ok(!last.prompt.includes('what is 4 ABC in USD?'), 'the finished request is not asked again');
+    assert.deepEqual((last.options.getExtraArgs as (w: { name: string }) => string[] | undefined)({ name: 'claude' }), ['--resume', SESSION_1]);
+    assert.equal((await store.getThread(KEY, 't-1'))!.status, 'done');
+  });
+
+  describe('messages that wait while a turn has no helper (real ledger)', () => {
+    const FIRST = 'which river is longest?';
+    const SECOND = 'and the longest road?';
+    const THIRD = 'and the longest bridge?';
+    const CAP = { error: 'model cap full', modelCapHoldExpired: true };
+
+    function ledger<T>(fn: (db: ReturnType<typeof openLedger>, tenant: string) => T): T {
+      const db = openLedger(join(PA_HOME_DIR, 'voice-inbox', 'ledger.sqlite'));
+      try {
+        return fn(db, upsertTenant(db, { telegramUserId: 42, telegramChatId: 0, displayName: 'Operator' }).tenant_id);
+      } finally {
+        db.close();
+      }
+    }
+    const task = (requestText: string, conversationId?: string): string =>
+      ledger((db, tenant) => createTask(db, tenant, { source: 'text', requestText, ...(conversationId !== undefined ? { conversationId } : {}) }).task_id);
+    const finish = (id: string): void => ledger((db, tenant) => {
+      transitionTask(db, tenant, id, 'running', { eventKind: 'task.progress' });
+      transitionTask(db, tenant, id, 'done', { eventKind: 'task.completed' });
+    });
+    const lean = (id: string, text: string): string => buildLeanEntryText({ taskId: id, requestText: text, repoRoot: 'D:/example/repo' });
+    const times = (text: string, words: string): number => text.split(words).length - 1;
+    const turnOf = (d: CapturedDispatch): string => d.prompt.slice(d.prompt.indexOf('## Your turn\n'));
+    const send = async (deps: Harness, id: string, text: string): Promise<void> => enqueueRouteRecord(routeEntry(KEY, id, lean(id, text), 'rq-' + id), deps);
+
+    /** The real readers; an answered turn closes the tasks its text names. */
+    function realDeps(over: Record<string, unknown> = {}): Harness {
+      continuation._setLaneLedgerReaderForTest(undefined);
+      return makeDeps(makeSurface({
+        ...over,
+        extractVoiceInboxTaskIds: entries.extractVoiceInboxTaskIds,
+        voiceInboxTaskConversationIds: paLedger.voiceInboxTaskConversationIds,
+        runWithFailover: async (prompt: string, options: Record<string, unknown>) => {
+          const out = await runWithFailover(prompt, options);
+          if (out.result.success === true) entries.extractVoiceInboxTaskIds(turnOf(dispatches.at(-1)!)).forEach((id) => { try { finish(id); } catch { /* already over */ } });
+          return out;
+        },
+      }));
+    }
+
+    async function reviveAll(deps: Harness): Promise<void> {
+      for (const rec of await store.listThreads(KEY)) if (rec.status === 'queued') await store.updateThread(KEY, rec.id, { parkedUntil: undefined });
+      await pumpPwaThreads(KEY, deps);
+      await engine._waitForThreadExecutionsForTest();
+    }
+
+    /** A finished first question and a second one; the second turn holds for a helper. */
+    async function secondHolds(deps: Harness): Promise<{ first: string; second: string }> {
+      const first = task(FIRST);
+      finish(first);
+      const second = task(SECOND, first);
+      await seedDoneIncumbent(KEY, first, `[Voice inbox task ${first}] ${FIRST}`, 'the first answer');
+      refusals = [CAP];
+      hold(`pwa-${KEY}-th1`);
+      await send(deps, second, SECOND);
+      await waitFor(() => dispatches.length === 1, 'the second turn holds');
+      return { first, second };
+    }
+    async function park(): Promise<void> {
+      releaseAllGates();
+      await engine._waitForThreadExecutionsForTest();
+      holdGates.clear();
+      dispatches = [];
+    }
+
+    it('a message sent while the turn holds is answered too, not folded into a goal nobody reads', async () => {
+      const deps = realDeps();
+      const { first } = await secondHolds(deps);
+      await send(deps, task(THIRD, first), THIRD);
+      await park();
+      await reviveAll(deps);
+      await reviveAll(deps);
+      const turns = dispatches.map(turnOf).join('\n');
+      for (const words of [SECOND, THIRD]) assert.equal(times(turns, words), 1, turns);
+      assert.equal(times(turns, FIRST), 0, turns);
+    });
+
+    it('a parked turn never takes in a later turn that has its own waiting message', async () => {
+      const deps = realDeps();
+      const first = task(FIRST);
+      refusals = [CAP];
+      hold(`pwa-${KEY}-th1`);
+      await send(deps, first, FIRST);
+      await waitFor(() => dispatches.length === 1, 'the first turn holds');
+      await send(deps, task(SECOND, first), SECOND);
+      await park();
+      await pumpPwaThreads(KEY, deps);
+      await engine._waitForThreadExecutionsForTest();
+      assert.equal((await store.getThread(KEY, 't-2'))?.status, 'done', 'the second turn is answered while the first waits');
+      writeClaudeTranscript(SESSION_2, KEY);
+      dispatches = [];
+      refusals = [CAP];
+      await send(deps, task(THIRD, first), THIRD);
+      await engine._waitForThreadExecutionsForTest();
+      const waiting = await store.listThreads(KEY);
+      assert.deepEqual(waiting.map((r) => [r.status, r.pendingInput.length]), [['queued', 0], ['queued', 1]]);
+      dispatches = [];
+      await reviveAll(deps);
+      await reviveAll(deps);
+      const turns = dispatches.map(turnOf).join('\n');
+      for (const words of [FIRST, THIRD]) assert.equal(times(turns, words), 1, turns);
+    });
+
+    it('a close reminder on a turn with no session comes with the goal and the answer so far', async () => {
+      continuation._setLaneLedgerReaderForTest(undefined);
+      const deps = makeDeps(makeSurface({ extractVoiceInboxTaskIds: entries.extractVoiceInboxTaskIds }));
+      const first = task(FIRST);
+      // The helper answers, but closes nothing and reports no session.
+      refusals = [{ success: true, output: 'still looking into it', exitCode: 0 }];
+      await send(deps, first, FIRST);
+      await engine._waitForThreadExecutionsForTest();
+      assert.ok(dispatches.length >= 2, deps.logs.join('\n'));
+      const turn = turnOf(dispatches[1]);
+      for (const words of [FIRST, 'still looking into it', buildCloseResumeNudge([first])]) assert.equal(times(turn, words), 1, turn);
+    });
+
+    it('a redirect while the turn holds asks the held message beside the correction', async () => {
+      const deps = realDeps();
+      const { first } = await secondHolds(deps);
+      const fix = task(THIRD, first);
+      const running = (await store.getThread(KEY, 't-1'))!;
+      assert.ok((await store.addPendingItem(KEY, 't-1', { id: fix, kind: 'redirect', text: lean(fix, THIRD), taskIds: [fix], at: new Date().toISOString() })).ok);
+      engine.signalThreadInterrupt(`pwa-${KEY}-th1`, running.runSeq);
+      await park();
+      await store.updateThread(KEY, 't-1', { status: 'queued' });
+      await reviveAll(deps);
+      const turn = turnOf(dispatches[0]);
+      for (const words of [SECOND, THIRD]) assert.equal(times(turn, words), 1, turn);
+    });
+
+    it('a finished request queued beside an open one is never folded into its run', async () => {
+      const deps = realDeps();
+      const first = task(FIRST);
+      const second = task(SECOND, first);
+      mkdirSync(workdirOf(KEY), { recursive: true });
+      for (const [id, words] of [[first, FIRST], [second, SECOND]] as const) {
+        const made = await store.createThread(KEY, { title: 't', goal: lean(id, words), workdir: workdirOf(KEY), voiceTaskIds: [id], conversationId: first, startQueued: true, pwa: { queuedTs: '2026-10-06T06:00:00.000Z' } });
+        assert.ok(made.ok);
+      }
+      finish(first);
+      await pumpPwaThreads(KEY, deps);
+      // Cancelling the finished record wakes the queue, which claims the open one.
+      await waitFor(() => dispatches.length > 0, 'the open request to reach the worker');
+      await engine._waitForThreadExecutionsForTest();
+      assert.equal(dispatches.length, 1);
+      assert.ok(dispatches[0].prompt.includes(SECOND), dispatches[0].prompt);
+      assert.ok(!dispatches[0].prompt.includes(FIRST), dispatches[0].prompt);
+      assert.equal((await store.getThread(KEY, 't-1'))!.status, 'cancelled');
+    });
+
+    it('the same message delivered again during the wait stays one message', async () => {
+      const deps = realDeps();
+      const { second } = await secondHolds(deps);
+      await park();
+      await send(deps, second, SECOND);
+      await reviveAll(deps);
+      assert.equal(dispatches.length, 1);
+      assert.equal(times(turnOf(dispatches[0]), SECOND), 1, turnOf(dispatches[0]));
+    });
+
+    it('a message stopped during the wait never runs, also not with the next one', async () => {
+      const deps = realDeps();
+      const { first, second } = await secondHolds(deps);
+      await park();
+      ledger((db, tenant) => transitionTask(db, tenant, second, 'cancelled', { eventKind: 'task.cancelled' }));
+      assert.equal(await store.cancelOneThread(KEY, 't-1'), true);
+      await send(deps, task(THIRD, first), THIRD);
+      await reviveAll(deps);
+      assert.equal(dispatches.length, 1);
+      assert.ok(turnOf(dispatches[0]).includes(THIRD), turnOf(dispatches[0]));
+      assert.ok(!turnOf(dispatches[0]).includes(SECOND), turnOf(dispatches[0]));
+    });
+
+    it('a message that joins a first turn with no session yet is asked beside the goal', async () => {
+      const deps = realDeps();
+      const first = task(FIRST);
+      refusals = [CAP];
+      hold(`pwa-${KEY}-th1`);
+      await send(deps, first, FIRST);
+      await waitFor(() => dispatches.length === 1, 'the first turn holds');
+      const second = task(SECOND, first);
+      assert.ok((await store.queueThreadInput(KEY, 't-1', lean(second, SECOND))).ok);
+      await store.appendVoiceTaskIds(KEY, 't-1', [second], { cap: 9, newFirst: true });
+      await park();
+      await reviveAll(deps);
+      for (const words of [FIRST, SECOND]) assert.equal(times(turnOf(dispatches[0]), words), 1, turnOf(dispatches[0]));
+    });
+
+    it('the same message delivered again while the turn still holds stays one message', async () => {
+      const deps = realDeps();
+      const { second } = await secondHolds(deps);
+      assert.ok((await store.queueThreadInput(KEY, 't-1', lean(second, SECOND))).ok);
+      await park();
+      await reviveAll(deps);
+      assert.equal(times(dispatches.map(turnOf).join('\n'), SECOND), 1, turnOf(dispatches[0]));
+    });
+
+    it('the same words sent as two tasks are two messages', async () => {
+      const deps = realDeps();
+      const { first, second } = await secondHolds(deps);
+      const again = task(SECOND, first);
+      assert.ok((await store.queueThreadInput(KEY, 't-1', lean(again, SECOND))).ok);
+      await store.appendVoiceTaskIds(KEY, 't-1', [again], { cap: 9, newFirst: true });
+      await park();
+      await reviveAll(deps);
+      const turns = dispatches.map(turnOf).join('\n');
+      assert.ok(turns.includes(second) && turns.includes(again), turns);
+    });
+
+    /** A first turn (no session yet) holds for a helper; a second message joins its record. */
+    async function firstHoldsWithSecond(deps: Harness): Promise<{ first: string; second: string }> {
+      const first = task(FIRST);
+      refusals = [CAP];
+      hold(`pwa-${KEY}-th1`);
+      await send(deps, first, FIRST);
+      await waitFor(() => dispatches.length === 1, 'the first turn holds');
+      const second = task(SECOND, first);
+      assert.ok((await store.queueThreadInput(KEY, 't-1', lean(second, SECOND))).ok);
+      await store.appendVoiceTaskIds(KEY, 't-1', [second], { cap: 9, newFirst: true });
+      return { first, second };
+    }
+
+    it('a finished goal beside a waiting message is background, never "do it first"', async () => {
+      const deps = realDeps();
+      const { first } = await firstHoldsWithSecond(deps);
+      await park();
+      ledger((db, tenant) => transitionTask(db, tenant, first, 'cancelled', { eventKind: 'task.cancelled' }));
+      await reviveAll(deps);
+      const turn = turnOf(dispatches[0]);
+      assert.equal(times(turn, SECOND), 1, turn);
+      assert.ok(!turn.includes('do it first') && turn.includes('do not do it again'), turn);
+    });
+
+    for (const session of [false, true]) it(`a restart carries a message that waits on the running record (${session ? 'with' : 'without'} a session)`, async () => {
+      const deps = realDeps();
+      await firstHoldsWithSecond(deps);
+      const captured = { session_id: SESSION_1, worker: 'claude', started_at: new Date().toISOString() };
+      if (session) {
+        await store.updateThread(KEY, 't-1', { session: captured, lineage: store.withLineage(undefined, captured) });
+        writeFileSync(sessionResume.claudeSessionPath(SESSION_1, workdirOf(KEY)), '{"type":"assistant","message":{"model":"claude-x","content":[]}}\n', 'utf8');
+      }
+      const moved = await redispatchLaneRecord(store, () => {}, KEY, (await store.getThread(KEY, 't-1'))!, { cause: 'test', titlePrefix: 'restart resume: ', bootTimeMs: 0 });
+      assert.ok(moved.ok);
+      await park();
+      await reviveAll(deps);
+      const turn = turnOf(dispatches[0]);
+      for (const words of [FIRST, SECOND]) assert.equal(times(turn, words), 1, turn);
+      if (session) assert.ok(turn.includes('never repeat it blindly') && turn.includes(SESSION_1), turn);
+      assert.deepEqual((await store.getThread(KEY, 't-1'))!.pendingInput, [], 'the old record keeps no copy');
+    });
+
+    it('a restart that comes long after the crash still asks the held message', async () => {
+      const deps = realDeps();
+      await secondHolds(deps);
+      const held = JSON.parse(JSON.stringify(await store.getThread(KEY, 't-1'))) as ThreadRecord;
+      await park();
+      // What the dead server left: a running record nobody has touched for longer than the stale limit.
+      const path = join(DIR, 'lane-threads', `${KEY}.json`);
+      const stale = { ...held, pwa: { ...held.pwa, steer: 'queue' }, updatedAt: new Date(Date.now() - 40 * 60_000).toISOString() };
+      writeFileSync(path, JSON.stringify({ 't-1': stale }), 'utf8');
+      store._clearThreadsForTest();
+      await reviveAll(deps);
+      assert.equal(dispatches.length, 1, deps.logs.join('\n'));
+      assert.equal(times(turnOf(dispatches[0]), SECOND), 1, turnOf(dispatches[0]));
+    });
+
+    it('a follow-up that waits out a limit after its session was captured runs again, it does not stop itself', async () => {
+      const deps = realDeps();
+      const first = task(FIRST);
+      mkdirSync(workdirOf(KEY), { recursive: true });
+      const made = await store.createThread(KEY, { title: 't', goal: lean(first, FIRST), workdir: workdirOf(KEY), voiceTaskIds: [first], conversationId: first, startQueued: true, pwa: { steer: 'queue', leanGoal: lean(first, FIRST) } });
+      assert.ok(made.ok);
+      refusals = [{ error: 'rate limit exceeded', limitWall: true }];
+      hold(`pwa-${KEY}-th1`);
+      await pumpPwaThreads(KEY, deps);
+      await waitFor(() => dispatches.length === 1, 'the turn to start');
+      (dispatches[0].options.onSessionId as (id: string, w: string) => void)(SESSION_1, 'claude');
+      await park();
+      assert.equal((await store.getThread(KEY, 't-1'))!.session?.session_id, SESSION_1);
+      await reviveAll(deps);
+      assert.equal(dispatches.length, 1, deps.logs.join('\n'));
+      assert.equal(times(dispatches[0].prompt, FIRST), 1, dispatches[0].prompt);
+    });
+
+    it('a record whose goal is finished never joins another run with those words under its open id', async () => {
+      const deps = realDeps();
+      const { first } = await secondHolds(deps);
+      await send(deps, task(THIRD, first), THIRD);
+      // A run the server before this field existed had started: its text is nowhere on the record.
+      await store.updateThread(KEY, 't-1', { takenInput: undefined });
+      const moved = await redispatchLaneRecord(store, () => {}, KEY, (await store.getThread(KEY, 't-1'))!, { cause: 'test', titlePrefix: 'restart resume: ', bootTimeMs: 0 });
+      assert.ok(moved.ok);
+      await park();
+      await reviveAll(deps);
+      await reviveAll(deps);
+      const prompts = dispatches.map((d) => d.prompt).join('\n');
+      for (const words of [SECOND, THIRD]) assert.equal(times(prompts, words), 1, prompts);
+      assert.equal(times(prompts, FIRST), 0, prompts);
+    });
+
+    for (const answered of [false, true]) it(`a restart while the turn holds asks the open message, never the finished one (${answered ? 'resuming its session' : 'its session never answered'})`, async () => {
+      const deps = realDeps({ laneSessionHasAnswer: (sessionResume as Record<string, unknown>).laneSessionHasAnswer });
+      const { first, second } = await secondHolds(deps);
+      if (answered) writeFileSync(sessionResume.claudeSessionPath(SESSION_1, workdirOf(KEY)), '{"type":"assistant","message":{"model":"claude-x","content":[]}}\n', 'utf8');
+      const captured = { session_id: SESSION_1, worker: 'claude', started_at: new Date().toISOString() };
+      await store.updateThread(KEY, 't-1', { voiceTaskIds: [second, first], lineage: store.withLineage(undefined, captured) });
+      const moved = await redispatchLaneRecord(store, () => {}, KEY, (await store.getThread(KEY, 't-1'))!, { cause: 'test', titlePrefix: 'restart resume: ', bootTimeMs: 0 });
+      assert.ok(moved.ok);
+      await park();
+      await reviveAll(deps);
+      const { prompt, options } = dispatches[0];
+      assert.ok(prompt.includes(second), prompt);
+      assert.equal(times(prompt, SECOND), 1, prompt);
+      assert.equal(times(prompt, FIRST), 0, prompt);
+      // A session that never answered did nothing, so there is no step to warn about.
+      if (answered) {
+        assert.ok(prompt.includes('never repeat it blindly'), prompt);
+        assert.deepEqual((options.getExtraArgs as (w: { name: string }) => string[] | undefined)({ name: 'claude' }), ['--resume', SESSION_1]);
+        assert.ok(!prompt.includes('resume that run as a child session'), prompt);
+      }
+    });
+
+    for (const alsoServesFirst of [false, true]) {
+      it(`a restart keeps its one-shot warning (${alsoServesFirst ? 'the head names no task' : 'the head names the open task'})`, async () => {
+        const deps = realDeps();
+        const { first, second } = await secondHolds(deps);
+        await park();
+        // The lost run had answered something, so its session can be resumed.
+        writeFileSync(sessionResume.claudeSessionPath(SESSION_1, workdirOf(KEY)), '{"type":"assistant","message":{"model":"claude-x","content":[]}}\n', 'utf8');
+        // The executor died after the take: the text is gone from the record.
+        await store.updateThread(KEY, 't-1', { status: 'running', pendingInput: [], voiceTaskIds: alsoServesFirst ? [second, first] : [second] });
+        const moved = await redispatchLaneRecord(store, () => {}, KEY, (await store.getThread(KEY, 't-1'))!, { cause: 'test', titlePrefix: 'restart resume: ', bootTimeMs: 0 });
+        assert.ok(moved.ok);
+        await reviveAll(deps);
+        const turn = turnOf(dispatches[0]);
+        assert.ok(turn.includes('never repeat it blindly'), turn);
+        assert.ok(turn.includes(second), turn);
+        assert.ok(turn.includes(SECOND) && !turn.includes(FIRST), turn);
+      });
+    }
+  });
+
+  describe('a fresh start whose goal is already finished', () => {
+    const OLD_WORDS = 'what is the tallest tower?';
+    const NEW_WORDS = 'and the tallest bridge?';
+
+    /** A queued record with no waiting input: its goal names one task, it serves another. */
+    async function start(opts: { goalDone: boolean; session: boolean; transcribing?: boolean }): Promise<{ prompt: string; live: string; logs: string[] }> {
+      const db = openLedger(join(PA_HOME_DIR, 'voice-inbox', 'ledger.sqlite'));
+      let goalId = '';
+      let live = '';
+      try {
+        const tenant = upsertTenant(db, { telegramUserId: 42, telegramChatId: 0, displayName: 'Operator' }).tenant_id;
+        goalId = createTask(db, tenant, { source: 'text', requestText: OLD_WORDS }).task_id;
+        if (opts.goalDone) {
+          transitionTask(db, tenant, goalId, 'running', { eventKind: 'task.progress' });
+          transitionTask(db, tenant, goalId, 'done', { eventKind: 'task.completed' });
+        }
+        live = createTask(db, tenant, opts.transcribing
+          ? { source: 'voice', requestText: 'Voice message', initialState: 'transcribing', conversationId: goalId }
+          : { source: 'text', requestText: NEW_WORDS, conversationId: goalId }).task_id;
+      } finally {
+        db.close();
+      }
+      const deps = makeDeps(makeSurface({ extractVoiceInboxTaskIds: entries.extractVoiceInboxTaskIds }));
+      await seedDoneIncumbent(KEY, VI_A, `[Voice inbox task ${goalId}] ${OLD_WORDS}`, 'the first answer');
+      await store.updateThread(KEY, 't-1', { status: 'queued', voiceTaskIds: [live], ...(opts.session ? {} : { session: undefined }) });
+      await pumpPwaThreads(KEY, deps);
+      await engine._waitForThreadExecutionsForTest();
+      assert.ok(dispatches.length >= 1, deps.logs.join('\n'));
+      return { prompt: dispatches[0].prompt, live, logs: deps.logs };
+    }
+
+    for (const session of [true, false]) {
+      it(`asks the live task's own words instead (${session ? 'with' : 'without'} a session)`, async () => {
+        const { prompt, live, logs } = await start({ goalDone: true, session });
+        assert.ok(prompt.includes(`[Voice task ${live}] ${NEW_WORDS}`), prompt);
+        assert.ok(prompt.includes(`task_complete.py" --task ${live}`), 'the turn says how to close the live task');
+        assert.ok(!prompt.includes(OLD_WORDS), `the finished request is not asked again:\n${prompt}`);
+        assert.ok(logs.some((l) => l.startsWith('warn:') && l.includes(live)), logs.join('\n'));
+      });
+    }
+
+    it('keeps the goal while one of its tasks is open', async () => {
+      const { prompt } = await start({ goalDone: false, session: true });
+      assert.ok(prompt.includes(OLD_WORDS), prompt);
+      assert.ok(!prompt.includes(NEW_WORDS), prompt);
+    });
+
+    it('says how to read the live words when they cannot be read yet', async () => {
+      const { prompt, live, logs } = await start({ goalDone: true, session: true, transcribing: true });
+      assert.ok(prompt.includes(`task_request.py" show --task ${live}`), prompt);
+      assert.ok(!prompt.includes(OLD_WORDS), prompt);
+      assert.ok(logs.some((l) => l.startsWith('warn:') && l.includes(live) && l.includes('cannot be read')), logs.join('\n'));
+    });
   });
 });

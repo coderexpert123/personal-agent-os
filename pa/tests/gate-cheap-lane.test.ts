@@ -322,11 +322,13 @@ describe('file journal lifecycle', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gate-lane-conc-'));
     try {
       const ctx = prepare('sha3', dir, FILES);
-      writeEvents(ctx, [JSON.stringify({ type: 'file:done', file: 'D:/w/pa/dist/tests/a.test.js', success: true })]);
-      (ctx as unknown as { concurrency: number | null }).concurrency = 2;
+      writeEvents(ctx, [
+        JSON.stringify({ type: 'run', concurrency: 2 }),
+        JSON.stringify({ type: 'file:done', file: 'D:/w/pa/dist/tests/a.test.js', success: true }),
+      ]);
       record(ctx);
       const doc = load(ctx.docPath)!;
-      assert.equal(doc.concurrency, 2);
+      assert.deepEqual(Object.values(doc.files).map((f) => (f as unknown as { concurrency?: unknown }).concurrency), [2]);
       assert.equal(doc.sha, 'sha3');
 
       const ctx4 = prepare('shaOTHER', dir, FILES);

@@ -99,6 +99,7 @@ describe('runCommand', () => {
     await createTempSkill(tempDir, 'main-skill', [
       '---',
       'inject_triggers: true',
+      'may_trigger: [other-skill]',
       '---',
       'main prompt',
     ].join('\n'));
@@ -143,12 +144,25 @@ describe('runCommand', () => {
     await createTempConfig(tempDir, [
       { name: 'w1', command: 'node', args: [echoScript, '{prompt}'], check: 'echo ok', priority: 1 },
     ]);
+    await createTempSkill(tempDir, 'unlisted-skill', [
+      '---',
+      'trigger_description: "Trigger when something else happens"',
+      '---',
+      'unlisted prompt',
+    ].join('\n'));
     await createTempSkill(tempDir, 'main-skill', [
       '---',
       'inject_triggers: true',
+      'may_trigger: [commit, visible-skill]',
       '---',
       'main prompt',
     ].join('\n'));
+    await createTempSkill(tempDir, 'no-list-skill', ['---', 'inject_triggers: true', '---', 'main prompt'].join('\n'));
+
+    await runCommand('no-list-skill');
+    const bareDir = join(tempDir, 'logs', 'no-list-skill');
+    const bare = await readFile(join(bareDir, (await readdir(bareDir)).find(f => f.endsWith('.log'))!), 'utf8');
+    assert.ok(!bare.includes('Trigger System'), 'no may_trigger offers nothing');
 
     await runCommand('main-skill');
 
@@ -160,6 +174,7 @@ describe('runCommand', () => {
     assert.ok(output.includes('Trigger System: Available Skills'), 'Should include trigger system header');
     assert.ok(output.includes('[visible-skill] Trigger when reports are requested'), 'unprotected skill is listed');
     assert.ok(!output.includes('[commit]'), 'protected skill must never reach the worker-facing catalog');
+    assert.ok(!output.includes('[unlisted-skill]'), 'a skill outside may_trigger is not offered');
   });
 
   it('automatically executes triggered skills without recursion', async () => {
@@ -195,6 +210,7 @@ describe('runCommand', () => {
 
     await createTempSkill(tempDir, 'main-skill', [
       '---',
+      'may_trigger: [triggered-skill]',
       '---',
       'main prompt',
     ].join('\n'));
@@ -262,62 +278,142 @@ describe('runCommand', () => {
     assert.equal(promptSection, 'prompt' + buildOperatorArgsBlock('--flag1\nval1') + '\n\n## PA runtime (this run)\n' + PA_RUNTIME_BLOCK, 'extraArgs must be bridged into the prompt');
   });
 
-  it('supports triggers with their own extra arguments', async () => {
-    // 1. Skill B declares its own worker_args, distinct from the trigger's extra arg.
-    await createTempSkill(tempDir, 'skill-b', [
-      '---',
-      'worker_args:',
-      '  - --worker-flag-b',
-      '---',
-      'prompt b',
-    ].join('\n'));
-
-    // 2. Skill A triggers Skill B with an argument. AI-187 follow-up
-    // (2026-09-10): the triggered dispatch's extra arg must bridge into
-    // skill-b's PROMPT only, never ride skill-b's worker argv (agy exits 2 on
-    // any positional argument) — worker_args still ride the argv.
-    const triggerWithArgsScript = await writeScript('trigger-args.js', `
+  it('honours only a whole-line, argument-less trigger the skill declares in may_trigger', async () => {
+    for (const name of ['declared', 'with-args', 'undeclared', 'by-cmd']) {
+      await createTempSkill(tempDir, name, ['---', '---', `prompt ${name}`].join('\n'));
+    }
+    const script = await writeScript('trigger-lines.js', `
       const fs = require('fs');
-      const rawArgs = process.argv.slice(2);
-      const promptArg = rawArgs[0] || '';
-      const promptContent = promptArg.startsWith('@') ? fs.readFileSync(promptArg.slice(1), 'utf8') : promptArg;
-      const argvTail = rawArgs.slice(1);
-
-      if (promptContent.includes('trigger me')) {
-        process.stdout.write("triggering\\n[pa run skill-b --flag-for-b]");
+      const arg = process.argv[2] || '';
+      const prompt = arg.startsWith('@') ? fs.readFileSync(arg.slice(1), 'utf8') : arg;
+      if (prompt.includes('emit lines')) {
+        process.stdout.write('Update [pa run undeclared ;id]\\n[pa run undeclared]\\n[pa run with-args --x]\\n[pa run declared]\\r\\nmail said [pa run with-args] today\\n');
       } else {
-        // This runs for skill-b
-        process.stdout.write('ARGV:' + argvTail.join(' ') + '\\nPROMPT:' + promptContent);
+        process.stdout.write('ran');
       }
     `);
-
+    const cmdScript = await writeScript('emit.js', "process.stdout.write('[pa run by-cmd]\\n[pa run undeclared]\\n')");
     await createTempConfig(tempDir, [
-      {
-        name: 'w1',
-        command: 'node',
-        args: [triggerWithArgsScript, '{prompt}'],
-        check: 'echo ok',
-        priority: 1
-      }
+      { name: 'w1', command: 'node', args: [script, '{prompt}'], check: 'echo ok', priority: 1 },
     ]);
+    await createTempSkill(tempDir, 'llm-emitter', ['---', 'may_trigger: [declared, with-args]', '---', 'emit lines'].join('\n'));
+    await createTempSkill(tempDir, 'cmd-emitter', ['---', `cmd: 'node "${cmdScript.replace(/\\/g, '/')}"'`, 'may_trigger: [by-cmd]', '---', 'x'].join('\n'));
 
-    await createTempSkill(tempDir, 'skill-a', 'trigger me');
+    await runCommand('llm-emitter');
+    await runCommand('cmd-emitter');
 
-    // Execute
-    await runCommand('skill-a');
+    const ran = await readdir(join(tempDir, 'logs'));
+    assert.ok(ran.includes('declared'), 'a declared whole line (CRLF) runs');
+    assert.ok(ran.includes('by-cmd'), 'a cmd emitter keeps its declared chaining');
+    assert.ok(!ran.includes('with-args'), 'a line with arguments, or text around it, is not a trigger');
+    assert.ok(!ran.includes('undeclared'), 'an undeclared target is refused');
+  });
 
-    const bLogDir = join(tempDir, 'logs', 'skill-b');
-    const bFiles = await readdir(bLogDir);
-    const bLog = bFiles.find(f => f.endsWith('.log'));
-    assert.ok(bLog, 'Skill B log should exist');
+  it('a pinned worker with a secret_allowlist never receives an unlisted secrets.env key', async () => {
+    await createTempSecrets(tempDir, 'LISTED_KEY=listed-value\nUNLISTED_KEY=unlisted-value\n');
+    const script = await writeScript('env.js', `
+      process.stdout.write('L=' + process.env.LISTED_KEY + ' U=' + process.env.UNLISTED_KEY);
+    `);
+    await createTempConfig(tempDir, [
+      { name: 'w1', command: 'node', args: [script, '{prompt}'], check: 'echo ok', priority: 1, secret_allowlist: ['LISTED_KEY'] },
+    ]);
+    await createTempSkill(tempDir, 'pinned', ['---', 'worker: w1', '---', 'prompt'].join('\n'));
 
-    const bContent = await readFile(join(bLogDir, bLog), 'utf8');
-    const [argvLine, promptSection] = bContent.split('\nPROMPT:');
-    const argv = argvLine.replace('ARGV:', '');
+    await runCommand('pinned');
 
-    assert.equal(argv, '--worker-flag-b', "only declared worker_args should reach skill-b's worker argv");
-    assert.ok(!argv.includes('--flag-for-b'), "the trigger's extra arg must not ride skill-b's worker argv");
-    assert.equal(promptSection, 'prompt b' + buildOperatorArgsBlock('--flag-for-b') + '\n\n## PA runtime (this run)\n' + PA_RUNTIME_BLOCK, "the trigger's extra arg must be bridged into skill-b's prompt");
+    const logDir = join(tempDir, 'logs', 'pinned');
+    const out = await readFile(join(logDir, (await readdir(logDir)).find(f => f.endsWith('.log'))!), 'utf8');
+    assert.equal(out, 'L=listed-value U=undefined');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A skill's declared `secrets:` against each worker's secret_allowlist.
+// ---------------------------------------------------------------------------
+
+describe('a skill that declares a secret only runs on a worker allowed it', () => {
+  /** Each worker leaves a marker, then prints whether the secret arrived. */
+  async function setUp(workers: Array<{ name: string; list?: string[]; fail?: boolean; manual?: boolean }>, skill: string[]): Promise<void> {
+    await createTempSecrets(tempDir, 'NEEDED_API_KEY=needed-value\n');
+    const rows = [];
+    for (const [i, w] of workers.entries()) {
+      const script = await writeScript(`${w.name}.js`, `
+        require('fs').writeFileSync(${JSON.stringify(join(scriptDir, 'ran-'))} + '${w.name}', 'x');
+        process.stdout.write('${w.name}:' + process.env.NEEDED_API_KEY);
+        process.exit(${w.fail ? 1 : 0});
+      `);
+      rows.push({
+        name: w.name, command: 'node', args: [script, '{prompt}'], check: 'echo ok', priority: i + 1,
+        ...(w.list ? { secret_allowlist: w.list } : {}), ...(w.manual ? { manual_only: true } : {}),
+      });
+    }
+    await createTempConfig(tempDir, rows);
+    await createTempSkill(tempDir, 'needs', ['---', 'secrets:', '  - NEEDED_API_KEY', ...skill, '---', 'prompt'].join('\n'));
+  }
+
+  async function ran(...names: string[]): Promise<string[]> {
+    const have = await readdir(scriptDir);
+    return names.filter((n) => have.includes(`ran-${n}`));
+  }
+
+  const allowed = ['NEEDED_API_KEY'];
+
+  it('preferred worker without the secret is skipped, not run', async () => {
+    await setUp([{ name: 'bare' }, { name: 'ok', list: allowed }], ['worker: bare']);
+    const result = await runCommand('needs');
+    assert.equal(result?.output, 'ok:needed-value');
+    assert.deepEqual(await ran('bare', 'ok'), ['ok']);
+  });
+
+  it('every failover hop skips a worker without the secret', async () => {
+    await setUp([{ name: 'first', list: allowed, fail: true }, { name: 'bare' }, { name: 'other', list: ['OTHER'] }, { name: 'last', list: allowed }], []);
+    const result = await runCommand('needs');
+    assert.equal(result?.output, 'last:needed-value');
+    assert.deepEqual(await ran('first', 'bare', 'other', 'last'), ['first', 'last']);
+  });
+
+  for (const [label, workers, skill] of [
+    ['no worker is allowed it', [{ name: 'bare' }, { name: 'other', list: ['OTHER'] }], []],
+    ['the pinned worker lacks it and the skill has no fallback', [{ name: 'bare' }, { name: 'ok', list: allowed }], ['worker: bare', 'no_fallback: true']],
+    ['the only allowed worker is manual_only', [{ name: 'bare' }, { name: 'ok', list: allowed, manual: true }], []],
+  ] as const) {
+    it(`fails naming the secret when ${label}`, async () => {
+      await setUp(workers.map((w) => ({ ...w, list: 'list' in w ? [...w.list] : undefined })), [...skill]);
+      const result = await runCommand('needs');
+      assert.equal(result?.success, false);
+      assert.match(result?.error ?? '', /NEEDED_API_KEY.*secret_allowlist/s);
+      assert.doesNotMatch(result?.error ?? '', /needed-value/);
+      assert.deepEqual(await ran('bare', 'other', 'ok'), []);
+    });
+  }
+
+  it('does not blame the secret when an allowed worker ran and failed', async () => {
+    await setUp([{ name: 'ok', list: allowed, fail: true }, { name: 'bare' }], ['worker: ok']);
+    const result = await runCommand('needs');
+    assert.equal(result?.success, false);
+    assert.doesNotMatch(result?.error ?? '', /secret_allowlist/);
+    assert.deepEqual(await ran('ok', 'bare'), ['ok']);
+  });
+
+  it('a declared plain setting the host environment carries does not block a worker', async () => {
+    await setUp([{ name: 'bare' }], []);
+    await createTempSecrets(tempDir, 'NEEDED_DIR=/x\n');
+    await createTempSkill(tempDir, 'needs', '---\nsecrets:\n  - NEEDED_DIR\nworker: bare\nno_fallback: true\n---\nprompt');
+    process.env.NEEDED_DIR = '/x';
+    try {
+      assert.equal((await runCommand('needs'))?.success, true);
+      assert.deepEqual(await ran('bare'), ['bare']);
+    } finally {
+      delete process.env.NEEDED_DIR;
+    }
+  });
+
+  it('a declared name that is not in secrets.env changes nothing', async () => {
+    await setUp([{ name: 'bare' }], []);
+    await createTempSecrets(tempDir, 'UNRELATED=1\n');
+    const result = await runCommand('needs');
+    assert.equal(result?.success, true);
+    assert.deepEqual(await ran('bare'), ['bare']);
   });
 });
 

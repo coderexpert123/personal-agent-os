@@ -1097,6 +1097,23 @@ export function __setManualSelectModuleForTests(m: ManualSelectModule | null | u
   manualSelectOverride = m;
 }
 
+interface ProviderRegistryModule {
+  familyDriverFor(worker: string): string | undefined;
+  resolveCliAuthProfile(provider: string): { driver: string } | undefined;
+}
+
+/** Whether this assistant's sign-in can be finished from the phone. An absent
+ *  pa build ⇒ no. */
+export function canSignIn(worker: string): boolean {
+  try {
+    const registry = paRequire('../../../pa/dist/src/lib/auth/provider-registry.js') as ProviderRegistryModule;
+    const profile = registry.resolveCliAuthProfile(registry.familyDriverFor(worker) ?? worker);
+    return profile !== undefined && profile.driver !== 'local-only';
+  } catch {
+    return false;
+  }
+}
+
 function manualSelectModule(): ManualSelectModule | null {
   if (manualSelectOverride !== undefined) return manualSelectOverride;
   try {
@@ -1365,7 +1382,7 @@ export interface SettingsModelRow {
   toggle_keys: string[];
 }
 
-export type WorkerStatusKind = 'ready' | 'out-of-quota' | 'weekly-limit' | 'cooling' | 'manual-only';
+export type WorkerStatusKind = 'ready' | 'out-of-quota' | 'weekly-limit' | 'cooling' | 'manual-only' | 'signed-out';
 
 export interface SettingsModelWorker {
   id: string;
@@ -1408,9 +1425,20 @@ export interface SettingsModelWorker {
   /** Prepaid credit left, for a worker that has a reading; null otherwise. */
   credit: SettingsModelCredit | null;
   price: PriceSummary | null;
+  /** The CLI's own sign-in and when it ends; absent where nothing states it. */
+  signin?: SettingsModelSignin;
+  /** Set on a signed-out assistant whose sign-in can be finished from the phone. */
+  can_sign_in?: boolean;
   /** The operator's other profiles on the same subscription / on another one.
    *  Absent while no other machine has said. */
   subscription?: { same: string[]; different: string[] };
+}
+
+export interface SettingsModelSignin {
+  logged_in: boolean;
+  expires_at: string | null;
+  /** A one-year sign-in keeps Claude working while this one is gone. */
+  covered: boolean;
 }
 
 export interface SettingsModelsSnapshot {
@@ -1456,6 +1484,8 @@ export interface SettingsModelsOptions {
   modelCatalogPath?: string;
   usagePath?: string;
   logsDir?: string;
+  /** Claude's sign-in, read live (server.ts supplies it); null = not known. */
+  claudeSignin?: () => Promise<SettingsModelSignin | null>;
   /** Epoch ms — one clock for the whole snapshot. Defaults to Date.now(). */
   nowMs?: number;
 }
@@ -1466,6 +1496,7 @@ const STATUS_LABELS: Record<WorkerStatusKind, string> = {
   'weekly-limit': 'Weekly limit',
   cooling: 'Cooling down',
   'manual-only': 'Only when picked',
+  'signed-out': 'Signed out',
 };
 
 /** The quota windows grouped by pool, in file order. `null` when the file is
@@ -1514,6 +1545,9 @@ function statusFor(
   if (cooldown !== null && cooldown.classification === 'quota-exhausted') {
     const spent = quotaStatus(quota, freeModelsOn);
     if (spent !== null && (spent.kind === 'out-of-quota' || spent.kind === 'weekly-limit')) return spent;
+  }
+  if (cooldown !== null && cooldown.classification === 'auth-error') {
+    return { kind: 'signed-out', label: STATUS_LABELS['signed-out'], detail: null, until: null };
   }
   if (cooldown !== null) {
     const kind: WorkerStatusKind =
@@ -1589,6 +1623,8 @@ export async function buildSettingsModelsSnapshot(
 ): Promise<SettingsModelsSnapshot> {
   const home = opts.home ?? paHome();
   const nowMs = opts.nowMs ?? Date.now();
+  // First: a live sign-in also lifts the skip that a lost one left behind.
+  const claudeSignin = (await opts.claudeSignin?.().catch(() => null)) ?? null;
   const roster = readModelRoster({ configPath: opts.configPath, home });
   const prefs = opts.prefs ?? readModelPrefs(join(home, 'model-prefs.json'));
   const quotaDir = opts.quotaStateDir ?? join(home, 'quota-state');
@@ -1754,6 +1790,9 @@ export async function buildSettingsModelsSnapshot(
 
     const deprecatedRows = models.filter((m) => m.deprecated === true);
     const liveRows = models.filter((m) => m.deprecated !== true);
+    const status: SettingsModelWorker['status'] = worker.id === 'claude' && claudeSignin?.logged_in === false && !claudeSignin.covered
+      ? { kind: 'signed-out', label: STATUS_LABELS['signed-out'], detail: null, until: null }
+      : statusFor(worker, cooldown, quota, liveRows.some((m) => m.free && m.enabled));
     const modelsNote =
       catalogEntry !== null
         ? `${liveRows.length} current`
@@ -1784,7 +1823,9 @@ export async function buildSettingsModelsSnapshot(
       // §2.4): a manual_only worker stays selectable — "run when picked" is
       // the page's own copy — only a prefs-disabled worker is unpickable.
       selectable: isCliEnabled(prefs, worker.id),
-      status: statusFor(worker, cooldown, quota, liveRows.some((m) => m.free && m.enabled)),
+      status,
+      ...(status.kind === 'signed-out' && canSignIn(worker.id) ? { can_sign_in: true } : {}),
+      ...(worker.id === 'claude' && claudeSignin !== null ? { signin: claudeSignin } : {}),
       models,
       models_total: liveRows.length,
       models_enabled: liveRows.filter((m) => m.enabled).length,

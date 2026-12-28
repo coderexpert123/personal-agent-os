@@ -269,3 +269,30 @@ def test_s5_also_union_dedup_and_validation(tmp_path):
     assert out["updated"] == 2, out
     for task_id in (miss_id, hit_id):
         assert json.loads(received_payload_text(db_path, task_id))["origin"] == "system"
+
+
+# ---------------------------------------------------------------------------
+# S6 — a machine-written turn reaches the worker labelled as the system's text
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("origin", ["system", "operator"])
+def test_s6_only_a_machine_turn_is_framed_as_machine_written(tmp_path, monkeypatch, origin):
+    """The real writer -> real router chain. A turn nobody typed must not be
+    handed over as "the operator's request text"."""
+    db_path = sync.make_case(tmp_path, monkeypatch)
+    root_id = vi_id("a6")
+    sync.seed_task(db_path, task_id=root_id, state="done", request_text="operator root ask",
+                   routed_to=f"{CHAT_ID}_{sync.THREAD_ID}")
+
+    proc = run_script("create_conversation_task.py", "--conversation-id", root_id,
+                      "--text", "Pay the PT fees", "--origin", origin, pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert out_json(proc)["ok"] is True, proc.stdout
+
+    queued = "".join(p.read_text(encoding="utf-8")
+                     for p in (tmp_path / "voice-inbox").glob("route-queue*.jsonl"))
+    assert "Pay the PT fees" in queued
+    machine = origin == "system"
+    assert ("written by the assistant system itself" in queued) is machine
+    assert ("operator's request text" in queued) is not machine

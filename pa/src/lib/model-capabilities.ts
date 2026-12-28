@@ -13,19 +13,13 @@
  * The overlay is the PRIMARY authoring surface for this deployment: updating a
  * capability is a data edit (no code change, build, commit or deploy) because
  * `readModelCapabilitiesFile` does a fresh `readFileSync` per call — the same
- * pattern as `readModelCatalogFile`/`loadModelPrefs`. Since the operator
- * directive of 2026-11-28 (vi-1113539c5971) the daily `model-arrival-autopilot`
- * job is the ONE machine writer: it only ADDS baseline entries for live ids no
- * source knows, via read-merge-write. Existing entries are NEVER touched, so
- * operator-authored capabilities always win. `cli-model-catalog` still never
- * writes this file (it only flags uncapabilityed ids).
+ * pattern as `readModelCatalogFile`/`loadModelPrefs`. No job writes this file.
  */
 
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { paHome } from '../paths.js';
 import type { ShippedModelProfile } from './model-router/profiles-shipped.js';
-import type { ModelCatalogFile } from './model-catalog.js';
 
 export interface ModelCapabilitiesFile {
   version: 1;
@@ -53,30 +47,4 @@ export function readModelCapabilitiesFile(path?: string): ModelCapabilitiesFile 
   } catch {
     return null;
   }
-}
-
-/**
- * Pure helper for the flagging mechanism (WP-4): return live model ids that have
- * NO capabilities entry in either the runtime overlay or the shipped seed. These
- * are the ids that degrade safely (no strengths) and need operator authoring.
- *
- * `seedModels` is `SHIPPED_PROFILES.models` passed by the caller (keeps this module
- * from importing the seed — clean dependency direction).
- */
-export function uncapabilityedLiveIds(
-  catalog: ModelCatalogFile | null | undefined,
-  runtime: ModelCapabilitiesFile | null | undefined,
-  seedModels: Record<string, unknown>,
-): string[] {
-  if (!catalog) return [];
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const entry of Object.values(catalog.workers)) {
-    for (const id of entry.live) {
-      if (seen.has(id)) continue;
-      seen.add(id);
-      if (!runtime?.models[id] && !seedModels[id]) out.push(id);
-    }
-  }
-  return out;
 }

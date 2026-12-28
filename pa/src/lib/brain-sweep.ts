@@ -42,6 +42,7 @@ import { snapshotTree, type TreeSnapshot } from './worker-edit-audit.js';
 import { hasTreeChurnLock, type OrphanNotifyFn } from './orphan-watch.js';
 import { readLiveOwners, type LiveOwner } from './observations.js';
 import { notifyUser } from './notify.js';
+import { docBudgetFailures } from './docs-lint.js';
 import { writeJsonAtomic } from './atomic-write.js';
 import { paHome } from '../paths.js';
 
@@ -64,8 +65,11 @@ export function isManagedBrainPath(p: string): boolean {
 
 export interface DeferredPath {
   path: string;
-  reason: string; // 'unattributed' | 'untracked' | 'reservation-held:<session>' | 'recently-edited' | 'live-owner:<label>' | 'lock-held'
+  reason: string; // 'unattributed' | 'untracked' | 'reservation-held:<session>' | 'recently-edited' | 'live-owner:<label>' | 'over-size-budget' | 'lock-held'
 }
+
+/** Deferral reason of a budgeted doc that is past its size limit. */
+const OVER_SIZE = 'over-size-budget';
 
 export interface CommittedGroup {
   label: string;
@@ -100,8 +104,9 @@ export interface BrainSweepDeps {
    *  'update-brain'). Lets a differently-named sweep caller (e.g.
    *  end-of-day-commit) exempt its own reservation instead. */
   selfSession?: string;
-  /** Default true. false suppresses the deferral alert send while still
-   *  updating sweep-deferrals.json and returning the deferral list. */
+  /** Default true. false suppresses the alert for routine deferrals while still
+   *  updating sweep-deferrals.json and returning the deferral list. An over-size
+   *  doc is announced either way: it stays unsaved until someone shortens it. */
   alert?: boolean;
   /** Default 'brain' (today's isManagedBrainPath set). 'tracked' = every
    *  snapshot entry EXCEPT the brain-managed set — the end-of-day job's
@@ -388,6 +393,18 @@ export async function runBrainSweep(deps: BrainSweepDeps = {}): Promise<BrainSwe
       committable.push(...still);
     }
 
+    // The commit skill refuses a doc past its size budget; this route has to as
+    // well, or the release check is the first to notice. Framework repo only:
+    // that is the tree the release gate reads. After the live-owner gate, so a
+    // file someone is still working on is not reported yet.
+    if (repo.id === 'framework' && committable.length > 0) {
+      const over = new Set(docBudgetFailures(repoRoot, committable).map((f) => f.file));
+      for (const p of committable.splice(0)) {
+        if (over.has(p)) deferred.push({ path: keyOf(p), reason: OVER_SIZE });
+        else committable.push(p);
+      }
+    }
+
     let labelByPath: Map<string, string>;
     if (await getLockGateActive()) {
       // C6/C7: standalone sweep with a tree-churn holder live — every
@@ -498,13 +515,27 @@ export async function runBrainSweep(deps: BrainSweepDeps = {}): Promise<BrainSwe
   const deferralsStore = await applySweepDeferrals(deferred, now, { prior: runStartStore, scope });
 
   let alertSent = false;
-  if (deferred.length > 0 && deps.alert !== false) {
-    const severity = deferred.some((d) => (deferralsStore[d.path]?.count ?? 0) >= 3) ? 'warn' : 'info';
+  const overSize = deferred.filter((d) => d.reason === OVER_SIZE).map((d) => d.path);
+  if (overSize.length > 0) {
     try {
       await notifyDep(
-        `update-brain sweep deferred ${deferred.length} path(s)`,
-        buildBrainSweepAlertBody(deferred, ref),
-        { dedupKey: brainSweepDeferralDedupKey(deferred), severity },
+        'The nightly save left out a notes file that is too long',
+        `${overSize.join(', ')}: past the size limit, so the save skipped it. Its latest changes stay unsaved until the file is shortened.\n\n_Ref: ${ref}_`,
+        { dedupKey: 'brain-sweep-over-size', severity: 'warn' },
+      );
+      alertSent = true;
+    } catch (err) {
+      log('warn', 'brain-sweep', 'over-size alert failed; sweep result still returned', { refId: ref, error: String(err) });
+    }
+  }
+  const routine = deferred.filter((d) => d.reason !== OVER_SIZE);
+  if (routine.length > 0 && deps.alert !== false) {
+    const severity = routine.some((d) => (deferralsStore[d.path]?.count ?? 0) >= 3) ? 'warn' : 'info';
+    try {
+      await notifyDep(
+        `update-brain sweep deferred ${routine.length} path(s)`,
+        buildBrainSweepAlertBody(routine, ref),
+        { dedupKey: brainSweepDeferralDedupKey(routine), severity },
       );
       alertSent = true;
     } catch (err) {

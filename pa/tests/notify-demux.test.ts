@@ -382,20 +382,20 @@ describe('pa notify — grammar-extended --topic-thread', () => {
     );
   });
 
-  it('WP-06: --topic-thread 7822 bare integer composes the secrets-resolved chat into the card key', async () => {
+  it('WP-06: --topic-thread 4210 bare integer composes the secrets-resolved chat into the card key', async () => {
     await createTempSecrets(tempDir, 'PA_ALERTS_CHAT_ID=-100777\nPA_ALERTS_THREAD_ID=42\n');
     const out = captureStdout();
     const card = cardSpy({ ok: true, taskId: 'vi-cafe1234abcd' });
     try {
       await notifyCommand(
-        ['--subject', 'S', '--body', 'B', '--topic-thread', '7822'],
+        ['--subject', 'S', '--body', 'B', '--topic-thread', '4210'],
         { delivery: { cardFn: card.fn, loadConfigFn: configFn() } },
       );
     } finally {
       out.restore();
     }
     assert.equal(card.calls.length, 1);
-    assert.equal(card.calls[0].card.homeTopic, '-100777_7822', 'chat from the secrets resolver; the bare integer overrides the thread only');
+    assert.equal(card.calls[0].card.homeTopic, '-100777_4210', 'chat from the secrets resolver; the bare integer overrides the thread only');
     assert.ok(out.lines.some((l) => l === 'Alert sent (pwa card vi-cafe1234abcd).'));
   });
 

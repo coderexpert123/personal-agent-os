@@ -12,6 +12,7 @@ import {
   cleanRejected,
   computeFingerprint,
   updateDraftPrompt,
+  serializeSkillMd,
 } from '../src/drafts.js';
 import { createTempPaHome, createTempDraft, createTempSkill, cleanup } from './helpers.js';
 import { appendAuditRecord } from '../src/lib/improvement-audit.js';
@@ -117,6 +118,21 @@ describe('drafts', () => {
 
       const skillMd = await readFile(join(dir, 'skill-drafts', 'reminders-fix', 'skill.md'), 'utf8');
       assert.doesNotMatch(skillMd, /target_skill/);
+    });
+
+    it('refuses a name that is not one path segment, and never writes may_trigger', async () => {
+      for (const name of ['../escaped', 'a/b', '.', '']) {
+        await assert.rejects(saveDraft(makeProposal({ name }), 'conversation'), /Invalid draft name/);
+      }
+      await assert.rejects(stat(join(dir, 'escaped')));
+
+      await saveDraft(makeProposal({ name: 'no-grant', frontmatter: { may_trigger: ['reminders'] } }), 'conversation');
+      const skillMd = await readFile(join(dir, 'skill-drafts', 'no-grant', 'skill.md'), 'utf8');
+      assert.doesNotMatch(skillMd, /may_trigger/);
+      await updateDraftPrompt('no-grant', { may_trigger: ['reminders'] }, 'revised');
+      assert.doesNotMatch(await readFile(join(dir, 'skill-drafts', 'no-grant', 'skill.md'), 'utf8'), /may_trigger/);
+      // An in-place fix of a deployed skill keeps the operator's own list.
+      assert.match(serializeSkillMd({ may_trigger: ['reminders'] }, 'p'), /may_trigger:\n\s+- reminders/);
     });
 
     it('omits target_skill from draft.meta.json when not set on the proposal', async () => {

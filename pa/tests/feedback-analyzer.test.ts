@@ -6,6 +6,7 @@ import { buildFeedbackPrompt, analyzeFeedbackPatterns, buildRulesTriagePrompt, p
 import { createTempPaHome, createTempSkill, cleanup } from './helpers.js';
 import type { DraftProposal } from '../src/types.js';
 import Database from 'better-sqlite3';
+import { seedOperatorTurns, type FixtureTurn } from './operator-turns-fixture.js';
 
 function makeRunner(proposals: Array<Record<string, unknown>>) {
   return async (_prompt: string, _opts: any) => ({
@@ -15,11 +16,7 @@ function makeRunner(proposals: Array<Record<string, unknown>>) {
 }
 
 async function writeFixtureConversations(dir: string, turns: Array<Record<string, unknown>>): Promise<void> {
-  await writeFile(
-    join(dir, 'conversation-history.jsonl'),
-    turns.map((t) => JSON.stringify(t)).join('\n'),
-    'utf8'
-  );
+  seedOperatorTurns(dir, turns as unknown as FixtureTurn[]);
 }
 
 describe('buildFeedbackPrompt', () => {
@@ -114,10 +111,21 @@ describe('analyzeFeedbackPatterns', () => {
     assert.equal(proposals.length, 0);
   });
 
+  it('an unreadable app ledger costs this pass only, not the nightly run that awaits it', async () => {
+    const prior = process.env.PA_HOME;
+    const home = await createTempPaHome();
+    try {
+      await writeFixtureConversations(home, []);
+      await writeFile(join(home, 'voice-inbox', 'ledger.sqlite'), 'not a database', 'utf8');
+      assert.deepEqual(await analyzeFeedbackPatterns(14, makeRunner([]) as any), []);
+    } finally {
+      await cleanup(home);
+      process.env.PA_HOME = prior;
+    }
+  });
+
   it('returns [] without calling the LLM when there are no conversation turns', async () => {
-    // Reuses the same temp PA_HOME but points at a conversation-history.jsonl-free window
-    // by asking for 0 days back — readRecentConversations still reads the file but the
-    // cutoff excludes everything, so turns.length is 0 and the short-circuit fires.
+    // Asking for 0 days back excludes every turn, so the short-circuit fires.
     let called = false;
     const runner = async (_p: string, _o: any) => {
       called = true;

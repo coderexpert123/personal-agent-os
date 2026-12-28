@@ -254,24 +254,6 @@ def validate_resume_action(action: dict) -> "str | None":
     return 'resume_action.type must be "voice_inbox_resume"'
 
 
-def parse_resume_action_json(resume_action_json):
-    """Decode + validate an --resume-action-json value. Returns the action dict,
-    or exits with `ERROR: Invalid resume action: <reason>` on stderr."""
-    try:
-        resume_action = json.loads(resume_action_json)
-    except Exception as e:
-        print(f"ERROR: Invalid resume action: not valid JSON: {e}", file=sys.stderr)
-        sys.exit(1)
-    if not isinstance(resume_action, dict):
-        print("ERROR: Invalid resume action: --resume-action-json must decode to a JSON object", file=sys.stderr)
-        sys.exit(1)
-    reason = validate_resume_action(resume_action)
-    if reason:
-        print(f"ERROR: Invalid resume action: {reason}", file=sys.stderr)
-        sys.exit(1)
-    return resume_action
-
-
 def local_tz():
     """PA_TZ_OFFSET_MINUTES (minutes east of UTC) or UTC when unset — a loud
     stderr warning replaces the old silent hardcoded default (WB-54)."""
@@ -291,7 +273,7 @@ def add_reminder(due_at_iso, message, chat_id, thread_id=None, resume_action=Non
     # reminders.json untouched (same ERROR/exit-1 style as the ISO path below).
     if resume_action is not None:
         if not isinstance(resume_action, dict):
-            print("ERROR: Invalid resume action: --resume-action-json must decode to a JSON object", file=sys.stderr)
+            print("ERROR: Invalid resume action: resume_action must be an object", file=sys.stderr)
             sys.exit(1)
         reason = validate_resume_action(resume_action)
         if reason:
@@ -302,7 +284,7 @@ def add_reminder(due_at_iso, message, chat_id, thread_id=None, resume_action=Non
     # operator-facing label. Rejected before any file write.
     if resume_action is not None and message.strip() == str(resume_action.get("prompt", "")).strip():
         print("ERROR: message must be a plain-language operator label, not the executable "
-              "instruction — put the instruction in --resume-action-json and a person-readable "
+              "instruction — put the instruction in resume_action and a person-readable "
               "summary in message", file=sys.stderr)
         sys.exit(1)
 
@@ -406,21 +388,18 @@ def remove_reminder(reminder_id, wait_s=None):
 
 if __name__ == "__main__":
     argv = sys.argv[1:]
-    resume_action_json = None
     if "--resume-action-json" in argv:
-        idx = argv.index("--resume-action-json")
-        if idx + 1 >= len(argv):
-            print("ERROR: --resume-action-json requires a JSON value", file=sys.stderr)
-            sys.exit(1)
-        resume_action_json = argv[idx + 1]
-        argv = argv[:idx] + argv[idx + 2:]
+        # One way to arm a follow-up: only that one has a condition, an id and a withdrawal.
+        print('ERROR: --resume-action-json is retired. Use: condition_resume.py arm --conversation-id <id> '
+              '--condition "..." --action "..." --due-at-iso <time>', file=sys.stderr)
+        sys.exit(1)
     # AI-207: presence flag — strip it, then translate to the explicit-false
     # record key. No "force true" flag exists (text-only defaults to keyboard).
     no_keyboard = "--no-keyboard" in argv
     argv = [a for a in argv if a != "--no-keyboard"]
 
     if len(argv) < 3:
-        print("Usage: python add_reminder.py <due_at_iso> <message> <chat_id> [thread_id] [--resume-action-json <json>] [--no-keyboard]", file=sys.stderr)
+        print("Usage: python add_reminder.py <due_at_iso> <message> <chat_id> [thread_id] [--no-keyboard]", file=sys.stderr)
         sys.exit(1)
 
     due_at = argv[0]
@@ -428,6 +407,4 @@ if __name__ == "__main__":
     chat = argv[2]
     thread = int(argv[3]) if len(argv) > 3 else None
 
-    resume_action = parse_resume_action_json(resume_action_json) if resume_action_json is not None else None
-
-    add_reminder(due_at, msg, chat, thread, resume_action, requires_user_decision=False if no_keyboard else None)
+    add_reminder(due_at, msg, chat, thread, requires_user_decision=False if no_keyboard else None)

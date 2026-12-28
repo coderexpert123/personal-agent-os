@@ -225,7 +225,7 @@ def test_identical_step_from_a_new_worker_posts_switch_and_own_line_and_stamps(t
     assert payloads == [
         {"step": step, "worker": {"cli": "agy"}},
         {"step": "Another helper took over the work",
-         "worker_switch": {"from": "agy", "to": "zclaude"},
+         "worker_switch": {"from": "agy", "to": "zclaude", "reason": "rerouted"},
          "worker": {"cli": "zclaude"}},
         {"step": step, "worker": {"cli": "zclaude"}},
     ]
@@ -544,6 +544,10 @@ def test_failover_start_posts_switch_own_started_line_and_stamps(tmp_path, monke
     ("signin", "The first helper needs signing in again, so another one is continuing"),
     ("credit", "The first helper ran out of credit, so another one is continuing"),
     ("busy", "The first helper was overloaded, so another one is continuing"),
+    ("stuck", "The first helper stopped making progress, so it was stopped and another one is continuing"),
+    ("resume", "The first helper could not reopen the earlier conversation, so another one is continuing"),
+    ("start", "The first helper could not start, so another one is continuing"),
+    ("stopped", "The first helper stopped before finishing — another one picked the work up"),
 ])
 def test_failover_reason_vocabulary(tmp_path, monkeypatch, reason, copy):
     """T2: PA_ROUTING_HOP_REASON inside the closed vocabulary picks the copy
@@ -589,7 +593,7 @@ def test_worker_change_without_hop_from_is_neutral(tmp_path, monkeypatch):
     assert payloads == [
         {"step": "started", "worker": {"cli": "agy", "model": "gemini-x", "effort": "high"}},
         {"step": "Another helper took over the work",
-         "worker_switch": {"from": "agy", "to": "zclaude",
+         "worker_switch": {"from": "agy", "to": "zclaude", "reason": "rerouted",
                            "from_model": "gemini-x", "from_effort": "high"},
          "worker": {"cli": "zclaude", "effort": "medium"}},
         {"step": "started", "worker": {"cli": "zclaude", "effort": "medium"}},
@@ -613,6 +617,48 @@ def test_switch_written_once_per_pair(tmp_path, monkeypatch):
     started_z = [p for p in progress_payloads(db_path)
                  if p["step"] == "started" and p.get("worker", {}).get("cli") == "zclaude"]
     assert len(started_z) == 1
+
+
+def _restart_env(reason: str, dispatch_id: str) -> dict:
+    """The same helper (ENV_A) started again, carrying pa's hop facts."""
+    return {**ENV_A, "PA_WORKER_DISPATCH_ID": dispatch_id,
+            "PA_ROUTING_HOP_FROM": "agy", "PA_ROUTING_HOP_REASON": reason}
+
+
+def test_restarted_helper_line_once_per_dispatch(tmp_path, monkeypatch):
+    """PA-25: the same helper, started again after a stuck stop, writes one
+    restart line for its new dispatch and no second "started" line."""
+    db_path = make_case(tmp_path, monkeypatch, task_state="routed")
+    assert run_script("task_telemetry.py", "start", "--task", TASK_ID,
+                      pa_home=tmp_path, extra_env=ENV_A).returncode == 0
+    env = _restart_env("stuck", "ccccccccccc3")
+    for _ in range(2):
+        proc = run_script("task_telemetry.py", "start", "--task", TASK_ID,
+                          pa_home=tmp_path, extra_env=env)
+        assert proc.returncode == 0, proc.stderr
+    switches = switch_events(db_path)
+    assert len(switches) == 1
+    assert switches[0]["step"] == "The helper stopped making progress, so it was stopped and started again"
+    assert switches[0]["worker_switch"] == {
+        "from": "agy", "to": "agy", "failover": True, "reason": "stuck",
+        "from_model": "gemini-x", "from_effort": "high"}
+    assert [p["step"] for p in progress_payloads(db_path)].count("started") == 1
+    row = fetch_one(db_path, "SELECT worker_dispatch_id FROM tasks WHERE task_id = ?", (TASK_ID,))
+    assert row == {"worker_dispatch_id": "ccccccccccc3"}
+
+
+@pytest.mark.parametrize("reason,dispatch_id", [
+    ("stopped", "ccccccccccc3"),  # a new process, but not stopped as stuck
+    ("stuck", "aaaaaaaaaaa1"),    # the dispatch the row already names
+])
+def test_same_helper_without_a_stuck_stop_writes_no_line(tmp_path, monkeypatch, reason, dispatch_id):
+    db_path = make_case(tmp_path, monkeypatch, task_state="routed")
+    assert run_script("task_telemetry.py", "start", "--task", TASK_ID,
+                      pa_home=tmp_path, extra_env=ENV_A).returncode == 0
+    proc = run_script("task_telemetry.py", "start", "--task", TASK_ID,
+                      pa_home=tmp_path, extra_env=_restart_env(reason, dispatch_id))
+    assert proc.returncode == 0, proc.stderr
+    assert switch_events(db_path) == []
 
 
 def test_no_switch_on_the_routed_entry(tmp_path, monkeypatch):
@@ -831,7 +877,7 @@ def test_hop_reason_vocabulary_matches_pa_twin():
     """T18 (FT12 twin): python's closed reason vocabulary is exactly pa's
     HOP_REASON_WORDS (pa/src/lib/routing-provenance.ts)."""
     assert sorted(task_telemetry.HOP_REASON_STEPS) == sorted(
-        ["limit", "signin", "credit", "busy"])
+        ["limit", "signin", "credit", "busy", "stuck", "resume", "start", "stopped"])
 
 
 def test_sub_worker_call_ignores_leaked_launcher_env(tmp_path, monkeypatch):
@@ -878,7 +924,7 @@ def test_sub_worker_call_ignores_leaked_launcher_env(tmp_path, monkeypatch):
     # The row (still hop 2, effort medium, no model) snapshots into the
     # neutral switch per D4.
     assert switches2[1]["worker_switch"] == {"from": "zclaude", "to": "agy",
-                                             "from_effort": "medium"}
+                                             "reason": "rerouted", "from_effort": "medium"}
 
 
 @pytest.mark.parametrize("flags,expected", [

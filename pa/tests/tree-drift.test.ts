@@ -296,6 +296,37 @@ describe('detectRangeDrift', () => {
     }
   });
 
+  it('catches a revert to a version that only ever lived on a side branch merged away with -s ours', async () => {
+    const dir = await initRepo();
+    try {
+      await commitFile(dir, 'a.txt', 'v0\n', 'v0');
+      git(dir, ['checkout', '-q', '-b', 'side']);
+      const sideSha = await commitFile(dir, 'a.txt', 'side only\n', 'side');
+      git(dir, ['checkout', '-q', 'main']);
+      git(dir, ['merge', '-q', '-s', 'ours', '--no-edit', 'side']);
+      await commitFile(dir, 'a.txt', 'v1\n', 'v1');
+      git(dir, ['branch', 'base']);
+      await commitFile(dir, 'a.txt', 'side only\n', 'bring back the side version');
+
+      const { findings } = await detectRangeDrift(dir, 'base');
+      assert.deepEqual(findings.map((f) => [f.path, f.ancestorSha]), [['a.txt', sideSha]]);
+    } finally {
+      await cleanupRepo(dir);
+    }
+  });
+
+  it('refuses, rather than misreading every later answer, when a tracked path contains a newline', { skip: process.platform === 'win32' }, async () => {
+    const dir = await initRepo();
+    try {
+      await commitFile(dir, 'two\nlines.txt', 'v1\n', 'v1');
+      git(dir, ['branch', 'base']);
+      await commitFile(dir, 'two\nlines.txt', 'v2\n', 'v2');
+      await assert.rejects(() => detectRangeDrift(dir, 'base'), /newline/);
+    } finally {
+      await cleanupRepo(dir);
+    }
+  });
+
   it('range scan with a rename + revert and an unrelated busy file matches the legacy per-path baseline', async () => {
     const BODY = 'common line one\ncommon line two\ncommon line three\ncommon line four\n';
     const dir = await initRepo();

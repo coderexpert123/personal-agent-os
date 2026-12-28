@@ -45,7 +45,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { EVENT_FALLBACK, TASK_EVENT_KINDS, NOTIF_BODY_MAX } from '../contracts.js';
+import { EVENT_FALLBACK, TASK_EVENT_KINDS, NOTIF_BODY_MAX, FORM_FILE_EXTENSIONS } from '../contracts.js';
 import {
   buildAttachmentsSegment,
   buildAnswerPointerText,
@@ -145,6 +145,22 @@ describe('sync twins: hand-duplicated shared text stays byte-equal', () => {
     const tsOrig = /export const WORK_CONTRACT = `([^`]*)`;/.exec(tsSource)?.[1];
     assert.ok(tsOrig, 'WORK_CONTRACT not found in src/bridge-writer.ts');
     assert.equal(tsOrig, pyOrig, 'WORK_CONTRACT drifted from route_task.py ORIGINAL_WORK_CONTRACT — edit BOTH twins in one commit');
+  });
+
+  it('MACHINE_TEXT_RE is pattern-equal across route_task.py, bridge-writer.ts and pa glance.ts', () => {
+    // System-written turns are never feedback-shaped. Three copies of the
+    // pattern; extendable only by editing all three in one commit.
+    const pySource = readSource(join('scripts', 'route_task.py'));
+    const tsSource = readSource(join('src', 'bridge-writer.ts'));
+    const paSource = readSource(join('..', '..', 'pa', 'src', 'lib', 'model-router', 'glance.ts'));
+    const pyPattern = /^MACHINE_TEXT_RE = re\.compile\(\s*r"([^"]*)"\s*\)$/m.exec(pySource)?.[1];
+    assert.ok(pyPattern, 'MACHINE_TEXT_RE not found in scripts/route_task.py');
+    const tsPattern = /^const MACHINE_TEXT_RE = \/(.*)\/;$/m.exec(tsSource)?.[1];
+    assert.ok(tsPattern, 'MACHINE_TEXT_RE not found in src/bridge-writer.ts');
+    const paPattern = /^const MACHINE_TEXT_RE = \/(.*)\/;$/m.exec(paSource)?.[1];
+    assert.ok(paPattern, 'MACHINE_TEXT_RE not found in pa/src/lib/model-router/glance.ts');
+    assert.equal(tsPattern, pyPattern, 'MACHINE_TEXT_RE drifted between bridge-writer.ts and route_task.py');
+    assert.equal(paPattern, pyPattern, 'MACHINE_TEXT_RE drifted between glance.ts and route_task.py');
   });
 
   it('FORK_TURN_CONTRACT is twin-equal (conversation forks, 2026-12-07)', () => {
@@ -565,6 +581,12 @@ describe('sync twins: hand-duplicated shared text stays byte-equal', () => {
     const pyRedo = /ANSWER_NOT_GOOD_FRAMING = \(\s*"([^"]*)"\)/.exec(pySource)?.[1];
     assert.ok(tsRedo && pyRedo, 'ANSWER_NOT_GOOD_FRAMING not found on both sides');
     assert.equal(pyRedo, tsRedo, 'the not-happy wording drifted between TS and python');
+    for (const name of ['MACHINE_TURN_FRAMING', 'MACHINE_WORK_CONTRACT']) {
+      const ts = new RegExp(`export const ${name} =\\s*'([^']*)';`).exec(tsSource)?.[1];
+      const py = new RegExp(`${name} = \\(\\s*"([^"]*)"\\)`).exec(pySource)?.[1];
+      assert.ok(ts && py, `${name} not found on both sides`);
+      assert.equal(py, ts, `${name} wording drifted between TS and python`);
+    }
 
     // Both builders must actually render the suffix — a twin that dropped it
     // would still pass the literal comparison above.
@@ -1004,5 +1026,11 @@ describe('sync twins: hand-duplicated shared text stays byte-equal', () => {
       lookupLine(cid, ledger),
       'Full turn-by-turn record: sqlite3 "' + ledger + '" "SELECT created_at, request_text, ' +
       "result_summary FROM tasks WHERE conversation_id = '" + cid + "' ORDER BY created_at ASC\".\n");
+  });
+
+  it('the file types a form step accepts: app.js matches contracts.ts', () => {
+    const inApp = readSource(join('public', 'app.js')).match(/\nconst FORM_FILE_ACCEPT = '([^']*)';/);
+    assert.ok(inApp, 'FORM_FILE_ACCEPT not found in app.js');
+    assert.equal(inApp[1], FORM_FILE_EXTENSIONS.join(','));
   });
 });

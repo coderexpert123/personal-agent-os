@@ -91,11 +91,6 @@ describe('loadEnginePa — the production whitelist carries the steer-resume sea
     );
   });
 
-  it('carries runPromiseCritic (the vi-side unarmed_promise seam, 2026-10-16)', async () => {
-    const s = await pa();
-    assert.equal(typeof s.runPromiseCritic, 'function', 'loadEnginePa must expose pa runPromiseCritic');
-  });
-
   it('carries logAmbiguousDeferral (the WP-J build-tier ambiguous-deferral seam, 2026-11-05)', async () => {
     // The dead-seam trap's witness: a seam missing from the loadEnginePa
     // whitelist is DEAD in production while every hand-injected harness stays
@@ -133,6 +128,7 @@ describe('loadEnginePa — the production whitelist carries the steer-resume sea
     const s = await pa();
     assert.equal(typeof s.isLaneSessionValid, 'function');
     assert.equal(typeof s.laneResumeArgsFor, 'function');
+    assert.equal(typeof s.laneSessionHasAnswer, 'function');
     assert.equal(typeof s.parseBrainCarry, 'function');
     assert.equal(typeof s.composeInterruptPrompt, 'function');
   });
@@ -168,7 +164,7 @@ describe('loadEnginePa — the production whitelist carries the steer-resume sea
     const tracker = s.createFailoverHopTracker!();
     tracker.onPhase({ phase: 'starting', worker: 'a' });
     tracker.onPhase({ phase: 'starting', worker: 'b' });
-    assert.deepEqual(tracker.envFor('b'), { PA_ROUTING_FAILOVERS: '1', PA_ROUTING_HOP_FROM: 'a' });
+    assert.deepEqual(tracker.envFor('b'), { PA_ROUTING_FAILOVERS: '1', PA_ROUTING_HOP_FROM: 'a', PA_ROUTING_HOP_REASON: 'stopped' });
     assert.deepEqual(tracker.envFor('a'), {}, 'the first hop carries no cascade facts');
   });
 

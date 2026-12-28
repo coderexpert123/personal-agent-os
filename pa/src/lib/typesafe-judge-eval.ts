@@ -37,6 +37,7 @@ import { classifiableRequestText, voiceInboxLedgerPath } from './voice-inbox-led
 import { openReadonly } from './voice-inbox-transcribe.js';
 import { printSummary, summarizeQuestion } from './eval-bands.js';
 import { resolveProfileCliEnvSync } from './profiles.js';
+import { vendorCommandEnv } from './vendor-env.js';
 
 export const JUDGE_EVAL_DEFAULT_LIMIT = 150;
 export const JUDGE_EVAL_MAX_LIMIT = 400;
@@ -834,7 +835,8 @@ export async function runJudgeEval(opts: JudgeEvalOptions, deps: JudgeEvalDeps):
     }
     const cwd = join(evalDir, 'labeler-cwd');
     mkdirSync(cwd, { recursive: true });
-    runner = createClaudeLabelerRunner(config.claudeCommand, cwd, LABELER_TIMEOUT_MS, labelerArgs(labelerModel!));
+    runner = createClaudeLabelerRunner(config.claudeCommand, cwd, LABELER_TIMEOUT_MS, labelerArgs(labelerModel!),
+      labelerEnv(vendorCommandEnv('claude', { ...process.env, ...resolveProfileCliEnvSync() })));
   }
   const outcome = await labelRows(rows, {
     runner: runner ?? (async () => ({ ok: false, error: 'no labeler' })),

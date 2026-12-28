@@ -350,6 +350,79 @@ describe('GET /api/v1/auth/sso/google/start', () => {
   });
 });
 
+describe('SSO sign-in: per-visitor limits and the browser cookie', () => {
+  const origins = ['http://127.0.0.1:8787', 'https://relay.example.com'];
+  const start = (fx: ReturnType<typeof makeRouterFixture>, headers: Record<string, string>) =>
+    fx.handle(req('GET', '/api/v1/auth/sso/google/start', { headers }));
+  const relayed = (ip: string) => ({
+    host: '127.0.0.1:8787', 'x-pa-relay-origin': 'https://relay.example.com', 'cf-connecting-ip': ip,
+  });
+
+  it('a relay visitor who uses up the limit locks out neither other visitors nor direct sign-in', async () => {
+    const fx = makeRouterFixture({ redirectOrigins: origins });
+    try {
+      for (let i = 0; i < 5; i += 1) assert.equal((await start(fx, relayed('203.0.113.9'))).status, 200);
+      assert.equal((await start(fx, relayed('203.0.113.9'))).status, 429);
+      assert.equal((await start(fx, relayed('198.51.100.4'))).status, 200);
+      assert.equal((await start(fx, { host: '127.0.0.1:8787' })).status, 200);
+      // A tailnet client that forges the relay stamp gets no fresh bucket per made-up address.
+      const forged = (ip: string) => ({ ...relayed(ip), 'x-forwarded-host': 'box.example.com' });
+      for (let i = 0; i < 5; i += 1) await start(fx, forged(`192.0.2.${i}`));
+      assert.equal((await start(fx, forged('192.0.2.99'))).status, 429);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('changing addresses buys no endless sign-in rows', async () => {
+    const fx = makeRouterFixture({ redirectOrigins: origins });
+    const passed = async (ips: string[]) => {
+      let n = 0;
+      for (const ip of ips) if ((await start(fx, relayed(ip))).status === 200) n += 1;
+      return n;
+    };
+    const many = (make: (i: number) => string) => Array.from({ length: 60 }, (_, i) => make(i));
+    try {
+      assert.equal(await passed(many((i) => `2001:db8:0:1::${i.toString(16)}`)), 5, 'one /64 is one visitor');
+      assert.equal(await passed(['2001:DB8:0000:1:1:2:3:4']), 0, 'the same /64, spelled out');
+      assert.equal(await passed(many((i) => `203.0.113.${i}`)), 25, 'the relay as a whole stops at 30 a minute');
+      assert.equal((await start(fx, { host: '127.0.0.1:8787' })).status, 200, 'direct sign-in still works');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('the callback completes only in the browser that started the flow', async () => {
+    const fx = makeRouterFixture({ redirectOrigins: origins });
+    try {
+      const res = await start(fx, relayed('203.0.113.9'));
+      const state = new URL((res.body as { auth_url: string }).auth_url).searchParams.get('state') ?? '';
+      const setCookie = (res as { headers?: Record<string, string> }).headers?.['set-cookie'] ?? '';
+      assert.match(setCookie, new RegExp(`^vi_sso_${state}=[0-9a-f]{32}; Max-Age=600; Path=/api/v1/auth; HttpOnly; SameSite=Lax; Secure$`));
+      const local = await start(fx, { host: '127.0.0.1:8787' });
+      assert.doesNotMatch((local as { headers?: Record<string, string> }).headers?.['set-cookie'] ?? '', /Secure/);
+
+      // No secrets file entries are needed: a refused browser never reaches the exchange,
+      // and the row stays pending for the rightful one.
+      for (const cookie of [undefined, `vi_sso_${state}=${'0'.repeat(32)}`]) {
+        const refused = await fx.handle(req('GET', '/api/v1/auth/callback', {
+          query: { state, code: 'c' }, headers: cookie ? { cookie } : {},
+        }));
+        assert.equal(refused.status, 400);
+        assert.equal(readAuthRequestRowByState(state)?.status, 'pending');
+      }
+      // The right cookie gets past the check: without a client secret the exchange then cancels the row.
+      writeFileSync(fx.secretsPath, '', 'utf8');
+      await fx.handle(req('GET', '/api/v1/auth/callback', {
+        query: { state, code: 'c' }, headers: { cookie: `other=1; ${setCookie.split(';')[0]}` },
+      }));
+      assert.equal(readAuthRequestRowByState(state)?.status, 'cancelled');
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
 // --- The login callback branch ---------------------------------------------------
 
 describe('handleSsoLoginCallback', () => {

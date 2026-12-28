@@ -63,6 +63,7 @@ import {
   type EvidenceAnswerInputLike,
   type EvidenceAnswerLike,
 } from './ask-evidence.js';
+import { SUPERSEDED_CANCEL_SUMMARY } from './contracts.js';
 import { ACT_NOT_ANSWER_FRAMING, ANSWER_NOT_GOOD_FRAMING, buildLeanEntryText } from './bridge-writer.js';
 import { isStatusChaseText } from './status-chase.js';
 import {
@@ -73,6 +74,7 @@ import {
   type DeepExcerpts,
   type SearchChunk,
 } from './conversation-context.js';
+import { deliveredParts } from './turn-parts.js';
 // Member-tenant leak fence WP-6 (2026-11-18, spec §6 WP-6): the routed_to
 // derivation below must yield the tenant-partitioned STORE key, so her
 // follow-up records land in HER lane store. pa's lane-key helper is imported
@@ -105,7 +107,7 @@ export interface FollowupDecision {
 /** Mirrors pa `FollowupAnswerEvidence` / `FollowupAnswer` (model-router/followup-answer.ts). */
 export interface FollowupAnswerEvidence {
   question: string;
-  running?: { request: string; state: string; elapsedMinutes?: number; steps: readonly string[]; waitingFor?: string };
+  running?: { request: string; state: string; elapsedMinutes?: number; steps: readonly string[]; waitingFor?: string; delivered?: readonly string[] };
   history?: string;
   historySource?: string;
   queued?: readonly string[];
@@ -310,6 +312,17 @@ export function composeFollowupItems(items: readonly Pick<PendingItem, 'kind' | 
   return parts.join('\n\n');
 }
 
+/** The store key of a task placed on a pwa lane, else undefined. */
+function taskLaneKey(
+  task: Pick<TaskRow, 'routed_to' | 'tenant_id'>,
+  opts?: { isOperatorRoleFor?: (tenantId: string) => boolean },
+): string | undefined {
+  const routedTo = task.routed_to;
+  if (!routedTo || !PWA_LANE_KEY_RE.test(routedTo)) return undefined;
+  if (opts?.isOperatorRoleFor === undefined || !task.tenant_id) return routedTo;
+  return laneStoreKeyFor(routedTo, task.tenant_id, opts.isOperatorRoleFor(task.tenant_id));
+}
+
 /** The lane a conversation runs on: the root's pwa `routed_to`, else the
  *  newest pwa-routed task's. undefined = not placed yet (or not a pwa lane).
  *
@@ -326,15 +339,12 @@ export function conversationLaneKey(
   conversationId: string,
   opts?: { isOperatorRoleFor?: (tenantId: string) => boolean },
 ): string | undefined {
-  const keyOf = (routedTo: string, tenantId: string | null | undefined): string => {
-    if (opts?.isOperatorRoleFor === undefined || !tenantId) return routedTo;
-    return laneStoreKeyFor(routedTo, tenantId, opts.isOperatorRoleFor(tenantId));
-  };
   const root = tasks.find((t) => t.task_id === conversationId);
-  if (root?.routed_to && PWA_LANE_KEY_RE.test(root.routed_to)) return keyOf(root.routed_to, root.tenant_id);
+  const rootKey = root !== undefined ? taskLaneKey(root, opts) : undefined;
+  if (rootKey !== undefined) return rootKey;
   for (let i = tasks.length - 1; i >= 0; i--) {
-    const r = tasks[i].routed_to;
-    if (r && PWA_LANE_KEY_RE.test(r)) return keyOf(r, tasks[i].tenant_id);
+    const key = taskLaneKey(tasks[i], opts);
+    if (key !== undefined) return key;
   }
   return undefined;
 }
@@ -346,19 +356,12 @@ export function conversationLaneKeys(
   conversationId: string,
   opts?: { isOperatorRoleFor?: (tenantId: string) => boolean },
 ): string[] {
-  const keyOf = (routedTo: string, tenantId: string | null | undefined): string => {
-    if (opts?.isOperatorRoleFor === undefined || !tenantId) return routedTo;
-    return laneStoreKeyFor(routedTo, tenantId, opts.isOperatorRoleFor(tenantId));
-  };
   const out: string[] = [];
   const add = (k: string | undefined): void => {
     if (k !== undefined && !out.includes(k)) out.push(k);
   };
   add(conversationLaneKey(tasks, conversationId, opts));
-  for (let i = tasks.length - 1; i >= 0; i--) {
-    const r = tasks[i].routed_to;
-    if (r && PWA_LANE_KEY_RE.test(r)) add(keyOf(r, tasks[i].tenant_id));
-  }
+  for (let i = tasks.length - 1; i >= 0; i--) add(taskLaneKey(tasks[i], opts));
   return out;
 }
 
@@ -413,7 +416,19 @@ export function conversationIsBusy(db: Database.Database, tenantId: string, conv
   return runningWorkTask(tasks, exclude) !== undefined;
 }
 
-function progressSteps(db: Database.Database, tenantId: string, taskId: string): { steps: string[]; firstAt?: string } {
+/** The running task that reported a step most recently. One run often serves
+ *  several messages and reports under a later one. */
+function newestStepsTask(db: Database.Database, tenantId: string, tasks: readonly TaskRow[], excludeTaskId: string): string | undefined {
+  let newest: { id: string; at: string } | undefined;
+  for (const t of tasks) {
+    if (t.state !== 'running' || t.task_id === excludeTaskId) continue;
+    const at = progressSteps(db, tenantId, t.task_id).lastAt;
+    if (at !== undefined && (newest === undefined || at >= newest.at)) newest = { id: t.task_id, at };
+  }
+  return newest?.id;
+}
+
+function progressSteps(db: Database.Database, tenantId: string, taskId: string): { steps: string[]; firstAt?: string; lastAt?: string } {
   return workLogSteps(db, tenantId, taskId);
 }
 
@@ -440,41 +455,25 @@ export function leadSentences(fullText: string): string {
   return `${(whole === '' ? head : whole).trimEnd()}…`;
 }
 
-/** Turn parts (2026-11-30, slice A — interim until the reading agent returns
- *  its own outcome in slice B): where an Ask's answer renders. A status check
- *  (the shared chase vocabulary, or any Ask the routing brain chose — its
- *  criteria admit only progress checks today) answered in at most two
- *  sentences on one line is a work-log `line`; anything longer is promoted to
- *  a `part`, never cut. An operator-picked Ask is a part. */
-export const ASK_LINE_MAX_CHARS = 300;
-export const ASK_LINE_MAX_SENTENCES = 2;
+/** Turn parts (2026-11-30): where an Ask's answer renders. Every real answer
+ *  is a `part` (its own "You asked" block), a short status answer included
+ *  (operator, 2026-12-28); the work log keeps only the marker. An
+ *  acknowledgement is `ack`, a miss is `not_found`. */
 export function askChannel(input: {
-  question: string;
-  decidedBy: FollowupRow['decided_by'];
   answer: Pick<FollowupAnswer, 'ack' | 'summary' | 'notFound'>;
-  /** Slice B: the reading agent's own outcome. When present it decides the
-   *  channel (one write path): status that is short and one line is a `line`,
-   *  anything longer a `part` (promoted, never cut). */
+  /** The reading agent's own outcome. When present it decides the channel;
+   *  `needs_work` has none. */
   outcome?: AnswerOutcomeLike;
 }): AskChannel | undefined {
   if (input.outcome !== undefined) {
     if (input.outcome === 'ack') return 'ack';
     if (input.outcome === 'not_found') return 'not_found';
     if (input.outcome === 'needs_work') return undefined;
-    if (input.outcome === 'status') {
-      const t = input.answer.summary.trim();
-      const n = (t.match(/[.!?…](?:\s|$)/g) ?? []).length;
-      return t !== '' && t.length <= 280 && !t.includes('\n') && n <= 2 ? 'line' : 'part';
-    }
     return 'part';
   }
   if (input.answer.ack) return 'ack';
   if (input.answer.notFound === true) return 'not_found';
-  const statusCheck = input.decidedBy === 'brain' || isStatusChaseText(input.question);
-  const text = input.answer.summary.trim();
-  const sentences = (text.match(/[.!?…](?=\s|$)/g) ?? []).length;
-  const short = text !== '' && !text.includes('\n') && text.length <= ASK_LINE_MAX_CHARS && sentences <= ASK_LINE_MAX_SENTENCES;
-  return statusCheck && short ? 'line' : 'part';
+  return 'part';
 }
 
 function messageText(task: TaskRow): string {
@@ -639,22 +638,39 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     }
   }
 
+  /** Where a message belongs now: where its item sits while unfinished work of the conversation is there,
+   *  else the lane of the work in progress (work can be moved or replayed on another lane after the message was placed).
+   *  A question that was already open on another lane when a placed message was sent is not the work it waits for. */
+  function laneFor(row: FollowupRow, tasks: readonly TaskRow[] = listConversationTasks(db, row.tenant_id, row.conversation_id)): string | undefined {
+    const waiting = followupOwnedIds(db, row.tenant_id, row.conversation_id).add(row.task_id);
+    const laneOf = (t: TaskRow): string | undefined => taskLaneKey(t, laneKeyOpts) ?? getFollowup(db, row.tenant_id, t.task_id)?.target_key ?? undefined;
+    const lanes = new Set(tasks.filter((t) => !TERMINAL_TASK_STATES.has(t.state) && !waiting.has(t.task_id))
+      .map(laneOf).filter((k): k is string => k !== undefined));
+    const home = row.target_key ?? conversationLaneKey(tasks, row.conversation_id, laneKeyOpts);
+    if (lanes.size === 0 || (row.target_key !== null && lanes.has(row.target_key))) return home;
+    const live = row.target_key === null ? tasks : tasks.filter((t) => t.state !== 'awaiting_input' || Date.parse(t.updated_at) > Date.parse(row.created_at));
+    const work = workInProgress(db, row.tenant_id, row.conversation_id, live, row.task_id);
+    return (work !== undefined ? laneOf(work) : undefined) ?? home;
+  }
+
   /** Put the follow-up's item on the conversation's home record (idempotent
    *  by the task id); mint a record when the conversation has none left. */
   async function placeItem(row: FollowupRow, task: TaskRow, kind: 'queue' | 'redirect'): Promise<{ key: string; recId: string } | undefined> {
     const tasks = listConversationTasks(db, row.tenant_id, row.conversation_id);
-    const key = row.target_key ?? conversationLaneKey(tasks, row.conversation_id, laneKeyOpts);
+    const key = laneFor(row, tasks);
     if (key === undefined) return undefined;
     const ids = new Set(tasks.map((t) => t.task_id));
     // Already on a live record? (a repeat after a crash, or the kind changed
     // since it was placed — an untaken item takes the kind asked for now)
-    for (const r of await conversationRecords(key, row.conversation_id, ids)) {
-      const existing = r.status !== 'cancelled' ? (r.pendingItems ?? []).find((i) => i.id === task.task_id) : undefined;
-      if (existing === undefined) continue;
-      if (existing.kind !== kind && existing.takenRunSeq === undefined) {
-        await deps.store.updatePendingItem(key, r.id, task.task_id, { kind }).catch(() => 'absent');
+    for (const at of new Set([key, row.target_key ?? key])) {
+      for (const r of await conversationRecords(at, row.conversation_id, ids)) {
+        const existing = r.status !== 'cancelled' ? (r.pendingItems ?? []).find((i) => i.id === task.task_id) : undefined;
+        if (existing === undefined) continue;
+        if (existing.kind !== kind && existing.takenRunSeq === undefined) {
+          await deps.store.updatePendingItem(at, r.id, task.task_id, { kind }).catch(() => 'absent');
+        }
+        return { key: at, recId: r.id };
       }
-      return { key, recId: r.id };
     }
     const home = await homeRecord(key, row.conversation_id, ids);
     const text = itemText(task, row.requested);
@@ -691,6 +707,36 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     }
     const byGoal = recs.find((r) => r.id === row.target_record);
     return byGoal !== undefined ? { rec: byGoal } : undefined;
+  }
+
+  /** The item left the record that held it without being delivered. */
+  function itemGone(row: FollowupRow, where: { rec: ThreadRecord; item?: PendingItem }): boolean {
+    return where.item === undefined && !(where.rec.voiceTaskIds ?? []).includes(row.task_id);
+  }
+
+  /** Place the item again and point the row at it. Undefined = not placed (retried
+   *  next tick), or the row changed meanwhile and the item was taken off again. */
+  async function rehome(row: FollowupRow, task: TaskRow, kind: 'queue' | 'redirect'): Promise<FollowupRow | undefined> {
+    const placed = await placeItem({ ...row, target_record: null }, task, kind);
+    if (placed === undefined) return undefined;
+    const moved = transitionFollowup(db, row.tenant_id, row.task_id, [row.state], { target_key: placed.key, target_record: placed.recId }, row.version);
+    if (moved === undefined) {
+      await deps.store.removePendingItem(placed.key, placed.recId, row.task_id).catch(() => 'absent');
+      return undefined;
+    }
+    // Not while an undo is still possible.
+    if (row.state !== 'redirect_waiting') await ensureDelivery(placed.key, placed.recId);
+    return moved;
+  }
+
+  /** A waiting message follows its work to the lane it runs on now. */
+  async function followWork(row: FollowupRow, task: TaskRow): Promise<FollowupRow> {
+    const key = laneFor(row);
+    if (key === undefined || key === row.target_key) return row;
+    const where = await locateItem(row);
+    if (where?.item === undefined) return row;
+    if (await deps.store.removePendingItem(row.target_key as string, where.rec.id, row.task_id) === 'taken') return row;
+    return await rehome(row, task, where.item.kind) ?? row;
   }
 
   // --- evidence ----------------------------------------------------------------------
@@ -735,6 +781,8 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
   async function gather(row: FollowupRow, task: TaskRow): Promise<{
     running?: TaskRow;
     steps: string[];
+    stepsTaskId?: string;
+    delivered: string[];
     elapsedMinutes?: number;
     queued: string[];
     waiting?: { prompt: string; answerable: boolean; taskId: string; requestId: string };
@@ -744,9 +792,13 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     const running = workInProgress(db, row.tenant_id, row.conversation_id, tasks, task.task_id);
     let steps: string[] = [];
     let elapsedMinutes: number | undefined;
+    let stepsTaskId: string | undefined;
+    let delivered: string[] = [];
     if (running !== undefined) {
       const p = progressSteps(db, row.tenant_id, running.task_id);
-      steps = p.steps;
+      stepsTaskId = newestStepsTask(db, row.tenant_id, tasks, task.task_id) ?? running.task_id;
+      steps = stepsTaskId === running.task_id ? p.steps : progressSteps(db, row.tenant_id, stepsTaskId).steps;
+      delivered = deliveredParts(db, row.tenant_id, row.conversation_id, running.created_at).map((d) => d.title ?? d.text);
       const start = Date.parse(p.firstAt ?? running.created_at);
       if (Number.isFinite(start)) elapsedMinutes = Math.max(0, Math.round((now() - start) / 60000));
     }
@@ -760,10 +812,12 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       const pending = listInputRequests(db, row.tenant_id, t.task_id).find((r) => r.status === 'pending');
       if (pending) waiting = { prompt: pending.prompt, answerable: pending.kind === 'text', taskId: t.task_id, requestId: pending.request_id };
     }
-    const history = await laneSessionHistory(row.tenant_id, row.conversation_id, tasks, row.target_key);
+    const history = await laneSessionHistory(row.tenant_id, row.conversation_id, tasks, laneFor(row, tasks));
     return {
       ...(running !== undefined ? { running } : {}),
       steps,
+      ...(stepsTaskId !== undefined ? { stepsTaskId } : {}),
+      delivered,
       ...(elapsedMinutes !== undefined ? { elapsedMinutes } : {}),
       queued,
       ...(waiting !== undefined ? { waiting } : {}),
@@ -792,7 +846,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       return;
     }
     const tasks = listConversationTasks(db, row.tenant_id, row.conversation_id);
-    const key = conversationLaneKey(tasks, row.conversation_id, laneKeyOpts);
+    const key = laneFor(row, tasks);
     // Still busy? A message whose work finished meanwhile is an ordinary next turn.
     if (!conversationIsBusy(db, row.tenant_id, row.conversation_id, row.task_id)) {
       const released = transitionFollowup(db, row.tenant_id, row.task_id, ['new', 'deciding'], { state: 'released', lease_until: null });
@@ -946,7 +1000,9 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
 
   /** Stop the run (dispatch-id-proven) so its record continues with the
    *  correction; a run that already ended just takes it as its next turn. */
-  async function performRedirect(row: FollowupRow): Promise<void> {
+  async function performRedirect(before: FollowupRow): Promise<void> {
+    const task = getTask(db, before.tenant_id, before.task_id);
+    const row = task !== undefined ? await followWork(before, task) : before;
     const guardKey = `${row.target_key ?? ''}/${row.target_record ?? ''}`;
     if (redirectsInFlight.has(guardKey)) return; // the next tick sees its outcome
     redirectsInFlight.add(guardKey);
@@ -959,9 +1015,9 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
 
   async function performRedirectInner(row: FollowupRow): Promise<void> {
     const where = await locateItem(row);
-    if (where === undefined || where.rec.status === 'cancelled') {
+    if (where === undefined || where.rec.status === 'cancelled' || itemGone(row, where)) {
       const task = getTask(db, row.tenant_id, row.task_id);
-      if (task !== undefined) await placeItem({ ...row, target_record: null }, task, 'redirect');
+      if (task !== undefined) await rehome(row, task, 'redirect');
       return; // next tick stops the (new) home record's run
     }
     const { rec, item } = where;
@@ -1207,6 +1263,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
         ...(ev.elapsedMinutes !== undefined ? { elapsedMinutes: ev.elapsedMinutes } : {}),
         recentSteps: ev.steps.slice(-5),
         totalSteps: got.evidence.stepCount,
+        ...(ev.delivered.length > 0 ? { delivered: ev.delivered } : {}),
         ...(ev.waiting ? { waitingFor: ev.waiting.prompt } : {}),
         queued: ev.queued,
       };
@@ -1235,7 +1292,6 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     const fresh = getTask(db, leased.tenant_id, leased.task_id);
     if (done || fresh?.state === 'done') {
       const channel = askChannel({
-        question, decidedBy: leased.decided_by,
         answer: { ack: isAck, summary },
         outcome: out.outcome,
       });
@@ -1303,7 +1359,8 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
               request: messageText(running),
               state: running.state,
               ...(ev.elapsedMinutes !== undefined ? { elapsedMinutes: ev.elapsedMinutes } : {}),
-              steps: workLogSteps(db, row.tenant_id, running.task_id, { maxSteps: ASK_STEPS }).steps,
+              steps: workLogSteps(db, row.tenant_id, ev.stepsTaskId ?? running.task_id, { maxSteps: ASK_STEPS }).steps,
+              ...(ev.delivered.length > 0 ? { delivered: ev.delivered } : {}),
               ...(ev.waiting ? { waitingFor: ev.waiting.prompt } : {}),
             },
           }
@@ -1337,7 +1394,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
         state: 'answered',
         lease_until: null,
         target_task: glanceFor ?? null,
-        answer_json: JSON.stringify({ ack: answer.ack, source: answer.source, by: answer.by, channel: askChannel({ question: messageText(task), decidedBy: leased.decided_by, answer }) }),
+        answer_json: JSON.stringify({ ack: answer.ack, source: answer.source, by: answer.by, channel: askChannel({ answer }) }),
       });
       if (deps.askThread !== undefined) {
         try {
@@ -1402,7 +1459,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       try {
         transitionTask(db, row.tenant_id, t.task_id, 'cancelled', {
           eventKind: 'task.cancelled',
-          eventSummary: 'Superseded by a newer request in this conversation.',
+          eventSummary: SUPERSEDED_CANCEL_SUMMARY,
           eventPayload: { superseded_by: task.task_id },
         });
         log('info', 'closed a question the conversation moved past', { task_id: t.task_id, by: task.task_id });
@@ -1446,6 +1503,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       await performRedirect(row);
       return;
     }
+    row = await followWork(row, task);
     const where = await locateItem(row);
     // Already on its way, though the task has not shown as started: the redirect
     // was applied (the undo window is over) or the record's live run took the
@@ -1468,14 +1526,10 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       transitionFollowup(db, row.tenant_id, row.task_id, ['queued', 'redirected'], { state: 'picked_up' });
       return;
     }
-    if (where === undefined || where.rec.status === 'cancelled' || (where.item === undefined && !(where.rec.voiceTaskIds ?? []).includes(row.task_id))) {
+    if (where === undefined || where.rec.status === 'cancelled' || itemGone(row, where)) {
       // The item went missing (its record was cancelled/pruned): re-home it.
-      const placed = await placeItem({ ...row, target_record: null }, task, row.state === 'queued' ? 'queue' : 'redirect');
-      if (placed !== undefined) {
-        transitionFollowup(db, row.tenant_id, row.task_id, [row.state], { target_record: placed.recId });
-        await ensureDelivery(placed.key, placed.recId);
-        log('warn', 'follow-up item re-homed after its record went away', { task_id: row.task_id, record: placed.recId });
-      }
+      const moved = await rehome(row, task, row.state === 'queued' ? 'queue' : 'redirect');
+      if (moved !== undefined) log('warn', 'follow-up item re-homed after its record went away', { task_id: row.task_id, record: moved.target_record });
       return;
     }
     // A record that finished with the item still waiting must deliver it.
@@ -1603,9 +1657,15 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       if (item.takenRunSeq !== undefined) continue;
       try {
         const answeredIn = answeredWhileParked(item.id);
-        if (answeredIn === undefined) continue;
-        await deps.store.removePendingItem(key, rec.id, item.id);
         const rows = db.prepare('SELECT * FROM followups WHERE task_id = ?').all(item.id) as FollowupRow[];
+        if (answeredIn === undefined) {
+          // Its work runs on another lane now: the run about to start here must
+          // not take it. The next tick places it again, also after a crash.
+          const moved = rows.some((row) => ITEM_STATES.has(row.state) && (laneFor(row) ?? key) !== key);
+          if (moved) await deps.store.removePendingItem(key, rec.id, item.id);
+          continue;
+        }
+        await deps.store.removePendingItem(key, rec.id, item.id);
         for (const row of rows) {
           if (row.state !== 'picked_up') continue;
           transitionFollowup(db, row.tenant_id, row.task_id, ['picked_up'], { state: 'covered', target_task: answeredIn });
@@ -1668,8 +1728,12 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       for (const row of rows) {
         try {
           if (row.target_key === null) continue;
-          const ids = new Set(listConversationTasks(db, row.tenant_id, row.conversation_id).map((t) => t.task_id));
-          const recs = await conversationRecords(row.target_key, row.conversation_id, ids);
+          const tasks = listConversationTasks(db, row.tenant_id, row.conversation_id);
+          const ids = new Set(tasks.map((t) => t.task_id));
+          // The task may have moved to another lane since the row was written.
+          const own = tasks.find((t) => t.task_id === row.task_id);
+          const keys = new Set([row.target_key, (own !== undefined ? taskLaneKey(own, laneKeyOpts) : undefined) ?? row.target_key]);
+          const recs = (await Promise.all([...keys].map((k) => conversationRecords(k, row.conversation_id, ids)))).flat();
           // Still in hands: a queued/running record carries it, OR a record that carries it
           // settled (cancelled/done/failed) less than the grace ago. The second half covers the
           // two non-atomic gaps: restart-resume cancels the old record BEFORE it mints the

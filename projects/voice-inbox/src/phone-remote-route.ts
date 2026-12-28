@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import type Database from 'better-sqlite3';
 import { resolvePythonCommand } from './python-command.js';
+import { phoneControlledBy } from './phone-home.js';
 import type { ApiRequest, ApiResponse } from './routes.js';
 
 /** An op not taken within this long is dropped: the script has given up on it. */
@@ -106,7 +107,8 @@ let repinning = false;
 
 /** Connects and re-pins adb on the phone in the background; one at a time. */
 export function repinPhoneLink(): void {
-  if (repinning) return;
+  // A profile that hands the phone to another one no longer reaches for it (operator, 27 Dec 2026).
+  if (repinning || phoneControlledBy() !== undefined) return;
   repinning = true;
   const cwd = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
   execFile(

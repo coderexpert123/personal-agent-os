@@ -38,6 +38,11 @@ goto :eof
 echo VERDICT: FAIL
 EOT
 cp "$SCR/fakebin/kgzclaude.cmd" "$SCR/fakebin/kgqclaude.cmd"
+. "$(dirname "${BASH_SOURCE[0]}")/test-lane-fakes.sh"
+lane_posix_fakes "$SCR/fakebin" 'echo PROBE_OK
+sleep 1
+if [ -n "${FAIL_BRIEF:-}" ]; then case "$*" in *"$FAIL_BRIEF"*) echo "VERDICT: FAIL"; exit 0;; esac; fi
+echo "VERDICT: PASS"'
 printf 'noop brief\n' > "$SCR/briefs/zz-rs1.md"; printf 'noop brief\n' > "$SCR/briefs/zz-rs2.md"
 printf 'BUILDERS="kgzclaude:x kgqclaude:x"\nVERIFIERS="kgzclaude:x kgqclaude:x"\n' > "$SCR/chains.sh"
 printf 'zz-rs1\nzz-rs2\n' > "$SCR/queue.txt"

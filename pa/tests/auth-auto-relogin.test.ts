@@ -22,6 +22,7 @@ import {
   type AutoReloginDeps,
 } from '../src/lib/auth/auto-relogin.js';
 import { readRunState, type RunState } from '../src/lib/auth/relogin-run-state.js';
+import { authCommand } from '../src/commands/auth.js';
 import type { AuthRequestRow } from '../src/lib/auth/store.js';
 
 let dir: string;
@@ -521,5 +522,56 @@ describe('maybeAutoRelogin — the async plumbing', () => {
     );
     assert.deepEqual(res, { spawned: false, reason: 'fresh-creds' });
     assert.equal(readStateCalls, 0, 'the fresh-creds veto must not pay a state-file read');
+  });
+});
+
+describe('a tapped Sign in for codex (AI-597)', () => {
+  beforeEach(async () => {
+    dir = await createTempPaHome();
+  });
+
+  afterEach(async () => {
+    await cleanup(dir);
+  });
+
+  it('attended starts the codex sign-in, and the started command reaches the driver with force', async () => {
+    let argv: string[] = [];
+    const r = await maybeAutoRelogin('codex', passDeps({
+      attended: true,
+      force: true,
+      spawnFn: (_argv0: string, args: string[]) => {
+        argv = args;
+        return { pid: 31337, unref() {} };
+      },
+    }));
+    assert.equal(r.spawned, true, `attended codex refused: ${JSON.stringify(r)}`);
+    assert.deepEqual(argv.slice(1, 5), ['auth', 'relogin', '--provider', 'codex']);
+    assert.ok(argv.includes('--force'));
+
+    const driven: Array<{ profile: any; opts: any }> = [];
+    await authCommand(argv.slice(2), {
+      runReloginFn: async (profile: unknown, _io: unknown, opts: unknown) => {
+        driven.push({ profile, opts });
+        return { status: 'failed' };
+      },
+      acquireRunFn: async () => ({ ok: true }),
+      finishRunFn: async () => {},
+      notifyFn: async () => ({}),
+    });
+    assert.equal(driven.length, 1);
+    assert.equal(driven[0]!.profile.driver, 'device-flow');
+    assert.equal(driven[0]!.opts.force, true);
+  });
+
+  it('an unattended trigger still does not sign codex in by itself', async () => {
+    let spawned = 0;
+    const r = await maybeAutoRelogin('codex', passDeps({
+      spawnFn: () => {
+        spawned++;
+        return { pid: 1, unref() {} };
+      },
+    }));
+    assert.deepEqual(r, { spawned: false, reason: 'not-agy' });
+    assert.equal(spawned, 0);
   });
 });

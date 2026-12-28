@@ -1563,3 +1563,32 @@ describe('2026-09-30 relogin debug log (child lines + injector result, redacted)
     assert.ok(!text.includes(SECRET), `the pasted answer must never be written:\n${text}`);
   });
 });
+
+describe('pa auth relogin records its sign-in program', () => {
+  let home: string;
+  beforeEach(async () => { home = await createTempPaHome(); });
+  afterEach(async () => { await cleanup(home); });
+
+  it('a spawn through the driver io stamps the program on the active run', async () => {
+    const { readRunState } = await import('../src/lib/auth/relogin-run-state.js');
+    let spawned: number | undefined;
+    let recorded: number | undefined;
+    await authCommand(['relogin', '--provider', 'agy'], {
+      finishRunFn: async () => {},
+      clearCooldownFn: async () => ({}),
+      notifyFn: async () => ({ toast: { ok: false }, ping: { sent: false }, webPush: { sent: 1 } }),
+      runReloginFn: async (_profile: unknown, io: any) => {
+        const child = io.spawnInteractive([process.platform === 'win32' ? 'timeout' : 'sleep', '5']);
+        spawned = child.pid;
+        for (let i = 0; i < 50 && recorded === undefined; i++) {
+          recorded = (await readRunState()).active['agy']?.child_pid;
+          if (recorded === undefined) await new Promise((r) => setTimeout(r, 100));
+        }
+        child.kill();
+        return { status: 'completed' };
+      },
+    } as any);
+    assert.ok(spawned);
+    assert.equal(recorded, spawned);
+  });
+});

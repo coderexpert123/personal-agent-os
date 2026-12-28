@@ -29,6 +29,10 @@
  * 2026-11-15): PA-Telegram-Bot retires at WP-12, so the verb disappears
  * first — ops uses `schtasks` directly in the interim (OPS-7).
  *
+ * darwin launchd domain: gui/<uid>, else user/<uid> (an account with no
+ * screen login has no gui domain). A service already loaded in either domain
+ * is addressed where it is — see launchdDomain.
+ *
  * ALL exec is execFileSync argv arrays — never a shell string with
  * interpolated input (the names/ops are allowlisted constants anyway);
  * windowsHide:true on every spawn; ≤30 s per op.
@@ -264,7 +268,7 @@ function posixUnsupported(name: SvcName, pf: NodeJS.Platform): string {
   return `${name} service ops are not supported on ${pf} (schtasks on win32; launchd on darwin for voice-inbox and relay)`;
 }
 
-/** `launchctl print gui/<uid>/<label>` tolerant parse — pid + state are
+/** `launchctl print <domain>/<label>` tolerant parse — pid + state are
  *  whitespace-separated `key = value` lines. */
 function parseLaunchctlPrint(stdout: string): { pid: number | null; state: string | null } {
   const pidM = stdout.match(/\bpid\s*=\s*(\d+)/);
@@ -280,6 +284,18 @@ function darwinUid(deps: ResolvedSvcDeps): string | null {
   return r.ok && r.stdout.trim() ? r.stdout.trim() : null;
 }
 
+/** The launchd domain to address for `label`: gui/<uid>, else user/<uid>.
+ *  Where the service is already loaded wins, so a second copy is never
+ *  bootstrapped in the other domain. */
+function launchdDomain(deps: ResolvedSvcDeps, uid: string, label: string): string {
+  const loads = (target: string): boolean => runArgv(deps.execFn, 'launchctl', ['print', target]).ok;
+  const gui = `gui/${uid}`;
+  const user = `user/${uid}`;
+  if (loads(`${gui}/${label}`)) return gui;
+  if (loads(`${user}/${label}`)) return user;
+  return loads(gui) ? gui : user;
+}
+
 /** Shared launchd status reader (WP-11): same shape for every darwin
  *  LaunchAgent service — only the svc name and the label differ. */
 function darwinLaunchdStatus(name: SvcName, label: string, deps: ResolvedSvcDeps): SvcResult {
@@ -287,7 +303,8 @@ function darwinLaunchdStatus(name: SvcName, label: string, deps: ResolvedSvcDeps
   if (uid === null) {
     return { svc: name, op: 'status', ok: true, detail: 'unknown (id -u failed — cannot query launchd)' };
   }
-  const r = runArgv(deps.execFn, 'launchctl', ['print', `gui/${uid}/${label}`]);
+  const domain = launchdDomain(deps, uid, label);
+  const r = runArgv(deps.execFn, 'launchctl', ['print', `${domain}/${label}`]);
   if (!r.ok) return { svc: name, op: 'status', ok: true, detail: 'not installed' };
   const { pid, state } = parseLaunchctlPrint(r.stdout);
   // pid 0/negative is launchd's loaded-not-running marker — never feed it to
@@ -353,7 +370,9 @@ export function voiceInboxServicePid(deps: SvcDeps = {}): number | null {
   if (resolved.platform === 'darwin') {
     const uid = darwinUid(resolved);
     if (uid === null) return null;
-    const r = runArgv(resolved.execFn, 'launchctl', ['print', `gui/${uid}/${viLaunchdLabel()}`]);
+    const label = viLaunchdLabel();
+    const domain = launchdDomain(resolved, uid, label);
+    const r = runArgv(resolved.execFn, 'launchctl', ['print', `${domain}/${label}`]);
     if (!r.ok) return null;
     const { pid } = parseLaunchctlPrint(r.stdout);
     // pid 0/negative is launchd's loaded-not-running marker (deep-recheck F-H);
@@ -456,11 +475,16 @@ async function darwinViOp(
   const label = viLaunchdLabel();
   const uid = darwinUid(deps);
   if (uid === null) {
-    return { svc: name, op, ok: false, detail: 'id -u failed — cannot address the launchd gui domain' };
+    return { svc: name, op, ok: false, detail: 'id -u failed — cannot address launchd' };
   }
 
+  // Resolved once per operation, and only when first needed: a start refused
+  // by its gates never calls launchctl.
+  let resolvedDomain: string | undefined;
+  const domain = (): string => (resolvedDomain ??= launchdDomain(deps, uid, label));
+
   if (op === 'stop') {
-    const r = runArgv(deps.execFn, 'launchctl', ['bootout', `gui/${uid}/${label}`]);
+    const r = runArgv(deps.execFn, 'launchctl', ['bootout', `${domain()}/${label}`]);
     const plistPath = viLaunchdPlistPath(label, deps.userHomeDir);
     return {
       svc: name, op,
@@ -472,14 +496,14 @@ async function darwinViOp(
   }
 
   if (op === 'restart') {
-    const print = runArgv(deps.execFn, 'launchctl', ['print', `gui/${uid}/${label}`]);
+    const print = runArgv(deps.execFn, 'launchctl', ['print', `${domain()}/${label}`]);
     if (print.ok) {
-      const r = runArgv(deps.execFn, 'launchctl', ['kickstart', '-k', `gui/${uid}/${label}`]);
+      const r = runArgv(deps.execFn, 'launchctl', ['kickstart', '-k', `${domain()}/${label}`]);
       return {
         svc: name, op,
         ok: r.ok,
         detail: r.ok
-          ? `launchctl kickstart -k gui/${uid}/${label} succeeded`
+          ? `launchctl kickstart -k ${domain()}/${label} succeeded`
           : `launchctl kickstart failed: ${(r.stderr || r.stdout || 'unknown error').slice(0, 300)}`,
       };
     }
@@ -518,21 +542,22 @@ async function darwinViOp(
     label,
     wrapperPath,
     logDir,
+    backgroundSession: domain().startsWith('user/'),
   }));
 
-  const boot = runArgv(deps.execFn, 'launchctl', ['bootstrap', `gui/${uid}`, plistPath]);
+  const boot = runArgv(deps.execFn, 'launchctl', ['bootstrap', domain(), plistPath]);
   if (boot.ok) {
-    return { svc: name, op, ok: true, detail: `launchctl bootstrap gui/${uid} ${plistPath} succeeded (${label} now KeepAlive)` };
+    return { svc: name, op, ok: true, detail: `launchctl bootstrap ${domain()} ${plistPath} succeeded (${label} now KeepAlive)` };
   }
   // Bootstrap fails when the label is already loaded — prove it, then kickstart.
-  const print = runArgv(deps.execFn, 'launchctl', ['print', `gui/${uid}/${label}`]);
+  const print = runArgv(deps.execFn, 'launchctl', ['print', `${domain()}/${label}`]);
   if (print.ok) {
-    const kick = runArgv(deps.execFn, 'launchctl', ['kickstart', `gui/${uid}/${label}`]);
+    const kick = runArgv(deps.execFn, 'launchctl', ['kickstart', `${domain()}/${label}`]);
     return {
       svc: name, op,
       ok: kick.ok,
       detail: kick.ok
-        ? `bootstrap refused (already loaded) — launchctl kickstart gui/${uid}/${label} succeeded`
+        ? `bootstrap refused (already loaded) — launchctl kickstart ${domain()}/${label} succeeded`
         : `already loaded but launchctl kickstart failed: ${(kick.stderr || kick.stdout || 'unknown error').slice(0, 300)}`,
     };
   }
@@ -559,11 +584,16 @@ async function darwinRelayOp(
   const label = relayLaunchdLabel();
   const uid = darwinUid(deps);
   if (uid === null) {
-    return { svc: name, op, ok: false, detail: 'id -u failed — cannot address the launchd gui domain' };
+    return { svc: name, op, ok: false, detail: 'id -u failed — cannot address launchd' };
   }
 
+  // Resolved once per operation, and only when first needed: a start refused
+  // by its gates never calls launchctl.
+  let resolvedDomain: string | undefined;
+  const domain = (): string => (resolvedDomain ??= launchdDomain(deps, uid, label));
+
   if (op === 'stop') {
-    const r = runArgv(deps.execFn, 'launchctl', ['bootout', `gui/${uid}/${label}`]);
+    const r = runArgv(deps.execFn, 'launchctl', ['bootout', `${domain()}/${label}`]);
     const plistPath = join(launchAgentsDir(deps.userHomeDir), `${label}.plist`);
     return {
       svc: name, op,
@@ -575,14 +605,14 @@ async function darwinRelayOp(
   }
 
   if (op === 'restart') {
-    const print = runArgv(deps.execFn, 'launchctl', ['print', `gui/${uid}/${label}`]);
+    const print = runArgv(deps.execFn, 'launchctl', ['print', `${domain()}/${label}`]);
     if (print.ok) {
-      const r = runArgv(deps.execFn, 'launchctl', ['kickstart', '-k', `gui/${uid}/${label}`]);
+      const r = runArgv(deps.execFn, 'launchctl', ['kickstart', '-k', `${domain()}/${label}`]);
       return {
         svc: name, op,
         ok: r.ok,
         detail: r.ok
-          ? `launchctl kickstart -k gui/${uid}/${label} succeeded`
+          ? `launchctl kickstart -k ${domain()}/${label} succeeded`
           : `launchctl kickstart failed: ${(r.stderr || r.stdout || 'unknown error').slice(0, 300)}`,
       };
     }
@@ -626,21 +656,22 @@ async function darwinRelayOp(
     label,
     wrapperPath,
     logDir,
+    backgroundSession: domain().startsWith('user/'),
   }));
 
-  const boot = runArgv(deps.execFn, 'launchctl', ['bootstrap', `gui/${uid}`, plistPath]);
+  const boot = runArgv(deps.execFn, 'launchctl', ['bootstrap', domain(), plistPath]);
   if (boot.ok) {
-    return { svc: name, op, ok: true, detail: `launchctl bootstrap gui/${uid} ${plistPath} succeeded (${label} now KeepAlive)` };
+    return { svc: name, op, ok: true, detail: `launchctl bootstrap ${domain()} ${plistPath} succeeded (${label} now KeepAlive)` };
   }
   // Bootstrap fails when the label is already loaded — prove it, then kickstart.
-  const print = runArgv(deps.execFn, 'launchctl', ['print', `gui/${uid}/${label}`]);
+  const print = runArgv(deps.execFn, 'launchctl', ['print', `${domain()}/${label}`]);
   if (print.ok) {
-    const kick = runArgv(deps.execFn, 'launchctl', ['kickstart', `gui/${uid}/${label}`]);
+    const kick = runArgv(deps.execFn, 'launchctl', ['kickstart', `${domain()}/${label}`]);
     return {
       svc: name, op,
       ok: kick.ok,
       detail: kick.ok
-        ? `bootstrap refused (already loaded) — launchctl kickstart gui/${uid}/${label} succeeded`
+        ? `bootstrap refused (already loaded) — launchctl kickstart ${domain()}/${label} succeeded`
         : `already loaded but launchctl kickstart failed: ${(kick.stderr || kick.stdout || 'unknown error').slice(0, 300)}`,
     };
   }

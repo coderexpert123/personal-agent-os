@@ -81,7 +81,7 @@ describe('thread list: the server status token, no client derivation (app.js)', 
     assert.equal(threadStatusWord({ status: 'needs_you', state: 'done' }), 'Needs You');
     assert.equal(threadStatusWord({ status: 'waiting', state: 'awaiting_input' }), 'Waiting', 'the decayed label maps through');
     assert.equal(threadStatusWord({ status: 'ready', state: 'awaiting_input' }), 'Ready', 'the token wins over the newest task state');
-    assert.equal(threadStatusWord({ status: null, state: 'running' }), 'Running', 'no token: the newest task word');
+    assert.equal(threadStatusWord({ status: null, state: 'running' }), 'Working', 'no token: the newest task word');
     for (const retired of ['\nfunction readMarks(', '\nfunction markRead(', '\nfunction isUnread(', '\nfunction viewedAtMs(',
       '\nfunction donePhase(', '\nconst VIEWED_MS', '\nconst FINISHED_CAP', '\nconst LS_READ', '\nfunction triageEntryRow(', 'finishedOpen']) {
       assert.equal(APP_SRC.includes(retired), false, `retired client state still present: ${retired.trim()}`);

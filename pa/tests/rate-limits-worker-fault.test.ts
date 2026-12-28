@@ -19,6 +19,7 @@ import {
   WORKER_FAULT_MAX_COOLDOWN_MINUTES,
   WORKER_FAULT_STREAK_WINDOW_MS,
 } from '../src/rate-limits.js';
+import { claimModelSlot, releaseModelSlot, readModelConcurrency, effectiveCap } from '../src/lib/model-concurrency.js';
 
 /**
  * 2026-09-21 NO_WORKERS_AVAILABLE fix: worker-fault kills (agy-error-loop /
@@ -175,5 +176,28 @@ describe('getWorkerHealthSnapshot — consecutiveFailures reads the streak', () 
     assert.equal(snap.get('agy')!.isCoolingDown, true);
     assert.equal(snap.get('codex')!.consecutiveFailures, 0);
     assert.equal(snap.get('codex')!.isCoolingDown, false);
+  });
+});
+
+describe('recordWorkerFault and the parallel limit of the model', () => {
+  it('a crowded hang lowers it; a tool loop, being the model\'s own fault, does not', async () => {
+    const claims = [];
+    for (const tag of ['agy-loop', 'agy-loop', 'agy-hang', 'agy-hang']) {
+      claims.push(await claimModelSlot(tag, { writer: 'test', waitMs: 200 }));
+    }
+    try {
+      await recordWorkerFault('agy', '[worker-fault] Killed: agy-tool-loop', 'agy-loop');
+      await recordWorkerFault('agy', '[worker-fault] Killed: agy-error-loop', 'agy-hang');
+      const deadline = Date.now() + 5000;
+      let state = await readModelConcurrency();
+      while (!state.groups['agy-hang'] && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+        state = await readModelConcurrency();
+      }
+      assert.equal(effectiveCap(state, 'agy-hang'), 1);
+      assert.equal(effectiveCap(state, 'agy-loop'), 3);
+    } finally {
+      for (const c of claims) if (c) releaseModelSlot(c);
+    }
   });
 });

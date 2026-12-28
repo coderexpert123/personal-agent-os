@@ -58,7 +58,7 @@ Three files on the Mac hold the state of the flow.
 
 `publish` refuses with a reason key when anything about the approval is wrong. The keys cover a malformed tag, a stale base, a candidate off its machine branch, a dirty verdict, a content id that differs, and a rejected push. A candidate may hold the other machine's commits, because the machines exchange their work directly (see below).
 
-A publication a person asked for (`handover`, then `publish`) runs no privacy read of its own; the nightly release reads before `merge` moves to `main`. Nobody looks at what `share` sends, so it reads first. A read that finds something, or does not finish, publishes nothing. Unchanged pieces are not read twice. Only the publisher starts a read.
+A publication a person asked for (`handover`, then `publish`) runs no privacy read of its own; the nightly release reads before `merge` moves to `main`. Nobody looks at what `share` sends, so it reads first. A read that finds something, or does not finish, publishes nothing. A machine whose tripwire list (`<PA_HOME>/pii-tripwires.txt`) is missing or empty cannot read, so it publishes nothing. Unchanged pieces are not read twice. Only the publisher starts a read.
 
 ## Sync-in and `pa update --from`
 

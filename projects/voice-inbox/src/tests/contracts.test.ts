@@ -526,6 +526,25 @@ describe('validateInputRequest — form kind', () => {
     rejects(formOf([42]));
   });
 
+  it('a text or file step carries no options; only the three step types exist', () => {
+    accepts(formOf([{ id: 'w', title: 't', decide: 'd', type: 'text' }, { id: 'f', title: 't', decide: 'd', type: 'file' }]));
+    accepts(formOf([simpleStep('c', { type: 'choice' })]));
+    rejects(formOf([simpleStep('x', { type: 'text' })]), 'unknown field "options"');
+    rejects(formOf([{ id: 'f', title: 't', decide: 'd', type: 'file', preselected: 'a' }]), 'unknown field "preselected"');
+    rejects(formOf([{ id: 'x', title: 't', decide: 'd', type: 'date' }]), 'params.steps[0].type must be one of choice, text, file');
+    rejects(formOf([{ id: 'l', title: 't', decide: 'd', locked: true, answer: 'a', type: 'text' }]), 'unknown field "type"');
+  });
+
+  it('a file step takes only a file and any other step only text', () => {
+    const request = accepts(formOf([simpleStep('c'), { id: 'f', title: 'Logo', decide: 'd', type: 'file' }]));
+    const asText = validateInputAnswer(request, { kind: 'form', answers: { c: 'a', f: 'x' } });
+    assert.equal(asText.ok ? '' : asText.error, 'step "f" takes a file');
+    const asFile = validateInputAnswer(request, { kind: 'form', answers: {}, files: { c: '/p', f: '/q' } });
+    assert.equal(asFile.ok ? '' : asFile.error, 'step "c" does not take a file');
+    const none = validateInputAnswer(request, { kind: 'form', answers: { c: 'a' } });
+    assert.equal(none.ok ? '' : none.message, 'Choose a file for “Logo”.');
+  });
+
   it('never throws on hostile input', () => {
     const result = validateInputRequest({
       kind: 'form', prompt: 'p',

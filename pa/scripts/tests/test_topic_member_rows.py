@@ -35,6 +35,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import topic_consolidation as tc  # noqa: E402
+from test_topic_consolidation import write_ledger  # noqa: E402
 
 NOW = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -273,6 +274,7 @@ class StructuralCandidatesMemberRows(MemberRowsTestBase):
     proving candidates DO derive while the member row stays invisible."""
 
     def test_structural_never_candidates_member_row(self):
+        write_ledger(self.pa_home, [], NOW)  # read, and empty
         self.write_registry(self.base_registry())
         snapshot = tc._fresh_registry(self.paths)
         observed: dict = {}
@@ -299,6 +301,7 @@ class AddCoverageMemberRows(MemberRowsTestBase):
     did not."""
 
     def test_member_row_does_not_cover_a_suggested_area(self):
+        write_ledger(self.pa_home, [], NOW)  # read, and empty
         self.write_registry(self.base_registry())
         snapshot = tc._fresh_registry(self.paths)
         with open(os.path.join(self.pa_home, tc.AREA_SUGGESTIONS_FILE), 'w', encoding='utf-8') as f:

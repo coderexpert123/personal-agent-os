@@ -142,6 +142,10 @@ interface BatchCheckEntry {
  *  so a failed batch read silently scanned clean — the exact failure mode a drift gate
  *  exists to refuse. */
 async function batchCheckBlobs(gitRunner: GitRunner, repoRoot: string, queries: string[]): Promise<BatchCheckEntry[]> {
+  // The batch protocol is one query per line: a newline inside a path would shift every later
+  // answer onto the wrong file, which a drift gate must never do silently.
+  const split = queries.find((q) => q.includes('\n'));
+  if (split) throw new Error(`cannot check a path containing a newline: ${JSON.stringify(split)}`);
   const input = queries.map((q) => q + '\n').join('');
   const res = await gitRunner(repoRoot, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], input);
   const lines = res.stdout.toString('utf8').split('\n').filter((l) => l.length > 0);

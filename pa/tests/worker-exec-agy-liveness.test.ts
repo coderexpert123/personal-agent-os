@@ -3,9 +3,10 @@ import './test-env-guard.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFile, mkdir, rm } from 'fs/promises';
+import { appendFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { createTempPaHome, createTempSecrets, cleanup } from './helpers.js';
+import { createTempPaHome, createTempSecrets, createTempConfig, cleanup } from './helpers.js';
 import { executeWorker } from '../src/workers.js';
 import * as workerExec from '../src/worker-exec.js';
 import { _setLadderLivenessForTest } from '../src/worker-exec.js';
@@ -151,6 +152,11 @@ describe('WP-1a pure units — loop-detector + fault-gate helpers', () => {
 });
 
 describe('agy step-advancement free extension (E2E, spec matrix 5–7)', () => {
+  // The real process-list read can miss a just-started stub on a loaded
+  // machine; these cases pin the counters, so "alive" is given.
+  beforeEach(() => _setLadderLivenessForTest({ hasChildProcesses: async () => true }));
+  afterEach(() => _setLadderLivenessForTest(null));
+
   it('silent-working survival: a run streaming DISTINCT tool steps is never killed (reproduction of the false kill)', async () => {
     // THE bug this wave fixes: tool step_update events carry no usable
     // text_delta, so at HEAD every no-progress fire walks the paid ladder
@@ -160,7 +166,8 @@ describe('agy step-advancement free extension (E2E, spec matrix 5–7)', () => {
     // view_file/run_command/write_to_file mix) plus a live child, for ~8.5s,
     // then a result event and exit 0.
     const prevEnv = process.env.PA_AGY_NO_PROGRESS_TIMEOUT_MS;
-    process.env.PA_AGY_NO_PROGRESS_TIMEOUT_MS = '200';
+    // Above a node cold start on a loaded machine; the run lasts 8.5 windows.
+    process.env.PA_AGY_NO_PROGRESS_TIMEOUT_MS = '1000';
     try {
       const path = join(scriptDir, 'agy-silent-working.mjs');
       const content = `import { spawn } from 'node:child_process';\n`
@@ -339,5 +346,69 @@ describe('agy step-advancement free extension (E2E, spec matrix 5–7)', () => {
       if (prevEnv === undefined) delete process.env.PA_AGY_NO_PROGRESS_TIMEOUT_MS;
       else process.env.PA_AGY_NO_PROGRESS_TIMEOUT_MS = prevEnv;
     }
+  });
+
+  // Quiet stretches spread over a long productive run: two paid extensions,
+  // a new step, two more. Driven by the number of times the ladder was asked,
+  // not by sleeps.
+  async function writeSteppingStub(counter: string): Promise<{ command: string; args: string[] }> {
+    const path = join(scriptDir, 'agy-stepping.mjs');
+    const step = (i: number) => JSON.stringify(stepUpdate(i, { step_type: 'tool', tool_name: 'view_file', duration_seconds: 0.1, tool_info: { parameters: { AbsolutePath: `D:/example/${i}.ts` }, output: `view ${i}` } }) + '\n');
+    const result = JSON.stringify(JSON.stringify({ event: 'result', result: { conversation_id: CONV, status: 'SUCCESS', response: 'done\n', duration_seconds: 1, num_turns: 1 } }) + '\n');
+    await writeFile(path, `import { readFileSync } from 'node:fs';
+const count = () => { try { return readFileSync(${JSON.stringify(counter)}, 'utf8').length; } catch { return 0; } };
+process.stdout.write(${JSON.stringify(initEvent() + '\n')});
+process.stdout.write(${step(1)});
+let second = false;
+setInterval(() => {
+  if (!second && count() >= 2) { second = true; process.stdout.write(${step(2)}); }
+  if (count() >= 4) process.stdout.write(${result}, () => process.exit(0));
+}, 20);
+setTimeout(() => process.exit(1), 30000);
+`, 'utf8');
+    return { command: `"${process.execPath}"`, args: [path] };
+  }
+
+  async function runStepping(overrides: Partial<WorkerConfig>, counter: string) {
+    const stub = await writeSteppingStub(counter);
+    const prevEnv = process.env.PA_AGY_NO_PROGRESS_TIMEOUT_MS;
+    process.env.PA_AGY_NO_PROGRESS_TIMEOUT_MS = '1000';
+    try {
+      return await executeWorker(makeWorker({ ...stub, ...overrides }), 'test prompt', { timeout: 60, idleTimeout: 50 });
+    } finally {
+      if (prevEnv === undefined) delete process.env.PA_AGY_NO_PROGRESS_TIMEOUT_MS;
+      else process.env.PA_AGY_NO_PROGRESS_TIMEOUT_MS = prevEnv;
+    }
+  }
+
+  it('a new step forgives earlier extensions: quiet stretches apart never add up to the cap', async () => {
+    const counter = join(scriptDir, 'asked-ladder');
+    _setLadderLivenessForTest({ hasChildProcesses: async () => { appendFileSync(counter, 'x'); return true; } });
+    try {
+      const result = await runStepping({}, counter);
+      assert.equal(result.success, true, `a run that kept advancing was killed: ${result.error}`);
+    } finally {
+      _setLadderLivenessForTest(null);
+    }
+  });
+
+  it('a new step forgives earlier evaluator extends too', async () => {
+    const counter = join(scriptDir, 'asked-evaluator');
+    const stateDir = join(scriptDir, 'state');
+    await mkdir(stateDir, { recursive: true });
+    // The judge is only asked when there is a state file to read.
+    await writeFile(join(stateDir, 'session.json'), JSON.stringify({ messages: [{ type: 'gemini', content: 'working' }] }), 'utf8');
+    const evaluator = join(scriptDir, 'evaluator-extend.mjs');
+    await writeFile(evaluator, `import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(counter)}, 'x');
+process.stdout.write(JSON.stringify({ verdict: 'extend', summary: 'Still working', reason: 'not done' }));
+`, 'utf8');
+    await createTempConfig(tempDir, [
+      { name: 'agy', command: 'node', args: [evaluator], check: 'echo ok', priority: 1 },
+      { name: 'evaluator', command: 'node', args: [evaluator], check: 'echo ok', priority: 2 },
+    ], { evaluator: { worker: 'evaluator', timeout: 20 } });
+
+    const result = await runStepping({ state_dir: stateDir, state_pattern: 'session.json' }, counter);
+    assert.equal(result.success, true, `a run that kept advancing was killed: ${result.error}`);
   });
 });

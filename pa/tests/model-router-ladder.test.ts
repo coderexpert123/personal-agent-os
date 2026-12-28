@@ -30,6 +30,8 @@ import type { JudgeAskFn } from '../src/lib/model-router/judge-ask.js';
 import type { CostTierConfig, ModelRouterConfig } from '../src/types.js';
 import type { AskOptions, TypeSafeAnswer, TypeSafeRequest, TypeSafeResult } from '../src/lib/typesafe-client.js';
 import { createTempPaHome, cleanup } from './helpers.js';
+import { detectD3 } from '../src/lib/systemic-log-detectors.js';
+import { detectorCtx } from './systemic-fixture.js';
 
 process.env.PA_NOTIFY_DISABLED = '1';
 
@@ -220,6 +222,40 @@ describe('L3 - classify-failed hands the same question set to ONE judge worker',
     assert.equal(reasons.length, 2, 'rung 1 and rung 2 each meter their own line');
     assert.equal(reasons[0], 'classify-failed');
     assert.ok(reasons[1].startsWith('rung2:'), `rung 2's line is countable apart from a TypeSafe one, got ${reasons[1]}`);
+  });
+});
+
+describe('the nightly self-check and rung 2', () => {
+  const check = async (judge: JudgeAskFn): Promise<number> => {
+    const block = mr();
+    for (let i = 0; i < 2; i++) await routeTurnWithJudge(input({ ask: DOWN, config: block }), ladderCfg(block), 'full', {
+      healthFn: healthy,
+      acquireJudgeSlotFn: slotSpy().slot,
+      judgeAskFactory: factorySpy(judge).fn,
+    });
+    const out = await detectD3(detectorCtx(home, Date.now() + 1000, { shadowPath: shadowPath() })).finish();
+    return out.findings[0]?.count ?? 0;
+  };
+  it('files nothing when the backup judge answered', async () => {
+    assert.equal(await check(ANSWERS), 0);
+  });
+  it('one request that found no helper at all is one failure, not two', async () => {
+    const block = mr();
+    await routeTurnWithJudge(input({ ask: DOWN, config: block }), ladderCfg(block), 'full', {
+      healthFn: healthy,
+      acquireJudgeSlotFn: slotSpy().slot,
+      judgeAskFactory: factorySpy(DOWN).fn,
+    });
+    recordFloorMetering({
+      shadowPath: shadowPath(), topicKey: input().topicKey, store: 'telegram', textSource: 'turn-text',
+      baselineWorker: 'wa', pick: undefined, cause: 'classify-failed', at: new Date().toISOString(),
+    });
+    assert.deepEqual(shadowReasons(), ['classify-failed', 'rung2:classify-failed', 'fallback-empty']);
+    const out = await detectD3(detectorCtx(home, Date.now() + 1000, { shadowPath: shadowPath() })).finish();
+    assert.deepEqual(out.findings, []);
+  });
+  it('still files failures when the backup judge failed too', async () => {
+    assert.equal(await check(DOWN), 2);
   });
 });
 

@@ -445,8 +445,8 @@ def seed_world_2026(db_path: Path) -> None:
     insert_skill_task(db_path, "vi-d60000000003", skill="pa-lane-adoption", state="done",
                       title="A background job has no conversation to report into", minutes_ago=280)
     # the fallback copy of a skill that delivers its real card under its own title
-    insert_skill_task(db_path, "vi-d60000000004", skill="ekadashi-guide", state="done",
-                      title="pa run: ekadashi-guide", minutes_ago=270)
+    insert_skill_task(db_path, "vi-d60000000004", skill="reading-guide", state="done",
+                      title="pa run: reading-guide", minutes_ago=270)
     # a receipt the app re-titled afterwards: classified on the title it was minted with
     insert_skill_task(db_path, "vi-d60000000005", skill="fitness-form-check", state="done",
                       title="pa run: fitness-form-check", stored_title="Form check · 2026-11-29",
@@ -470,7 +470,7 @@ def seed_world_2026(db_path: Path) -> None:
     insert_skill_task(db_path, "vi-k60000000004", skill="pa-notify", state="done",
                       title="daily-mail-brief: auth failure", minutes_ago=190)
     insert_skill_task(db_path, "vi-k60000000005", skill="pa-notify", state="done",
-                      title="BeepKart Follow-up: invoice pending", minutes_ago=180)
+                      title="ExampleCo Follow-up: invoice pending", minutes_ago=180)
     # run receipts whose run IS the operator's deliverable — KEEP
     insert_skill_task(db_path, "vi-k60000000006", skill="credit-card-autopay-watchdog",
                       state="done", title="pa run: credit-card-autopay-watchdog", minutes_ago=170)
@@ -482,8 +482,8 @@ def seed_world_2026(db_path: Path) -> None:
                       title="Mail brief · morning 2026-12-06", minutes_ago=160)
     insert_skill_task(db_path, "vi-k60000000008", skill="attention-card", state="done",
                       title="One tap needed on the computer", minutes_ago=150)
-    insert_skill_task(db_path, "vi-k60000000009", skill="ekadashi-guide", state="done",
-                      title="☀️ Utpanna Ekadashi Guide (Sri Vaishnava)", minutes_ago=140)
+    insert_skill_task(db_path, "vi-k60000000009", skill="reading-guide", state="done",
+                      title="☀️ Morning Reading Guide", minutes_ago=140)
     # a watch result the operator armed — the app's own keep text — KEEP
     insert_skill_task(db_path, "vi-k6000000000a", skill="pa-delivery", state="done",
                       title="✅ Your background check finished", minutes_ago=130)

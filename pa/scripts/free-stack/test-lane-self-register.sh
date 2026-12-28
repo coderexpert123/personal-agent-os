@@ -29,10 +29,14 @@ ping -n 7 127.0.0.1 >nul
 echo VERDICT: PASS
 EOT
 cp "$SCR/fakebin/kgzclaude.cmd" "$SCR/fakebin/kgqclaude.cmd"
+. "$(dirname "${BASH_SOURCE[0]}")/test-lane-fakes.sh"
+lane_posix_fakes "$SCR/fakebin" 'echo PROBE_OK
+sleep 6
+echo "VERDICT: PASS"'
 printf 'noop brief\n' > "$SCR/briefs/zz-reg-noop.md"
 printf 'BUILDERS="kgzclaude:x kgqclaude:x"\nVERIFIERS="kgzclaude:x kgqclaude:x"\n' > "$SCR/chains.sh"
 printf 'zz-reg-noop\n' > "$SCR/queue-slow.txt"   # one ~7 s brief: the run is observable MID-flight
-: > "$SCR/queue-empty.txt"                         # no briefs: QUEUE DONE immediately
+: > "$SCR/queue-empty.txt"                         # no briefs: refused at once, exit 5, record terminal
 FAKEBIN=$(cd "$SCR/fakebin" && pwd)
 
 # run_lane <script> <logs-dir-name> <queue-file> [KEY=VALUE env...]   (foreground, returns the lane rc)
@@ -80,7 +84,8 @@ for LANE in lane.sh lane-v2.sh; do
 
   # --- 4: LANE_LABEL (the launcher's pass-through) names the key --------------------------------
   rm -f "$REG"
-  run_lane "$LANE" "C-$tag" "$SCR/queue-empty.txt" LANE_LABEL=My_Launcher.Label || fail "$LANE 4a: run failed"
+  run_lane "$LANE" "C-$tag" "$SCR/queue-empty.txt" LANE_LABEL=My_Launcher.Label; rc=$?
+  [ $rc -eq 5 ] || fail "$LANE 4a: an empty queue ended with rc $rc (want 5)"
   [ "$(keys)" = "My_Launcher.Label" ] || fail "$LANE 4b: LANE_LABEL not used as the key (keys=$(keys))"
   [ "$(field My_Launcher.Label state)" = done ] || fail "$LANE 4c: empty queue did not end terminal"
   ok "$LANE: LANE_LABEL names the record (launch-lane.ps1 passes its -Label so there is no duplicate)"
@@ -88,14 +93,15 @@ for LANE in lane.sh lane-v2.sh; do
   # --- 5: a corrupt registry is NEVER overwritten; the run still completes -----------------------
   printf '{"half": {not json' > "$REG"; BEFORE="$(cat "$REG")"
   run_lane "$LANE" "D-$tag" "$SCR/queue-empty.txt"; rc=$?
-  [ $rc -eq 0 ] || fail "$LANE 5a: a corrupt registry stopped the run (rc $rc)"
+  [ $rc -eq 5 ] || fail "$LANE 5a: a corrupt registry stopped the run (rc $rc, want the empty queue's own 5)"
   [ "$(cat "$REG")" = "$BEFORE" ] || fail "$LANE 5b: the corrupt registry was overwritten"
-  grep -qa "QUEUE DONE" "$SCR/D-$tag/lane.status" || fail "$LANE 5c: the run did not finish"
+  grep -qa "FATAL queue holds no brief lines" "$SCR/D-$tag/lane.status" || fail "$LANE 5c: the run did not reach its queue"
   grep -qa "corrupt" "$SCR/D-$tag.out" || fail "$LANE 5d: the skip was not logged"
-  ok "$LANE: a corrupt registry is left byte-identical, the skip is logged, the run completes"
+  ok "$LANE: a corrupt registry is left byte-identical, the skip is logged, the run goes on to its queue"
 
   # --- 6: LANE_REGISTER=0 opts out ------------------------------------------------------------
-  rm -f "$REG"; run_lane "$LANE" "E-$tag" "$SCR/queue-empty.txt" LANE_REGISTER=0 || fail "$LANE 6a: run failed"
+  rm -f "$REG"; run_lane "$LANE" "E-$tag" "$SCR/queue-empty.txt" LANE_REGISTER=0; rc=$?
+  [ $rc -eq 5 ] || fail "$LANE 6a: an empty queue ended with rc $rc (want 5)"
   [ ! -f "$REG" ] || fail "$LANE 6b: LANE_REGISTER=0 still wrote the registry"
   ok "$LANE: LANE_REGISTER=0 opts out"
 done

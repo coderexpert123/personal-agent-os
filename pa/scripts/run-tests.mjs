@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, renameSync, rmSync, realpathSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, appendFileSync, renameSync, rmSync, realpathSync } from 'node:fs';
 import { join, dirname, basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { freemem, homedir } from 'node:os';
@@ -193,9 +193,9 @@ export function chooseShardTimeoutMs(env = process.env) {
 // close handler; the next run of the same sha harvests its greens before
 // truncating it). Per-FILE verdicts are NOT parseable from the default TAP
 // on Node 22 (top-level tests hoist; green files appear with no path), so
-// the reporter — not TAP parsing — is the producer. Concurrency the files
-// ran under is recorded in the doc (`concurrency`; 'node-default' when the
-// chooser returned null).
+// the reporter — not TAP parsing — is the producer. The concurrency each
+// file ran under is recorded on its own entry (`concurrency`; 'node-default'
+// when the chooser returned null).
 //
 // Greens are trusted for the SAME sha ONLY (the filename carries it). Only
 // GREEN files skip — a failed file is always re-run.
@@ -246,6 +246,20 @@ export function parseFileJournalEvents(ndjson) {
   return verdicts;
 }
 
+/** The concurrency each finished file ran under: every batch writes a `run` header into the
+ *  events file before its events, so a harvested green keeps its own batch's value too. */
+function concurrencyByFile(ndjson) {
+  const byFile = new Map();
+  let current;
+  for (const line of String(ndjson).split(/\r?\n/)) {
+    let ev;
+    try { ev = JSON.parse(line); } catch { continue; }
+    if (ev?.type === 'run') current = ev.concurrency;
+    else if (ev?.file && current !== undefined) byFile.set(normFilePath(ev.file), current);
+  }
+  return byFile;
+}
+
 /** Load a file-journal doc; null when absent/unreadable/malformed. */
 export function loadFileJournal(path) {
   try {
@@ -291,12 +305,14 @@ export function prepareFileJournal(gateSha, journalDir, testsToRun) {
   let teeSafeToTruncate = true;
   if (existsSync(eventsPath)) {
     try {
-      const harvested = parseFileJournalEvents(readFileSync(eventsPath, 'utf8'));
+      const events = readFileSync(eventsPath, 'utf8');
+      const harvested = parseFileJournalEvents(events);
+      const ranAt = concurrencyByFile(events);
       doc = doc || { sha: gateSha, files: {} };
       let n = 0;
       for (const [name, status] of harvested) {
         if (status === 'green' && !(doc.files[name] && doc.files[name].status === 'green')) {
-          doc.files[name] = { status: 'green', harvestedAt: new Date().toISOString() };
+          doc.files[name] = { status: 'green', harvestedAt: new Date().toISOString(), concurrency: ranAt.get(name) };
           n++;
         }
       }
@@ -321,7 +337,7 @@ export function prepareFileJournal(gateSha, journalDir, testsToRun) {
   if (teeSafeToTruncate) {
     try { writeFileSync(eventsPath, ''); } catch { /* best-effort */ }
   }
-  return { sha: gateSha, dir: journalDir, docPath, eventsPath, doc, remaining, skipped, concurrency: null };
+  return { sha: gateSha, dir: journalDir, docPath, eventsPath, doc, remaining, skipped };
 }
 
 /** Merge this run's per-file verdicts (from the events file the reporter
@@ -329,13 +345,14 @@ export function prepareFileJournal(gateSha, journalDir, testsToRun) {
  *  handler — but NOT after a tree-kill (no handler runs, which is exactly
  *  why the incremental events file + next-run harvest path exists). */
 export function recordFileJournal(ctx) {
-  const verdicts = parseFileJournalEvents(readFileSync(ctx.eventsPath, 'utf8'));
+  const events = readFileSync(ctx.eventsPath, 'utf8');
+  const verdicts = parseFileJournalEvents(events);
+  const ranAt = concurrencyByFile(events);
   const doc = ctx.doc && ctx.doc.sha === ctx.sha ? ctx.doc : { sha: ctx.sha, files: {} };
   const now = new Date().toISOString();
   for (const [name, status] of verdicts) {
-    doc.files[name] = { status, endedAt: now };
+    doc.files[name] = { status, endedAt: now, concurrency: ranAt.get(name) };
   }
-  doc.concurrency = ctx.concurrency == null ? 'node-default' : ctx.concurrency;
   doc.updatedAt = now;
   writeFileJournal(ctx.docPath, doc);
   return verdicts.size;
@@ -583,7 +600,11 @@ const EXIT_GRACE_MS = 10_000;
 export function spawnTestBatch(batchFiles, distDir, journalCtx) {
   return new Promise((resolve) => {
     const { args: testArgs, concurrency } = buildTestArgs(batchFiles, { distDir, journalCtx });
-    if (journalCtx) journalCtx.concurrency = concurrency;
+    if (journalCtx) {
+      try {
+        appendFileSync(journalCtx.eventsPath, `${JSON.stringify({ type: 'run', concurrency: concurrency ?? 'node-default' })}\n`);
+      } catch { /* the journal is best-effort */ }
+    }
 
     // Dark-file detector (2026-08-28, bot deep-recheck): on Node 22.14 some
     // test files pass as a file-shell subtest with ZERO suites registered

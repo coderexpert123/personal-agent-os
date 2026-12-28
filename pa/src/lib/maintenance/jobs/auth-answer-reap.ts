@@ -15,7 +15,8 @@
  *     file is deleted 1 hour later.
  *  2. Worker-created credential-class asks with no broker row: selected off
  *     the ledger's `answered_at` for `kind IN ('secret', 'text')` requests,
- *     24 hours later — this is the gap the broker's own store can never see
+ *     24 hours later (also secret questions that expired or were cancelled;
+ *     the file is found by the row's ids) — this is the gap the broker's own store can never see
  *     (D5's second clause). Secret answers delete on the window alone; text
  *     answers are classified from their file content at reap time (WP-5,
  *     2026-10-15; widened 2026-10-16): credential-shaped (an OTP of 3–12
@@ -30,7 +31,7 @@
  * `delivered_at` — short-lived handoff state, not an audit trail.
  *
  * Every deletion is fail-closed on the FILENAME, never on the row's own
- * claim about the path: a broker/ledger row's `answer_pointer` is only ever
+ * claim about the path: an answer file is only ever
  * unlinked when its basename matches `ANSWER_FILE_RE`, and a broker row file
  * is only ever unlinked when its own basename matches the second
  * RetentionTarget's pattern. A stray unrelated file in either directory
@@ -58,9 +59,13 @@ export const JOB_EVERY_MS = 15 * 60 * 1000;
  *  is the fail-closed basename filter, never a top-level mtime scan. */
 export const ANSWER_FILE_RE = /^ir-[0-9a-f]{12}\.txt$/;
 
+const TASK_ID_RE = /^vi-[0-9a-f]{12}$/;
+const REQUEST_ID_RE = /^ir-[0-9a-f]{12}$/;
+
 /** Broker request rows live at `~/.pa/auth/requests/<request_id>.json`
- *  (§3.3) — same fail-closed basename discipline as ANSWER_FILE_RE. */
-export const BROKER_ROW_FILE_RE = /^ir-[0-9a-f]{12}\.json$/;
+ *  (§3.3) — same fail-closed basename discipline as ANSWER_FILE_RE. `sso-` rows
+ *  are voice-inbox's sign-in-page leftovers (they hold a code verifier). */
+export const BROKER_ROW_FILE_RE = /^(?:ir|sso)-[0-9a-f]{12}\.json$/;
 
 /** Text answer files larger than this are skipped unread (WP-5, 2026-10-15):
  *  classification never needs more than a short credential value, and a
@@ -255,20 +260,24 @@ export async function runAuthAnswerReap(ctx: MaintenanceJobContext): Promise<Mai
     }
   }
 
-  // Pass 2: answered credential-class ledger rows with no broker row (D5's
+  // Pass 2: answered or closed credential-class ledger rows with no broker row (D5's
   // second clause, widened to text answers by WP-5 2026-10-15) —
   // voiceInboxAnsweredCredentialClassRequests is itself fail-open to [].
   // Secret rows delete on the window alone; text rows are classified from
   // their file content (credential-shaped ⇒ delete, prose ⇒ keep) and the
-  // file is never read past CREDENTIAL_TEXT_MAX_BYTES nor logged.
+  // file is never read past CREDENTIAL_TEXT_MAX_BYTES nor logged. The file is
+  // found by the row's ids, never by its stored pointer, which may name a path
+  // of another machine (a sign-in's marker file is pass 1's, and holds no secret).
   const answeredCutoff = new Date(now - ANSWERED_RETENTION_MS).toISOString();
   const answeredCredentialClass = voiceInboxAnsweredCredentialClassRequests(answeredCutoff);
   let answeredDeleted = 0;
   let textKeptProse = 0;
   let textSkippedOversize = 0;
   for (const row of answeredCredentialClass) {
+    if (!TASK_ID_RE.test(row.task_id) || !REQUEST_ID_RE.test(row.request_id)) continue;
+    const answerFile = join(paHome(), 'voice-inbox', 'answers', row.task_id, `${row.request_id}.txt`);
     if (row.kind === 'text') {
-      const outcome = deleteTextAnswerIfCredentialShaped(row.answer_pointer);
+      const outcome = deleteTextAnswerIfCredentialShaped(answerFile);
       if (outcome === 'deleted') {
         touched += 1;
         answeredDeleted += 1;
@@ -277,7 +286,7 @@ export async function runAuthAnswerReap(ctx: MaintenanceJobContext): Promise<Mai
       } else if (outcome === 'skipped-oversize') {
         textSkippedOversize += 1;
       }
-    } else if (deleteAnswerFileIfMatching(row.answer_pointer, 'answered-retention')) {
+    } else if (deleteAnswerFileIfMatching(answerFile, 'answered-retention')) {
       touched += 1;
       answeredDeleted += 1;
     }

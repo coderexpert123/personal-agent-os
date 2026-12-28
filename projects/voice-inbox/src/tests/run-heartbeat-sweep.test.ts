@@ -235,7 +235,7 @@ describe('server liveness sweep — adopted workers and tracked runs', () => {
 });
 
 describe('server liveness sweep — circuit breaker and shutdown', () => {
-  async function run(exitCode: number, isActive: () => boolean): Promise<{ spawns: string[]; logs: string[] }> {
+  async function run(exitCode: number, isActive: () => boolean, enough = 0): Promise<{ spawns: string[]; logs: string[] }> {
     const spawns: string[] = [];
     const logs: string[] = [];
     _setPwaThreadAdapterSpawnForTest(((_cmd: string, args: string[]) => {
@@ -249,7 +249,7 @@ describe('server liveness sweep — circuit breaker and shutdown', () => {
       { intervalMs: 10, trackedIds: async () => new Set(['vi-0123456789ab']) },
     );
     try {
-      await sleep(250);
+      await (enough > 0 ? until(() => spawns.length >= enough, 'the slowed sweep beats again') : sleep(250));
     } finally {
       sweep.stop();
       _setPwaThreadAdapterSpawnForTest(undefined);
@@ -257,10 +257,11 @@ describe('server liveness sweep — circuit breaker and shutdown', () => {
     return { spawns, logs };
   }
 
-  it('stops after 5 consecutive failed ticks', async () => {
-    const { spawns, logs } = await run(1, () => true);
-    assert.equal(spawns.length, 5);
-    assert.ok(logs.some((m) => m.includes('liveness sweep stopped after 5')), logs.join('\n'));
+  it('slows down after 5 consecutive failed ticks, never stops, and says so once', async () => {
+    const { spawns, logs } = await run(1, () => true, 6);
+    assert.equal(spawns.length, 6, 'the five, then the first slow beat');
+    assert.deepEqual(logs.filter((m) => m.startsWith('liveness sweep failing:')).length, 1, logs.join('\n'));
+    assert.equal(logs.filter((m) => m.includes('liveness sweep tick failed')).length, 4, logs.join('\n'));
   });
 
   it('an unreadable registry warns once and adopted records are still beaten', async () => {

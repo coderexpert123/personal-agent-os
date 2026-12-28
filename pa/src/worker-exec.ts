@@ -11,8 +11,12 @@ import { DEFAULT_TIMEOUT, DEFAULT_IDLE_TIMEOUT } from './types.js';
 import type { WorkerConfig, CommandResult, RunOptions, DispatchPhaseEvent, DispatchPhase, AdmissionClass } from './types.js';
 import { blackboard } from './blackboard.js';
 import { resolveStateDir, scopeStateDirForCwd, getLatestStateMtime, analyzeAgentState, readUsableStateTail } from './state-monitor.js';
-import { hasChildProcesses, killProcessTree, getDescendantPids, getCommandLines, areProcessesAlive, getProcessSnapshot, partitionVerifiedTreeMembers } from './process-tree.js';
-import type { ProcessRecord } from './process-tree.js';
+import { hasChildProcesses, killProcessTree, killProcessTreeAndConfirm, snapshotWithin, getDescendantPids, getCommandLines, areProcessesAlive, getProcessSnapshot, partitionVerifiedTreeMembers, withCommandLines } from './process-tree.js';
+import type { KillSurvivor, ProcessRecord } from './process-tree.js';
+import { agySigninEvidence } from './rate-limits-gemini.js';
+import { isClaudeTranscriptWorker } from './lib/lane-engine/session-resume.js';
+import { keepSurvivorsOnRow } from './lib/worker-stop-core.js';
+import { createStallWatch, STUCK_STOP_ERROR, type StallProcess } from './lib/stall-watch.js';
 import { evaluateWorkerState } from './worker-evaluator.js';
 import { addWorkerPid, addWorkerPidSync, removeWorkerPid, updateWorkerPidDescendants, listWorkerPids, isProcessAlive, isPlausibleWorkerWrapperPid, verifiedEntryDescendants, workerPidsDir, type WorkerPidEntry } from './worker-pids.js';
 import { logger } from './lib/log.js';
@@ -24,6 +28,8 @@ import { recordWorkerFault, clearWorkerFaultStreak } from './rate-limits.js';
 import { retireNegative } from './lib/worker-availability.js';
 import { notifyUser } from './lib/notify.js';
 import { resolveProfileCliEnvSync } from './lib/profiles.js';
+import { loadSecretsSync } from './secrets.js';
+import { claudeFallbackEnv } from './lib/auth/claude-signin.js';
 import { release as releaseReservations } from './lib/reservations.js';
 import { getSkillTranslationPatterns } from './lib/skill-translations.js';
 import { discoverSessionId, opencodeFreeLimitSince } from './lib/session-discovery.js';
@@ -788,7 +794,8 @@ export function selectKillTargets(
  *  without taskkilling real processes. Pass null to restore. */
 export interface OrphanSweepTestDeps {
   getProcessSnapshot?: (fresh?: boolean) => Promise<Map<number, ProcessRecord>>;
-  killProcessTree?: (pid: number) => void;
+  /** Also stands in for both signals of the confirmed kill. */
+  killProcessTree?: (pid: number, signal?: 'SIGTERM' | 'SIGKILL') => void;
 }
 let _sweepDeps: OrphanSweepTestDeps | null = null;
 export function _setOrphanSweepDepsForTest(deps: OrphanSweepTestDeps | null): void {
@@ -929,12 +936,12 @@ export class FirstOutputDeadlineError extends Error {}
 // reaps ONLY family members whose cmdline matches one of these (or rides such
 // a member's taskkill /T) — a narrow, shape-bounded kill set, never an
 // image-name or shape-blind sweep.
-const MCP_WRAPPER_SHAPE_RE = /pa mcp serve|jev-browser-wingman\s+(?:mcp|with-chrome)|@playwright\/mcp|playwright-mcp/i;
+export const MCP_WRAPPER_SHAPE_RE = /\bpa(?:\.(?:js|cmd))?["']?\s+mcp\s+serve\b|jev-browser-wingman\s+(?:mcp|with-chrome)|@playwright\/mcp|playwright-mcp/i;
 
 // Shell/terminal host images whose presence under a worker is STRUCTURAL —
 // they exist to wrap or host something else and live for the whole run, so
 // they are never a liveness proof on their own (see countsAsBackgroundWork).
-const RESULT_LINGER_SHELL_IMAGE_RE = /^(?:cmd|conhost|powershell|pwsh|bash|sh|dash|wsl)(?:\.exe)?$/i;
+const RESULT_LINGER_SHELL_IMAGE_RE = /^(?:cmd|conhost|powershell|pwsh|bash|sh|dash|wsl|caffeinate)(?:\.exe)?$/i;
 
 /** Pure classifier for the result-linger defer (2026-11-23 push supervisor
  *  sign-off incident): does a worker's descendant with this cmdline count as
@@ -1047,6 +1054,54 @@ export function reapNaturalExitMcpTargets(
   return roots.sort((a, b) => a - b);
 }
 
+export const CREDENTIAL_NAME_RE = /KEY|TOKEN|SECRET|PASS|CREDENTIAL|PRIVATE/i;
+
+/** Workers already told that they have no secret_allowlist (once per process). */
+const warnedNoList = new Set<string>();
+
+/** Whether this worker's process gets a secrets.env key: its list names it, or it
+ *  is a plain setting (a path, a chat id) the host environment already carries. */
+export function workerReceivesSecret(worker: WorkerConfig, key: string): boolean {
+  return worker.secret_allowlist?.includes(key) === true
+    || (!CREDENTIAL_NAME_RE.test(key) && process.env[key] !== undefined);
+}
+
+/** Drop every secrets.env key the worker's secret_allowlist does not name,
+ *  whether it came from process.env or options.env. No list means none. The hop
+ *  env (framework stamps) and claude's own sign-in token stay. A credential only
+ *  the service env file sets is that install's choice (often the CLI's
+ *  sign-in): untouched. */
+export function stripUnlistedSecrets(env: NodeJS.ProcessEnv, worker: WorkerConfig, hopEnv: Record<string, string> = {}): void {
+  const keep = new Set([
+    ...(worker.secret_allowlist ?? []),
+    ...Object.keys(hopEnv),
+    'PA_BOT_PID', 'PA_WORKER_RESOURCE', 'PA_WORKER_DISPATCH_ID', 'PA_WORKER_STARTED_AT', 'PA_WORKER_TENANT_ROLE',
+    'PA_VOICE_INBOX_TENANT',
+  ]);
+  const signin = worker.name === 'claude' ? claudeFallbackEnv() : {};
+  for (const [key, value] of Object.entries(signin)) {
+    if (env[key] === value) keep.add(key);
+  }
+  if (worker.name === 'claude' && process.env.CLAUDE_CODE_OAUTH_TOKEN) keep.add('CLAUDE_CODE_OAUTH_TOKEN');
+  const names = Object.keys(loadSecretsSync());
+  for (const key of names) {
+    if (keep.has(key)) continue;
+    // A plain setting (a path, a chat id) the install itself runs with stays as it was.
+    const ambient = CREDENTIAL_NAME_RE.test(key) ? undefined : process.env[key];
+    if (ambient === undefined) delete env[key];
+    else env[key] = ambient;
+  }
+  if (worker.secret_allowlist == null && !warnedNoList.has(worker.name)) {
+    const withheld = names.filter((key) => CREDENTIAL_NAME_RE.test(key) && !keep.has(key));
+    if (withheld.length === 0) return;
+    warnedNoList.add(worker.name);
+    const message = `Worker '${worker.name}' has no secret_allowlist, so it does not receive: ${withheld.join(', ')}. `
+      + 'To give it one, add the name to secret_allowlist on this worker in config.yaml.';
+    console.warn(`[worker-exec] ${message}`);
+    logger.warn('worker-exec', message, { worker: worker.name, withheld });
+  }
+}
+
 export async function executeWorker(
   worker: WorkerConfig,
   prompt: string,
@@ -1118,9 +1173,16 @@ export async function executeWorker(
     // could adopt it; an idle resource skipped the query entirely before this
     // wave and the heartbeat single-query invariant (worker-exec-bg-alert)
     // pins one raw query per tick, not two.
-    const snapshot = entries.some((e) => e.skill === resource)
+    let snapshot: ReadonlyMap<number, ProcessRecord> | null = entries.some((e) => e.skill === resource)
       ? await getProcessSnapshot().catch(() => null)
       : null;
+    // A POSIX snapshot has no command lines, and the gate judges a worker that
+    // outlived its wrapper by its image.
+    if (snapshot) {
+      snapshot = await withCommandLines(snapshot, entries
+        .filter((e) => e.skill === resource)
+        .flatMap((e) => [e.pid, ...(e.descendants ?? [])]));
+    }
     const active = findActiveWorkerEntry(resource, entries, Date.now(), {
       snapshot,
       ...(reattach?.dispatchId !== undefined ? { excludeDispatchId: reattach.dispatchId } : {}),
@@ -1472,6 +1534,7 @@ export async function executeWorker(
     // (below the slot acquisition, before this `try`): AI-255 B4's settle
     // `finally` releases reservations by this id, and a `const` inside
     // `try {}` is a sibling block — invisible to `finally`.
+    const hopEnv = options.getEnv?.(worker) ?? {};
     const mergedEnv = {
       ...process.env,
       // Profiles phase 2 (contract 8): this install's profile.cli_env —
@@ -1488,11 +1551,15 @@ export async function executeWorker(
       // subset (an allowlisted worker drops every non-allowlisted key, so
       // framework-stamped env like PA_WORKER_CLI must ride this post-filter
       // hook or it never reaches the child).
-      ...(options.getEnv?.(worker) ?? {}),
+      ...hopEnv,
       PA_BOT_PID: String(process.pid),
       PA_WORKER_RESOURCE: options.resource ?? '',
       PA_WORKER_DISPATCH_ID: dispatchId,
+      // Outlives the registry row, which is removed when pa stops a run.
+      PA_WORKER_STARTED_AT: new Date().toISOString(),
     } as NodeJS.ProcessEnv;
+    // secret_allowlist is enforced here so every caller is covered.
+    stripUnlistedSecrets(mergedEnv, worker, hopEnv);
     // The member fence reads these off the env; a picked-up run's are on its entry.
     if (reattach?.tenantRole !== undefined) mergedEnv.PA_WORKER_TENANT_ROLE = reattach.tenantRole;
     if (reattach?.tenantId !== undefined) mergedEnv.PA_VOICE_INBOX_TENANT = reattach.tenantId;
@@ -1500,8 +1567,8 @@ export async function executeWorker(
     // Lean evaluator spawn (C4, 2026-09-18 slow-machine RCA): drop the three
     // browserSessionEnvOverlay pointer keys (Playwright CDP endpoint, browser
     // CDP port, voice-inbox port) — the judge never drives a browser, so it
-    // must not inherit them. Secrets filtering is untouched (that stays the
-    // dispatcher's job). Const-object property delete — no reassignment.
+    // must not inherit them. Secrets are not touched here (the allowlist strip
+    // above covers them). Const-object property delete — no reassignment.
     if (options.isEvaluator) {
       delete mergedEnv.PLAYWRIGHT_MCP_CDP_ENDPOINT;
       delete mergedEnv.PA_BROWSER_CDP_PORT;
@@ -1639,7 +1706,10 @@ export async function executeWorker(
       // AI-471: the arming result event's content, retained at arm time so the
       // linger kill's captured output is the answer — never the kill note.
       let resultLingerResultText: string | undefined;
-      const done = (r: CommandResult) => {
+      // `killed`: the run was ended by a kill that may be followed by another
+      // worker. The outcome is decided now; the result (which starts the next
+      // hop) and the registry row wait until the tree is confirmed dead.
+      const done = (r: CommandResult, killed?: Promise<KillSurvivor[]>) => {
         if (resolved) return;
         resolved = true;
         unregisterLiveDispatch(liveDispatchId);
@@ -1678,9 +1748,11 @@ export async function executeWorker(
         clearTimeout(maxTimer);
         clearTimeout(noProgressTimer);
         hbClearInterval(heartbeatInterval);
-        if (child.pid) {
+        const dropRow = (): void => {
+          if (!child.pid) return;
           (pidTracked || Promise.resolve()).then(() => removeWorkerPid(child.pid!)).catch(err => logger.warn('worker-exec', 'removeWorkerPid failed on done', { error: err?.message ?? String(err) }));
-        }
+        };
+        if (killed === undefined) dropRow();
         // The tee closes before pa copies it into the session's copy below.
         const teeClosed: Promise<void> = teeWriteStream
           ? new Promise<void>((res) => { teeWriteStream.end(() => res()); })
@@ -1828,7 +1900,19 @@ export async function executeWorker(
             await retireNegative({ worker: worker.name, capTag: claimedCapTag }, 'success', { source: 'worker-exec-success' });
           })().catch(err => logger.warn('worker-exec', 'clearWorkerCooldown after success failed', { error: err?.message ?? String(err) }));
         }
-        resolve({ ...r, teePath: r.teePath ?? teePath, runId, ...(rawSends.length > 0 ? { rawTelegramSends: rawSends } : {}), ...(authHits.length > 0 ? { authPrompts: authHits } : {}) });
+        const settled: CommandResult = { ...r, teePath: r.teePath ?? teePath, runId, ...(rawSends.length > 0 ? { rawTelegramSends: rawSends } : {}), ...(authHits.length > 0 ? { authPrompts: authHits } : {}) };
+        if (killed === undefined) { resolve(settled); return; }
+        void killed.then(async (survivors) => {
+          if (survivors.length === 0) { dropRow(); return; }
+          logger.error('worker-exec', 'worker survived its kill — registry row kept', {
+            worker: worker.name, resource, pid: child.pid, survivors: survivors.map((s) => s.pid),
+          });
+          // A short run has recorded no descendants yet. The duplicate guard and
+          // the orphan reaper find a survivor of a dead wrapper only by that list.
+          await pidTracked;
+          await keepSurvivorsOnRow(child.pid!, survivors);
+        }).catch(err => logger.warn('worker-exec', 'settling a killed worker failed', { error: err?.message ?? String(err) }))
+          .then(() => resolve(settled));
       };
 
       let stdout = '';
@@ -2085,13 +2169,17 @@ export async function executeWorker(
       // only child.pid left that child alive while done() still deregistered
       // the worker-pids row unconditionally — /stop looked like it worked but
       // did nothing to the actual process.
-      const killWorkerTree = (reason: string) => {
-        void killWorkerTreeInner(reason).catch(err =>
-          logger.warn('worker-exec', 'killWorkerTree failed', { error: err?.message ?? String(err) }));
-      };
-      const killWorkerTreeInner = async (reason: string) => {
+      // Every kill is awaited to the end: resolves with what is still alive.
+      const killWorkerTreeConfirmed = (reason: string): Promise<KillSurvivor[]> =>
+        killWorkerTreeInner(reason).catch(err => {
+          logger.warn('worker-exec', 'killWorkerTree failed', { error: err?.message ?? String(err) });
+          return selectKillTargets(child.pid, [...bgTaskMap.keys()]).map((pid) => ({ pid }));
+        });
+      const killWorkerTreeInner = async (reason: string): Promise<KillSurvivor[]> => {
         const candidates = selectKillTargets(child.pid, [...bgTaskMap.keys()]);
         let targets = candidates;
+        let confirmFrom: ReadonlyMap<number, ProcessRecord> | undefined;
+        const askedAt = Date.now();
         // Stale-PPID verification (AI-328): bgTaskMap can contain phantoms —
         // Windows ParentProcessId is immutable, so pid reuse mis-attributes
         // foreign/system processes into the tree (observed: 211 "descendants"
@@ -2102,7 +2190,8 @@ export async function executeWorker(
         // the phantom risk (taskkill on SYSTEM services fails as non-admin).
         if (candidates.length > 0) {
           try {
-            const snapshot = await bgGetSnapshot(true);
+            const snapshot = await snapshotWithin(() => bgGetSnapshot(true));
+            confirmFrom = snapshot;
             if (snapshot.size > 0) {
               const { verified, foreign } = partitionVerifiedTreeMembers(
                 candidates, child.pid, new Set(bgTaskMap.keys()), snapshot, tsStartMs - 5_000,
@@ -2119,16 +2208,27 @@ export async function executeWorker(
         const level = reason === 'evaluator-done' ? 'info' : 'warn';
         logger[level]('worker-exec', 'Killing worker tree', {
           worker: worker.name, resource, pid: child.pid, targets, tracked: bgTaskMap.size,
+          // Children nobody listed cannot be confirmed dead.
+          ...(confirmFrom?.size === 0 ? { noProcessList: true } : {}),
         });
-        if (targets.length > 0) {
-          for (const pid of targets) bgKillTree(pid);
-        } else if (!child.pid) {
-          child.kill();
+        if (child.pid) {
+          // An exited wrapper's pid that is alive again is another process.
+          const exited = (child.exitCode ?? child.signalCode ?? null) !== null;
+          if (exited && isProcessAlive(child.pid)) return [];
+          return killProcessTreeAndConfirm(child.pid, {
+            tracked: targets,
+            notBeforeMs: tsStartMs - 5_000,
+            ...(confirmFrom !== undefined ? { snapshot: confirmFrom, waitedMs: Date.now() - askedAt } : {}),
+            getSnapshot: () => bgGetSnapshot(true),
+            ...(_sweepDeps?.killProcessTree ? { kill: _sweepDeps.killProcessTree } : {}),
+          });
         }
+        child.kill();
+        return [];
       };
 
       const killWithMessage = (reason: string) => {
-        if (closeSeen) return; // child already closed — the close path owns the settlement
+        if (resolved || closeSeen) return; // already settled, or the close path owns the settlement
         // S8: an agy fault guard fired. Remember it instead of re-probing on the
         // next dispatch. Ordinary kills (idle, absolute timeout, evaluator-done)
         // must NOT cool anything down, hence the prefix gate.
@@ -2137,24 +2237,22 @@ export async function executeWorker(
         // worker every ~10 min and ground the failover ladder for hours during
         // an account outage. The streak resets on the next successful run.
         if (isWorkerFaultKillReason(reason)) {
-          void recordWorkerFault(worker.name, `[worker-fault] ${reason}`)
+          void recordWorkerFault(worker.name, `[worker-fault] ${reason}`, claimedCapTag)
             .catch(err => logger.warn('worker-exec', 'recordWorkerFault failed', { error: err?.message ?? String(err) }));
         }
         runnerKillNote = reason;
-        killWorkerTree(reason);
         done({
           success: false,
           output: stdout,
           error: mergeKillError(reason),
           exitCode: -1,
           rateLimitTelemetry: lastCodexTelemetry,
-        });
+        }, killWorkerTreeConfirmed(reason));
       };
 
       const killWithSummary = (reason: string, summary: string) => {
-        if (closeSeen) return; // child already closed — the close path owns the settlement
+        if (resolved || closeSeen) return; // already settled, or the close path owns the settlement
         runnerKillNote = reason;
-        killWorkerTree(reason);
         done({
           success: false,
           output: stdout,
@@ -2162,13 +2260,12 @@ export async function executeWorker(
           exitCode: -1,
           evaluatorSummary: summary,
           rateLimitTelemetry: lastCodexTelemetry,
-        });
+        }, killWorkerTreeConfirmed(reason));
       };
 
       const killWithSuccess = (summary: string, keepSession = false, preferredOutput?: string) => {
-        if (closeSeen) return; // child already closed — the close path owns the settlement
+        if (resolved || closeSeen) return; // already settled, or the close path owns the settlement
         runnerKillNote = summary;
-        killWorkerTree('evaluator-done');
         done({
           success: true,
           // AI-471: when the caller retains a preferred output (the linger
@@ -2183,7 +2280,7 @@ export async function executeWorker(
           // session id must survive for resume exactly as on a clean exit.
           ...(keepSession && capturedSessionId ? { sessionId: capturedSessionId } : {}),
           rateLimitTelemetry: lastCodexTelemetry,
-        });
+        }, killWorkerTreeConfirmed('evaluator-done'));
       };
 
       // First-output deadline timer (WP-16): created here so it can call
@@ -2340,7 +2437,7 @@ export async function executeWorker(
       // the 2026-09-10 slot-starvation protection. The kill reason keeps the
       // greppable `agy-no-progress` marker.
       // 2026-09-23 (WP-1, SPEC D3): noProgressExtends counts PAID extensions
-      // only — post-ladder "still alive" answers. A no-progress fire that
+      // only — post-ladder "still alive" answers — since the last new step. A no-progress fire that
       // finds agyProductiveStepsSeen still advancing takes a FREE extension
       // instead (no ladder work, no paid-slot consumption): step events
       // arriving while the usable-output window elapsed is distinct work,
@@ -2467,6 +2564,10 @@ export async function executeWorker(
             const advanced = agyProductiveStepsSeen > stepsSeenAtLastNoProgressFire;
             stepsSeenAtLastNoProgressFire = agyProductiveStepsSeen;
             if (advanced) {
+              // Quiet stretches apart are not one stall: both caps count
+              // only since the last new step.
+              noProgressExtends = 0;
+              consecutiveExtends = 0;
               extendAfterCheck(
                 trigger,
                 `steps advanced (${prevStepsSeen}→${agyProductiveStepsSeen}) since last no-progress check — extending without consuming a liveness extension`,
@@ -2648,6 +2749,12 @@ export async function executeWorker(
       // exec in process-tree.ts was meant to bound. tickInFlight is scoped to
       // this one worker's heartbeat (this whole block runs per executeWorker
       // invocation, not globally).
+      // Stuck-helper stop (PA-25): only for a run whose caller asked for it.
+      const stallWatch = options.stallStop === undefined ? undefined : createStallWatch({
+        worker: worker.name, streamJson: isStreamJson, spawnedAtMs, intervalMs: heartbeatMs, toolServerShape: MCP_WRAPPER_SHAPE_RE,
+        claudeCode: isClaudeTranscriptWorker(worker.name),
+      });
+      const stallNoted = new Set<string>();
       let tickInFlight = false;
       let consecutiveSkippedTicks = 0;
       let warnedStuckHeartbeatTick = false;
@@ -2656,6 +2763,65 @@ export async function executeWorker(
       // decisions the heartbeat also makes.
       let windowTickInFlight = false;
       let lastWindowTickAt = Date.now();
+      /** true = the run was stopped as stuck. Never throws: a failed look must
+       *  not skip the liveness checks that follow it. */
+      const stoppedAsStuck = async (
+        now: number, descendants: ReadonlyArray<{ pid: number }>, snapshot: ReadonlyMap<number, ProcessRecord> | undefined,
+      ): Promise<boolean> => {
+        if (stallWatch === undefined || options.stallStop === undefined) return false;
+        try {
+          const note = (message: string, sign: string): void => {
+            if (stallNoted.has(sign)) return;
+            stallNoted.add(sign);
+            logger.info('worker-exec', message, { worker: worker.name, pid: child.pid, resource, dispatchId, sign, silentMs: now - lastActivityAtMs });
+          };
+          const fact = (pid: number, cmdline?: string): StallProcess => {
+            const rec = snapshot?.get(pid);
+            return { pid, createdMs: rec?.createdMs, cpuMs: rec?.cpuMs, cmdline };
+          };
+          const rootPid = child.pid!;
+          const tree = snapshot?.has(rootPid)
+            ? [fact(rootPid), ...descendants.filter((d) => d.pid !== rootPid && d.pid !== process.pid).map((d) => fact(d.pid, bgTaskMap.get(d.pid)?.cmdline))]
+            : undefined;
+          let heartbeatMtimeMs: number | undefined;
+          try { heartbeatMtimeMs = statSync(options.stallStop.heartbeatFile ?? '').mtimeMs; } catch { /* no note yet */ }
+          const seen = stallWatch.check({ now, lastOutputAtMs: lastActivityAtMs, stdoutSeen: firstOutputReceived, heartbeatMtimeMs, tree });
+          if (seen.keptBy !== undefined) note('quiet helper kept: it still shows work', seen.keptBy);
+          if (seen.stop === undefined) return false;
+
+          const outputBefore = lastActivityAtMs;
+          let held: string | undefined;
+          if (seen.stop === 'never-started') {
+            const newest = stateDir ? await (_stateMtimeForTest ?? getLatestStateMtime)(stateDir, statePattern) : null;
+            if (newest === null) held = 'no session folder to look at';
+            else if (newest.getTime() > spawnedAtMs) held = 'session file written since the start';
+          }
+          held ??= await options.stallStop.hold().catch((err: unknown) => `the last look failed: ${(err as Error).message}`);
+          if (resolved) return true;
+          // A hung tool keeps printing progress lines: only another event moves it.
+          const moved = seen.stop === 'hung-tool' ? !stallWatch.toolOnly() : lastActivityAtMs !== outputBefore;
+          if (held !== undefined || moved) {
+            stallWatch.restart(Date.now());
+            if (held !== undefined) note('quiet helper kept: the last look found a reason', held);
+            return false;
+          }
+          // Its answer is already here and only the process stayed (an idle tool
+          // server defers the linger kill): finished, not stuck. Failing it would
+          // send a replacement to do finished work again.
+          if (resultLingerTimer !== undefined && resultLingerResultText) {
+            resultLingerKilled = true; // our own kill, not a crash
+            logger.info('worker-exec', 'quiet helper ended: its answer was complete', { worker: worker.name, pid: child.pid, resource, dispatchId, quietMs: seen.quietMs });
+            killWithSuccess('result event received; the process stayed with no sign of work — killed', true, resultLingerResultText);
+            return true;
+          }
+          logger.warn('worker-exec', 'stuck helper stopped', { worker: worker.name, pid: child.pid, resource, dispatchId, arm: seen.stop, quietMs: seen.quietMs });
+          killWithMessage(`${STUCK_STOP_ERROR} for ${Math.max(1, Math.round(seen.quietMs / 60_000))} min (${{ quiet: 'it went quiet', 'never-started': 'it never started', 'hung-tool': 'a tool it started never came back' }[seen.stop]})`);
+          return true;
+        } catch (err) {
+          logger.warn('worker-exec', 'stuck-helper check failed', { worker: worker.name, resource, error: (err as Error).message });
+          return false;
+        }
+      };
       const heartbeatInterval = hbSetInterval(() => {
         if (resolved || !child.pid) return;
 
@@ -2707,9 +2873,11 @@ export async function executeWorker(
             // stay honest. The snapshot query coalesces with the one
             // getDescendantPids just issued (300ms TTL) → ~free.
             let descendants = rawDescendants;
+            let timesFrom: ReadonlyMap<number, ProcessRecord> | undefined;
             try {
               const snap = await bgGetSnapshot();
               if (snap.size > 0) {
+                timesFrom = snap;
                 descendants = rawDescendants.filter(d => {
                   const rec = snap.get(d.pid);
                   return rec?.createdMs === undefined || rec.createdMs >= tsStartMs - 5_000;
@@ -2722,7 +2890,12 @@ export async function executeWorker(
             // The executor itself is never inside its own worker's tree — if a
             // stale-PPID BFS ever pulls process.pid in, it is a phantom
             // (2026-11-11 dispatch-self-adoption incident).
-            updateWorkerPidDescendants(child.pid!, descendants.map(d => d.pid).filter(pid => pid !== process.pid)).catch(err => logger.warn('worker-exec', 'updateWorkerPidDescendants failed', { error: err?.message ?? String(err) }));
+            const recorded = descendants.map(d => d.pid).filter(pid => pid !== process.pid);
+            const createdMs = timesFrom && Object.fromEntries(recorded.flatMap((pid) => {
+              const ms = timesFrom!.get(pid)?.createdMs;
+              return ms === undefined ? [] : [[String(pid), ms]];
+            }));
+            updateWorkerPidDescendants(child.pid!, recorded, createdMs).catch(err => logger.warn('worker-exec', 'updateWorkerPidDescendants failed', { error: err?.message ?? String(err) }));
             const now = Date.now();
             const currentPids = new Set(descendants.map(d => d.pid));
 
@@ -2764,6 +2937,9 @@ export async function executeWorker(
                 detail: lines.join('\n').slice(0, 3500),
               });
             }
+
+            if (await stoppedAsStuck(now, descendants, timesFrom)) return;
+            if (resolved) return;
 
             // Check 1: process tree (idle-timer reset) — fresh read: kill/extend decision (2026-08-31)
             const hasChildren = await hasChildProcesses(child.pid!, true, undefined, true);
@@ -2955,6 +3131,7 @@ export async function executeWorker(
             try {
               const event = JSON.parse(line);
               trace.observe(event);
+              stallWatch?.observe(event);
 
               // Session ID detection
               if (event.sessionId) capturedSessionId = event.sessionId;
@@ -2974,6 +3151,9 @@ export async function executeWorker(
               // notifySessionId() below (agy-only) is deliberately NOT an
               // anchor: agy uses a different dialect.
               if (event && event.type === 'system' && event.subtype === 'init' && typeof event.model === 'string' && event.model !== '') notifyServedModel(event.model);
+              // opencode's own events name no model; pa's wrapper does, before
+              // every attempt, so the last one is the one that answered.
+              if (isKiloStreamWorker(worker) && event.type === 'free-model-attempt' && typeof event.model === 'string') notifyServedModel(event.model);
 
               // Codex error events: {"type":"error","message":"..."} — capture for rate-limit detection
               if (event.type === 'error' && typeof event.message === 'string' && worker.name === 'codex') {
@@ -3434,17 +3614,20 @@ export async function executeWorker(
           // A throwing predicate must not escape this close handler.
           let exitWasCancelled = false;
           try { exitWasCancelled = options.isCancelled?.() === true; } catch { /* page as normal */ }
-          // agy Antigravity Google OAuth expiry (2026-09-27): exit-path auth
-          // failures page under their own dedupKey so they read as re-auth,
-          // not a generic exit, and do not collapse into per-resource noise.
-          // Hoisted above the page gate (2026-09-28): the auto-relogin hook
-          // below keys off it even when the alert itself is suppressed.
-          const isAgyAuthExpired = /antigravity\.google(?:\/|%2F)oauth-callback/i.test(combinedError ?? '') && /authentication (required|timed out|failed or timed out)/i.test(combinedError ?? '');
+          // agy sign-in failures (2026-09-27): a refused one pages under its own
+          // dedupKey so it reads as re-auth, not a generic exit, and does not
+          // collapse into per-resource noise. Read above the page gate
+          // (2026-09-28): the auto-relogin hook keys off it even when the alert
+          // is suppressed.
+          const signin = worker.name === 'agy' ? agySigninEvidence(combinedError ?? '') : null;
+          const isAgyAuthExpired = signin === 'rejected';
           // Auto-relogin hook (spec plans/2026-09-28-agy-phone-reauth-SPEC.md
           // §2j): remediation is not a page — it fires outside the
-          // suppress-alert gate, vetoed only by a caller-cancelled run.
+          // suppress-alert gate, vetoed only by a caller-cancelled run. Silent
+          // families count too: the sign-in run's own probe decides, and a
+          // working sign-in raises no card.
           // Detached self-spawn + all unattended bounds live in the lib.
-          if (isAgyAuthExpired && !exitWasCancelled) { void (async () => { const { maybeAutoRelogin } = await import('./lib/auth/auto-relogin.js'); await maybeAutoRelogin(worker.name); })().catch(err => logger.warn('worker-exec', 'auto-relogin hook failed', { error: err?.message ?? String(err) })); }
+          if (signin !== null && !exitWasCancelled) { void (async () => { const { maybeAutoRelogin } = await import('./lib/auth/auto-relogin.js'); await maybeAutoRelogin(worker.name); })().catch(err => logger.warn('worker-exec', 'auto-relogin hook failed', { error: err?.message ?? String(err) })); }
           if (!options.suppressExitAlert && !exitWasCancelled && !resultLingerKilled) {
             const resourceKey = options.resource ?? 'unknown';
             const exitBody = `Worker: ${worker.name}\nResource: ${resourceKey}\nExit code: ${code}\nError: ${(combinedError ?? '').slice(0, 500)}`;

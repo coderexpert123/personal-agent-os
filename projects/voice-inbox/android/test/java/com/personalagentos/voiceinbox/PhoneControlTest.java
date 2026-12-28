@@ -49,6 +49,48 @@ public final class PhoneControlTest {
     check("waiting comes well before the session ends by itself", quiet * 2 <= lease
         && PhoneControlSession.WAITING_TEXT.startsWith("Waiting for the assistant"));
 
+    // Live mode under the assistant's banner (24 Dec 2026): the hand-off could never start ("busy").
+    PhoneControlSession h = new PhoneControlSession();
+    check("no session, no host", h.host(0).isEmpty());
+    h.start("a", 0);
+    check("the person's own switch-on stays busy while the assistant holds the phone",
+        "busy".equals(h.liveStart("", "live-1", 1)));
+    check("the hand-off starts under the assistant's session", "a".equals(h.host(1))
+        && "active".equals(h.liveStart("a", "live-1", 1)));
+    check("its banner stays, the assistant stays active", h.bannerShown(2) && "active".equals(h.status("a", 2)));
+    check("live mode's ticks go on but do not renew the lease", "active".equals(h.liveBeat("live-1", lease - 1))
+        && !h.bannerDue(lease));
+    check("so it ends with a lapsed lease", "none".equals(h.liveBeat("live-1", lease)));
+    h.start("a", lease);
+    check("and a restarted session does not bring it back", "none".equals(h.liveBeat("live-1", lease + 1)));
+    h.liveStart("a", "live-2", lease + 1);
+    check("the worker's poll renews what live mode runs under", "active".equals(h.beat("a", 2 * lease - 1))
+        && "active".equals(h.liveBeat("live-2", 2 * lease + 5)));
+    check("a running job keeps the session, like any job", "active".equals(h.beat("live-2", 3 * lease - 2))
+        && h.bannerShown(4 * lease - 3));
+    check("a new id stops the old one's job", "active".equals(h.liveStart("a", "live-3", 3 * lease))
+        && "none".equals(h.beat("live-2", 3 * lease)));
+    h.liveEnd("live-3");
+    check("live mode going off leaves the assistant's session", h.bannerShown(3 * lease + 1)
+        && "active".equals(h.status("a", 3 * lease + 1)) && "none".equals(h.beat("live-3", 3 * lease + 1)));
+    h.liveStart("a", "live-4", 3 * lease + 2);
+    h.end("a");
+    check("the assistant's end takes live mode with it", "none".equals(h.liveBeat("live-4", 3 * lease + 3))
+        && "none".equals(h.liveStart("a", "live-5", 3 * lease + 3)) && !h.bannerDue(3 * lease + 3));
+    h.start("b", 0);
+    h.liveStart("b", "live-6", 1);
+    h.stopByPerson();
+    check("Stop ends both and is final, also for a start still on its way",
+        "none".equals(h.liveBeat("live-6", 2)) && "stopped".equals(h.status("b", 2))
+            && "stopped".equals(h.liveStart("b", "live-7", 2)) && !h.bannerDue(2));
+    check("the person's own live mode has no banner and hosts nothing", "active".equals(h.liveStart("", "live-8", 3))
+        && !h.bannerShown(4) && h.host(4).isEmpty() && "active".equals(h.liveBeat("live-8", 4)));
+    h.start("c", 5);
+    check("the assistant taking the phone ends the person's live mode", h.bannerShown(6)
+        && "none".equals(h.liveBeat("live-8", 6)));
+
+    line();
+
     Path main = Paths.get("app", "src", "main");
     String manifest = read(main.resolve("AndroidManifest.xml"));
     int at = manifest.indexOf(".PhoneControlReceiver");
@@ -98,6 +140,18 @@ public final class PhoneControlTest {
     check("full access never goes over the app's link",
         !remote.contains("\"live-full\".equals(kind)"));
     check("a password field is never typed into from afar", runner.contains("if (field.isPassword()) return \"password\""));
+    String live = read(main.resolve(Paths.get(
+        "java", "com", "personalagentos", "voiceinbox", "LiveModeService.java")));
+    check("the banner's Stop turns live mode off at once", src.contains("LiveModeService.stoppedByPerson();"));
+    check("live-start hands over the assistant's session and says when it cannot start",
+        live.contains("switchOn(context, PhoneControlReceiver.handOffHost())")
+            && live.contains("cannotStart(context) != 0") && live.contains("return \"failed\";"));
+    check("only the holder's call touches the banner", occurrences(src, "if (active && !show(") == 2
+        && !src.contains("if (!show("));
+    check("the line works over both links", occurrences(src, "result = ask(context, op, sid, now);") == 2
+        && remote.contains("\"queue\".equals(kind) || \"beat\".equals(kind)") && src.contains("SESSION.keepPlace(sid, now);"));
+    check("a refused beat over the app's link is not taken for a busy job", remote.contains("return \"phone-busy\";"));
+    check("live mode's own work is told before every request", src.contains("SESSION.liveBusy(LiveModeService.busyForPerson());"));
     check("start needs the overlay permission", src.contains("Settings.canDrawOverlays(context)"));
 
     int read = src.indexOf("private void read(String sid)");
@@ -121,6 +175,88 @@ public final class PhoneControlTest {
 
     System.out.println("PhoneControlTest: " + (checks - failures) + "/" + checks + " ok");
     if (failures > 0) System.exit(1);
+  }
+
+  /** One line for everyone (25 Dec 2026): the phone alone decides who has it. */
+  private static void line() {
+    final long lease = PhoneControlSession.LEASE_MS, asking = PhoneControlSession.ASKING_MS, gone = PhoneControlSession.GONE_MS;
+    PhoneControlSession s = new PhoneControlSession();
+    check("a free phone goes to who asks", "active".equals(s.queue("a", 0)) && s.bannerShown(1));
+    check("start never takes it from another assistant", "busy".equals(s.start("b", 1)) && "active".equals(s.status("a", 1)));
+    check("the others wait in the order they came", "waiting-1".equals(s.queue("b", 1)) && "waiting-2".equals(s.queue("c", 2))
+        && "waiting-1".equals(s.queue("b", 3)) && "waiting-2".equals(s.queue("c", 4)));
+    check("a waiting or refused call leaves the holder's lease and clock alone", s.leaseUntil() == lease
+        && s.waitingFrom() == PhoneControlSession.WAITING_MS && "none".equals(s.beat("b", 5)) && s.leaseUntil() == lease);
+    check("the holder may ask again while others wait", "active".equals(s.start("a", 5)) && "active".equals(s.queue("a", 5)));
+    s.end("a");
+    check("a free phone goes to the first in line only", "waiting-2".equals(s.queue("c", 6)) && "busy".equals(s.start("c", 6))
+        && "busy".equals(s.start("a", 6)) && "active".equals(s.queue("b", 6)));
+    s.end("c");
+    check("end leaves the line", "waiting-1".equals(s.queue("d", 7)) && "active".equals(s.status("b", 7)));
+
+    PhoneControlSession l = new PhoneControlSession();
+    l.start("a", 0);
+    l.queue("b", lease - 1);
+    check("a lapsed session does not come back while someone is next", "none".equals(l.beat("a", lease)) && "busy".equals(l.start("a", lease)));
+    check("nor once they have the phone", "active".equals(l.queue("b", lease)) && "busy".equals(l.start("a", lease + 1)));
+    l.end("b");
+    check("it does when the phone is free and nobody waits", "active".equals(l.start("a", lease + 2)));
+
+    PhoneControlSession q = new PhoneControlSession();
+    q.start("a", 0);
+    q.queue("slow", 1);
+    q.queue("b", 2);
+    q.end("a");
+    check("one that stopped asking blocks nobody", "waiting-3".equals(q.queue("c", 2 + asking)) && "active".equals(q.queue("b", 3 + asking)));
+    q.beat("b", gone);
+    check("and keeps its place", "waiting-1".equals(q.queue("slow", gone)));
+    q.beat("b", 2 * gone - 1);
+    check("until it was silent for two minutes", "waiting-1".equals(q.queue("c", 2 * gone)) && "waiting-2".equals(q.queue("slow", 2 * gone)));
+    q.beat("b", 3 * gone - 2);
+    q.keepPlace("c", 3 * gone - 1);
+    q.keepPlace("new", 3 * gone - 1);
+    check("a locked phone keeps a place but gives none", "waiting-1".equals(q.queue("c", 3 * gone))
+        && "waiting-2".equals(q.queue("new", 3 * gone)));
+
+    PhoneControlSession p = new PhoneControlSession();
+    p.start("a", 0);
+    p.queue("b", 1);
+    p.queue("c", 1);
+    p.stopByPerson();
+    check("Stop is for the holder and for everyone in line", "stopped".equals(p.start("a", 2)) && "stopped".equals(p.queue("b", 2))
+        && "stopped".equals(p.queue("c", 2)) && !p.bannerDue(2));
+    check("a new request gets the phone at once", "active".equals(p.queue("d", 3)));
+    p.stopByPerson();
+    check("and the first ones stay stopped", "stopped".equals(p.queue("a", 4)) && "stopped".equals(p.start("b", 4)));
+    for (int i = 0; i < 200; i++) {
+      p.start("x" + i, 5);
+      p.stopByPerson();
+    }
+    check("only so many are remembered, the newest", "stopped".equals(p.status("x199", 6)) && "none".equals(p.status("a", 6)));
+
+    PhoneControlSession v = new PhoneControlSession();
+    v.liveStart("", "live-1", 0);
+    v.liveBusy(true);
+    check("live mode at work for the person is left alone", "busy".equals(v.start("a", 1)) && "waiting-1".equals(v.queue("a", 1))
+        && "active".equals(v.liveBeat("live-1", 1)));
+    check("its own new id goes on past the line", "active".equals(v.liveStart("", "live-2", 2)) && v.byLive());
+    v.liveBusy(false);
+    check("an idle one is taken over, by whoever is next", "busy".equals(v.start("b", 3)) && "active".equals(v.queue("a", 3))
+        && v.bannerShown(3) && "none".equals(v.liveBeat("live-2", 3)));
+    v.queue("b", 4);
+    check("the person's live mode never takes it from an assistant", "busy".equals(v.liveStart("", "live-3", 4)));
+    v.end("a");
+    check("on a free phone the person goes before those waiting", "active".equals(v.liveStart("", "live-4", 5)));
+    v.liveBusy(true);
+    check("who keep their place", "waiting-1".equals(v.queue("b", 6)));
+
+    PhoneControlSession g = new PhoneControlSession();
+    g.start("a", 0);
+    g.liveStart("a", "live-1", 1);
+    g.queue("b", 2);
+    g.start("b", 2);
+    check("live mode under the holder goes on while others ask", "active".equals(g.liveBeat("live-1", 3)) && "a".equals(g.host(3)));
+    check("only the holder's own live mode is its to end", g.heldByOther("b", 3) && !g.heldByOther("a", 3));
   }
 
   private static String read(Path p) {

@@ -335,6 +335,7 @@ export function createSession(
         iss: 'voice-inbox',
         sub: tenantId,
         iat,
+        iat_ms: createdAt.getTime(),
         exp,
         jti: randomBytes(16).toString('base64url'),
       },
@@ -392,6 +393,9 @@ function resolveOperatorPrincipalId(): string | null {
   return fromSecrets !== '' ? canonicalPrincipalId(fromSecrets) : null;
 }
 
+/** A usable tenant id (same shape as pa's MEMBER_TENANT_ID_RE). */
+const TENANT_ID_RE = /^t-[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/;
+
 /** The Google-BOUND owner tenant (role 'operator' carrying a google_sub),
  *  oldest first — the single-owner install's owner row, whatever id it
  *  carries. Undefined on an owner-less ledger. */
@@ -432,8 +436,8 @@ function findBoundOwnerTenantId(db: Database.Database): string | undefined {
  *       partial UNIQUE index on google_sub is the race backstop: on a
  *       UNIQUE violation, re-run step (a) and return the winner.
  *       Single-owner install convergence (2026-11-28): an OPERATOR mint on
- *       an owner-less ledger adopts `t-<PA_OPERATOR_USER_ID>` instead of the
- *       synthetic id, so the first Google sign-in and the pairing exchange
+ *       an owner-less ledger adopts `t-<PA_OPERATOR_USER_ID>` (digits or a
+ *       name) instead of the synthetic id, so the first Google sign-in and the pairing exchange
  *       land on ONE owner tenant whichever runs first; a Google-bound owner
  *       row disarms the adoption and the synthetic mint runs.
  */
@@ -507,22 +511,21 @@ export function resolveSsoTenant(
     // second operator-allowlisted account never takes the owner id — the
     // WP-14 ARM-B-2 narrowing), and a pre-existing row at t-<principal>
     // (e.g. a member row) is never hijacked: the synthetic mint runs
-    // instead. Digit principals only — the tenants vocabulary is
-    // `t-<number>` (pair.ts stores digit principals as numbers); anything
-    // else stays synthetic, and the pairing-side bind in
-    // exchangePairingCode still converges the pair.
+    // instead. A named principal (`me`) is adopted too, so it never yields a
+    // second owner; its telegram_user_id stays the synthetic number. A
+    // principal that cannot form a tenant id keeps the synthetic id.
     let tenantId = `t-${n}`;
     let mintedTelegramUserId = Number(n);
     if (role === 'operator') {
       const operatorPrincipal = resolveOperatorPrincipalId();
       const principalIdFree =
         operatorPrincipal !== null &&
-        /^\d+$/.test(operatorPrincipal) &&
+        TENANT_ID_RE.test(`t-${operatorPrincipal}`) &&
         db.prepare('SELECT 1 FROM tenants WHERE tenant_id = ?').get(`t-${operatorPrincipal}`) ===
           undefined;
       if (principalIdFree && findBoundOwnerTenantId(db) === undefined) {
         tenantId = `t-${operatorPrincipal}`;
-        mintedTelegramUserId = Number(operatorPrincipal);
+        if (/^\d+$/.test(operatorPrincipal as string)) mintedTelegramUserId = Number(operatorPrincipal);
       }
     }
     const displayName =
@@ -567,22 +570,62 @@ export function resolveSsoTenant(
  * fails verifyJwt. Returns the tenant row, or undefined for anything
  * malformed/expired/unknown — the server maps undefined to the spec's exact
  * 401 body.
+ *
+ * Also refused: a revoked token, and a Google-bound tenant that a NON-EMPTY
+ * sso `allowlist` no longer names.
  */
 export function authenticateSession(
   db: Database.Database,
   authHeader: string | undefined,
-  now: () => Date = () => new Date()
+  now: () => Date = () => new Date(),
+  allowlist?: ReadonlyArray<{ email: string }>
 ): TenantRow | undefined {
-  if (typeof authHeader !== 'string' || authHeader.length === 0) return undefined;
-  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-  if (!match) return undefined;
-  const token = match[1].trim();
+  const token = bearerToken(authHeader);
+  if (token === undefined) return undefined;
   // JWT-only: every Bearer verifies by signature + claims and NEVER reaches
   // the sessions hash lookup — a sha256(jwt) hit would authenticate minted
   // JWTs under a rotated secret (the rotation-bypass rule).
   const claims = verifyJwt(token, resolveJwtSecret(), Math.floor(now().getTime() / 1000));
   if (claims === undefined) return undefined;
-  return db.prepare('SELECT * FROM tenants WHERE tenant_id = ?').get(claims.sub) as
+  const tenant = db.prepare('SELECT * FROM tenants WHERE tenant_id = ?').get(claims.sub) as
     | TenantRow
     | undefined;
+  if (!tenant) return undefined;
+  const revoked = db
+    .prepare(
+      `SELECT 1 FROM session_revocations
+       WHERE tenant_id = ? AND (token_hash = ? OR (token_hash IS NULL AND revoked_at >= ?))`
+    )
+    .get(claims.sub, sessionTokenHash(token), new Date(claims.iat_ms ?? claims.iat * 1000).toISOString());
+  if (revoked) return undefined;
+  const email = tenant.google_email?.toLowerCase();
+  if (email && allowlist && allowlist.length > 0 && !allowlist.some((e) => e.email.toLowerCase() === email)) {
+    return undefined;
+  }
+  return tenant;
+}
+
+export function bearerToken(authHeader: string | undefined): string | undefined {
+  if (typeof authHeader !== 'string') return undefined;
+  return /^Bearer\s+(.+)$/i.exec(authHeader.trim())?.[1].trim();
+}
+
+/** What a revocation stores. Hashes the signed part only: the signature's last
+ *  base64url character can be respelled and still verify. */
+export function sessionTokenHash(token: string): string {
+  return sha256Hex(token.slice(0, token.lastIndexOf('.')));
+}
+
+/** Revoke one token, or (`tokenHash` null) every token of the tenant issued so far. */
+export function revokeSessions(
+  db: Database.Database,
+  tenantId: string,
+  tokenHash: string | null,
+  now: () => Date = () => new Date()
+): void {
+  db.prepare('INSERT INTO session_revocations (tenant_id, token_hash, revoked_at) VALUES (?, ?, ?)').run(
+    tenantId,
+    tokenHash,
+    now().toISOString()
+  );
 }

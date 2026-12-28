@@ -127,7 +127,8 @@ or the docs-crossref suite — second trim in 24h fails with this clause's ref).
 spec carries a `Brain-char allowance: ±<n> chars → <doc>` line for each budgeted doc it
 grows, estimated before dispatch. `pa docs-lint [--] [paths]` is the same gate the
 docs-crossref suite enforces at push time — run it scoped to a commit's paths before
-landing (the `commit` skill does), or unscoped post-wave. A red run fails the landing:
+landing (the `commit` skill does, and the nightly save leaves an over-budget doc
+uncommitted and says so), or unscoped post-wave. A red run fails the landing:
 relocate the overflow into a companion doc in the SAME wave (`COMPANION_DOCS` in
 `pa/src/lib/docs-lint.ts` names the recognized destinations), or raise the ceiling in
 that file — every non-default entry requires a recorded `since` + `justification`

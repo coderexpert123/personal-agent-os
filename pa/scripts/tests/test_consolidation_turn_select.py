@@ -310,6 +310,14 @@ class CommitTests(SelectTestBase):
 
 
 class CliE2eTests(SelectTestBase):
+    def test_cli_prints_a_non_latin_home_on_a_cp1252_pipe(self):
+        home = os.path.join(self.home, "\u0918\u0930")
+        os.makedirs(home)
+        done = subprocess.run([sys.executable, SCRIPT_PATH, "--pa-home", home], capture_output=True,
+                              env={**os.environ, "PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
+        self.assertIn("\u0918\u0930", done.stdout.decode("utf-8"))
+
     def test_cli_select_and_commit_roundtrip(self):
         base = now_utc() - timedelta(hours=1)
         self.write_archive([

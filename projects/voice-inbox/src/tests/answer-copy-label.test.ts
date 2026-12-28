@@ -1,8 +1,8 @@
 /**
- * Answer-turn Copy label (feedback vi-bbe47c8dd244, 2026-11-13): the copy
- * control under every answered turn is icon-only and was missed on the phone;
- * the turn's control now carries a visible "Copy"/"Copied" label beside the
- * glyph while the per-code-block control stays icon-only. Source-contract
+ * Copy controls. Under an answer the row starts with Update (when offered),
+ * then Copy, both icon-only (vi-0b522969b2aa, 2026-12-25, replacing the visible
+ * label of vi-bbe47c8dd244); a ready-to-paste message keeps the label.
+ * Source-contract
  * pins (the shell-version-header idiom). APP_JS / SW_JS env vars point the
  * reader at different files for the discrimination proof — the saved pre-fix
  * copies in scratch/ must FAIL this suite; the real files pass. Node runs
@@ -22,7 +22,7 @@ function src(rel: string, env?: string): string {
   return readFileSync(env ? resolve(PKG_ROOT, env) : join(PKG_ROOT, rel), 'utf8');
 }
 
-describe('answer-turn Copy control carries a visible label (vi-bbe47c8dd244)', () => {
+describe('copy controls: icon-only under an answer, labelled on a ready-to-paste message', () => {
   const app = src('public/app.js', process.env.APP_JS);
   const sw = src('public/sw.js', process.env.SW_JS);
 
@@ -41,9 +41,12 @@ describe('answer-turn Copy control carries a visible label (vi-bbe47c8dd244)', (
       'the labeled variant drops icon-btn (44px lone-glyph centering) for the existing with-icon layout');
   });
 
-  it('the answer TURN passes withText; the code-block control stays icon-only', () => {
-    assert.ok(app.includes("const turnActs = task.result_summary ? [copyAnswerButton(task.result_summary, 'Copy this answer', true)] : [];"),
-      'the turn act-row copy control is the labeled one');
+  it('under an answer Update comes first, then Copy, both icon-only', () => {
+    const first = app.indexOf('const turnActs = updateBtn ? [updateBtn] : [];');
+    const copy = app.indexOf("turnActs.push(copyAnswerButton(task.result_summary, 'Copy this answer'));");
+    const save = app.indexOf('if (saveNote) turnActs.push(saveNote);');
+    assert.ok(first > 0 && copy > first && save > copy, 'the row runs Update, Copy, then the rest');
+    assert.ok(!app.includes("h('span', {}, 'Update')"), 'Update carries no word');
     assert.ok(app.includes('nodes.push(copyAnswerButton(block.code, \'Copy this code\'));'),
       'the code-block copy control keeps its icon-only call (no third arg)');
   });

@@ -420,9 +420,26 @@ export const INFRA_ALERT_ATTENTION_MAX_AGE_MS = 24 * 60 * 60_000;
 /** The Needs-attention list: failures only, never healthy runs. A failing
  *  infrastructure run MUST land here (the badge and the notification diff read
  *  this); a healthy one must never. */
+/** A run whose process is gone without ever reporting an outcome. */
+function laneStopped(lane: SystemLaneRow): boolean {
+  return !lane.live && (lane.state === 'started' || lane.state === 'running' || lane.state === 'blocked');
+}
+
 export function deriveAttention(input: SystemSurfaceInput): AttentionItem[] {
   const items: AttentionItem[] = [];
   for (const lane of input.lanes) {
+    // With a task, the async-work reconciler marks a dead run failed and wakes its conversation;
+    // with none, nothing else ever would, so it is listed here.
+    if (laneStopped(lane) && !lane.taskId) {
+      items.push({
+        id: 'lane-' + lane.laneId,
+        kind: 'lane-failed',
+        title: lane.brief ? 'Background run ' + lane.brief + ' stopped' : 'A background run stopped',
+        detail: 'It is no longer running and never reported a result.',
+        at: lane.lastTransitionAt || lane.startedAt || new Date(input.now).toISOString(),
+        taskId: null,
+      });
+    }
     if (lane.state === 'failed' || lane.state === 'escalated') {
       items.push({
         id: 'lane-' + lane.laneId,
@@ -576,7 +593,8 @@ export function deriveActivity(input: SystemSurfaceInput): ActivityItem[] {
     // an unlisted state reads 'unknown', never a claim that the operator is
     // needed. readLaneRows admits only the six LANE_STATES today, so the last
     // arm guards future readers.
-    const word = lane.state === 'started' ? 'starting'
+    const word = laneStopped(lane) ? 'stopped'
+      : lane.state === 'started' ? 'starting'
       : lane.state === 'running' ? 'working'
       : lane.state === 'blocked' ? 'blocked'
       : lane.state === 'done' ? 'done'

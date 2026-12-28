@@ -246,6 +246,8 @@ const STATUS_CHASE_PHRASES = [
   'what\'s the status', 'is it stuck', 'is it still running', 'stuck',
   'still working', 'still running', 'still there', 'you there', 'hello',
   'how is it going', 'how\'s it going',
+  'this still looks stuck', 'still looks stuck', 'this looks stuck', 'looks stuck', 'still stuck',
+  'is this stuck', 'are you stuck', 'show me the status', 'give me the status', 'what is the status',
 ];
 const STATUS_CHASE_NORMALIZED = new Set(STATUS_CHASE_PHRASES.map(normalizeChaseText));
 
@@ -269,7 +271,7 @@ function isStatusChaseText(text: string | null | undefined): boolean {
 }
 
 function isFeedbackShapedText(text: string | null | undefined): boolean {
-  if (!text) return false;
+  if (!text || isMachineWrittenText(text)) return false;
   const lower = text.toLowerCase();
   if (!/\bfeedback\b/.test(lower)) return false;
   const systemWords = ['thread', 'conversation', 'worker', 'assistant', 'topic', 'prompt', 'routing'];
@@ -285,7 +287,7 @@ export function isMachineWrittenText(text: string | null | undefined): boolean {
 }
 
 /** True when the task's newest task.received event is stamped origin "system". */
-function receivedOriginIsSystem(db: ReturnType<typeof openReadonly>, taskId: string): boolean {
+export function receivedOriginIsSystem(db: ReturnType<typeof openReadonly>, taskId: string): boolean {
   const ev = db.prepare(
     `SELECT payload_json FROM events WHERE task_id = ? AND kind = 'task.received' ORDER BY event_id DESC LIMIT 1`
   ).get(taskId) as { payload_json: string | null } | undefined;
@@ -637,6 +639,13 @@ function buildJudgePrompt(bundle: EvidenceBundle, requestText: string): string {
   return lines.join('\n');
 }
 
+/** A side answer needs a question. A statement can be a decision the work needs. */
+const QUESTION_RE = /^(?:(?:also|and|but|so|ok|okay|btw|hey|please)[\s,]+)*(?:(?:what|which|where|who|whose|when|why|how|any|tell me|let me know)\b|(?:do|have) (?:i|you|we|they)\b|(?:is|are|was|were|does|did|has|had|can|could|will|would|should) (?:i|you|we|they|he|she|it|this|that|these|those|there|the|my|our|your|any|anyone|everything|all)\b)/i;
+function readsAsQuestion(text: string): boolean {
+  const t = text.trim().replace(/[\u2018\u2019]/g, "'");
+  return t.includes('?') || isStatusShapeQuestion(t) || QUESTION_RE.test(t);
+}
+
 async function runJudgeGate(bundle: EvidenceBundle, requestText: string): Promise<GlanceVerdict> {
   if (!isTypeSafeConfigured()) {
     return 'dispatch';
@@ -651,16 +660,16 @@ async function runJudgeGate(bundle: EvidenceBundle, requestText: string): Promis
         instructions: String(redactSecrets(prompt)),
         criteria: {
           interrupt: {
-            what: 'Message asks for work, a change, a fix, or live verification of the outside world (bank/site/mail), OR asks a NEW question of its own (credentials, how-to, a fresh fact, a recommendation) that is not about the progress of the running work, OR the evidence shows a real failure (blocked/failed/escalated/STALLED >15min) that needs the real thread to investigate, OR the message reports that earlier turns or answers were missed, steered wrongly, or mishandled, OR the message is a question of its own phrased as a confirmation ("..., right?", "..., correct?", "is that still the case?") even when it shares the running work\'s topic',
+            what: 'Message asks for work, a change, a fix, or live verification of the outside world (bank/site/mail), OR asks a NEW question of its own (credentials, how-to, a fresh fact, a recommendation) that is not about the progress of the running work, OR the evidence shows a real failure (blocked/failed/escalated/STALLED >15min) that needs the real thread to investigate, OR the message reports that earlier turns or answers were missed, steered wrongly, or mishandled, OR the message is a question of its own phrased as a confirmation ("..., right?", "..., correct?", "is that still the case?") even when it shares the running work\'s topic, OR the message states a decision, choice, preference or instruction, even a short one',
             not_for: 'Pure status questions (progress, stuck, done, waiting) and acknowledgments',
           },
           'side-answer': {
             what: 'A question ABOUT THE RUNNING WORK itself whose answer is in the evidence bundle (progress recap, waiting-for-input since time, detected failure with what/when, nothing needed from operator)',
-            not_for: 'Any new question of its own (credentials, how-to, facts), or a request needing new observation, work, or a nuanced written answer; also any question whose answer needs facts NOT literally present in the evidence bundle: new factual/how-to/config questions, or "also / what about" follow-ups that add a new sub-question; also a same-TOPIC question that asks its own fact or confirmation - sharing the running work\'s topic (same project, same document) is not being about the running work',
+            not_for: 'Any new question of its own (credentials, how-to, facts), or a request needing new observation, work, or a nuanced written answer; also any question whose answer needs facts NOT literally present in the evidence bundle: new factual/how-to/config questions, or "also / what about" follow-ups that add a new sub-question; also a same-TOPIC question that asks its own fact or confirmation - sharing the running work\'s topic (same project, same document) is not being about the running work; a stated decision, choice, preference or instruction',
           },
           ack: {
             what: 'Pure acknowledgment (ok, thanks, got it) with no question',
-            not_for: 'Any question or request',
+            not_for: 'Any question or request; a stated decision, choice, preference or instruction',
           },
         },
       },
@@ -687,7 +696,8 @@ async function runJudgeGate(bundle: EvidenceBundle, requestText: string): Promis
   // message with "Acknowledged."
   if ((answer.confidence ?? 0) < ANSWER_MIN_CONFIDENCE) return 'dispatch';
   if (choice === 'ack') return 'ack';
-  return 'answer';
+  // A statement can be a decision the work needs; a helper reads it.
+  return readsAsQuestion(requestText) ? 'answer' : 'dispatch';
 }
 
 /** Hard shape bounds for every Glance answer (operator 2026-11-08): it renders

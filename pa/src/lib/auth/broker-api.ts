@@ -35,12 +35,16 @@
  * `AuthCommandDeps` — tests pass the same fakes `auth-cmd.test.ts` builds.
  */
 
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
+import lockfile from 'proper-lockfile';
+import { safeLockOptions } from '../safe-lock.js';
 import { AUTH_SHAPES, SHAPE_DEFAULT_EXPIRY_SECONDS, widgetForShape, type AuthShape } from './shapes.js';
 import {
+  listRows,
   markPending,
   readRow,
   readStanding,
+  requestsDir,
   touchExpiry,
   writeRow,
   writeStanding,
@@ -98,6 +102,9 @@ export interface MintRequestInput {
    *  remint. Absent (every non-driver caller, `pa auth request` included) ⇒
    *  today's behavior, unchanged. */
   notify?: boolean;
+  /** Refuse when another conversation is already waiting for a one-time code
+   *  from the same website: a second code request kills the first code. */
+  refuseIfCodePending?: boolean;
   /** The caller holds the PKCE verifier for `url` (a worker that ran the CLI
    *  login in its own pty and passed the hosted URL to `pa auth request
    *  --url`). Stamps `params.link_owner = 'caller'` so a tap serves the
@@ -306,6 +313,33 @@ async function mintIntoConversation(
   return { taskId: task.task_id, conversationId: task.conversation_id };
 }
 
+/** One website, however it was written: host only, without `www.`. */
+function siteOf(provider: string): string {
+  return provider.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split(/[/:]/)[0];
+}
+
+/** Throws when a still-open code question for this website belongs to another conversation. */
+function assertNoOtherCodeWait(
+  modules: VoiceInboxLedgerModules,
+  db: any,
+  tenantId: string,
+  input: MintRequestInput
+): void {
+  const conversationOf = (taskId: string): string | undefined =>
+    modules.ledger.getTask(db, tenantId, taskId)?.conversation_id;
+  const own = input.taskId ? conversationOf(input.taskId) : input.conversationId ?? readStanding()[tenantId]?.conversation_id;
+  const site = siteOf(input.provider);
+  const blocking = listRows().some((row) =>
+    row.shape === 'S3' && row.status === 'pending' && row.tenant_id === tenantId &&
+    Date.parse(row.expires_at) > Date.now() && siteOf(row.provider ?? '') === site &&
+    modules.ledger.getInputRequest(db, tenantId, row.task_id, row.request_id)?.status === 'pending' &&
+    conversationOf(row.task_id) !== own);
+  if (blocking) {
+    throw new Error(
+      `pa auth: another conversation is already waiting for a code from ${input.provider}. Wait until it is finished.`);
+  }
+}
+
 /**
  * Mint a broker request — the `pa auth request` mechanics, returned as data.
  * Throws (never exits) on precondition failure; the CLI maps that to exit 3.
@@ -313,6 +347,7 @@ async function mintIntoConversation(
 export async function mintRequest(input: MintRequestInput, deps: BrokerDeps = {}): Promise<MintRequestResult> {
   const notifyFn = deps.notifyFn ?? notifyAttention;
   const { modules, db } = await openModulesAndDb(deps);
+  let releaseCodeLock: (() => Promise<void>) | undefined;
   try {
     const tenantId = resolveTenant(db, input.tenantId);
     if (!tenantId) {
@@ -320,6 +355,14 @@ export async function mintRequest(input: MintRequestInput, deps: BrokerDeps = {}
     }
 
     const prompt = input.prompt ?? defaultPromptForShape(input.shape);
+    if (input.refuseIfCodePending) {
+      // Held until this request's row is written, so two askers cannot both find nobody waiting.
+      mkdirSync(requestsDir(), { recursive: true });
+      releaseCodeLock = await lockfile.lock(requestsDir(), safeLockOptions('auth-code-wait', {
+        retries: { retries: 40, minTimeout: 50, maxTimeout: 250 }, realpath: false,
+      }));
+      assertNoOtherCodeWait(modules, db, tenantId, input);
+    }
 
     const { taskId, conversationId } = await resolveMintTarget(modules, db, tenantId, input, prompt);
 
@@ -380,6 +423,9 @@ export async function mintRequest(input: MintRequestInput, deps: BrokerDeps = {}
       delivered_at: null,
     };
     writeRow(row);
+    // A failed release must not hide the request that was just written; a dead lock goes stale.
+    await releaseCodeLock?.().catch(() => {});
+    releaseCodeLock = undefined;
 
     // Attention channel — opt-in only (PA_ATTENTION_ENABLED); quiet:true so a
     // toast/ping info line can never corrupt a caller's stdout contract.
@@ -407,6 +453,7 @@ export async function mintRequest(input: MintRequestInput, deps: BrokerDeps = {}
       conversationId,
     };
   } finally {
+    await releaseCodeLock?.().catch(() => {});
     db.close();
   }
 }
@@ -495,10 +542,6 @@ export async function waitRequest(
 
     for (;;) {
       if (opts.signal?.aborted) return { status: 'aborted' };
-      if (Number.isFinite(expiresAtMs) && Date.now() >= expiresAtMs) {
-        return { status: 'expired' };
-      }
-
       const ir = modules.ledger.getInputRequest(db, brokerRow.tenant_id, brokerRow.task_id, requestId);
       if (ir && ir.status !== 'pending') {
         if (ir.status === 'answered') {
@@ -534,6 +577,10 @@ export async function waitRequest(
         // broker-side expiry (§3.8 defines no third variant).
         return { status: 'expired' };
       }
+      // After the ledger read: an answer typed in time counts, also when this wait looks later.
+      if (Number.isFinite(expiresAtMs) && Date.now() >= expiresAtMs) {
+        return { status: 'expired' };
+      }
 
       if (Date.now() >= deadline) {
         return { status: 'timeout' };
@@ -564,7 +611,8 @@ export async function deliverAnswer(
 
   const { modules, db } = await openModulesAndDb(deps);
   try {
-    const outcome = await modules.answerResume.answerAndResume(
+    // A failed resume is logged by answerAndResume itself, for every caller.
+    await modules.answerResume.answerAndResume(
       db,
       tenant,
       brokerRow.task_id,
@@ -572,18 +620,6 @@ export async function deliverAnswer(
       { kind: 'value', value },
       { routeQueuePath: modules.config.routeQueuePath(), answersDir: modules.config.answersDir() }
     );
-    // Audit-fix wave AF-07 (race 11): the answer is recorded, but a failed
-    // steer append means nothing resumes the waiting worker until the
-    // fallback replays the task. Record it where the census and `pa ref` can
-    // see it. 'no-routed-to' is a standing auth task with no worker to
-    // resume (`pa auth wait` is its consumer), so it is not logged.
-    if (outcome?.steer_skipped_reason === 'append-failed') {
-      log('warn', 'auth-broker', 'answer recorded but the waiting task was not resumed', {
-        requestId,
-        taskId: brokerRow.task_id,
-        reason: 'append-failed',
-      });
-    }
   } finally {
     db.close();
   }
@@ -627,6 +663,45 @@ export async function closeRequest(
   if (row) {
     writeRow({ ...row, status: mark, delivered_at: new Date().toISOString() });
   }
+}
+
+/**
+ * A `pa auth wait` that found the request expired closes its question, so the
+ * task leaves "Needs You" and the worker can post and ask again. A task minted
+ * only to carry the question has no helper, so it ends instead of reading as
+ * running for ever. Writes only while the question is still pending: an answer
+ * arriving in the same second wins, and false is returned.
+ */
+export async function expireWaitedRequest(requestId: string, deps: BrokerDeps = {}): Promise<boolean> {
+  const brokerRow = readRow(requestId);
+  if (!brokerRow) return false;
+  const { tenant_id: tenant, task_id: taskId } = brokerRow;
+  const { modules, db } = await openModulesAndDb(deps);
+  let changed = false;
+  try {
+    db.transaction(() => {
+      changed = db.prepare(
+        "UPDATE input_requests SET status = 'expired', answered_at = ? WHERE request_id = ? AND tenant_id = ? AND status = 'pending'"
+      ).run(new Date().toISOString(), requestId, tenant).changes > 0;
+      const task = modules.ledger.getTask(db, tenant, taskId);
+      if (!changed || task?.state !== 'awaiting_input') return;
+      if (db.prepare("SELECT 1 FROM input_requests WHERE task_id = ? AND status = 'pending'").get(taskId)) return;
+      // mintIntoConversation gives a carrier the question as its request text.
+      if (task.request_text === modules.ledger.getInputRequest(db, tenant, taskId, requestId)?.prompt) {
+        modules.ledger.transitionTask(db, tenant, taskId, 'cancelled', { eventKind: 'task.cancelled' });
+        return;
+      }
+      modules.ledger.transitionTask(db, tenant, taskId, 'running', {
+        eventKind: 'task.progress',
+        eventPayload: { step: 'No answer came in time' },
+      });
+    }).immediate();
+  } finally {
+    db.close();
+  }
+  const row = readRow(requestId);
+  if (changed && row) writeRow({ ...row, status: 'expired', delivered_at: new Date().toISOString() });
+  return changed;
 }
 
 /**

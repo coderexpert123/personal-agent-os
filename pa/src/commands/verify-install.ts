@@ -583,7 +583,7 @@ async function verifyRepoRoot(io: VerifyInstallIo): Promise<string> {
   return io.repoRoot ?? (await repoRootFromModule(__filename));
 }
 
-/** Check 10: PASS = record + matching launcher + all five entries + no legacy
+/** Check 10: PASS = record + matching launcher + every entry + no legacy
  *  entry; WARN = not (fully) installed; FAIL = the installed launcher differs
  *  from the repo copy. */
 export async function busHooksCheck(io: VerifyInstallIo = {}): Promise<VerifyCheck> {
@@ -610,7 +610,7 @@ export async function busHooksCheck(io: VerifyInstallIo = {}): Promise<VerifyChe
     }
     if (missing.length > 0) return { id, status: 'WARN', detail: `bus hook entries missing: ${missing.join(', ')}` };
     if (legacy > 0) return { id, status: 'WARN', detail: `${legacy} legacy per-script bus hook(s) still in settings — re-run the installer to replace them` };
-    return { id, status: 'PASS', detail: 'record, launcher and all five bus hook entries present; no legacy entry' };
+    return { id, status: 'PASS', detail: 'record, launcher and every bus hook entry present; no legacy entry' };
   } catch (err: any) {
     return { id, status: 'FAIL', detail: `bus hooks probe threw: ${err?.message ?? err}` };
   }

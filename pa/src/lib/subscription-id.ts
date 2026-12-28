@@ -3,6 +3,7 @@ import { createHash } from 'crypto';
 import { readFileSync, readdirSync, statSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
+import { vendorCommandEnv } from './vendor-env.js';
 
 /**
  * Which subscription (or API key) each assistant on this machine spends, as a one-way fingerprint.
@@ -44,6 +45,7 @@ function envFileValue(path: string, name: string): string | undefined {
 function runDevinStatus(): string | null {
   const r = spawnSync('devin', ['auth', 'status'], {
     encoding: 'utf8', timeout: 20_000, windowsHide: true, shell: process.platform === 'win32',
+    env: vendorCommandEnv('devin'),
   });
   return r.status === 0 ? r.stdout : null;
 }

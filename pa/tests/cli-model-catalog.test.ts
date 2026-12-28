@@ -19,7 +19,7 @@ import { join } from 'path';
 import { findJob } from '../src/lib/maintenance/registry.js';
 import { catalogContentHealth } from '../src/lib/model-catalog.js';
 import type { MaintenanceJobContext } from '../src/lib/maintenance/types.js';
-import { createTempPaHome, cleanup, createTempConfig } from './helpers.js';
+import { createTempPaHome, cleanup, createTempConfig, createTempSecrets } from './helpers.js';
 
 const NOW = new Date('2026-01-07T07:00:00Z').getTime();
 const ISO_NOW = new Date(NOW).toISOString();
@@ -1632,6 +1632,26 @@ describe('live probes', () => {
     assert.deepEqual(d.details, { 'swe-2-high': { free: true } });
   });
 
+  it('the real probe hands a CLI only the secrets.env keys its worker row names', { skip: process.platform === 'win32' }, async () => {
+    const mod = await loadCatalogMod();
+    await createTempSecrets(home, 'CATALOG_API_KEY=k\n');
+    await writeFile(join(home, 'opencode'), '#!/bin/sh\necho "p/${CATALOG_API_KEY:-none}"\n', { mode: 0o755 });
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${home}:${savedPath}`;
+    process.env.CATALOG_API_KEY = 'k'; // the host process inherited it
+    try {
+      const seen = [];
+      for (const list of [undefined, ['CATALOG_API_KEY']]) {
+        await createTempConfig(home, [{ ...worker('opencode', undefined), ...(list ? { secret_allowlist: list } : {}) }]);
+        seen.push((await mod.buildModelCatalog({ now: NOW, modelsDevFetch: async () => null })).workers['opencode']?.live);
+      }
+      assert.deepEqual(seen, [['p/none'], ['p/k']]);
+    } finally {
+      process.env.PATH = savedPath;
+      delete process.env.CATALOG_API_KEY;
+    }
+  });
+
   it('an empty-parse probe with no cache leaves the worker out (no empty entry)', async () => {
     const mod = await loadCatalogMod();
     await createTempConfig(home, [worker('devin', undefined)]);
@@ -2011,63 +2031,6 @@ describe('output + job run', () => {
 // default field handling (WP-1, Q2): static catalog workers carry a `default`,
 // probe and declared-only workers do not.
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// uncapabilityed flagging (model-capability-SOT WP-4, 2026-10-27): live ids
-// with no capabilities entry in the runtime overlay AND no shipped seed card
-// are listed in the build's detail — they degrade safely and need authoring.
-// ---------------------------------------------------------------------------
-
-describe('uncapabilityed flagging', () => {
-  it('a live id absent from the runtime file AND the shipped seed is flagged', async () => {
-    const mod = await loadCatalogMod();
-    // temp PA_HOME has no model-capabilities.json (runtime is null);
-    // 'glm-6-new' has no shipped seed card.
-    await createTempConfig(home, [worker('newcli', ['glm-6-new'])]);
-    const { detail } = await mod.buildModelCatalogDetailed({ now: NOW, probe: async () => null });
-    assert.ok(detail.uncapabilityed.includes('glm-6-new'), 'uncapabilityed live id is flagged');
-  });
-
-  it('a live id that IS in the shipped seed is NOT flagged', async () => {
-    const mod = await loadCatalogMod();
-    await createTempConfig(home, [worker('newcli', ['glm-5.3'])]);
-    const { detail } = await mod.buildModelCatalogDetailed({ now: NOW, probe: async () => null });
-    assert.equal(detail.uncapabilityed.includes('glm-5.3'), false, 'seed-covered live id is not flagged');
-  });
-
-  it('a live id covered only by the runtime overlay is NOT flagged', async () => {
-    const mod = await loadCatalogMod();
-    await createTempConfig(home, [worker('newcli', ['glm-6-new'])]);
-    await writeFile(
-      join(home, 'model-capabilities.json'),
-      JSON.stringify({
-        version: 1,
-        models: {
-          'glm-6-new': {
-            aliases: [], strengths: { agentic: 0.5 }, latency: 'medium',
-            quotaBurn: 'light', cost: { kind: 'flat', basis: 'quota' }, asOf: '2026-10-27',
-          },
-        },
-      }),
-      'utf8',
-    );
-    const { detail } = await mod.buildModelCatalogDetailed({ now: NOW, probe: async () => null });
-    assert.equal(detail.uncapabilityed.includes('glm-6-new'), false, 'overlay-covered live id is not flagged');
-  });
-
-  it('the job run detail carries uncapabilityed alongside counts and skipped', async () => {
-    const mod = await loadCatalogMod();
-    await createTempConfig(home, [worker('newcli', ['glm-6-new'])]);
-    const job = findJob('cli-model-catalog');
-    assert.ok(job, 'registered job needed for the run test');
-    const result = await job!.run(ctx());
-    const detail = result.detail as Record<string, unknown>;
-    assert.ok(Array.isArray(detail.uncapabilityed), 'detail.uncapabilityed is a list');
-    assert.ok((detail.uncapabilityed as string[]).includes('glm-6-new'));
-    assert.ok(detail.counts, 'counts preserved');
-    assert.ok(Array.isArray(detail.skipped), 'skipped preserved');
-  });
-});
 
 describe('default field handling', () => {
   it('dynamic workers write the Q2 default values', async () => {

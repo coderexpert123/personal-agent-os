@@ -176,7 +176,7 @@ function makeHome(opts: HomeOptions = {}): string {
   return dir;
 }
 
-function makeFixture(home: string): Fixture {
+function makeFixture(home: string, extra: Partial<RouteDeps> = {}): Fixture {
   const dir = mkdtempSync(join(tmpdir(), 'vi-settings-models-db-'));
   const db = openLedger(join(dir, 'ledger.sqlite'));
   const config: VoiceInboxConfig = {
@@ -196,6 +196,7 @@ function makeFixture(home: string): Fixture {
     answersDir: join(dir, 'answers'),
     filesDir: join(dir, 'files'),
     pushStorageDir: join(dir, 'push-storage'),
+    ...extra,
   };
   return {
     dir,
@@ -1665,6 +1666,66 @@ describe('settings models: workers per model', () => {
           assert.equal((await call('PATCH', { workers: { 'claude/sonnet': bad } })).status, 400);
         }
         assert.equal((await call('PATCH', { workers: { 'nope/x': 2 } })).status, 400);
+      });
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+describe('a signed-out assistant can be signed in from the app (AI-597)', () => {
+  const paused = () => ({
+    cooldown_until: new Date(Date.now() + 6 * HOUR).toISOString(),
+    classification: 'auth-error', reason: 'auth',
+  });
+
+  it('only an assistant with a phone sign-in gets the button, and the tap starts that one', async () => {
+    const home = makeHome({
+      configYaml: 'workers:\n  - name: codex\n    command: codex\n    args: []\n  - name: opencode\n    command: opencode\n    args: []\n',
+      quota: {},
+      rateLimits: { codex: paused(), opencode: paused() },
+    });
+    const started: string[] = [];
+    let reason: string | undefined;
+    const fx = makeFixture(home, {
+      startSignin: async (worker: string) => {
+        started.push(worker);
+        return reason === undefined ? { spawned: true } : { spawned: false, reason };
+      },
+    });
+    try {
+      await withHome(home, async () => {
+        const auth = authToken(fx);
+        const snap = snapshotOf(await fx.handle(req('GET', '/api/v1/settings/models', { auth })));
+        assert.equal(workerOf(snap, 'codex').status.kind, 'signed-out');
+        assert.equal(workerOf(snap, 'codex').can_sign_in, true);
+        assert.equal(workerOf(snap, 'opencode').status.kind, 'signed-out');
+        assert.equal(workerOf(snap, 'opencode').can_sign_in, undefined);
+
+        const tap = (json: unknown) => fx.handle(req('POST', '/api/v1/settings/models/signin', { auth, json }));
+        assert.deepEqual((await tap({ worker: 'codex' })).body, { ok: true });
+        assert.deepEqual(started, ['codex']);
+        reason = 'live-request';
+        assert.deepEqual((await tap({ worker: 'codex' })).body, { ok: true, already: true });
+        reason = 'spawn-error';
+        assert.equal((await tap({ worker: 'codex' })).status, 503);
+        for (const bad of [{ worker: 'opencode' }, { worker: 7 }, {}]) {
+          assert.equal((await tap(bad)).status, 400);
+        }
+        assert.equal(started.length, 3, 'a refused request starts nothing');
+      });
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('without a sign-in starter the tap is unavailable', async () => {
+    const home = makeHome();
+    const fx = makeFixture(home);
+    try {
+      await withHome(home, async () => {
+        const res = await fx.handle(req('POST', '/api/v1/settings/models/signin', { auth: authToken(fx), json: { worker: 'codex' } }));
+        assert.equal(res.status, 503);
       });
     } finally {
       fx.cleanup();

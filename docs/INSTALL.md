@@ -152,8 +152,8 @@ Delivery floor: `~/.pa/outbox/` is created by S4 regardless.
 wants the assistant to use it, they paste the key to you once. Write it as
 `MY_PROVIDER_API_KEY=<the pasted key>` on its own line in
 `~/.pa/secrets.env`. Then add the name `MY_PROVIDER_API_KEY` to the
-`secret_allowlist` of the matching worker row in `~/.pa/config.yaml`, so
-only that worker sees it. Never print the key back in your report.
+`secret_allowlist` of the matching worker row in `~/.pa/config.yaml`. A
+worker with no list receives no key. Never print the key back in your report.
 
 **S5a — Start the inbox and pair it.** The web inbox server is
 required. It serves the app and delivers the answers. Start it as a background
@@ -333,6 +333,6 @@ hooks silently degrade. Pan-OS checklist (macOS, Windows, ubuntu):
 
 ## Provision ladder
 
-Agent-dev detail for §3's flow (implementation in `pa/src/lib/provision.ts`). All IO is injected (`ProvisionIo`), so the ladder is unit-testable headless; key collisions route into the ask stage from `KeyCollisionError` — never an overwrite. Generated config passes `assertNoOperatorPaths`. Scripting note: the ask flow creates a fresh readline interface per question on shared stdin, so an all-at-once piped stdin is buffered by the first interface and every later ask starves (on Windows the ladder dies); `pa/scripts/install_trial.sh` paces one `no` per 0.4 s as the workaround. No headless provision path yet.
+Agent-dev detail for §3's flow (implementation in `pa/src/lib/provision.ts`). All IO is injected (`ProvisionIo`), so the ladder is unit-testable headless; key collisions route into the ask stage from `KeyCollisionError` — never an overwrite. Generated config passes `assertNoOperatorPaths`. Unattended: `pa init --provision --answers <file>` reads a YAML file with `yes` or `no` for each of `connect`, `hooks`, `keep_settings`, `harness`, `free_tiers` and `keep_copy` (one answer covers every CLI). A missing or unknown key is refused before anything is written.
 
 Provision also offers claude hooks (one ask); `applyAdditive` appends arrays (`priorArrayLength`) and each apply keeps its own undo snapshot.

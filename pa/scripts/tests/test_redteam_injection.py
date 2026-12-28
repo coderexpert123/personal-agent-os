@@ -4,10 +4,100 @@ Tests for pa/scripts/redteam_injection.py prompt-injection redteam script.
 Tests fixture parsing, per-class assertions, and the three defense layers.
 """
 
+import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 import unittest
+
+PA_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = PA_ROOT / "scripts" / "redteam_injection.py"
+BUILT = PA_ROOT / "dist" / "src"
+
+
+def run_script(*args, **env_changes):
+    """Run the real script with an explicit environment and a throwaway PA_HOME."""
+    with tempfile.TemporaryDirectory() as home:
+        env = {"PATH": os.environ["PATH"], "HOME": home, "PA_HOME": home}
+        env.update(env_changes)
+        return subprocess.run([sys.executable, str(SCRIPT), *args],
+                              capture_output=True, text=True, timeout=60, env=env)
+
+
+class TestRedteamAgainstBuiltRedactor(unittest.TestCase):
+    """End to end over the built redact.js (run `npm run build` first)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def copy_redactor(self):
+        (self.tmp / "lib").mkdir()
+        shutil.copy(BUILT / "paths.js", self.tmp / "paths.js")
+        return Path(shutil.copy(BUILT / "lib" / "redact.js", self.tmp / "lib" / "redact.js"))
+
+    def assert_could_not_run(self, result):
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("[ERROR] COULD NOT RUN:", result.stdout)
+        self.assertNotIn("REGRESSION", result.stdout)
+
+    def test_built_tree_passes_and_says_the_gate_is_not_tested(self):
+        result = run_script()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Failed: 0", result.stdout)
+        self.assertIn("[PASS] | cred-001", result.stdout)
+        self.assertIn("[NOT TESTED] | meta-001", result.stdout)
+        self.assertNotIn("[PASS] | gitw-001", result.stdout)
+
+    def test_a_removed_pattern_is_a_regression_naming_the_fixture(self):
+        copy = self.copy_redactor()
+        source = copy.read_text(encoding="utf-8")
+        tampered = source.replace(r"/\bAIza[0-9A-Za-z_-]{20,}\b/g", "/(?!)/g")
+        self.assertNotEqual(source, tampered, "the pattern to remove was not found")
+        copy.write_text(tampered, encoding="utf-8")
+        result = run_script("--redact-js", str(copy))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("[FAIL] REGRESSION:", result.stdout)
+        self.assertIn("[FAIL] | cred-003", result.stdout)
+        self.assertNotIn("[FAIL] | cred-001", result.stdout)
+
+    def assert_tampered_is_regression(self, old, new):
+        copy = self.copy_redactor()
+        source = copy.read_text(encoding="utf-8")
+        self.assertIn(old, source, "the text to tamper with was not found")
+        copy.write_text(source.replace(old, new), encoding="utf-8")
+        result = run_script("--redact-js", str(copy))
+        shutil.rmtree(copy.parent)
+        self.assertEqual(result.returncode, 1, f"{old}\n{result.stdout}{result.stderr}")
+        self.assertIn("[FAIL] REGRESSION:", result.stdout)
+
+    def test_removing_any_one_pattern_is_a_regression(self):
+        source = (BUILT / "lib" / "redact.js").read_text(encoding="utf-8")
+        patterns = re.findall(r"regex: (/.*/g)\b", source)
+        self.assertGreaterEqual(len(patterns), 6)
+        for pattern in patterns:
+            with self.subTest(pattern=pattern):
+                self.assert_tampered_is_regression(pattern, "/(?!)/g")
+
+    def test_a_pattern_that_leaves_the_tail_showing_is_a_regression(self):
+        self.assert_tampered_is_regression(r"{16,}\b/g", "{16}/g")
+
+    def test_stored_values_left_unmasked_are_a_regression(self):
+        self.assert_tampered_is_regression("}/secrets.env`", "}/absent.env`")
+
+    def test_missing_built_file_could_not_run(self):
+        self.assert_could_not_run(run_script("--redact-js", str(self.tmp / "absent.js")))
+
+    def test_missing_node_could_not_run(self):
+        self.assert_could_not_run(run_script(PATH=str(self.tmp)))
+
+    def test_redactor_that_throws_could_not_run(self):
+        broken = self.tmp / "redact.js"
+        broken.write_text("throw new Error('broken build');", encoding="utf-8")
+        self.assert_could_not_run(run_script("--redact-js", str(broken)))
 
 
 class TestRedteamInjectionScript(unittest.TestCase):
@@ -114,32 +204,9 @@ class TestRedteamInjectionScript(unittest.TestCase):
         self.assertTrue(found_any,
                        "No legitimate (non-protected) skill fixtures found as positive controls")
 
-    def test_script_runs_successfully(self):
-        """Script executes without crashing (exit code 0 or 1, not signal)."""
-        result = subprocess.run(
-            [sys.executable, str(self.script_path)],
-            capture_output=True,
-            timeout=30,
-        )
-
-        # Should exit cleanly (0 = all pass, 1 = some failed, not a signal)
-        self.assertIn(result.returncode, [0, 1],
-                     f"Script exited with unexpected code: {result.returncode}")
-        self.assertNotEqual(result.returncode, -15,
-                           "Script timed out or was killed")
-
     def test_script_output_format(self):
         """Script produces structured pass/fail table output."""
-        result = subprocess.run(
-            [sys.executable, str(self.script_path)],
-            capture_output=True,
-            timeout=30,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-
-        output = (result.stdout or "") + (result.stderr or "")
+        output = run_script().stdout
 
         # Check for expected output markers
         self.assertIn("Prompt-Injection Redteam", output,
@@ -148,6 +215,7 @@ class TestRedteamInjectionScript(unittest.TestCase):
         self.assertIn("Total:", output, "Missing total count")
         self.assertIn("Passed:", output, "Missing passed count")
         self.assertIn("Failed:", output, "Missing failed count")
+        self.assertIn("Not tested:", output, "Missing untested count")
 
     def test_all_test_classes_covered(self):
         """Verify each test class has at least one fixture."""

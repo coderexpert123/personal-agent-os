@@ -17,6 +17,7 @@ import { CannotCheck, checkRulesets, ghReady, readLiveKeys, type LiveRulesets } 
 import { getStatus, StatusError } from './status.js';
 import { loadState, type DetectorState } from './detector-state.js';
 import { lsRemoteTip, runGit, scriptsDir, type FlowContext } from './run-git.js';
+import { processCreationWithin, type ProcessRecord } from '../../process-tree.js';
 
 // ------------------------------------------------------------------------------------ subjects ----
 /** The page subjects of 2.12 (exact prefixes). None may be demoted by alert-demotion.ts. */
@@ -491,15 +492,60 @@ export function resumeNow(ctx: FlowContext): boolean {
   return j && inFlight(j.doc) ? spawnCadence(ctx, ['--resume', j.path]) : false;
 }
 
-/** Recovery of `no-terminal`: stop the runner's process group and write the terminal row. */
-export function stopRunner(ctx: FlowContext, night: string, now: Date): void {
+/** A process recorded at a flow start may be this far from the recorded stamp
+ *  and still be the same process. Wider than the exact stamp because the
+ *  journal/write follows the spawn by a few milliseconds; narrower windows do
+ *  not matter in practice because a reused pid is created after the original
+ *  exits. */
+export const FLOW_STARTED_PID_SLACK_MS = 2 * 60 * 1000;
+
+export type StartedPidIdentity = 'verified' | 'reused' | 'unknown';
+
+/** Identity of the process now holding a pid recorded at a flow start.
+ *  `verified` means creation-time evidence matches the recorded start;
+ *  `reused` means positive evidence proves a later/earlier holder;
+ *  `unknown` means there is no evidence and a stop path must not signal. */
+export function startedPidIdentity(
+  pid: number,
+  startedMs: number,
+  snapshot: ReadonlyMap<number, ProcessRecord> | undefined,
+): StartedPidIdentity {
+  if (!Number.isFinite(startedMs) || startedMs <= 0) return 'unknown';
+  if (!snapshot || snapshot.size === 0) return 'unknown';
+  const rec = snapshot.get(pid);
+  if (rec?.createdMs === undefined) return 'unknown';
+  return processCreationWithin(rec, startedMs, FLOW_STARTED_PID_SLACK_MS) ? 'verified' : 'reused';
+}
+
+export interface StopRunnerDeps {
+  /** Fresh process evidence for the ownership check. Undefined/empty = unknown, never permission to signal. */
+  snapshot?: ReadonlyMap<number, ProcessRecord>;
+  /** Test seam. Production terminates the runner's process group on POSIX and its pid on Windows. */
+  kill?: (pid: number) => void;
+}
+
+/** Recovery of `no-terminal`: stop the runner's process group and write the terminal row.
+ *  The signal is sent only when creation-time evidence verifies the pid as the run that wrote the
+ *  journal; a process that inherited the number after the runner died is left alone. When
+ *  evidence is missing the night row is left unwritten so the ladder pages instead of hiding a live runner. */
+export function stopRunner(ctx: FlowContext, night: string, now: Date, deps: StopRunnerDeps = {}): void {
   const j = readJournals(ctx)[0];
   const pid = j?.doc.pid;
-  if (j && inFlight(j.doc) && typeof pid === 'number' && pid > 1 && pidAlive(pid)) {
-    try { process.kill(process.platform === 'win32' ? pid : -pid, 'SIGTERM'); } catch { try { process.kill(pid, 'SIGTERM'); } catch { /* gone */ } }
+  const kill = deps.kill ?? ((target: number): void => {
+    try { process.kill(process.platform === 'win32' ? target : -target, 'SIGTERM'); } catch { try { process.kill(target, 'SIGTERM'); } catch { /* gone */ } }
+  });
+  let withheld: StartedPidIdentity | null = null;
+  if (j && inFlight(j.doc)) {
+    if (typeof pid !== 'number' || pid <= 1) withheld = 'unknown';
+    else if (pidAlive(pid)) {
+      const identity = startedPidIdentity(pid, j.doc.startedAtMs ?? 0, deps.snapshot);
+      if (identity === 'verified') kill(pid);
+      else withheld = identity;
+    }
   }
+  if (withheld === 'unknown') return;
   const disp = readNights(ctx.paHome).filter((r) => r.night === night && r.event === 'dispatched').pop();
-  appendNight(ctx.paHome, { v: 1, night, event: 'terminal', at: isoOf(now), runId: disp?.runId ?? 'none', result: 'STOPPED', class: 'major', reason: 'detector-unrecovered', detail: null });
+  appendNight(ctx.paHome, { v: 1, night, event: 'terminal', at: isoOf(now), runId: disp?.runId ?? 'none', result: 'STOPPED', class: 'major', reason: 'detector-unrecovered', detail: withheld === 'reused' ? 'pid-reused' : null });
 }
 
 // ---------------------------------------------------------------------------------------- ladder ----

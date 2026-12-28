@@ -25,11 +25,17 @@ import java.io.OutputStream;
  *
  * Every method is called from a JS-bridge thread and must never throw back
  * into the page.
+ *
+ * Android gives this object to every frame, answer cards included. A method
+ * that changes anything therefore takes the main frame's page key (BridgeKey)
+ * and does nothing without it.
  */
 public class NativeBridge {
 
   private static final String TAG = "VoiceInbox";
   private static final long MAX_BYTES = 25L * 1024 * 1024;
+  /** onResume follows the answer and starts the listening. */
+  private static final int ASK_WAKE_MIC = 4;
 
   private final Activity activity;
 
@@ -37,9 +43,21 @@ public class NativeBridge {
     this.activity = activity;
   }
 
+  private boolean own(String key) {
+    MainActivity m = main();
+    return m != null && BridgeKey.matches(m.bridgeKey, key);
+  }
+
+  /** Tells the page that the methods below want its key. */
+  @JavascriptInterface
+  public boolean bridgeGuarded() {
+    return true;
+  }
+
   /** base64 is the blob's bytes without the data-URL prefix. */
   @JavascriptInterface
-  public void saveBlob(String name, String base64) {
+  public void saveBlob(String name, String base64, String key) {
+    if (!own(key)) return;
     String safe = sanitizeName(name);
     try {
       byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
@@ -60,7 +78,8 @@ public class NativeBridge {
   }
 
   @JavascriptInterface
-  public void saveFailed(String message) {
+  public void saveFailed(String message, String key) {
+    if (!own(key)) return;
     toast(message == null || message.isEmpty() ? "Could not save the file." : message);
   }
 
@@ -85,7 +104,8 @@ public class NativeBridge {
    *  plus engine versions, so a persistent "would not start" is diagnosable
    *  from one screenshot. Must never throw back into the page. */
   @JavascriptInterface
-  public void micFailed(String name, String message) {
+  public void micFailed(String name, String message, String key) {
+    if (!own(key)) return;
     StringBuilder sb = new StringBuilder("Mic could not start");
     if (message != null && !message.isEmpty()) {
       String m = message;
@@ -167,11 +187,11 @@ public class NativeBridge {
 
   // --- Dictation bubble (PWA settings toggle; FEATURE-NOTES 2026-11-02) ------
 
-  /** The bubble works on every supported API level (minSdk 26). Never throws. */
+  /** The bubble works on every supported API level (minSdk 26); a family build has none. Never throws. */
   @JavascriptInterface
   public boolean dictationBubbleSupported() {
     try {
-      return true;
+      return AppParts.phoneControl(activity);
     } catch (Exception e) {
       return false;
     }
@@ -198,7 +218,8 @@ public class NativeBridge {
    * throws back into the page.
    */
   @JavascriptInterface
-  public boolean setDictationBubbleEnabled(boolean on) {
+  public boolean setDictationBubbleEnabled(boolean on, String key) {
+    if (!own(key)) return dictationBubbleEnabled();
     try {
       if (on) {
         if (!android.provider.Settings.canDrawOverlays(activity)) {
@@ -243,15 +264,68 @@ public class NativeBridge {
     }
   }
 
-  /** The settings row's switch; returns what is in force now. Never throws back into the page. */
+  /**
+   * The settings row's switch; returns what is in force now. Off takes effect at
+   * once; on only after a tap in the app's own dialog, which the page hears of
+   * later (__viLiveAccessChanged). Never throws back into the page.
+   */
   @JavascriptInterface
-  public boolean setLiveModeFullAccess(boolean on) {
+  public boolean setLiveModeFullAccess(boolean on, String key) {
+    if (!own(key)) return liveModeFullAccess();
     try {
-      LiveModeService.setFullAccess(activity, on);
+      final MainActivity m = main();
+      if (!on) {
+        LiveModeService.setFullAccess(activity, false);
+      } else if (!liveModeFullAccess()) {
+        activity.runOnUiThread(new Runnable() {
+          @Override
+          public void run() {
+            try {
+              m.askLiveFullAccess();
+            } catch (Exception e) {
+              Log.w(TAG, "full access dialog failed", e);
+            }
+          }
+        });
+      }
     } catch (Exception e) {
       Log.w(TAG, "setLiveModeFullAccess failed", e);
     }
     return liveModeFullAccess();
+  }
+
+  /** "Hey buddy": "on" or "off"; "" when this build has no wake part. */
+  @JavascriptInterface
+  public String wakeMode() {
+    try {
+      return AppParts.wake(activity) ? WakeService.mode(activity) : "";
+    } catch (Exception e) {
+      return "";
+    }
+  }
+
+  /** The settings switch; asks for the microphone when it is missing. Returns what is set now. */
+  @JavascriptInterface
+  public String setWakeMode(String mode, String key) {
+    if (!own(key)) return wakeMode();
+    try {
+      WakeService.setMode(activity, mode);
+      if (!"off".equals(WakeService.mode(activity)) && !micPermissionGranted()) {
+        activity.runOnUiThread(new Runnable() {
+          @Override
+          public void run() {
+            try {
+              activity.requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, ASK_WAKE_MIC);
+            } catch (Exception e) {
+              Log.w(TAG, "microphone question failed", e);
+            }
+          }
+        });
+      }
+    } catch (Exception e) {
+      Log.w(TAG, "setWakeMode failed", e);
+    }
+    return wakeMode();
   }
 
   /** The installed app's version name, for the Settings about-row. Never throws. */
@@ -293,9 +367,9 @@ public class NativeBridge {
   /** The page asked for a sign-in (its 401 path). Opens the system browser —
    *  UI work, so it runs on the UI thread. Never throws into the page. */
   @JavascriptInterface
-  public void signIn() {
+  public void signIn(String key) {
     final MainActivity m = main();
-    if (m == null) return;
+    if (m == null || !own(key)) return;
     activity.runOnUiThread(new Runnable() {
       @Override
       public void run() {
@@ -310,9 +384,9 @@ public class NativeBridge {
 
   /** The About pane's "Switch profile" button. UI thread (opens a dialog). */
   @JavascriptInterface
-  public void openProfileSwitcher() {
+  public void openProfileSwitcher(String key) {
     final MainActivity m = main();
-    if (m == null) return;
+    if (m == null || !own(key)) return;
     activity.runOnUiThread(new Runnable() {
       @Override
       public void run() {
@@ -343,7 +417,8 @@ public class NativeBridge {
    *  current unknown, nothing done.
    *  Never throws. */
   @JavascriptInterface
-  public boolean switchToNextProfile() {
+  public boolean switchToNextProfile(String key) {
+    if (!own(key)) return false;
     try {
       MainActivity m = main();
       return m != null && m.switchToNextProfile();

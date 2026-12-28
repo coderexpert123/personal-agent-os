@@ -12,6 +12,7 @@ Tests cover:
 """
 
 import json
+from types import SimpleNamespace
 
 import os
 
@@ -594,8 +595,6 @@ class TestWeeklyDigest(unittest.TestCase):
                 weekly_digest.get_slo_summary = lambda *a, **k: "bot-reply-delivery:OK"
                 weekly_digest.get_rules_summary = lambda *a, **k: {
                     "ok": True,
-                    "new_violations": 0,
-                    "violations_7d": [],
                     "pending_rules": [{"id": "rule-feedback-9", "key": "k", "text": "t"}],
                 }
                 weekly_digest.read_secrets_due = lambda *a, **k: []
@@ -702,7 +701,7 @@ class TestWeeklyDigest(unittest.TestCase):
         result = weekly_digest.compose_digest(
             [], {"skipped": [], "shed": []}, [],
             alert_census=None,
-            rules_summary={"ok": True, "new_violations": 0, "violations_7d": [],
+            rules_summary={"ok": True,
                            "pending_rules": []},
             slo_line="bot-reply-delivery:OK | daily-mail-brief:OK",
             feature_count=0,
@@ -998,38 +997,26 @@ class TestWeeklyDigest(unittest.TestCase):
             "1 background check paused itself after repeated failures: flaky-job.",
         ]
 
-    def test_rules_lines_plain_text_and_omissions(self):
-        """Rules section: count line + escalated bullets + plain pending lines;
-        all-zero → omitted; failed source (None / ok False) → omitted; no raw
-        commands or ids in the visible text (ids ride the keyboard payload)."""
-        summary = {
-            "ok": True,
-            "new_violations": 2,
-            "violations_7d": [
-                {"key": "no-unreviewed-pushes", "count": 3, "rule_id": "rule-9"},
-                {"key": "one-off-violation", "count": 1, "rule_id": "rule-8"},
-            ],
-            "pending_rules": [
-                {"id": "rule-feedback-9", "key": "standup-notes",
-                 "text": "Always attach notes to the standup update."},
-            ],
-        }
-        lines = weekly_digest.rules_lines(summary)
+    def test_rules_summary_is_the_pending_rules_from_the_rule_list(self):
+        """The digest reads `pa rules list --json` and names only rules waiting for approval."""
+        rows = [
+            {"id": "rule-feedback-9", "key": "standup-notes", "status": "pending", "superseded_by": None,
+             "text": "Always attach notes to the standup update."},
+            {"id": "rule-9", "key": "old", "status": "active", "superseded_by": None, "text": "x"},
+            {"id": "rule-8", "key": "gone", "status": "pending", "superseded_by": "rule-9", "text": "y"},
+        ]
+
+        def runner(cmd):
+            assert cmd[-3:] == ["rules", "list", "--json"], cmd
+            return SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
+
+        lines = weekly_digest.rules_lines(weekly_digest.get_rules_summary(runner=runner))
         assert lines == [
             "## Rules",
-            "2 new rule violations this week.",
-            "- `no-unreviewed-pushes` broke 3 times this week — consider replacing the rule.",
             '- `standup-notes`: "Always attach notes to the standup update." — waiting for your approval.',
         ]
-        rendered = "\n".join(lines)
-        for fragment in ("pa rules accept", "pa rules supersede", "rule-feedback-9", "rule-9"):
-            assert fragment not in rendered, f"raw id/command leaked: {fragment}"
-
-        assert weekly_digest.rules_lines(
-            {"ok": True, "new_violations": 0, "violations_7d": [], "pending_rules": []}
-        ) == []
+        assert weekly_digest.rules_lines({"ok": True, "pending_rules": []}) == []
         assert weekly_digest.rules_lines(None) == []
-        assert weekly_digest.rules_lines({"ok": False}) == []
 
     def test_compose_digest_full_shape_order(self):
         """Sections render in spec order, each only with content."""
@@ -1050,8 +1037,8 @@ class TestWeeklyDigest(unittest.TestCase):
             maintenance,
             [{"job": "broken-skill", "consecutiveFailures": 2}],
             alert_census=alert_census,
-            rules_summary={"ok": True, "new_violations": 1, "violations_7d": [],
-                           "pending_rules": []},
+            rules_summary={"ok": True, "pending_rules": [
+                {"id": "r1", "text": "Answer in plain words"}]},
             slo_line="bot-reply-delivery:EXHAUSTED",
             feature_count=2,
         )
@@ -1577,7 +1564,7 @@ class TestWeeklyDigest(unittest.TestCase):
         result = weekly_digest.compose_digest(
             [], {"skipped": [], "shed": []}, [],
             alert_census=None,
-            rules_summary={"ok": True, "new_violations": 0, "violations_7d": [],
+            rules_summary={"ok": True,
                            "pending_rules": []},
             slo_line="bot-reply-delivery:OK | daily-mail-brief:OK",
             feature_count=0,

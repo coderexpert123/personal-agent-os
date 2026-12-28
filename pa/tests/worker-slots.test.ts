@@ -9,6 +9,7 @@ import { acquireWorkerSlot, workerSlotCount, executeWorker } from '../src/worker
 import { _setDepsForTest, _resetForTest } from '../src/lib/dynamic-slots.js';
 import { getWorkerCooldown, clearRateLimitCache } from '../src/rate-limits.js';
 import { createTempPaHome, createTempSecrets, cleanup } from './helpers.js';
+import { claimModelSlot, releaseModelSlot, readModelConcurrency, effectiveCap } from '../src/lib/model-concurrency.js';
 import type { WorkerConfig } from '../src/types.js';
 
 const heldSlots = new Set<string>();
@@ -180,7 +181,8 @@ describe('S8 fault cooldown', () => {
     await cleanup(tempDir);
   });
 
-  it('an error-loop kill leaves a fault cooldown for the worker', async () => {
+  /** Runs the real executeWorker over an agy stream that trips the error-loop guard. */
+  async function errorLoopKill(): Promise<void> {
     // Mirrors worker-exec-agy-error-loop.test.ts's known-bad case: the
     // AGY_ERROR_LOOP_THRESHOLD (2) consecutive error_message step_update
     // events with no usable output in between fires the guard (this stream
@@ -219,33 +221,58 @@ describe('S8 fault cooldown', () => {
 
       const result = await executeWorker(worker, 'test prompt', { timeout: 10 });
       assert.equal(result.success, false, 'a run stuck in the error loop must be reported as a failure');
-
-      // recordRateLimit is fired with `void` (fire-and-forget) from
-      // killWithMessage, so the cooldown write can still be in flight when
-      // executeWorker's own promise resolves — poll instead of asserting
-      // immediately.
-      const deadline = Date.now() + 5000;
-      let cooldown = await getWorkerCooldown('agy');
-      while (!cooldown && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 50));
-        cooldown = await getWorkerCooldown('agy');
-      }
-      assert.ok(cooldown, 'expected a fault cooldown row for agy to appear');
-      // 2026-09-21: recordWorkerFault stamps the REAL kill reason under a
-      // [worker-fault] tag (was the frozen '[error-loop] agy-error-loop'), and
-      // the cooldown escalates per consecutive kill — the streak lives in
-      // worker-fault-streaks.json, not on the cooldown entry.
-      assert.match(cooldown!.reason, /^\[worker-fault\] Killed: agy-error-loop/);
-      const { getWorkerFaultStreak } = await import('../src/rate-limits.js');
-      const streakDeadline = Date.now() + 5000;
-      let streak = await getWorkerFaultStreak('agy');
-      while (streak === 0 && Date.now() < streakDeadline) {
-        await new Promise((r) => setTimeout(r, 50));
-        streak = await getWorkerFaultStreak('agy');
-      }
-      assert.equal(streak, 1);
     } finally {
       await rm(scriptPath, { force: true }).catch(() => {});
     }
+  }
+
+  it('an error-loop kill leaves a fault cooldown for the worker', async () => {
+    await errorLoopKill();
+
+    // recordRateLimit is fired with `void` (fire-and-forget) from
+    // killWithMessage, so the cooldown write can still be in flight when
+    // executeWorker's own promise resolves — poll instead of asserting
+    // immediately.
+    const deadline = Date.now() + 5000;
+    let cooldown = await getWorkerCooldown('agy');
+    while (!cooldown && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      cooldown = await getWorkerCooldown('agy');
+    }
+    assert.ok(cooldown, 'expected a fault cooldown row for agy to appear');
+    // 2026-09-21: recordWorkerFault stamps the REAL kill reason under a
+    // [worker-fault] tag (was the frozen '[error-loop] agy-error-loop'), and
+    // the cooldown escalates per consecutive kill — the streak lives in
+    // worker-fault-streaks.json, not on the cooldown entry.
+    assert.match(cooldown!.reason, /^\[worker-fault\] Killed: agy-error-loop/);
+    const { getWorkerFaultStreak } = await import('../src/rate-limits.js');
+    const streakDeadline = Date.now() + 5000;
+    let streak = await getWorkerFaultStreak('agy');
+    while (streak === 0 && Date.now() < streakDeadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      streak = await getWorkerFaultStreak('agy');
+    }
+    assert.equal(streak, 1);
+  });
+
+  const capOf = async (): Promise<number> => effectiveCap(await readModelConcurrency(), 'agy-default');
+
+  it('an error-loop kill in a crowd halves the parallel limit of that model', async () => {
+    const other = await claimModelSlot('agy-default', { writer: 'other-run', waitMs: 200 });
+    assert.ok(other, 'a second run holds the same model');
+    try {
+      await errorLoopKill();
+      const deadline = Date.now() + 5000;
+      while (await capOf() !== 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+      assert.equal(await capOf(), 1);
+    } finally {
+      releaseModelSlot(other);
+    }
+  });
+
+  it('an error-loop kill of a lone run lowers nothing', async () => {
+    await errorLoopKill();
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(await capOf(), 3);
   });
 });

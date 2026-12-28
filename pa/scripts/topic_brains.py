@@ -50,9 +50,15 @@ DORMANT_MS = 30 * 24 * 3600
 # shortened a lane brain (Inbox reached 37 KB here, 217 KB on the other install).
 BRAIN_BUDGET_BYTES = 8192
 MAX_TRIMS_PER_RUN = 5
+# Counted apart: most nights fill all five trims, so folds sharing them never ran.
+MAX_FOLDS_PER_RUN = 3
 MIN_TRIMMED_BYTES = 400
 _LANE_BRAIN_KEY_RE = re.compile(r'^0_\d+$')
 _ANY_STAMP_RE = re.compile(r'<!-- topic-brain:.*?-->\n*', re.DOTALL)
+_CENTRAL_LINE_RE = re.compile(r'^Central brain: .*CLAUDE\.md — framework truths and routing.*$')
+# History of retired topics, appended whole on 2026-12-06. It runs to the next
+# `## ` heading; the nightly trim folds it into the brain's own sections.
+_RETIRED_SECTION_RE = re.compile(r'^## Retired topic history.*?(?=^## |\Z)', re.MULTILINE | re.DOTALL)
 OLDER_DETAIL_PREFIX = 'Older detail:'
 
 
@@ -303,13 +309,15 @@ def read_brain_text(brain_path: str) -> Optional[str]:
 
 
 def plan_trims(paths: Dict[str, str], topic_names: Dict[str, str], taken: Set[str]) -> List[Dict]:
-    """The largest operator lane brains over budget, at most MAX_TRIMS_PER_RUN.
+    """Operator lane brains over budget (at most MAX_TRIMS_PER_RUN), then smaller
+    ones still holding retired-topic history (at most MAX_FOLDS_PER_RUN), each
+    largest first.
 
     The worker writes a shorter version to draftPath and never touches BRAIN.md;
     finalize() swaps it in (apply_trims). Stale drafts are cleared here.
     """
     shutil.rmtree(paths['trims_dir'], ignore_errors=True)
-    over = []
+    over, folds = [], []
     for entry in os.listdir(paths['topic_brains_dir']):
         brain_path = os.path.join(paths['topic_brains_dir'], entry, 'BRAIN.md')
         if not _LANE_BRAIN_KEY_RE.match(entry) or entry in taken or not os.path.isfile(brain_path):
@@ -320,8 +328,12 @@ def plan_trims(paths: Dict[str, str], topic_names: Dict[str, str], taken: Set[st
         size = len(text.encode('utf-8'))
         if size > BRAIN_BUDGET_BYTES:
             over.append((size, entry, brain_path, text))
-    over.sort(key=lambda o: (-o[0], o[1]))
-    if over:
+        elif _RETIRED_SECTION_RE.search(text):
+            folds.append((size, entry, brain_path, text))
+    for found in (over, folds):
+        found.sort(key=lambda o: (-o[0], o[1]))
+    picked = over[:MAX_TRIMS_PER_RUN] + folds[:MAX_FOLDS_PER_RUN]
+    if picked:
         os.makedirs(paths['trims_dir'], exist_ok=True)
     return [{
         'topicKey': entry,
@@ -331,7 +343,7 @@ def plan_trims(paths: Dict[str, str], topic_names: Dict[str, str], taken: Set[st
         'budgetBytes': BRAIN_BUDGET_BYTES,
         'draftPath': os.path.join(paths['trims_dir'], f'{entry}.md'),
         'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
-    } for size, entry, brain_path, text in over[:MAX_TRIMS_PER_RUN]]
+    } for size, entry, brain_path, text in picked]
 
 
 def apply_trims(trims: List[Dict]) -> List[Dict]:
@@ -353,15 +365,22 @@ def apply_trims(trims: List[Dict]) -> List[Dict]:
         body = '\n'.join(l for l in body.split('\n') if not l.startswith(OLDER_DETAIL_PREFIX)).strip()
         size, before = len(body.encode('utf-8')), len((live or '').encode('utf-8'))
         stamp = _ANY_STAMP_RE.search(live or '')
+        # A small note may fold to under the floor, but not to next to nothing:
+        # that is a draft the worker never finished.
+        floor = min(MIN_TRIMMED_BYTES, before // 20)
         refusal = None
         if live is None or hashlib.sha256(live.encode('utf-8')).hexdigest() != trim.get('sha256'):
             refusal = 'the brain changed since the plan'
         elif not body.startswith('# '):
             refusal = 'the draft has no title line'
-        elif size < MIN_TRIMMED_BYTES:
+        elif size < floor:
             refusal = f'the draft is only {size} bytes'
         elif size > BRAIN_BUDGET_BYTES * 3 // 2 or size >= before:
             refusal = f'the draft is still {size} bytes'
+        elif _RETIRED_SECTION_RE.search(body):
+            refusal = 'the draft still has the retired topic history'
+        elif _RETIRED_SECTION_RE.search(live) and not index_summary(body):
+            refusal = 'the draft has no summary line'
         else:
             copy_name = f'BRAIN-{datetime.now(_local_tz()).strftime("%Y-%m-%d-%H%M%S")}.md'
             history_dir = os.path.join(os.path.dirname(brain_path), 'history')
@@ -1034,7 +1053,8 @@ def write_atomically(content: str, path: str) -> bool:
     """Write content to path atomically using temp file + os.replace."""
     try:
         temp_path = path + '.tmp'
-        with open(temp_path, 'w', encoding='utf-8') as f:
+        # newline='\n': text mode would turn every brain CRLF on Windows.
+        with open(temp_path, 'w', encoding='utf-8', newline='\n') as f:
             f.write(content)
         os.replace(temp_path, path)
         return True
@@ -1043,36 +1063,76 @@ def write_atomically(content: str, path: str) -> bool:
         return False
 
 
-def backfill_parent_link(brain_path: str, repo_root: str) -> bool:
-    """Backfill parent-link line to BRAIN.md (idempotent, spec §3.6).
+def index_summary(content: str) -> Optional[str]:
+    """The first `> Summary:` line that describes this topic: one inside an
+    `Absorbed from` block (a topic merge writes it at level 2, the retired
+    history holds it at level 4) describes another one.
+    """
+    absorbed = 0  # heading level of the open `Absorbed from` block
+    for line in content.split('\n'):
+        heading = re.match(r'(#{2,4}) (Absorbed from )?', line)
+        if heading:
+            level = len(heading.group(1))
+            if heading.group(2):
+                absorbed = min(absorbed or level, level)
+            elif level <= min(absorbed, 3):
+                absorbed = 0
+        elif line.startswith('> Summary:') and not absorbed:
+            return line[len('> Summary:'):].strip()
+    return None
 
-    Returns True if written (including no-op), False on error.
+
+def with_pointer_tail(content: str, index_path: str, repo_root: str) -> str:
+    """`content` ending in the two pointer lines (spec §3.6): the INDEX line and
+    the central brain line. A stale one is replaced where it stands, so a brain
+    carried over from another machine stops pointing at files that are gone.
+    """
+    index_path = index_path.replace('\\', '/')
+    central = (f"Central brain: {repo_root.replace(chr(92), '/')}/CLAUDE.md — "
+               "framework truths and routing; this file holds only this topic's knowledge.")
+
+    def other(match):
+        same = os.path.expanduser(match.group(1)).replace('\\', '/') == index_path
+        return match.group(0) if same else f'Other topics: {index_path}'
+    content = re.sub(r'^Other topics: (.*INDEX\.md)[ \t]*$', other, content, flags=re.MULTILINE)
+
+    lines = content.split('\n')
+    found = [i for i, line in enumerate(lines) if _CENTRAL_LINE_RE.match(line)]
+    if found:
+        lines[found[0]] = central
+        for i in reversed(found[1:]):
+            del lines[i]
+    else:
+        lines = content.rstrip('\n').split('\n') + ['', central, '']
+    if not any(line.startswith('Other topics:') for line in lines):
+        at = lines.index(central)
+        lines.insert(at, f'Other topics: {index_path}')
+    return '\n'.join(lines)
+
+
+def refresh_brain(brain_path: str, title: str, index_path: str, repo_root: str) -> None:
+    """Current topic name in the first heading (§3.9) and current pointer lines.
+
+    Upkeep turns write these files too, with no shared lock, so an unchanged
+    brain is never rewritten and one that changed since it was read is left
+    for the next run. Bytes are compared, so a BOM or CRLF is cleaned once.
     """
     try:
-        with open(brain_path, 'r', encoding='utf-8-sig') as f:  # -sig: strip a BOM (agy's file tool writes one; it defeated startswith('#') and left 5 brains unstamped 2026-08-22)
-            content = f.read()
-    except IOError:
-        return False  # Brain doesn't exist or can't be read
-
-    # Check if already has parent-link line (idempotent)
-    if re.search(r'^Central brain:', content, re.MULTILINE):
-        return True  # Already present, no-op
-
-    # Find insertion point: after "Other topics:" line if present, else at end
-    other_topics_match = re.search(r'^Other topics:.*$', content, re.MULTILINE)
-    if other_topics_match:
-        insert_pos = other_topics_match.end()
-    else:
-        insert_pos = len(content)
-
-    # Normalize repo_root path (forward slashes)
-    repo_root_normalized = repo_root.replace('\\', '/')
-    parent_line = f"\nCentral brain: {repo_root_normalized}/CLAUDE.md — framework truths and routing; this file holds only this topic's knowledge.\n"
-
-    # Insert parent line
-    new_content = content[:insert_pos] + parent_line + content[insert_pos:]
-
-    return write_atomically(new_content, brain_path)
+        raw = Path(brain_path).read_bytes()
+        content = raw.decode('utf-8-sig').replace('\r\n', '\n')
+    except (OSError, UnicodeDecodeError):
+        return
+    lines = content.split('\n')
+    for i, line in enumerate(lines):
+        if line.startswith('# '):
+            lines[i] = f'# {title}'
+            break
+    wanted = with_pointer_tail('\n'.join(lines), index_path, repo_root)
+    try:
+        if wanted.encode('utf-8') != raw and Path(brain_path).read_bytes() == raw:
+            write_atomically(wanted, brain_path)
+    except OSError:
+        pass  # unreadable now: left for the next run
 
 
 def write_member_topic_shim(topic_dir: str, brain_path: str, topic_name: str) -> bool:
@@ -1628,7 +1688,7 @@ def finalize(pa_home: str, stamp_topic_key: Optional[str] = None) -> int:
         audit_entries.extend(apply_trims(workplan.get('trims', [])))
 
     # Title refresh: rewrite first heading of each brain to current topic name (§3.9)
-    # PLUS shared tail: parent-line backfill + shim refresh (spec §3.5, runs in both modes)
+    # PLUS shared tail: pointer lines + shim refresh (spec §3.5, runs in both modes)
     topic_brains_dir = paths['topic_brains_dir']
 
     # Load EXEMPT registry for staged sweep and anomaly check
@@ -1642,7 +1702,7 @@ def finalize(pa_home: str, stamp_topic_key: Optional[str] = None) -> int:
     for keys in collisions.values():
         collision_set.update(keys)
 
-    # Shared tail: parent-line backfill + shim refresh for every brain dir
+    # Shared tail: title, pointer lines and shim refresh for every brain dir
     # Resolve repo root (central brain path, spec §3.7)
     repo_root = str(Path(__file__).resolve().parents[2])
 
@@ -1668,37 +1728,15 @@ def finalize(pa_home: str, stamp_topic_key: Optional[str] = None) -> int:
                         'conflict_detail': None,
                     })
 
-                # Parent-line backfill (spec §3.6) - operator keys only: it
-                # writes a `Central brain: <repo>/CLAUDE.md` operator pointer.
-                if is_operator_brain_key(entry):
-                    backfill_parent_link(brain_path, repo_root)
-
                 # CLAUDE.md shim write/refresh (spec §3.7)
                 topic_name = topic_names.get(entry, f'topic-{entry.split("_")[-1]}')
                 write_topic_shim(brain_dir, brain_path, topic_name, repo_root)
 
-                # Title refresh (existing logic) — OPERATOR dirs only (WP-10,
-                # SPEC §3.9.7): a member dir's BRAIN.md bytes, including its
-                # `# ` title line, are never rewritten by the shared tail.
+                # Title and pointer lines - operator dirs only: they carry
+                # operator pointers, and a member dir's BRAIN.md bytes are
+                # never rewritten by the shared tail (WP-10, SPEC §3.9.7).
                 if is_operator_brain_key(entry):
-                    try:
-                        with open(brain_path, 'r', encoding='utf-8-sig') as f:  # -sig: strip a BOM (agy's file tool writes one; it defeated startswith('#') and left 5 brains unstamped 2026-08-22)
-                            content = f.read()
-                        lines = content.split('\n')
-                        # Find first heading line
-                        for i, line in enumerate(lines):
-                            if line.startswith('# '):
-                                # Extract topic_key from directory name
-                                topic_key = entry
-                                # Get current name
-                                current_name = topic_names.get(topic_key, f'topic-{topic_key.split("_")[-1]}')
-                                # Rewrite heading with current name
-                                lines[i] = f'# {current_name}'
-                                break
-                        # Write atomically
-                        write_atomically('\n'.join(lines), brain_path)
-                    except IOError:
-                        pass  # Skip brains that can't be read/written
+                    refresh_brain(brain_path, topic_name, paths['index'], repo_root)
 
     # Staged sweep at end (spec §3.5)
     staged_dir = paths['staged_dir']
@@ -1779,16 +1817,7 @@ def finalize(pa_home: str, stamp_topic_key: Optional[str] = None) -> int:
             else:
                 status = 'active'
 
-        # Get summary
-        summary = '(no summary)'
-        try:
-            with open(brain_path, 'r', encoding='utf-8-sig') as f:  # -sig: strip a BOM (agy's file tool writes one; it defeated startswith('#') and left 5 brains unstamped 2026-08-22)
-                for line in f:
-                    if line.startswith('> Summary:'):
-                        summary = line[len('> Summary:'):].strip()
-                        break
-        except IOError:
-            pass
+        summary = index_summary(read_brain_text(brain_path) or '') or '(no summary)'
 
         topic_name = topic_names.get(topic_key, f'topic-{topic_key.split("_")[1]}')
         path_only = topic_key + '/BRAIN.md'
@@ -1972,4 +2001,7 @@ def main():
 
 
 if __name__ == '__main__':
+    # A Windows pipe defaults to cp1252, which cannot print a rupee sign.
+    for _stream in (sys.stdout, sys.stderr):
+        _stream.reconfigure(encoding='utf-8', errors='replace')
     sys.exit(main())

@@ -17,6 +17,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import pytest
+
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent
 SCRIPTS = PROJECT / "scripts"
@@ -599,3 +601,54 @@ def test_close_survives_ledger_without_refresh_column(tmp_path, monkeypatch):
     meta = _meta(db_path)
     assert "recap_refresh_at" not in meta
     assert meta["recap"] == NEW_RECAP
+
+
+# --- the provisional feedback name (2026-12-28) ------------------------------
+
+PROVISIONAL = "Feedback: Sunday lunch \u2014 this is"
+CURATED = "Feedback: Sunday lunch \u2014 done but shows Delayed"
+
+
+def test_provisional_feedback_name_is_replaced_and_stamped(tmp_path):
+    conn = make_conn(tmp_path)
+    seed_meta(conn, title=PROVISIONAL)
+    set_meta(conn, title=CURATED)
+    row = meta_row(conn)
+    assert (row["title"], row["title_updated_at"]) == (CURATED, T0)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"title": "Sunday lunch is delayed"},
+    {"title": CURATED, "title_if_absent": True},
+])
+def test_provisional_name_keeps_the_normal_gates_otherwise(tmp_path, kwargs):
+    conn = make_conn(tmp_path)
+    seed_meta(conn, title=PROVISIONAL)
+    set_meta(conn, **kwargs)
+    row = meta_row(conn)
+    assert (row["title"], row["title_updated_at"]) == (PROVISIONAL, None)
+
+
+LONG_PROVISIONAL = "Feedback: " + "a" * 43 + " bbbbb"  # 59 chars
+
+
+@pytest.mark.parametrize("stored, candidate", [
+    (PROVISIONAL, PROVISIONAL),
+    (PROVISIONAL, "  " + PROVISIONAL + "  "),
+    # clamps to the stored name plus one trailing space
+    (LONG_PROVISIONAL, LONG_PROVISIONAL + " and the rest"),
+])
+def test_the_placeholder_sent_back_is_not_a_name(tmp_path, stored, candidate):
+    conn = make_conn(tmp_path)
+    seed_meta(conn, title=stored)
+    set_meta(conn, title=candidate)
+    set_meta(conn, title=candidate, force=True)  # --revise-summary
+    row = meta_row(conn)
+    assert (row["title"], row["title_updated_at"]) == (stored, None)
+
+
+def test_pre_migration_ledger_is_never_provisional(tmp_path):
+    conn = make_conn(tmp_path, with_stamp_columns=False)
+    seed_meta(conn, title=PROVISIONAL)
+    set_meta(conn, title=CURATED)
+    assert meta_row(conn)["title"] == PROVISIONAL

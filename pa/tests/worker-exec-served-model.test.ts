@@ -134,4 +134,20 @@ describe('worker-exec served-model hook (WP-7, D12 provenance honesty)', () => {
     assert.equal(result.success, true, `run must succeed despite the throwing hook, got: ${JSON.stringify(result)}`);
     assert.ok(result.output.includes('SM3 answer'), `answer intact, got: ${JSON.stringify(result.output)}`);
   });
+
+  it('SM4: an opencode run names the model of its last free-model attempt', async () => {
+    const script = await writeNodeWorker('srv4', [
+      "const lines = [",
+      "{ type: 'free-model-attempt', model: 'opencode/example-a' },",
+      "{ type: 'free-model-attempt', model: 'opencode/example-b' },",
+      "{ type: 'text', sessionID: 's-sm4', part: { text: 'SM4 answer' } },",
+      "];",
+      "for (const l of lines) process.stdout.write(JSON.stringify(l) + '\\n');",
+    ].join('\n'));
+    const worker = makeWorker({ name: 'opencode', command: 'node', args: [script.replace(/\\/g, '/')], output_format: 'stream-json' });
+    const served: string[] = [];
+    const result = await executeWorker(worker, 'test prompt', { timeout: 15, onServedModel: (m) => { served.push(m); } });
+    assert.equal(result.success, true, `run must succeed, got: ${result.error}`);
+    assert.deepEqual(served, ['opencode/example-a', 'opencode/example-b']);
+  });
 });

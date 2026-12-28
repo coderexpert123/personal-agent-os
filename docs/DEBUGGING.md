@@ -9,7 +9,7 @@
 
 | Layer                   | File                                                  | When to read                                                                |
 |-------------------------|-------------------------------------------------------|-----------------------------------------------------------------------------|
-| PA archive              | `~/.pa/conversation-history.jsonl`                    | Full cross-topic bot I/O history (append-only).                             |
+| Old bot archive         | `~/.pa/conversation-history.jsonl`                    | Frozen since the bot was removed (2026-11-15). App requests are in the voice-inbox ledger; `pa recall` searches both. |
 | Bot rolling window      | `~/.pa/telegram-bot-state.json`                       | Last ~20 turns the bot actually put into context.                           |
 | Per-topic state         | `~/.pa/telegram-bot-topic-{chatId}_{threadId}.json`   | Per-topic archive + `session.worker` / `session.session_id` pointer.        |
 | Turn trace (2026-08-24) | `~/.pa/turn-traces.jsonl`                             | Deterministic per-run tool/command/file/error record for every `executeWorker` call — one JSON line, joined by `run_id` (any run) or `(thread_id, update_id)` (a bot turn). `pa ref` prints it; see §3 below. |
@@ -79,7 +79,7 @@ Reconstructing one Telegram turn end-to-end:
 1. Identify `chat_id` + `thread_id`. Open `~/.pa/telegram-bot-topic-{chatId}_{threadId}.json`. Read `session.worker` + `session.session_id`.
 2. Start with `node pa/dist/bin/pa.js ref <refId>` (the `_Ref: s-XXXXXXXXXXXX_` line on the bot's reply, or any run's uuid) — it prints the archived turn text AND (2026-08-24) a `--- trace (turn-traces.jsonl) ---` block: outcome, worker, model, duration, exit code, tool-call counts by name, and the commands/files/errors that run touched. This is the fastest path to "what did the model actually do" without opening a raw transcript. For finer detail than the trace's capped/redacted summary — the exact prompt, every tool_use block, raw stream-json — open the per-CLI transcript (§2.x).
 3. Cross-check `~/.pa/app.log.jsonl` for dispatcher events. As of 2026-04-19, `[workers]` entries include `{topic, update_id}` — use that to correlate a specific user message (update_id from `[poll] update:XXXXXX`) to its worker lifecycle.
-4. If the turn is missing from the topic state (bot was down), `~/.pa/conversation-history.jsonl` is append-only and survives restarts — grep by `chat_id`/`thread_id` to find the last processed message before the gap. Or run `node pa/dist/bin/pa.js recall "<distinctive phrase>" --thread <id> --json` — full-text search across the conversation archive (live + rotated shards), worker traces, topic brains, the Ecosystem KB and pending review-digest conflicts, faster than grepping shards by hand.
+4. If the turn is missing from the topic state (bot was down), `~/.pa/conversation-history.jsonl` still holds bot turns from before 2026-11-15 (frozen; nothing newer) — grep by `chat_id`/`thread_id`. Or run `node pa/dist/bin/pa.js recall "<distinctive phrase>" --thread <id> --json` — full-text search across app requests, the old conversation archive, worker traces, topic brains, the Ecosystem KB and pending review-digest conflicts, faster than grepping shards by hand.
 
 ## 3a. Debugging a worker failure
 

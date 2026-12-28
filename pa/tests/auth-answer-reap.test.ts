@@ -198,6 +198,11 @@ describe('auth-answer-reap — two retention windows, fail-closed filename filte
       answer_pointer: null,
     });
 
+    // --- Case 4b: sign-in-page rows (voice-inbox `sso-`) age out the same way.
+    for (const [id, age] of [['sso-00000000000a', ROW_RETENTION_MS + 60 * 60_000], ['sso-00000000000b', 60_000]] as const) {
+      writeBrokerRow({ request_id: id, task_id: '', status: 'pending', expires_at: isoAgo(age, now), delivered_at: null, answer_pointer: null });
+    }
+
     // --- Case 5: an answered `secret` ledger row 25 hours old with NO
     // broker row at all — must lose its file (D5's second clause).
     const secretLedgerAnswer = writeAnswerLikeFile('vi-000000000003', 'ir-000000000003.txt');
@@ -240,9 +245,11 @@ describe('auth-answer-reap — two retention windows, fail-closed filename filte
 
     const result = await runAuthAnswerReap({ now, everyMs: 900_000 });
 
-    // Exact count: case 1's answer file + case 4's row + case 5's answer
-    // file = 3. Cases 2, 3 (fail-closed), 6 and 7 contribute zero.
-    assert.equal(result.touched, 3);
+    // Exact count: case 1's answer file + case 4's row + case 4b's old sso row
+    // + case 5's answer file = 4. Cases 2, 3 (fail-closed), 6 and 7 contribute zero.
+    assert.equal(result.touched, 4);
+    assert.equal(existsSync(brokerRowPath('sso-00000000000a')), false, 'case 4b: an sso row 25h past expiry must be deleted');
+    assert.equal(existsSync(brokerRowPath('sso-00000000000b')), true, 'case 4b: a fresh sso row must survive');
 
     assert.equal(existsSync(r1Answer), false, 'case 1: delivered 61 min ago must lose its answer file');
     assert.equal(existsSync(r2Answer), true, 'case 2: delivered 59 min ago must keep its answer file');
@@ -482,5 +489,28 @@ describe('auth-answer-reap — classifier widening: PAN / DOB / email (2026-10-1
     assert.equal(existsSync(file), true, 'ordinary prose without credential shapes must be kept');
     assert.equal(result.touched, 0);
     assert.equal(result.detail?.textAnswersKeptProse, 1);
+  });
+});
+
+describe('auth-answer-reap — the file is found by its ids, closed secret questions included', () => {
+  it('deletes a code whose stored pointer is from another machine and an expired secret with no time; keeps a pending one', async () => {
+    const now = Date.now();
+    const oldPointer = writeAnswerLikeFile('vi-0000000000a1', 'ir-0000000000a1.txt', '482913');
+    const expired = writeAnswerLikeFile('vi-0000000000a2', 'ir-0000000000a2.txt');
+    const pending = writeAnswerLikeFile('vi-0000000000a3', 'ir-0000000000a3.txt');
+    buildAnsweredRequestsLedger([
+      {
+        request_id: 'ir-0000000000a1', task_id: 'vi-0000000000a1', kind: 'text', status: 'answered',
+        answer_pointer: 'D:/example/.pa/voice-inbox/answers/vi-0000000000a1/ir-0000000000a1.txt',
+        answered_at: isoAgo(ANSWERED_RETENTION_MS + 60_000, now),
+      },
+      { request_id: 'ir-0000000000a2', task_id: 'vi-0000000000a2', kind: 'secret', status: 'expired', answer_pointer: null, answered_at: null },
+      { request_id: 'ir-0000000000a3', task_id: 'vi-0000000000a3', kind: 'secret', status: 'pending', answer_pointer: null, answered_at: null },
+    ]);
+    const result = await runAuthAnswerReap({ now, everyMs: 900_000 });
+    assert.equal(existsSync(oldPointer), false, 'the code at the id path must be deleted');
+    assert.equal(existsSync(expired), false, 'an expired secret question must lose its file');
+    assert.equal(existsSync(pending), true, 'a pending question keeps its file');
+    assert.equal(result.touched, 2);
   });
 });

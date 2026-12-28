@@ -21,10 +21,27 @@ final class LiveVad {
   /** Less speech than this is a knock or a cough. */
   static final int LEAST_FRAMES = 10;
   static final int MOST_FRAMES = 15 * 50;
+  /** While the talk goes on, what was said so far goes to the listener this often: a request among other people's talk is not kept waiting for a pause. */
+  static final int PART_FRAMES = 3 * 50;
   /** Frames above the bar, out of the last START_WINDOW, that start a piece. */
   static final int START_FRAMES = 4;
   static final int START_WINDOW = 6;
   static final double LEAST_LEVEL = 220;
+  /**
+   * The same for a session "Hey buddy" started: the phone may lie across the room, and the microphone that heard the call does
+   * not raise the voice as the one for calls does. The operator's three calls of 28 Dec 2026 measured 60 to 250 in a room of 2 to
+   * 25: the phrase was heard, and not one word after it.
+   */
+  static final double LEAST_FREE = 30;
+  /** A session "Hey buddy" started closes after this much quiet, its own answer or theirs being the last word (operator, 28 Dec 2026: "at least a minute"). */
+  static final long FREE_IDLE_MS = 60_000;
+  /** Somebody who is speaking by then is heard out, though not for ever: it may be a TV. */
+  static final long FREE_HEAR_OUT_MS = 20_000;
+
+  static boolean freeOver(long quiet, boolean speaking) {
+    return quiet > (speaking ? FREE_IDLE_MS + FREE_HEAR_OUT_MS : FREE_IDLE_MS);
+  }
+
   static final double ABOVE_ROOM = 3.0;
   /**
    * Only the sound above this counts: road, engine and crowd rumble sit below it, the voice mostly above. Tried on recorded
@@ -42,6 +59,7 @@ final class LiveVad {
   private int beforeAt = 0;
   private final boolean[] recent = new boolean[START_WINDOW];
   private int recentAt = 0;
+  private final double least;
   private double room = 80;
   private List<short[]> piece;
   private int loud = 0;
@@ -51,6 +69,28 @@ final class LiveVad {
   private static final int LOW_FRAMES = 50;
   private double low = Double.MAX_VALUE;
   private int lowOver = 0;
+  private boolean parts = false;
+  private boolean goesOn = false;
+  private boolean continued = false;
+
+  LiveVad() {
+    this(LEAST_LEVEL);
+  }
+
+  /** least: no sound below this level is speech, however quiet the room. */
+  LiveVad(double least) {
+    this.least = least;
+  }
+
+  /** Whether long talk goes out in parts. */
+  void parts(boolean on) {
+    parts = on;
+  }
+
+  /** What feed() just gave is a part: more of the same talk follows, and its end always comes out too. */
+  boolean goesOn() {
+    return goesOn;
+  }
 
   /** A second-order high-pass (b0, b1, b2, a1, a2, divided by a0). */
   private static double[] cut(double hz) {
@@ -95,7 +135,8 @@ final class LiveVad {
   /** One frame of sound; the finished piece when a pause (or the length limit) ended it, else null. */
   short[] feed(short[] frame) {
     double level = voiced(frame);
-    boolean over = level > Math.max(LEAST_LEVEL, room * ABOVE_ROOM);
+    boolean over = level > Math.max(least, room * ABOVE_ROOM);
+    goesOn = false;
     if (piece == null) {
       before[beforeAt] = frame;
       beforeAt = (beforeAt + 1) % BEFORE_FRAMES;
@@ -132,10 +173,16 @@ final class LiveVad {
       low = Double.MAX_VALUE;
       lowOver = 0;
     }
-    if (quiet < PAUSE_FRAMES && piece.size() < MOST_FRAMES) return null;
+    if (quiet < PAUSE_FRAMES && piece.size() < (parts ? PART_FRAMES : MOST_FRAMES)) return null;
     List<short[]> ended = piece;
-    boolean speech = loud >= LEAST_FRAMES;
+    boolean speech = continued || loud >= LEAST_FRAMES;
     spoken = loudness / Math.max(1, loud);
+    if (parts && quiet < PAUSE_FRAMES) {
+      piece = new ArrayList<short[]>();
+      goesOn = true;
+      continued = true;
+      return join(ended);
+    }
     reset();
     return speech ? join(ended) : null;
   }
@@ -143,6 +190,7 @@ final class LiveVad {
   /** Forgets the piece being heard; the room's level stays. */
   void reset() {
     piece = null;
+    continued = false;
     loud = 0;
     quiet = 0;
     low = Double.MAX_VALUE;

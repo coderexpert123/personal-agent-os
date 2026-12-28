@@ -87,6 +87,8 @@ def test_operator_clauses_are_heads_exact_sentences_and_expand_placeholders():
     assert ("If a tool needs authorization (URL, code, key, password, or an "
             "unanswerable yes/no): pa auth request with the shape, pa auth wait, "
             "then re-run non-interactively \u2014 never stall or ask in chat. "
+            "Look for a saved login first: pa/scripts/credential_vault.py list; "
+    "codes: totp_code.py. "
             "Choose the topic autonomously \u2014 never ask which (torn: the closest "
             "match; state the reason); if it proves wrong mid-task, move it "
             "silently: python \"R/projects/voice-inbox/scripts/route_task.py\" "

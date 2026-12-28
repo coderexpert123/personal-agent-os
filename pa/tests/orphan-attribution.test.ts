@@ -1,3 +1,4 @@
+import './test-env-guard.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile, mkdir, utimes } from 'fs/promises';
@@ -164,5 +165,29 @@ describe('scanTranscriptsForPaths (temp PA_CLAUDE_PROJECTS_DIR)', () => {
     // No projectsDirFn — the env override must carry it.
     const res = await scanTranscriptsForPaths(repoRoot, ['src/a.ts'], { now: NOW });
     assert.ok(res.hitsByPath.get('src/a.ts'));
+  });
+});
+
+describe('scanTranscriptsForPaths: both Claude folders', () => {
+  it('reads the moved folder and the default one', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'orphan-roots-'));
+    const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, PA_CLAUDE_PROJECTS_DIR: process.env.PA_CLAUDE_PROJECTS_DIR };
+    process.env.HOME = join(root, 'home');
+    process.env.USERPROFILE = join(root, 'home');
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'moved');
+    delete process.env.PA_CLAUDE_PROJECTS_DIR;
+    try {
+      const repo = join(root, 'repo');
+      for (const [store, name] of [[join(root, 'moved'), 'm.jsonl'], [join(root, 'home', '.claude'), 'd.jsonl']]) {
+        const dir = join(store, 'projects', deriveTranscriptDirName(repo));
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, name), JSON.stringify({ content: 'edited src/a.ts' }) + '\n', 'utf8');
+      }
+      const res = await scanTranscriptsForPaths(repo, ['src/a.ts']);
+      assert.deepEqual((res.hitsByPath.get('src/a.ts') ?? []).map((h) => h.file.slice(-7)).sort(), ['d.jsonl', 'm.jsonl']);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

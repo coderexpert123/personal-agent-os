@@ -70,7 +70,8 @@ Lifecycle via `scripts/gateway_setup.mjs` (runs in the personal home):
 | `rotate-key` | Mints a new pass key; add-then-remove on both homes' `pass_keys` |
 
 The OAuth Console row for the gateway callback is
-`https://<gateway-host>/callback` — add it to the client once, at deploy. Relay
+`https://<gateway-host>/callback` (sign-in) and `https://<gateway-host>/connect`
+(connecting Google, used by `family_member.py`): add both once; never share one. Relay
 provisioning for a second machine is § Relay for another machine, below.
 
 Failure matrix (the gateway and direct paths differ where shown; CONTRACTS.md

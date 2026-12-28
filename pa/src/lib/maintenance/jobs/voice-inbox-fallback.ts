@@ -125,6 +125,7 @@ import { paHome } from '../../../paths.js';
 import { configPath } from '../../../paths.js';
 import { loadSecrets } from '../../../secrets.js';
 import { repoRootFromModule } from '../../git-root.js';
+import { receivedOriginIsSystem } from '../../model-router/glance.js';
 import { notifyUser } from '../../notify.js';
 import { log } from '../../log.js';
 import {
@@ -166,7 +167,8 @@ import {
 } from '../../voice-inbox-routing-config.js';
 import { routeVoiceInboxTaskTyped, type TypedRouteContext, type TypedRouteOutcome } from '../../voice-inbox-typed-route-action.js';
 import {
-  isDurableAwaitingHost,
+  durableRunAwaitsHost,
+  verifiedEntryPids,
   listWorkerPids,
   removeWorkerPid,
   type WorkerPidEntry,
@@ -219,6 +221,7 @@ import {
   type VoiceInboxModules,
   type VoiceInboxBriefingModule,
   type VoiceInboxBridgeWriterModule,
+  type VoiceInboxFeedbackRef,
   type VoiceInboxLedgerModule,
   type DeviceMetaInput,
 } from '../../voice-inbox-transcribe.js';
@@ -1871,6 +1874,38 @@ function carriesOwnBriefingHead(entryText: string, conversationId: string): bool
  * the composed-entry gate may refuse on (a conversation root has none, and
  * its briefing legitimately renders '').
  */
+type FeedbackOverride = { feedbackShaped?: boolean; feedback?: VoiceInboxFeedbackRef };
+
+/** The builder's feedback inputs for one stored task, the same ones the app's
+ *  reroute handler passes: the ref of a feedback turn, and the unmarked-shape
+ *  verdict judged on the stored (unclamped) request — never operator feedback
+ *  for a system-written turn. A read failure adds nothing and never blocks the
+ *  replay. */
+function originOverride(
+  db: Database.Database,
+  briefing: VoiceInboxBriefingModule,
+  task: { task_id: string; tenant_id: string | null; request_text: string }
+): FeedbackOverride {
+  const override: FeedbackOverride = {};
+  const tenantId = task.tenant_id || '';
+  try {
+    const feedback = briefing.effectiveFeedbackRef?.(db, tenantId, task.task_id);
+    if (feedback) override.feedback = feedback;
+  } catch {
+    // no ref: the builder renders as for an unmarked turn
+  }
+  try {
+    if (briefing.detectFeedbackShape) {
+      override.feedbackShaped = briefing.detectFeedbackShape(db, tenantId, task.task_id, task.request_text);
+    } else if (receivedOriginIsSystem(db, task.task_id)) {
+      override.feedbackShaped = false;
+    }
+  } catch {
+    // the builder detects on the wording
+  }
+  return override;
+}
+
 function buildRedispatchBriefing(
   db: Database.Database,
   briefing: VoiceInboxBriefingModule,
@@ -1896,8 +1931,13 @@ function buildRedispatchBriefing(
   role: VoiceInboxTenantRole = 'operator'
 ): { entryText: string; continuationHasHistory: boolean } {
   const ledgerPath = briefing.ledgerPathOf(db);
+  const override = originOverride(db, briefing, task);
+  const textMax = override.feedback !== undefined || override.feedbackShaped === true
+    ? briefing.feedbackRouteTextMax?.() ?? briefing.ROUTE_TEXT_MAX
+    : briefing.ROUTE_TEXT_MAX;
   const render = (requestText: string, conversationBriefing: string): string =>
     bridgeWriter.buildTargetInjectionText({
+      ...override,
       taskId: task.task_id,
       requestText,
       reason,
@@ -1915,12 +1955,12 @@ function buildRedispatchBriefing(
     task.tenant_id || ''
   );
   const rendered = render(task.request_text, '');
-  let budget = briefing.briefingBudget(rendered.length);
+  let budget = briefing.briefingBudget(rendered.length, undefined, textMax);
   let requestText = task.request_text;
   if (budget < floor) {
     const pointer = briefing.steerRequestPointer(repoRoot, task.task_id);
     const keep =
-      briefing.ROUTE_TEXT_MAX - floor - (rendered.length - requestText.length) - pointer.length - 1;
+      textMax - floor - (rendered.length - requestText.length) - pointer.length - 1;
     if (keep < 1) {
       requestText = pointer;
     } else {
@@ -1929,7 +1969,7 @@ function buildRedispatchBriefing(
       if (cut > 0) clamped = clamped.slice(0, cut);
       requestText = clamped + ' ' + pointer;
     }
-    budget = briefing.briefingBudget(render(requestText, '').length);
+    budget = briefing.briefingBudget(render(requestText, '').length, undefined, textMax);
   }
   const conversationBriefing =
     budget >= floor
@@ -2283,9 +2323,11 @@ async function handleStaleRouted(
 
   let entryText: string | undefined;
   let continuationHasHistory = false;
+  let override: FeedbackOverride = {};
   let db: Database.Database | undefined;
   try {
     db = openLedgerForWrite(ledgerPath);
+    override = originOverride(db, briefing, task);
     // Bounded-noise stuck-placement alert: count PRIOR re-routes (before this
     // replay adds its own event); past the threshold, notify the operator
     // BEFORE re-injecting. The notify is in its own try/catch and the replay
@@ -2414,6 +2456,7 @@ async function handleStaleRouted(
     // otherwise land still does; the composed-entry gate below still refuses
     // a CONTINUATION whose text carries no block.
     entryText = bridgeWriter.buildTargetInjectionText({
+      ...override,
       taskId: task.task_id,
       requestText: task.request_text,
       reason,
@@ -2562,7 +2605,11 @@ export async function collectDispatchAliveTargets(
   dispatchId: string,
   registeredEntries: WorkerPidEntry[],
   areProcessesAliveFn: (pids: number[]) => Promise<Map<number, boolean>>,
-  scanCommandLines: (needle: string) => Promise<Array<{ pid: number; cmdline: string }>>
+  scanCommandLines: (needle: string) => Promise<Array<{ pid: number; cmdline: string }>>,
+  /** Given, a registry pid another process now holds is dropped from the
+   *  targets (verifiedEntryPids). The set is a kill list: pass a current
+   *  source, not a per-pass copy. */
+  getSnapshot?: () => Promise<ReadonlyMap<number, ProcessRecord>>
 ): Promise<Set<number>> {
   const targets = new Set<number>();
   if (!dispatchId) return targets;
@@ -2576,6 +2623,22 @@ export async function collectDispatchAliveTargets(
     const aliveByPid = await areProcessesAliveFn([...candidates]);
     for (const [pid, alive] of aliveByPid) {
       if (alive) targets.add(pid);
+    }
+    if (targets.size > 0 && getSnapshot !== undefined) {
+      let snapshot: ReadonlyMap<number, ProcessRecord> | undefined;
+      try {
+        snapshot = await getSnapshot();
+      } catch {
+        snapshot = undefined; // no evidence excludes nothing
+      }
+      if (snapshot !== undefined && snapshot.size > 0) {
+        for (const pid of [...targets]) {
+          if (!snapshot.has(pid)) continue;
+          const listing = registeredEntries.filter((e) =>
+            e.dispatchId === dispatchId && (e.pid === pid || (e.descendants ?? []).includes(pid)));
+          if (listing.every((e) => verifiedEntryPids(e, [pid], snapshot).length === 0)) targets.delete(pid);
+        }
+      }
     }
     if (targets.size > 0) return targets;
   }
@@ -2592,13 +2655,15 @@ export async function isDispatchAliveOnMachine(
   dispatchId: string,
   registeredEntries: WorkerPidEntry[],
   areProcessesAliveFn: (pids: number[]) => Promise<Map<number, boolean>>,
-  scanCommandLines: (needle: string) => Promise<Array<{ pid: number; cmdline: string }>>
+  scanCommandLines: (needle: string) => Promise<Array<{ pid: number; cmdline: string }>>,
+  getSnapshot?: () => Promise<ReadonlyMap<number, ProcessRecord>>
 ): Promise<boolean> {
   const targets = await collectDispatchAliveTargets(
     dispatchId,
     registeredEntries,
     areProcessesAliveFn,
-    scanCommandLines
+    scanCommandLines,
+    getSnapshot
   );
   return targets.size > 0;
 }
@@ -3003,6 +3068,7 @@ async function handleDeadDispatch(
 
   let entryText: string | undefined;
   let continuationHasHistory = false;
+  let override: FeedbackOverride = {};
   // The row's created_at, for the reboot-once rule below. RunningDispatchRow
   // deliberately does not select created_at (the selector-widening note on
   // readCreatedAt), so it is read off the ALREADY-OPEN handle inside the try —
@@ -3012,6 +3078,7 @@ async function handleDeadDispatch(
   let db: Database.Database | undefined;
   try {
     db = openLedgerForWrite(ledgerPath);
+    override = originOverride(db, briefing, task);
     // t-32 fix 2: a task that already reached a terminal state is never redone.
     // Single-row re-read on the ALREADY-OPEN write connection, as late as
     // possible before the write (same live-recheck idiom as the typed action's raced recheck
@@ -3135,6 +3202,7 @@ async function handleDeadDispatch(
     // E33 — fall back to the plain unbriefed render; the composed-entry gate
     // below still refuses a CONTINUATION whose text carries no block.
     entryText = bridgeWriter.buildTargetInjectionText({
+      ...override,
       taskId: task.task_id,
       requestText: task.request_text,
       reason,
@@ -3385,6 +3453,8 @@ export async function runVoiceInboxFallback(
   // WP-7: process snapshot for the lane gate (fetched once per pass, lazily)
   const getProcessSnapshotFn = deps.getProcessSnapshotFn ?? getProcessSnapshot;
   let processSnapshot: Map<number, ProcessRecord> | undefined;
+  // For kill lists: the cached list can predate the process that holds the pid now.
+  const getKillSnapshotFn = deps.getProcessSnapshotFn ?? (() => getProcessSnapshot(undefined, true));
   async function getProcessSnapshotOnce(): Promise<Map<number, ProcessRecord>> {
     if (processSnapshot !== undefined) return processSnapshot;
     try {
@@ -3560,7 +3630,8 @@ export async function runVoiceInboxFallback(
                   task.worker_dispatch_id,
                   registeredEntries,
                   areAliveFn,
-                  scanCmdlinesFn
+                  scanCmdlinesFn,
+                  getKillSnapshotFn
                 );
                 osOverridesLaneLive =
                   overrideTargets.size === 0 &&
@@ -3678,7 +3749,13 @@ export async function runVoiceInboxFallback(
         }
         // The app server is between two runs: this worker outlived the old one
         // (or finished while none was up) and the next one picks it up.
-        if (registeredEntries.some((e) => e.dispatchId !== undefined && e.dispatchId === task.worker_dispatch_id && isDurableAwaitingHost(e, now, processSnapshot))) {
+        let awaitingServer = false;
+        for (const e of registeredEntries) {
+          if (e.dispatchId === undefined || e.dispatchId !== task.worker_dispatch_id) continue;
+          awaitingServer = await durableRunAwaitsHost(e, now, getProcessSnapshotOnce);
+          if (awaitingServer) break;
+        }
+        if (awaitingServer) {
           logAction(task.task_id, `${lp}-skipped-awaiting-server`, {
             dispatchId: task.worker_dispatch_id,
             reason: 'the run outlived its app server and waits for the next one to pick it up',
@@ -3689,7 +3766,8 @@ export async function runVoiceInboxFallback(
           task.worker_dispatch_id,
           registeredEntries,
           areAliveFn,
-          scanCmdlinesFn
+          scanCmdlinesFn,
+          getKillSnapshotFn
         );
         // A dispatch the observation layer shows live is NOT dead: no kill, no
         // replay. Hang recovery stays with the executor's own idle/no-progress

@@ -201,7 +201,7 @@ export interface ReloginOpts {
   timeoutSeconds?: number;
   quiet?: boolean;
   source?: 'manual' | 'auto'; // recorded on the run record by the arm
-  force?: boolean; // bypasses the cred_file probe
+  force?: boolean; // sign in again even though a probe (file or status) says it is live
 }
 
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
@@ -1408,6 +1408,7 @@ export async function runRelogin(
   opts: ReloginOpts = {}
 ): Promise<ReloginOutcome> {
   let result: ReloginOutcome;
+  if (opts.force && profile.argv) profile = { ...profile, status_probe: undefined };
   try {
     // C7 file probe (F6): fresh on-disk credentials short-circuit BEFORE any
     // driver dispatch — zero spawns, `already_logged_in` via the common print

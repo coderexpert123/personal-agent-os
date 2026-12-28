@@ -18,6 +18,9 @@ import {
   tenantIdForTelegramUser,
 } from '../ledger.js';
 import { createSession } from '../identity.js';
+import { createRequire } from 'node:module';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Session tokens are JWTs — pin the signing secret (get-or-create would
 // otherwise write the real ~/.pa/voice-inbox/jwt-secret).
@@ -784,6 +787,146 @@ describe('dictation endpoints — GET /api/v1/dictations/:id', () => {
       assert.equal(response.status, 401);
       const result = response.body as { ok: false; error: string };
       assert.equal(result.error, 'unauthorized');
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+/** The checkout this test runs in, which holds pa's build. */
+function paRoot(): string {
+  let dir = dirname(fileURLToPath(import.meta.url));
+  while (!existsSync(join(dir, 'pa', 'dist'))) dir = dirname(dir);
+  return dir;
+}
+
+/** pa's compiled dictation modules: the writers that finish a record on the real server. */
+function paDictationModule(name: string): Record<string, (...args: unknown[]) => unknown> {
+  return createRequire(import.meta.url)(join(paRoot(), 'pa', 'dist', 'src', 'lib', name));
+}
+
+async function getRecord(fx: Fixture, id: string): Promise<Record<string, unknown>> {
+  const res = await fx.handle({
+    method: 'GET', pathname: `/api/v1/dictations/${id}`, query: new URLSearchParams(),
+    headers: { authorization: fx.authA }, body: Buffer.from(''), remoteAddress: '127.0.0.1',
+  });
+  assert.equal(res.status, 200);
+  return res.body as Record<string, unknown>;
+}
+
+describe('dictation endpoints — the words as heard', () => {
+  it('a done record carries the raw words beside the cleaned ones', async () => {
+    const fx = makeFixture();
+    try {
+      const { createDictation, generateId } = await import('../dictation-store.js');
+      const root = join(fx.deps.filesDir, 'dictation');
+      const done = (cleaned: string): string => {
+        const id = generateId();
+        createDictation(join(root, id), fx.tenantA, '.m4a', 900, id);
+        assert.equal(paDictationModule('dictation-records.js').completeDictation(root, id, { text: cleaned }), true);
+        return id;
+      };
+
+      const withNote = done('Tell Asha the build is ready.');
+      paDictationModule('dictation-cleanup.js').writeDictationCleanupNote(
+        root, withNote, 'work tell asha the build is ready', { decided_by: 'test' });
+      const heard = await getRecord(fx, withNote);
+      assert.equal(heard.text, 'Tell Asha the build is ready.');
+      assert.equal(heard.raw_text, 'work tell asha the build is ready');
+
+      // No cleanup note (the cleanup failed): the text is already as heard.
+      const plain = await getRecord(fx, done('just as heard'));
+      assert.equal(plain.raw_text, 'just as heard');
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+describe('dictation endpoints — POST /api/v1/dictations/cleanup', () => {
+  /** The route against a stand-in for pa's cleanup CLI under the fixture's own repo root. */
+  function withCleanup(script: string): { fx: Fixture; post: (body: string, auth?: string) => Promise<{ status: number; body: unknown }> } {
+    const fx = makeFixture();
+    const libDir = join(fx.dir, 'pa', 'dist', 'src', 'lib');
+    mkdirSync(libDir, { recursive: true });
+    writeFileSync(join(libDir, 'dictation-cleanup-cli.js'), script);
+    const handle = createRouter({ ...fx.deps, repoRoot: fx.dir });
+    return {
+      fx,
+      post: (body, auth = fx.authA) => handle({
+        method: 'POST', pathname: '/api/v1/dictations/cleanup', query: new URLSearchParams(),
+        headers: { ...(auth ? { authorization: auth } : {}), 'content-type': 'application/json' },
+        body: Buffer.from(body), remoteAddress: '127.0.0.1',
+      }),
+    };
+  }
+
+  const ECHO = `let s = ''; process.stdin.on('data', (c) => { s += c; }); process.stdin.on('end', () => {
+    const i = JSON.parse(s); process.stdout.write(JSON.stringify({ text: (i.target_app || 'none') + '|' + i.text, note: { decided_by: process.env.TEST_DECIDED_BY || 'jev' } }) + '\\n');
+  });`;
+
+  it('sends the words and the app to the cleanup and returns its answer', async () => {
+    const { fx, post } = withCleanup(ECHO);
+    try {
+      const ok = await post(JSON.stringify({ text: ' tell asha ', target_app: 'com.example.chat' }));
+      assert.equal(ok.status, 200);
+      assert.deepEqual(ok.body, { text: 'com.example.chat|tell asha' });
+      const bad = await post(JSON.stringify({ text: 'tell asha', target_app: '../x; rm' }));
+      assert.deepEqual(bad.body, { text: 'none|tell asha' });
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('answers 502 when the cleanup fails', async () => {
+    const { fx, post } = withCleanup('process.exit(1);');
+    try {
+      const res = await post(JSON.stringify({ text: 'tell asha' }));
+      assert.equal(res.status, 502);
+      assert.equal((res.body as { error: string }).error, 'the cleanup did not answer');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('answers 502 when the cleanup only hands the words back', async () => {
+    // pa's real cleanup, on a machine without its key: it exits 0 and returns the raw words.
+    const fx = makeFixture();
+    const saved = { PA_HOME: process.env.PA_HOME, GROQ_API_KEY: process.env.GROQ_API_KEY };
+    process.env.PA_HOME = fx.dir;
+    delete process.env.GROQ_API_KEY;
+    try {
+      const res = await createRouter({ ...fx.deps, repoRoot: paRoot() })({
+        method: 'POST', pathname: '/api/v1/dictations/cleanup', query: new URLSearchParams(),
+        headers: { authorization: fx.authA, 'content-type': 'application/json' },
+        body: Buffer.from(JSON.stringify({ text: 'tell asha the bild is redy' })), remoteAddress: '127.0.0.1',
+      });
+      assert.equal(res.status, 502, JSON.stringify(res.body));
+    } finally {
+      for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      fx.cleanup();
+    }
+
+    // Its other outcomes: "gate-no" and "names-only" did apply the name list, the rest did not.
+    const { fx: other, post } = withCleanup(ECHO);
+    try {
+      for (const [decided, status] of [['gate-failed', 502], ['cleanup-failed', 502], ['sanity', 502], ['off', 502],
+        ['gate-no', 200], ['names-only', 200], ['always', 200]] as const) {
+        process.env.TEST_DECIDED_BY = decided;
+        assert.equal((await post(JSON.stringify({ text: 'tell asha' }))).status, status, decided);
+      }
+    } finally {
+      delete process.env.TEST_DECIDED_BY;
+      other.cleanup();
+    }
+  });
+
+  it('refuses empty, unreadable and over-long text, and needs a sign-in', async () => {
+    const { fx, post } = withCleanup(ECHO);
+    try {
+      for (const body of [JSON.stringify({ text: '  ' }), 'not json', JSON.stringify({ text: 'a'.repeat(20_001) })]) {
+        assert.equal((await post(body)).status, 400);
+      }
+      assert.equal((await post(JSON.stringify({ text: 'tell asha' }), '')).status, 401);
     } finally {
       fx.cleanup();
     }

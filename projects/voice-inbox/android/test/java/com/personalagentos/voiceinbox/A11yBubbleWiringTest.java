@@ -72,8 +72,8 @@ public final class A11yBubbleWiringTest {
     // 2026-11-18).
     check("denylist consulted at both sites (eval + insert)",
         occurrences(src, "BubbleDenylist.isDenied(") == 2);
-    check("insertion routes through InsertPlan.decide",
-        src.contains("InsertPlan.decide("));
+    check("insertion routes through InsertPlan.run",
+        src.contains("InsertPlan.run("));
     check("capture-state push entry point updateCaptureVisual",
         src.contains("updateCaptureVisual("));
     // Tap -> capture drive: the SAME intents the IME's toggle drove.

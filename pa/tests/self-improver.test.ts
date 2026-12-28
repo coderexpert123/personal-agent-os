@@ -1,3 +1,4 @@
+import { seedOperatorTurns } from './operator-turns-fixture.js';
 import './test-env-guard.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -2475,11 +2476,10 @@ describe('nightly proposal generation is infra-only', () => {
   it('dispatches no skill-learner resource, with conversation history on file', async () => {
     await createTempConfig(dir, [{ name: 'fake', command: process.execPath, args: [], check: 'echo ok', priority: 1, rate_limit_patterns: [] }]);
     await createTempSecrets(dir, '');
-    const turns = [3, 2, 1].map((d) => JSON.stringify({
-      role: 'user', text: 'summarize my unread emails', message_id: String(d),
+    seedOperatorTurns(dir, [3, 2, 1].map((d) => ({
+      text: 'summarize my unread emails', message_id: String(d),
       timestamp: new Date(Date.now() - d * 24 * 60 * 60 * 1000).toISOString(),
-    }));
-    await writeFile(join(dir, 'conversation-history.jsonl'), turns.join('\n'), 'utf8');
+    })));
 
     const resources: string[] = [];
     _setHostSpawnHoldExecForTest(async (_worker, _prompt, options) => {

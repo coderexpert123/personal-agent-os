@@ -45,19 +45,19 @@ describe('systemic-ledger-detectors (the 2026-09-28 systemic-failure spec, ยง4/ย
       seedTask(db, { task_id: 'vi-000000000d02', state: 'awaiting_input', created_at: isoAgo(NOW, 40 * 60_000), updated_at: isoAgo(NOW, 20 * 60_000) });
       seedEvent(db, {
         task_id: 'vi-000000000d01', kind: 'task.rerouted', ts: isoAgo(NOW, 3 * H),
-        payload: { reason: 'Rerouted without a worker picking up the route within N minutes.' },
+        payload: { reason: 'No helper picked this up for 12 minutes, so it was placed here automatically' },
       });
       seedEvent(db, {
         task_id: 'vi-000000000d01', kind: 'task.rerouted', ts: isoAgo(NOW, 2 * H),
-        payload: { reason: 'Rerouted without a worker picking up the route within N minutes.' },
+        payload: { reason: 'No helper picked this up for 12 minutes, so it was placed here automatically' },
       });
       seedEvent(db, {
         task_id: 'vi-000000000d01', kind: 'task.rerouted', ts: isoAgo(NOW, H),
-        payload: { reason: 'Rerouted without a worker picking up the route within N minutes.' },
+        payload: { reason: 'No helper picked this up for 12 minutes, so it was placed here automatically' },
       });
       seedEvent(db, {
         task_id: 'vi-000000000d02', kind: 'task.rerouted', ts: isoAgo(NOW, 30 * 60_000),
-        payload: { reason: '10 minutes running with no live worker process; rerouting.' },
+        payload: { reason: 'Re-sent after 10 minutes running with no live helper process for its dispatch' },
       });
       db.close();
 
@@ -80,10 +80,10 @@ describe('systemic-ledger-detectors (the 2026-09-28 systemic-failure spec, ยง4/ย
       const db = await createFixtureLedger(ph);
       seedTask(db, { task_id: 'vi-000000000d03', state: 'done', created_at: isoAgo(NOW, 29 * H), updated_at: isoAgo(NOW, 25 * H) });
       for (const [ms, reason] of [
-        [28 * H, 'Rerouted without a worker picking up the route within N minutes.'],
-        [27 * H, '10 minutes running with no live worker process; rerouting.'],
-        [26 * H, '15 minutes awaiting input with no live worker process; rerouting.'],
-        [25 * H, "previous run's worker processes were killed; rerouting."],
+        [28 * H, 'No helper picked this up for 12 minutes, so it was placed here automatically'],
+        [27 * H, 'Re-sent after 10 minutes running with no live helper process for its dispatch'],
+        [26 * H, 'Re-sent after 15 minutes waiting for input with no helper process left running for its dispatch'],
+        [25 * H, "Re-sent after the previous run's helper processes were killed"],
       ] as const) {
         seedEvent(db, { task_id: 'vi-000000000d03', kind: 'task.rerouted', ts: isoAgo(NOW, ms), payload: { reason } });
       }
@@ -111,19 +111,19 @@ describe('systemic-ledger-detectors (the 2026-09-28 systemic-failure spec, ยง4/ย
       seedTask(db, { task_id: 'vi-000000000d02', state: 'awaiting_input', created_at: isoAgo(NOW, 40 * 60_000), updated_at: isoAgo(NOW, 20 * 60_000) });
       seedEvent(db, {
         task_id: 'vi-000000000d01', kind: 'task.rerouted', ts: isoAgo(NOW, 3 * H),
-        payload: { reason: 'Rerouted without a worker picking up the route within N minutes.' },
+        payload: { reason: 'No helper picked this up for 12 minutes, so it was placed here automatically' },
       });
       seedEvent(db, {
         task_id: 'vi-000000000d01', kind: 'task.rerouted', ts: isoAgo(NOW, 2 * H),
-        payload: { reason: 'Rerouted without a worker picking up the route within N minutes.' },
+        payload: { reason: 'No helper picked this up for 12 minutes, so it was placed here automatically' },
       });
       seedEvent(db, {
         task_id: 'vi-000000000d01', kind: 'task.rerouted', ts: isoAgo(NOW, H),
-        payload: { reason: 'Rerouted without a worker picking up the route within N minutes.' },
+        payload: { reason: 'No helper picked this up for 12 minutes, so it was placed here automatically' },
       });
       seedEvent(db, {
         task_id: 'vi-000000000d02', kind: 'task.rerouted', ts: isoAgo(NOW, 30 * 60_000),
-        payload: { reason: '10 minutes running with no live worker process; rerouting.' },
+        payload: { reason: 'Re-sent after 10 minutes running with no live helper process for its dispatch' },
       });
       // The routed task whose ONLY "progress" is a phase-B steer marker.
       seedTask(db, { task_id: 'vi-000000000d09', state: 'routed', created_at: isoAgo(NOW, 2 * H), updated_at: isoAgo(NOW, 2 * H - 60_000) });
@@ -356,7 +356,7 @@ describe('systemic-ledger-detectors (the 2026-09-28 systemic-failure spec, ยง4/ย
       // e01: routed 2h ago, first real progress 1h ago โ’ waited 3600s (counted, rerouted).
       seedTask(db, { task_id: 'vi-000000000e01', state: 'running', created_at: isoAgo(NOW, 3 * H), updated_at: isoAgo(NOW, H) });
       seedEvent(db, { task_id: 'vi-000000000e01', kind: 'task.routed', ts: isoAgo(NOW, 2 * H), payload: { worker: 'claude' } });
-      seedEvent(db, { task_id: 'vi-000000000e01', kind: 'task.rerouted', ts: isoAgo(NOW, 100 * 60_000), payload: { reason: 'Rerouted without a worker picking up the route' } });
+      seedEvent(db, { task_id: 'vi-000000000e01', kind: 'task.rerouted', ts: isoAgo(NOW, 100 * 60_000), payload: { reason: 'No helper picked this up for 12 minutes, so it was placed here automatically' } });
       seedEvent(db, { task_id: 'vi-000000000e01', kind: 'task.progress', ts: isoAgo(NOW, H), payload: { step: 'Picked it up.' } });
       // e02: routed 2h ago, NO progress yet โ’ wait runs to ctx.untilMs (7200s; counted, not rerouted).
       seedTask(db, { task_id: 'vi-000000000e02', state: 'routed', created_at: isoAgo(NOW, 2 * H), updated_at: isoAgo(NOW, 2 * H) });
@@ -454,6 +454,27 @@ describe('systemic-ledger-detectors (the 2026-09-28 systemic-failure spec, ยง4/ย
       ]);
     });
 
+    it('a wait ends when the request is cancelled or finished, not when the check runs', async () => {
+      const db = await createFixtureLedger(ph);
+      const task = (id: string, routedAgo: number, end: 'task.cancelled' | 'task.completed' | 'task.failed', endAgo: number): void => {
+        seedTask(db, { task_id: id, state: 'cancelled', created_at: isoAgo(NOW, routedAgo), updated_at: isoAgo(NOW, endAgo) });
+        seedEvent(db, { task_id: id, kind: 'task.routed', ts: isoAgo(NOW, routedAgo), payload: { worker: 'claude' } });
+        // A steer marker is not a sign of progress, so only the ending stops the clock.
+        seedEvent(db, { task_id: id, kind: 'task.progress', ts: isoAgo(NOW, routedAgo - 1_000), payload: { steer_outcome: 'queued-instead' } });
+        seedEvent(db, { task_id: id, kind: end, ts: isoAgo(NOW, endAgo) });
+      };
+      task('vi-000000000e11', 20 * H, 'task.cancelled', 20 * H - 60_000);
+      task('vi-000000000e12', 20 * H, 'task.completed', 20 * H - 60_000);
+      task('vi-000000000e13', 20 * H, 'task.failed', 20 * H - 60_000);
+      task('vi-000000000e14', 3 * H, 'task.cancelled', H);
+      db.close();
+
+      const out = await detectD12(detectorCtx(ph, NOW)).finish();
+      const wait = out.findings.find((f) => f.family === 'sys-voice-queue-wait');
+      assert.deepEqual(wait?.evidence.map((e) => e.ref), ['vi-000000000e14'], JSON.stringify(out.findings));
+      assert.equal(wait?.stats?.maxWaitSec, 7200);
+    });
+
     it('steer-degrade skips silently when tasks.steer_mode is absent (WP-0 schema)', async () => {
       const db = await createFixtureLedger(ph);
       // Same rows that would count with the column โ€” without it, nothing fires.
@@ -500,6 +521,22 @@ describe('systemic-ledger-detectors (the 2026-09-28 systemic-failure spec, ยง4/ย
       }
       return ids;
     }
+
+    it('one correction counts once when several answers share the same finishing time', async () => {
+      const db = await ledger();
+      const ids = seedModel(db, 'h', HAIKU, 10, 5);
+      seedModel(db, 'o', OPUS, 10, 1);
+      // A second answer in each conversation, asked earlier, stamped with the same finishing time.
+      for (const id of ids) {
+        const a = db.prepare('SELECT conversation_id, updated_at, created_at FROM tasks WHERE task_id = ?').get(id) as { conversation_id: string; updated_at: string; created_at: string };
+        seedTask(db, { task_id: `${id}t`, state: 'done', created_at: new Date(Date.parse(a.created_at) - MIN).toISOString(), updated_at: a.updated_at, conversation_id: a.conversation_id, request_text: 'and also this' });
+        setModel(db, `${id}t`, HAIKU);
+      }
+      db.close();
+      const f = (await detectD13(detectorCtx(ph, NOW)).finish()).findings[0];
+      assert.equal(f?.count, 5);
+      assert.deepEqual(f?.evidence.map((e) => e.ref).filter((r) => r.endsWith('t')), [], 'the answer asked last owns it');
+    });
 
     it('a. flags the model with a far higher correction rate (Haiku 5/10 vs Opus 1/10)', async () => {
       const db = await ledger();

@@ -355,6 +355,7 @@ describe('frame-ticket E2E (raw-html frames, 2026-11-23)', () => {
     assert.equal(got.status, 200, 'valid ticket + iframe dest serves');
     assert.equal(got.body, SERVED1);
     assert.equal(got.headers.get('content-security-policy'), SERVE_CSP);
+    assert.equal(got.headers.get('connection-allowlist'), '()');
     assert.equal(got.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(got.headers.get('referrer-policy'), 'no-referrer');
     assert.equal(got.headers.get('cache-control'), 'no-store');
@@ -472,6 +473,7 @@ describe('frame-ticket E2E (raw-html frames, 2026-11-23)', () => {
       const csp = env1.headers.find(([n]) => n === 'content-security-policy');
       assert.ok(csp, 'envelope carries the CSP header');
       assert.equal(csp![1], SERVE_CSP, 'envelope CSP is the full serve CSP');
+      assert.equal(env1.headers.find(([n]) => n === 'connection-allowlist')?.[1], '()', 'the exit block survives the hop');
       const r2 = await executeAndDeliver(cfg, {
         id: 72, method: 'GET', path, headers: [['sec-fetch-dest', 'document']],
         deadline: Date.now() + 55_000, claimed: true,

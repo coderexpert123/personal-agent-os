@@ -4,6 +4,13 @@ package com.personalagentos.voiceinbox;
 public final class SetupPrompt {
   private SetupPrompt() {}
 
+  /** The sign-in card is for an app in front with no current profile and nothing else under way
+   *  (no sign-in being redeemed, no assistant picker or a dialog opened from it). */
+  static boolean wantsSignInCard(boolean currentIsNull, boolean inFront, boolean handoffRunning,
+                                 boolean dialogOpen) {
+    return currentIsNull && inFront && !handoffRunning && !dialogOpen;
+  }
+
   /** Everything dictation needs is granted (overlay + the accessibility
    *  service enabled) — never ask again (operator note 2026-11-03: "stop
    *  asking once everything is granted"). The second flag is the

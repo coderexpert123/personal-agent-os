@@ -297,27 +297,24 @@ async function probeWorkerDefault(worker: WorkerConfig, prompt: string): Promise
       });
     }
 
-    let secretsEnv: Record<string, string> = {};
+    // Same secrets rule as a real run of this worker.
+    const env: NodeJS.ProcessEnv = { ...process.env };
     try {
       const { loadSecrets } = await import('../../../secrets.js');
-      const all = await loadSecrets();
-      if (Array.isArray(worker.secret_allowlist) && worker.secret_allowlist.length > 0) {
-        for (const name of worker.secret_allowlist) {
-          if (all[name] !== undefined) secretsEnv[name] = all[name]!;
-        }
-      } else {
-        secretsEnv = all;
-      }
+      const { filterSecretsForWorker } = await import('../../../workers.js');
+      Object.assign(env, filterSecretsForWorker(await loadSecrets(), worker));
     } catch {
       // no secrets file — probe without secret env, like any local CLI call
     }
+    const { stripUnlistedSecrets } = await import('../../../worker-exec.js');
+    stripUnlistedSecrets(env, worker);
 
     return await new Promise<CooldownProbeOutcome>((resolve) => {
       const child = spawn(quoteCommandForShell(worker.command), args.map(quoteArg), {
         shell: true,
         windowsHide: true,
         timeout: PROBE_TIMEOUT_MS,
-        env: { ...process.env, ...secretsEnv },
+        env,
       });
       let out = '';
       child.stdout?.on('data', (d: Buffer) => { out += d.toString('utf8'); });

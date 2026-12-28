@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import {
   scanRunningPwaThreads,
   composeResumeGoal,
-  inFlightNote,
   resetRestartAdoptionWatcherForTests,
   watchedCountForTests,
   stripTitlePrefixes,
@@ -22,6 +21,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { laneResource } from '../channel-engine-lanes.js';
+
+const { owedInput } = await import('../../../../pa/dist/src/lib/lane-engine/thread-store.js');
 
 type ThreadRecord = import('../../../../pa/dist/src/lib/lane-engine/thread-store.js').ThreadRecord;
 
@@ -61,6 +62,7 @@ function fakeStore(records: ThreadRecord[]) {
     async getThread(_key: string, id: string): Promise<ThreadRecord | undefined> {
       return map.get(id);
     },
+    owedInput,
     async updateThread(_key: string, id: string, patch: Partial<ThreadRecord>): Promise<void> {
       const rec = map.get(id);
       if (rec) Object.assign(rec, patch);
@@ -92,6 +94,7 @@ function depsWith(store: unknown, live: LiveDispatchReader, extra: Partial<Resta
     store: store as RestartAdoptionDeps['store'],
     log: (() => {}) as RestartAdoptionDeps['log'],
     readLive: live,
+    sessionHasAnswer: async () => true,
     ...extra,
   };
 }
@@ -220,30 +223,6 @@ describe('composeResumeGoal', () => {
     assert.ok(goal.endsWith('do the original task thoroughly'));
   });
 
-  // 2026-12-18 (vi-f4dfa12b8f79): a record reused for the conversation's later
-  // messages keeps its FIRST turn as the goal; the resume named that answered
-  // message and nothing about the one in flight.
-  it('A11b a record whose goal names none of its task ids says which messages were in flight', () => {
-    const session = { session_id: 'ss', worker: 'claude', started_at: 'x' };
-    const first = 'why was it answered separately? Run first: task_telemetry.py start --task vi-000000000001.';
-    const goal = composeResumeGoal(makeRec(1, { session, goal: first, voiceTaskIds: ['vi-000000000003', 'vi-000000000002'] }));
-    const [head, ...rest] = goal.split('\n');
-    assert.ok(head.includes('voice tasks vi-000000000003, vi-000000000002'), 'the head names the in-flight ids');
-    assert.ok(head.includes('do not answer that one again'));
-    assert.equal(rest.join('\n'), first, 'the first turn stays below, as background');
-    assert.equal(stripRestartHead(goal), first, 'the head is still ONE strippable line');
-    assert.equal(inFlightNote(makeRec(1, { goal: first, voiceTaskIds: ['vi-000000000001'] }), first), undefined, 'a first-turn record gets no note');
-    assert.ok(!composeResumeGoal(makeRec(1, { session, goal: first, voiceTaskIds: ['vi-000000000001'] })).includes('voice tasks'), 'byte-identical for a first-turn record');
-    assert.ok(!composeResumeGoal(makeRec(1, { session, goal: first })).includes('voice tasks'), 'no ids, no note');
-  });
-
-  it('A11c an id cut off by the tail truncation counts as not named', () => {
-    const session = { session_id: 'ss', worker: 'claude', started_at: 'x' };
-    const goal = composeResumeGoal(makeRec(1, { session, goal: 'x'.repeat(4500) + ' --task vi-000000000001', voiceTaskIds: ['vi-000000000001'] }));
-    assert.ok(goal.length <= 4000);
-    assert.ok(goal.split('\n')[0].includes('voice tasks vi-000000000001'));
-  });
-
   it('A12 a goal over budget truncates the TAIL, never the pointer', () => {
     const goal = composeResumeGoal(makeRec(1, { session: { session_id: 'ss', worker: 'claude', started_at: 'x' }, goal: 'x'.repeat(5000) }));
     assert.ok(goal.length <= 4000);
@@ -367,6 +346,7 @@ describe('redispatchLaneRecord helper', () => {
       async listStoreKeys(): Promise<string[]> { return ['0_0']; },
       async listThreads(_key: string): Promise<ThreadRecord[]> { return [...map.values()]; },
       async getThread(_key: string, id: string): Promise<ThreadRecord | undefined> { return map.get(id); },
+      owedInput,
       async updateThread(_key: string, id: string, patch: Partial<ThreadRecord>): Promise<void> {
         const rec = map.get(id);
         if (rec) Object.assign(rec, patch);
@@ -399,6 +379,7 @@ describe('redispatchLaneRecord helper', () => {
     const result = await redispatchLaneRecord(store, log, '0_0', (store as any).map.get('t-1')!, {
       cause: 'no worker process and no executor',
       titlePrefix: 're-dispatch: ',
+      sessionHasAnswer: async () => true,
     });
     assert.equal(result.ok, true);
     assert.ok(result.newId.startsWith('t-'));
@@ -418,10 +399,12 @@ describe('redispatchLaneRecord helper', () => {
     await redispatchLaneRecord(store, log, '0_0', (store as any).map.get('t-1')!, {
       cause: 'cause',
       titlePrefix: 're-dispatch: ',
+      sessionHasAnswer: async () => true,
     });
     const result2 = await redispatchLaneRecord(store, log, '0_0', (store as any).map.get('t-1')!, {
       cause: 'cause',
       titlePrefix: 're-dispatch: ',
+      sessionHasAnswer: async () => true,
     });
     assert.equal(result2.ok, false);
     assert.equal(result2.reason, 'raced');
@@ -433,6 +416,7 @@ describe('redispatchLaneRecord helper', () => {
       cause: 'no worker process and no executor',
       titlePrefix: 're-dispatch: ' as const,
       bootTimeMs,
+      sessionHasAnswer: async () => true,
     });
 
     // Boot AFTER the run started: the head line leads, the note + guard ride it.

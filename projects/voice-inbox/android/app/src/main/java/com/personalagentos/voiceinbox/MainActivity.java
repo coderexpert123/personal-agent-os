@@ -109,10 +109,10 @@ public class MainActivity extends Activity {
   private static final long TOKEN_SYNC_MIN_MS = 1500;
   private static final long NOTIF_NAG_MIN_MS = 24 * 60 * 60 * 1000L;
 
-  /** Build inputs (contract 13.1, injected by build.ps1's required
-   *  -GatewayUrl and optional -LegacyInboxUrl; no deployment value in code):
-   *  the gateway origin sign-in hands off through, and the legacy
-   *  single-origin home an upgrade adopts from (empty on fresh installs). */
+  /** Build inputs (contract 13.1, injected by build_app.mjs from its required
+   *  --gateway; no deployment value in code): the gateway origin sign-in hands
+   *  off through, and the legacy single-origin home an upgrade adopts from,
+   *  which is always empty now. */
   private String gatewayUrl = "";
   private String gatewayHost = "";
   private String legacyInboxUrl = "";
@@ -179,6 +179,10 @@ public class MainActivity extends Activity {
    *  only). Set from the real URL in onPageStarted, refreshed in
    *  onPageFinished; read from the JS-bridge thread (contract 13.6). */
   private volatile String loadedOrigin = "";
+  /** The page key NativeBridge asks for, and the origin that has it (BridgeKey). */
+  volatile String bridgeKey = BridgeKey.mint();
+  private String bridgeKeyOrigin = "";
+  private boolean askingFullAccess = false;
 
   private FrameLayout container;
   private WebView web;
@@ -195,6 +199,38 @@ public class MainActivity extends Activity {
   private String pendingWebPermKey = null;
   private long lastTokenSync = 0;
   private boolean batteryAskPending = false;
+  /** The notifications question is on screen: nothing else is asked until it is answered. */
+  private boolean notifQuestionOpen = false;
+  /** The sign-in card: offered when the app is in front with no current profile, so an abandoned
+   *  browser sign-in does not leave an empty screen. */
+  private static final long SIGN_IN_CARD_DELAY_MS = 1200L;
+  private final Handler signInHandler = new Handler(Looper.getMainLooper());
+  private AlertDialog signInCard;
+  /** True between onResume and onPause (resumed stays true until onStop). */
+  private boolean inFront = false;
+  private boolean handoffRunning = false;
+  /** The assistant picker and the dialogs opened from it that are still open. */
+  private int choiceDialogs = 0;
+  private final Runnable offerSignIn = new Runnable() {
+    @Override
+    public void run() {
+      if (!SetupPrompt.wantsSignInCard(currentProfile() == null, inFront, handoffRunning, choiceDialogs > 0)
+          || isFinishing() || (signInCard != null && signInCard.isShowing())) {
+        return;
+      }
+      signInCard = new AlertDialog.Builder(MainActivity.this)
+          .setTitle(getString(R.string.sign_in_card_title))
+          .setMessage(getString(R.string.sign_in_card_message))
+          .setCancelable(false)
+          .setPositiveButton(getString(R.string.sign_in_card_button), new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+              startGatewaySignIn(null, null);
+            }
+          })
+          .show();
+    }
+  };
   /** Set while the channel-settings screen is open, so returning to the app
    *  can confirm the always-on notice is really off. */
   private boolean hideNoticePending = false;
@@ -213,6 +249,8 @@ public class MainActivity extends Activity {
   @Override
   protected void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
+    // Before anything can seed them: see startSwitchedOff.
+    if (!AppParts.phoneControl(this)) startSwitchedOff();
     gatewayUrl = getString(R.string.gateway_url);
     legacyInboxUrl = getString(R.string.legacy_inbox_url);
     gatewayHost = GatewayHandoff.gatewayHost(gatewayUrl);
@@ -379,8 +417,9 @@ public class MainActivity extends Activity {
    * when newCurrentKey is non-null — in ONE SharedPreferences.Editor apply().
    * The in-memory list refreshes from the result; a cached list is never
    * persisted as is (the notification service writes the same keys). When
-   * newCurrentKey is null the current and dictation pointers are carried
-   * across a legacy-to-directory key change (ProfileStore.carryKey).
+   * newCurrentKey is null the current pointer is carried across a
+   * legacy-to-directory key change (ProfileStore.carryKey); the dictation
+   * pointer is carried and written down on every change (keepDictation).
    */
   private List<Profile> persistProfiles(final ProfileOp op, final String newCurrentKey) {
     final List<Profile> result;
@@ -404,16 +443,11 @@ public class MainActivity extends Activity {
         } else {
           carried = null;
         }
-        Object dictRaw = all.get(ProfileStore.KEY_DICTATION);
-        if (dictRaw instanceof String) {
-          String dict = (String) dictRaw;
-          String carriedDict = ProfileStore.carryKey(dict, before, result);
-          if (carriedDict != null && !carriedDict.equals(dict)) {
-            e.putString(ProfileStore.KEY_DICTATION, carriedDict);
-          }
-        }
       }
+      String dictation = ProfileStore.keepDictation(all, before, result);
+      if (!dictation.isEmpty()) e.putString(ProfileStore.KEY_DICTATION, dictation);
       e.apply();
+      PhoneRemote.carryAllowed(this, before, result);
       profiles = result;
       if (newCurrentKey != null) currentKey = newCurrentKey;
       else if (carried != null) currentKey = carried;
@@ -713,6 +747,8 @@ public class MainActivity extends Activity {
     public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
       Uri u = request == null ? null : request.getUrl();
       if (u == null) return false;
+      // A frame inside the page (an answer card) never starts another app.
+      if (!request.isForMainFrame()) return !isCurrentProfileHost(u.getHost());
       String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase();
       if (("https".equals(scheme) || "http".equals(scheme)) && isCurrentProfileHost(u.getHost())) {
         return false; // the CURRENT profile's own origin — keep it in the WebView
@@ -749,9 +785,17 @@ public class MainActivity extends Activity {
       }
     }
 
+    /** The page shows before it has finished loading: a tap must work by then. */
+    @Override
+    public void onPageCommitVisible(WebView view, String url) {
+      loadedOrigin = originOf(url);
+      handOverKey(view);
+    }
+
     @Override
     public void onPageFinished(WebView view, String url) {
       loadedOrigin = originOf(url);
+      handOverKey(view);
       injectDownloadShim(view);
       injectMicShim(view);
       injectSessionShim(view);
@@ -950,12 +994,14 @@ public class MainActivity extends Activity {
 
   // --- External links ---------------------------------------------------------
 
-  private void openExternal(Uri uri) {
-    if (uri == null) return;
+  private boolean openExternal(Uri uri) {
+    if (uri == null) return false;
     try {
       startActivity(new Intent(Intent.ACTION_VIEW, uri));
+      return true;
     } catch (ActivityNotFoundException e) {
       Toast.makeText(this, "No app can open that link.", Toast.LENGTH_SHORT).show();
+      return false;
     }
   }
 
@@ -967,18 +1013,64 @@ public class MainActivity extends Activity {
    * The return comes back as an app link carrying the code (completeHandoff).
    */
   private void startGatewaySignIn(String destOrNull, String hintOrNull) {
+    boolean opened = false;
     try {
       String verifier = GatewayHandoff.newVerifier(new SecureRandom());
       prefs().edit()
           .putString(ProfileStore.KEY_HANDOFF_VERIFIER, verifier)
           .putLong(ProfileStore.KEY_HANDOFF_CREATED_MS, System.currentTimeMillis())
           .apply();
-      openExternal(Uri.parse(GatewayHandoff.startUrl(
+      opened = openExternal(Uri.parse(GatewayHandoff.startUrl(
           gatewayUrl, destOrNull, GatewayHandoff.challengeOf(verifier), hintOrNull)));
     } catch (Exception e) {
       Log.w(TAG, "gateway sign-in start failed", e);
       Toast.makeText(this, getString(R.string.signin_failed), Toast.LENGTH_LONG).show();
     }
+    if (!opened) scheduleSignInCard();
+  }
+
+  /** (Re)arms the sign-in card; it shows only if it is still wanted when the delay ends. UI thread. */
+  private void scheduleSignInCard() {
+    signInHandler.removeCallbacks(offerSignIn);
+    if (SetupPrompt.wantsSignInCard(currentProfile() == null, inFront, handoffRunning, choiceDialogs > 0)) {
+      signInHandler.postDelayed(offerSignIn, SIGN_IN_CARD_DELAY_MS);
+    }
+  }
+
+  private void dismissSignInCard() {
+    signInHandler.removeCallbacks(offerSignIn);
+    if (signInCard != null) {
+      signInCard.dismiss();
+      signInCard = null;
+    }
+  }
+
+  /** A start from the sign-in link has not loaded anything yet: when it fails, the current
+   *  profile's page (if there is one) still has to come up. */
+  private void loadIfNothingLoaded() {
+    if (openSeq == 0) openCurrent();
+  }
+
+  /** Shows the assistant picker or a dialog opened from it; the sign-in card stays off meanwhile. */
+  private void showWithCardOff(AlertDialog.Builder builder, final Runnable afterClose) {
+    dismissSignInCard();
+    AlertDialog dialog = builder.create();
+    dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+      @Override
+      public void onDismiss(DialogInterface closed) {
+        choiceDialogs--;
+        if (afterClose != null) afterClose.run();
+        scheduleSignInCard();
+      }
+    });
+    choiceDialogs++;
+    dialog.show();
+  }
+
+  /** Every UI-thread ending of a hand-off: with still no current profile, the card is offered again. */
+  private void handoffEnded() {
+    handoffRunning = false;
+    scheduleSignInCard();
   }
 
   /**
@@ -996,8 +1088,12 @@ public class MainActivity extends Activity {
     if (verifier == null || verifier.isEmpty()
         || System.currentTimeMillis() - created > HANDOFF_MAX_AGE_MS) {
       Toast.makeText(this, getString(R.string.signin_failed), Toast.LENGTH_LONG).show();
+      loadIfNothingLoaded();
+      scheduleSignInCard();
       return;
     }
+    handoffRunning = true;
+    dismissSignInCard();
     io.execute(new Runnable() {
       @Override
       public void run() {
@@ -1012,8 +1108,11 @@ public class MainActivity extends Activity {
           runOnUiThread(new Runnable() {
             @Override
             public void run() {
+              if (isFinishing() || isDestroyed()) return;
               Toast.makeText(MainActivity.this, getString(R.string.signin_failed),
                   Toast.LENGTH_LONG).show();
+              loadIfNothingLoaded();
+              handoffEnded();
             }
           });
           return;
@@ -1041,8 +1140,10 @@ public class MainActivity extends Activity {
           runOnUiThread(new Runnable() {
             @Override
             public void run() {
+              if (isFinishing() || isDestroyed()) return;
               NotificationService.tokenChanged(MainActivity.this);
               openProfileSwitcher();
+              handoffEnded();
             }
           });
           return;
@@ -1057,10 +1158,12 @@ public class MainActivity extends Activity {
           runOnUiThread(new Runnable() {
             @Override
             public void run() {
+              if (isFinishing() || isDestroyed()) return;
               NotificationService.tokenChanged(MainActivity.this);
               Toast.makeText(MainActivity.this, getString(R.string.signin_failed),
                   Toast.LENGTH_LONG).show();
               openCurrent();
+              handoffEnded();
             }
           });
           return;
@@ -1087,12 +1190,16 @@ public class MainActivity extends Activity {
         runOnUiThread(new Runnable() {
           @Override
           public void run() {
+            if (isFinishing() || isDestroyed()) return;
             NotificationService.tokenChanged(MainActivity.this);
             if (token == null) {
               Toast.makeText(MainActivity.this, getString(R.string.signin_failed),
                   Toast.LENGTH_LONG).show();
             }
             openCurrent();
+            handoffEnded();
+            // Never from the background: onStart asks later.
+            if (token != null && resumed) maybeAskForPermissions();
           }
         });
       }
@@ -1160,9 +1267,11 @@ public class MainActivity extends Activity {
             chooseProfile(snapshot.get(which));
           }
         });
-    if (snapshot.size() > 1) {
-      String dictationLabel = ProfileStore.dictationKey(prefs().getAll(), snapshot);
-      String dictationHost = "";
+    String dictationLabel = ProfileStore.dictationKey(prefs().getAll(), snapshot);
+    // Also for a single profile when dictations go to one that has left the list: here another one can be chosen.
+    boolean dictationGone = ProfileStore.find(snapshot, dictationLabel) == null;
+    if ((snapshot.size() > 1 || dictationGone) && AppParts.phoneControl(this)) {
+      String dictationHost = getString(R.string.profiles_dictation_gone);
       for (Profile pr : snapshot) {
         if (pr.key().equals(dictationLabel)) {
           dictationHost = pr.label.isEmpty() ? hostOf(pr.directOrigin) : pr.label;
@@ -1177,6 +1286,15 @@ public class MainActivity extends Activity {
             }
           });
     }
+    if (AppParts.phoneControl(this)) {
+      b.setNegativeButton(getString(R.string.phone_control_button),
+          new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+              choosePhoneControl(snapshot);
+            }
+          });
+    }
     b.setPositiveButton(getString(R.string.profiles_add),
         new DialogInterface.OnClickListener() {
           @Override
@@ -1184,7 +1302,76 @@ public class MainActivity extends Activity {
             startGatewaySignIn(null, null);
           }
         });
-    b.show();
+    showWithCardOff(b, null);
+  }
+
+  /** One switch per assistant: may it control this phone (PhoneRemote). UI thread only. */
+  private void choosePhoneControl(final List<Profile> snapshot) {
+    CharSequence[] labels = new CharSequence[snapshot.size()];
+    boolean[] on = new boolean[snapshot.size()];
+    for (int i = 0; i < snapshot.size(); i++) {
+      Profile pr = snapshot.get(i);
+      labels[i] = pr.label.isEmpty() ? hostOf(pr.directOrigin) : pr.label;
+      on[i] = PhoneRemote.allowed(this, pr.key());
+    }
+    final boolean[] before = on.clone();
+    final boolean[] after = on.clone();
+    AlertDialog.Builder who = new AlertDialog.Builder(this)
+        .setTitle(R.string.phone_control_who)
+        .setMultiChoiceItems(labels, on, new DialogInterface.OnMultiChoiceClickListener() {
+          @Override
+          public void onClick(DialogInterface dialog, int which, boolean checked) {
+            after[which] = checked;
+            PhoneRemote.allow(MainActivity.this, snapshot.get(which).key(), checked);
+          }
+        })
+        .setPositiveButton(R.string.phone_control_done, null);
+    // Done, Back and a tap outside all end here.
+    showWithCardOff(who, new Runnable() {
+      @Override
+      public void run() {
+        phoneControlChosen(before, after);
+      }
+    });
+  }
+
+  /** One switch for phone control: a new tick leads to the accessibility setting it needs; removing
+   *  the last one switches that service off (unless dictation uses it), so bank apps see none. */
+  private void phoneControlChosen(boolean[] before, boolean[] after) {
+    if (isFinishing() || isDestroyed()) return;
+    if (PhoneLinkPolicy.asksForService(before, after, isDictationA11yEnabled(this))) {
+      String message = getString(R.string.phone_control_step_message);
+      if (Build.VERSION.SDK_INT >= 33) message += "\n\n" + getString(R.string.dictation_setup_a11y_restricted);
+      showWithCardOff(new AlertDialog.Builder(this)
+          .setTitle(getString(R.string.phone_control_step_title))
+          .setMessage(message)
+          .setPositiveButton(getString(R.string.phone_control_step_open), new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+              try {
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+              } catch (ActivityNotFoundException e) {
+                Log.w(TAG, "accessibility settings screen unavailable", e);
+              }
+            }
+          })
+          .setNegativeButton(getString(R.string.phone_control_step_later), null), null);
+    }
+    boolean dictationOn = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("dictation_bubble_enabled", false);
+    if (PhoneLinkPolicy.switchesServiceOff(before, after, dictationOn)) {
+      DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
+      if (service != null) service.disableSelf();
+    }
+  }
+
+  /** The family build leaves dictation and phone control switched off where the full version put
+   *  over it will read them; a value already there is never changed. */
+  private void startSwitchedOff() {
+    SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+    if (!p.contains("dictation_bubble_enabled")) {
+      p.edit().putBoolean("dictation_bubble_enabled", false).apply();
+    }
+    PhoneRemote.allowNoneUnlessSet(this);
   }
 
   /** A switcher pick: with a session it becomes current and loads; without
@@ -1210,13 +1397,13 @@ public class MainActivity extends Activity {
     if (snapshot.isEmpty()) return;
     CharSequence[] labels = new CharSequence[snapshot.size()];
     String stored = ProfileStore.dictationKey(prefs().getAll(), snapshot);
-    int checked = 0;
+    int checked = -1;
     for (int i = 0; i < snapshot.size(); i++) {
       Profile pr = snapshot.get(i);
       labels[i] = pr.label.isEmpty() ? hostOf(pr.directOrigin) : pr.label;
       if (pr.key().equals(stored)) checked = i;
     }
-    new AlertDialog.Builder(this)
+    AlertDialog.Builder targets = new AlertDialog.Builder(this)
         .setTitle(getString(R.string.profiles_title))
         .setSingleChoiceItems(labels, checked, new DialogInterface.OnClickListener() {
           @Override
@@ -1229,8 +1416,8 @@ public class MainActivity extends Activity {
                     chosen.label.isEmpty() ? hostOf(chosen.directOrigin) : chosen.label),
                 Toast.LENGTH_SHORT).show();
           }
-        })
-        .show();
+        });
+    showWithCardOff(targets, null);
   }
 
   // --- Native bridge seams (contract 13.6/13.7) -------------------------------
@@ -1473,13 +1660,14 @@ public class MainActivity extends Activity {
       + "ev.preventDefault();"
       + "var name=a.getAttribute('download')||'attachment';"
       + "fetch(href).then(function(r){return r.blob()}).then(function(b){"
-      + "if(b.size>25*1024*1024){VoiceInboxNative.saveFailed('That file is too large to save here.');return}"
+      + "var k=window.__viBridgeKey||'';"
+      + "if(b.size>25*1024*1024){VoiceInboxNative.saveFailed('That file is too large to save here.',k);return}"
       + "var fr=new FileReader();"
       + "fr.onload=function(){var s=String(fr.result);var i=s.indexOf(',');"
-      + "VoiceInboxNative.saveBlob(name,i>=0?s.slice(i+1):s)};"
-      + "fr.onerror=function(){VoiceInboxNative.saveFailed('Could not read the file.')};"
+      + "VoiceInboxNative.saveBlob(name,i>=0?s.slice(i+1):s,k)};"
+      + "fr.onerror=function(){VoiceInboxNative.saveFailed('Could not read the file.',k)};"
       + "fr.readAsDataURL(b)}).catch(function(){"
-      + "VoiceInboxNative.saveFailed('Could not save the file.')})"
+      + "VoiceInboxNative.saveFailed('Could not save the file.',window.__viBridgeKey||'')})"
       + "},true)})()";
 
   /**
@@ -1498,7 +1686,7 @@ public class MainActivity extends Activity {
       + "md.getUserMedia=function(c){return orig(c).catch(function(e){"
       + "try{var n=(e&&e.name)||'';"
       + "if((n==='NotReadableError'||n==='TrackStartError')&&Date.now()-last>60000){"
-      + "last=Date.now();VoiceInboxNative.micFailed(n,(e&&e.message)||'')}}catch(_){}"
+      + "last=Date.now();VoiceInboxNative.micFailed(n,(e&&e.message)||'',window.__viBridgeKey||'')}}catch(_){}"
       + "throw e})}})()";
 
   private void injectDownloadShim(WebView view) {
@@ -1568,6 +1756,50 @@ public class MainActivity extends Activity {
       + "}catch(e){}};"
       + "window.adoptNativeSession()})()";
 
+  /** The native yes for live mode's full access: only this tap turns it on. UI thread. */
+  void askLiveFullAccess() {
+    if (askingFullAccess || isFinishing()) return;
+    askingFullAccess = true;
+    new AlertDialog.Builder(this)
+        .setTitle(R.string.full_access_title)
+        .setMessage(R.string.full_access_body)
+        .setNegativeButton(R.string.full_access_no, null)
+        .setPositiveButton(R.string.full_access_yes, new DialogInterface.OnClickListener() {
+          @Override
+          public void onClick(DialogInterface dialog, int which) {
+            LiveModeService.setFullAccess(MainActivity.this, true);
+            if (web != null) {
+              web.evaluateJavascript("typeof __viLiveAccessChanged==='function'&&__viLiveAccessChanged(true)", null);
+            }
+          }
+        })
+        .setOnDismissListener(new DialogInterface.OnDismissListener() {
+          @Override
+          public void onDismiss(DialogInterface dialog) {
+            askingFullAccess = false;
+          }
+        })
+        .show();
+  }
+
+  /** The page key, only to a page of the current profile's own origin. UI thread. */
+  private void handOverKey(WebView view) {
+    try {
+      Profile p = currentProfile();
+      if (p != null && ProfileStore.originMatches(p, loadedOrigin)) {
+        String origin = ProfileStore.normalizeOrigin(loadedOrigin);
+        if (!origin.equals(bridgeKeyOrigin)) {
+          bridgeKey = BridgeKey.mint();
+          bridgeKeyOrigin = origin;
+        }
+        view.evaluateJavascript(BridgeKey.handOver(bridgeKey, origin), null);
+        view.evaluateJavascript(BridgeKey.OLD_PAGE, null);
+      }
+    } catch (Exception e) {
+      Log.w(TAG, "bridge key hand-over failed", e);
+    }
+  }
+
   private void injectSessionShim(WebView view) {
     try {
       view.evaluateJavascript(SESSION_SHIM, null);
@@ -1611,11 +1843,14 @@ public class MainActivity extends Activity {
 
   private void maybeAskForPermissions() {
     SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+    // Nothing is asked before a sign-in exists: the return from the browser sign-in is a new
+    // intent, which closes a waiting question.
+    if (!anyProfileHasSession(p) || notifQuestionOpen) return;
     if (Build.VERSION.SDK_INT >= 33
         && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         && !p.getBoolean("asked_notifications", false)) {
-      p.edit().putBoolean("asked_notifications", true).apply();
       batteryAskPending = true;
+      notifQuestionOpen = true;
       requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, REQ_NOTIF);
       return;
     }
@@ -1664,6 +1899,8 @@ public class MainActivity extends Activity {
    * channel's own settings row, so it is one toggle, not a hunt.
    */
   private void maybeOfferHideConnectionNotice() {
+    // One question fewer for relatives.
+    if (!AppParts.phoneControl(this)) return;
     SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
     if (p.getBoolean("offered_hide_connection", false)) return;
     if (Build.VERSION.SDK_INT >= 33
@@ -1752,6 +1989,7 @@ public class MainActivity extends Activity {
    *  manager lists only BOUND services, so right after a cold start or app
    *  update an enabled service reads false until Android re-binds it. */
   private void maybeOfferDictationSetup(final int stage) {
+    if (!AppParts.phoneControl(this) || currentProfile() == null) return;
     SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
     boolean toggleKnown = p.contains("dictation_bubble_enabled");
     boolean toggleOn = p.getBoolean("dictation_bubble_enabled", false);
@@ -1860,9 +2098,18 @@ public class MainActivity extends Activity {
       audioRequest = null;
       pendingWebPermKey = null;
     }
+    if (requestCode == REQ_NOTIF) {
+      notifQuestionOpen = false;
+      // An empty array means the question was closed unanswered: it is asked again later.
+      if (grantResults.length > 0) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("asked_notifications", true).apply();
+      }
+    }
     if (requestCode == REQ_NOTIF && batteryAskPending) {
       batteryAskPending = false;
-      maybeAskForPermissions();
+      // Not from inside a cancelled question: Android answers a second pending request at once
+      // with empty arrays, so asking again here would recurse.
+      if (grantResults.length > 0) maybeAskForPermissions();
     }
   }
 
@@ -1900,6 +2147,7 @@ public class MainActivity extends Activity {
 
   @Override
   protected void onStop() {
+    notifQuestionOpen = false;
     if (visibleInstance == this) visibleInstance = null;
     NotificationService.setUiVisible(false);
     resumed = false;
@@ -1935,6 +2183,16 @@ public class MainActivity extends Activity {
     }
     maybeOfferHideConnectionNotice();
     maybeOfferDictationSetup();
+    WakeService.ensure(this);
+    inFront = true;
+    scheduleSignInCard();
+  }
+
+  @Override
+  protected void onPause() {
+    inFront = false;
+    dismissSignInCard();
+    super.onPause();
   }
 
   /** Resume probe (contract 13.5 / C-5): when the current path's origin no
@@ -2087,8 +2345,9 @@ public class MainActivity extends Activity {
   @Override
   protected void onDestroy() {
     // Stop the background executor: no new probe/redeem task outlives the
-    // activity. A task already running finishes; its UI callback is a no-op
-    // post on a destroyed activity.
+    // activity. A task already running finishes and its UI callback still runs
+    // on the destroyed activity, so completeHandoff's check isFinishing/isDestroyed.
+    dismissSignInCard();
     io.shutdown();
     returnHandler.removeCallbacksAndMessages(null);
     a11yRecheckHandler.removeCallbacksAndMessages(null);

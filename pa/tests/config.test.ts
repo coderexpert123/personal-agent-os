@@ -397,7 +397,7 @@ describe('loadConfig', () => {
       }
     });
 
-    it('treats empty secret_allowlist as absent', async () => {
+    it('keeps an empty secret_allowlist as an empty list', async () => {
       const cap = { warnings: [] as string[], original: console.warn };
       console.warn = (...args: unknown[]) => { cap.warnings.push(args.map(String).join(' ')); };
       try {
@@ -411,14 +411,14 @@ describe('loadConfig', () => {
           },
         ]);
         const config = await loadConfig();
-        assert.equal(config.workers[0].secret_allowlist, undefined);
-        assert(cap.warnings.some(w => w.includes('has no valid entries') && w.includes('treating as absent')));
+        assert.deepEqual(config.workers[0].secret_allowlist, []);
+        assert(cap.warnings.some(w => w.includes('has no valid entries') && w.includes('receives no secrets')));
       } finally {
         console.warn = cap.original;
       }
     });
 
-    it('rejects non-array secret_allowlist', async () => {
+    it('treats a non-array secret_allowlist as an empty list', async () => {
       const cap = { warnings: [] as string[], original: console.warn };
       console.warn = (...args: unknown[]) => { cap.warnings.push(args.map(String).join(' ')); };
       try {
@@ -432,7 +432,7 @@ describe('loadConfig', () => {
           },
         ]);
         const config = await loadConfig();
-        assert.equal(config.workers[0].secret_allowlist, undefined);
+        assert.deepEqual(config.workers[0].secret_allowlist, []);
         assert(cap.warnings.some(w => w.includes('must be an array')));
       } finally {
         console.warn = cap.original;

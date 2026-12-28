@@ -109,7 +109,7 @@ describe('worker-pids: re-adoption is bounded', () => {
 
     const killed = await cleanupOrphanedWorkers(undefined, {
       now: startedAt + ADOPTED_WORKER_MAX_AGE_MS + MIN,
-      snapshot: new Map(),
+      snapshot: new Map([[worker, { parentPid: 1, cmdline: 'node.exe', createdMs: startedAt }]]),
     });
     assert.equal(killed, 1);
     assert.equal(await waitDead(worker), true, 'the hung adopted worker dies at the cap');

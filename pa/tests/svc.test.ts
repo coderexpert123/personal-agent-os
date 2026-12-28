@@ -21,7 +21,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  svcCommand, SVC_NAMES,
+  svcCommand, voiceInboxServicePid, SVC_NAMES,
   type SvcDeps, type SvcExecFn,
 } from '../src/commands/svc.js';
 import { scheduledTaskName } from '../src/scheduler.js';
@@ -900,5 +900,145 @@ describe('deep-recheck F-H: darwin status never feeds pid 0 to isAliveFn', () =>
       assert.match(outLines.join('\n'), /stopped|no pid|loaded/i);
       assert.doesNotMatch(outLines.join('\n'), /running \(pid 0/);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// launchd domain fallback: an account with no screen login has no gui/<uid>
+// domain, so pa svc uses gui, else user. The fake below is STRICT about the
+// domain: each launchctl verb succeeds only on the target that really exists.
+// ---------------------------------------------------------------------------
+
+/** `guiDomain`: the account has a screen login. `loadedIn`: where the service
+ *  is already loaded, if anywhere. */
+function domainExec(
+  calls: ExecCall[],
+  label: string,
+  world: { guiDomain: boolean; loadedIn: 'gui' | 'user' | null },
+): SvcExecFn {
+  const loaded = world.loadedIn === null ? null : `${world.loadedIn}/501/${label}`;
+  return (file, args) => {
+    calls.push({ file, args });
+    if (file === 'id') return '501\n';
+    if (file !== 'launchctl') throw new Error(`unexpected exec: ${file}`);
+    const [verb] = args;
+    if (verb === 'print') {
+      if (args[1] === loaded) return 'pid = 1234\nstate = running\n';
+      if (args[1] === 'gui/501' && world.guiDomain) return 'domain = gui\n';
+    } else if (verb === 'bootstrap') {
+      if (loaded === null && (args[1] === 'user/501' || (args[1] === 'gui/501' && world.guiDomain))) return '';
+    } else if (verb === 'bootout' || verb === 'kickstart') {
+      if (args[args.length - 1] === loaded) return '';
+    }
+    throw new Error('125: Domain does not support specified action');
+  };
+}
+
+/** The launchctl calls that change something (everything but the probes). */
+function launchctlActions(calls: ExecCall[]): string[][] {
+  return calls.filter((c) => c.file === 'launchctl' && c.args[0] !== 'print').map((c) => [...c.args]);
+}
+
+describe('pa svc — darwin launchd domain (gui, else user)', () => {
+  const services = [
+    { name: 'voice-inbox', labelOf: viLaunchdLabel },
+    { name: 'relay', labelOf: relayLaunchdLabel },
+  ] as const;
+
+  async function run(
+    name: string,
+    labelOf: () => string,
+    op: 'start' | 'stop' | 'restart' | 'status',
+    world: { guiDomain: boolean; loadedIn: 'gui' | 'user' | null },
+  ) {
+    const home = trackedHome();
+    const userHome = trackedHome();
+    const serverJs = join(home, 'server.js');
+    const pollerJs = join(home, 'relay_poller.mjs');
+    writeFileSync(serverJs, '// stub server\n');
+    writeFileSync(pollerJs, '// stub poller\n');
+    mkdirSync(join(home, 'voice-inbox'), { recursive: true });
+    writeFileSync(join(home, 'voice-inbox', 'relay.json'), '{}');
+    const prev = process.env.PA_HOME;
+    process.env.PA_HOME = home;
+    try {
+      const label = labelOf();
+      const calls: ExecCall[] = [];
+      const { deps, outLines } = makeDeps(home, {
+        platform: 'darwin',
+        userHomeDir: userHome,
+        viServerJsPath: serverJs,
+        relayPollerJsPath: pollerJs,
+        isAliveFn: (pid) => pid === 1234,
+        execFn: domainExec(calls, label, world),
+      });
+      const code = await svcCommand([op, name], deps);
+      const plistPath = join(userHome, 'Library', 'LaunchAgents', `${label}.plist`);
+      return { code, label, calls, plistPath, out: outLines.join('\n') };
+    } finally {
+      if (prev === undefined) delete process.env.PA_HOME;
+      else process.env.PA_HOME = prev;
+    }
+  }
+
+  for (const { name, labelOf } of services) {
+    it(`(a) ${name}: no gui domain → start bootstraps user/501 with a Background-capable plist`, async () => {
+      const r = await run(name, labelOf, 'start', { guiDomain: false, loadedIn: null });
+      assert.equal(r.code, 0);
+      assert.deepEqual(launchctlActions(r.calls), [['bootstrap', 'user/501', r.plistPath]]);
+      assert.ok(r.out.includes(`launchctl bootstrap user/501 ${r.plistPath} succeeded`), r.out);
+      assert.ok(readFileSync(r.plistPath, 'utf8').includes(
+        '<key>LimitLoadToSessionType</key>\n  <array><string>Aqua</string><string>Background</string></array>'));
+    });
+
+    it(`(b) ${name}: loaded in user/501 while gui exists → restart kickstarts it there, no gui bootstrap`, async () => {
+      const r = await run(name, labelOf, 'restart', { guiDomain: true, loadedIn: 'user' });
+      assert.equal(r.code, 0);
+      assert.deepEqual(launchctlActions(r.calls), [['kickstart', '-k', `user/501/${r.label}`]]);
+      assert.ok(r.out.includes(`kickstart -k user/501/${r.label} succeeded`), r.out);
+    });
+
+    it(`${name}: loaded in user/501 → start never loads a second copy in gui`, async () => {
+      const r = await run(name, labelOf, 'start', { guiDomain: true, loadedIn: 'user' });
+      assert.equal(r.code, 0);
+      assert.deepEqual(launchctlActions(r.calls), [
+        ['bootstrap', 'user/501', r.plistPath],
+        ['kickstart', `user/501/${r.label}`],
+      ]);
+    });
+
+    it(`${name}: stop boots out of the domain that holds the service`, async () => {
+      const r = await run(name, labelOf, 'stop', { guiDomain: true, loadedIn: 'user' });
+      assert.equal(r.code, 0);
+      assert.deepEqual(launchctlActions(r.calls), [['bootout', `user/501/${r.label}`]]);
+    });
+
+    it(`(c) ${name}: status finds a service in user/501`, async () => {
+      const r = await run(name, labelOf, 'status', { guiDomain: true, loadedIn: 'user' });
+      assert.equal(r.code, 0);
+      assert.ok(r.out.includes(`running (pid 1234; launchd ${r.label})`), r.out);
+    });
+
+    it(`(d) ${name}: gui available → the same final argv as before`, async () => {
+      const fresh = await run(name, labelOf, 'start', { guiDomain: true, loadedIn: null });
+      assert.deepEqual(launchctlActions(fresh.calls), [['bootstrap', 'gui/501', fresh.plistPath]]);
+      assert.equal(readFileSync(fresh.plistPath, 'utf8').includes('LimitLoadToSessionType'), false,
+        'a gui-domain plist must not name session types');
+      const loaded = await run(name, labelOf, 'restart', { guiDomain: true, loadedIn: 'gui' });
+      assert.deepEqual(launchctlActions(loaded.calls), [['kickstart', '-k', `gui/501/${loaded.label}`]]);
+      const stopped = await run(name, labelOf, 'stop', { guiDomain: true, loadedIn: 'gui' });
+      assert.deepEqual(launchctlActions(stopped.calls), [['bootout', `gui/501/${stopped.label}`]]);
+    });
+  }
+
+  it('voiceInboxServicePid finds a server loaded in user/501', () => {
+    const calls: ExecCall[] = [];
+    const pid = voiceInboxServicePid({
+      platform: 'darwin',
+      paHomeDir: trackedHome(),
+      scriptsDir: '',
+      execFn: domainExec(calls, viLaunchdLabel(), { guiDomain: true, loadedIn: 'user' }),
+    });
+    assert.equal(pid, 1234);
   });
 });

@@ -21,6 +21,8 @@ import { laneResource } from './channel-engine-lanes.js';
 import { answerTurnPaths, readAnswerTurn } from './answer-resume.js';
 import { takeStepUpRequest } from './step-up.js';
 import { isSameJobGoal } from './samejob-guard.js';
+import { buildLeanEntryText } from './bridge-writer.js';
+import { stripRestartHead, withoutResumePointer } from './restart-adoption.js';
 import { repoRootFromModule } from './repo-root.js';
 import { resolvePythonCommand } from './python-command.js';
 import {
@@ -133,20 +135,63 @@ function isRedirectTurn(rec: ThreadRecord): boolean {
 
 /** Follow-ups v2: the turn text for follow-up items on a record with no
  *  session to resume — the goal, its answer so far (or that it has not run
- *  yet), then the messages. */
+ *  yet, or is over without one), then the messages. */
 /** A step-up turn's hand-up note leads the routing ask, clipped to this many chars. */
 const STEP_UP_LEAD_MAX = 1500;
 
-export function composeSessionlessTurn(goal: string, lastResult: string | undefined, drained: string): string {
+export function composeSessionlessTurn(goal: string, lastResult: string | undefined, drained: string, goalFinished = false): string {
   const prior = (lastResult ?? '').trim().slice(0, 400);
+  const none = goalFinished
+    ? '(none recorded — the goal was stopped or answered elsewhere: background only, do not do it again)'
+    : '(none yet — the goal has not been answered: do it first, then the new message)';
   return `## Goal
 ${goal}
 
 ## Prior result
-${prior !== '' ? prior : '(none yet — the goal has not been answered: do it first, then the new message)'}
+${prior !== '' ? prior : none}
 
 ## New message
 ${drained}`;
+}
+
+type PaLedgerModule = Pick<
+  typeof import('../../../pa/dist/src/lib/voice-inbox-ledger.js'),
+  'voiceInboxTerminalTaskIds' | 'voiceInboxTaskRequests' | 'classifiableRequestText'
+>;
+
+function paLedger(): PaLedgerModule {
+  return createRequire(import.meta.url)('../../../pa/dist/src/lib/voice-inbox-ledger.js') as PaLedgerModule;
+}
+
+/** Every task the goal names is over in the ledger (unreadable = not over). */
+function isGoalFinished(goal: string, laneDeps: LaneExecutorDeps): boolean {
+  const ids = laneDeps.pa.extractVoiceInboxTaskIds(goal);
+  return ids.length > 0 && paLedger().voiceInboxTerminalTaskIds(ids).size === ids.length;
+}
+
+/** The open tasks' own words, oldest first, as the turn of a record whose goal
+ *  is over (a finished goal never runs again). A task whose words cannot be
+ *  read yet names the command that shows them. */
+function openWords(rec: ThreadRecord, liveIds: readonly string[], laneDeps: LaneExecutorDeps, log: LaneLog): string {
+  const ctx = { thread: rec.id, task_ids: [...liveIds] };
+  const repoRoot = laneDeps.repoRoot ?? repoRootFromModule(import.meta.url);
+  let rows = new Map<string, Parameters<PaLedgerModule['classifiableRequestText']>[0]>();
+  try {
+    rows = paLedger().voiceInboxTaskRequests(liveIds);
+  } catch (err) {
+    log('warn', `open task words could not be read for ${rec.id}: ${(err as Error).message}`, ctx);
+  }
+  log('warn', `the goal of ${rec.id} is already finished; the turn asks its open task(s) ${liveIds.join(', ')} instead`, ctx);
+  // The record lists its newest task first; the turn reads oldest first.
+  return [...liveIds].reverse().map((id) => {
+    const row = rows.get(id);
+    let words = row !== undefined ? paLedger().classifiableRequestText(row) : undefined;
+    if (words === undefined) {
+      log('warn', `the words of open task ${id} cannot be read; the turn says how to read them`, ctx);
+      words = `(The words of this message could not be read when this turn started. Read them first with: python "${repoRoot}/projects/voice-inbox/scripts/task_request.py" show --task ${id})`;
+    }
+    return buildLeanEntryText({ taskId: id, requestText: words, repoRoot });
+  }).join('\n\n');
 }
 
 /** The pwa adapter for one lane key. */
@@ -168,10 +213,8 @@ ${drained}`;
 // the spent bound ('exhausted') a task_input.py choice ask per task. Outcomes
 // that are neither 'queued' nor 'exhausted' are logged and left to the next
 // settle pass — never treated as a permanent give-up. A SESSIONLESS record
-// (capture-at-spawn makes those rare) re-runs its whole goal fresh with the
-// nudge dropped (prepareDispatch's resume arm passes `resume: undefined`);
-// carrying the nudge would mean editing lane-executor.ts prepareLaneDispatch,
-// which is out of this wave's scope (SPEC R4). onFailed still marks a FAILED
+// (capture-at-spawn makes those rare) carries its goal, the prior result and
+// the nudge in one turn (composeSessionlessTurn). onFailed still marks a FAILED
 // record's still-open rows `failed` through the TS transition gate (WP-4).
 
 /** WP-4 can-fail neuter flag (vi can-fail neuter technique): a runtime flag
@@ -342,9 +385,12 @@ export interface RunHeartbeatConfig {
 }
 
 const RUN_HEARTBEAT_INTERVAL_MS = 60_000;
-/** Consecutive failing ticks after which the timer stops (circuit breaker:
- *  a broken ledger write must not warn forever). */
+/** Consecutive failing ticks after which the timer slows down (circuit breaker:
+ *  a broken ledger write must not warn forever). It never stops by itself:
+ *  the fault is often a passing one, and a stopped beat reads as a dead run. */
 const RUN_HEARTBEAT_MAX_FAILURES = 5;
+/** While slowed, one timer tick in this many beats. */
+const RUN_HEARTBEAT_SLOW_EVERY = 10;
 
 /** Start the run heartbeat for one in-flight dispatch; returns `undefined` (no
  *  timer at all) for a record carrying no voice task ids. Beats once at once,
@@ -381,8 +427,9 @@ function startRunHeartbeat(key: string, rec: ThreadRecord, d: PwaThreadDeps): { 
 }
 
 /** The one heartbeat timer: beats once at once, then every interval, through
- *  `task_telemetry.py heartbeat`; stops after RUN_HEARTBEAT_MAX_FAILURES
- *  consecutive failed ticks or when `isActive` turns false. */
+ *  `task_telemetry.py heartbeat`. After RUN_HEARTBEAT_MAX_FAILURES consecutive
+ *  failed ticks only every RUN_HEARTBEAT_SLOW_EVERY-th tick beats until one
+ *  succeeds; it stops when `isActive` turns false. */
 function startBeatLoop(o: {
   name: string;
   scope: string;
@@ -394,6 +441,7 @@ function startBeatLoop(o: {
 }): { stop: () => void } {
   let settled = false;
   let failures = 0;
+  let skipped = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
 
   const stop = (): void => {
@@ -404,16 +452,17 @@ function startBeatLoop(o: {
 
   const fail = (): void => {
     failures += 1;
-    o.log('warn', `${o.name} tick failed (${o.scope}, ${failures}/${RUN_HEARTBEAT_MAX_FAILURES})`, o.ctx);
-    if (failures >= RUN_HEARTBEAT_MAX_FAILURES) {
-      o.log('warn', `${o.name} stopped after ${failures} consecutive failed ticks (${o.scope})`, o.ctx);
-      stop();
+    if (failures < RUN_HEARTBEAT_MAX_FAILURES) {
+      o.log('warn', `${o.name} tick failed (${o.scope}, ${failures}/${RUN_HEARTBEAT_MAX_FAILURES})`, o.ctx);
+    } else if (failures === RUN_HEARTBEAT_MAX_FAILURES) {
+      o.log('error', `${o.name} failing: ${failures} ticks in a row failed, trying every ${RUN_HEARTBEAT_SLOW_EVERY}th interval from now on (${o.scope})`, o.ctx);
     }
   };
 
   const tick = (): void => {
     if (o.isActive !== undefined && !o.isActive()) stop();
     if (settled) return;
+    if (failures >= RUN_HEARTBEAT_MAX_FAILURES && ++skipped % RUN_HEARTBEAT_SLOW_EVERY !== 0) return;
     void o
       .targets()
       .then(async (targets) => {
@@ -424,8 +473,10 @@ function startBeatLoop(o: {
           ),
         );
         if (settled) return;
-        if (results.every(Boolean)) failures = 0;
-        else fail();
+        if (!results.every(Boolean)) return fail();
+        if (failures >= RUN_HEARTBEAT_MAX_FAILURES) o.log('info', `${o.name} works again (${o.scope})`, o.ctx);
+        failures = 0;
+        skipped = 0;
       })
       .catch(() => {
         if (!settled) fail();
@@ -609,33 +660,50 @@ export function makePwaThreadAdapter(key: string, d: PwaThreadDeps): LaneThreadA
         // Test seam parity: runTurnFn replaces the whole dispatch (pwaDispatchFn).
         return { prompt: input.rec.goal, options: { resource: input.resource, isCancelled: input.isCancelled } as unknown as RunOptions };
       }
+      // A finished goal never runs again: the turn carries the message, else the
+      // open tasks' own words.
+      const body = stripRestartHead(input.rec.goal);
+      let goalOver = false;
+      try {
+        goalOver = isGoalFinished(body, laneDeps);
+      } catch (err) {
+        log('warn', `finished-goal check failed for ${input.rec.id}: ${(err as Error).message}`, { thread: input.rec.id });
+      }
+      // Nothing of a restart's successor has run yet: it still has to read the restart head.
+      const notRunYet = input.rec.redispatchOf !== undefined && input.rec.session === undefined && input.rec.lastResult === undefined;
+      const lead = notRunYet && goalOver ? input.rec.goal.slice(0, input.rec.goal.length - body.length) : '';
+      const liveTurn = input.mode === 'fresh' && goalOver && turnIds.length > 0 ? openWords(input.rec, turnIds, laneDeps, log) : undefined;
+      const { mode, drainedText } = liveTurn !== undefined ? { mode: 'resumed' as const, drainedText: liveTurn } : input;
       // A woken record's turn is the DRAINED text, not its goal (executor core:
       // `mode:'resumed'`) — handed to the resume arm with the captured session.
       // No session or no drained text = today's fresh build.
       // Follow-ups v2: a record with any captured CLI session (its lineage,
       // else the single legacy `session`) resumes; each hop picks its own.
-      const resumeBase = input.rec.session
-        ?? (input.rec.lineage !== undefined && input.rec.lineage.length > 0
-          ? { session_id: input.rec.lineage[0].session_id, worker: input.rec.lineage[0].worker, started_at: input.rec.lineage[0].started_at }
-          : undefined);
+      // Except a successor whose unfinished goal and head must be asked with the message.
+      const resumeBase = notRunYet && !goalOver && mode === 'resumed' && takenThisRun.length === 0
+        ? undefined
+        : input.rec.session
+          ?? (input.rec.lineage !== undefined && input.rec.lineage.length > 0
+            ? { session_id: input.rec.lineage[0].session_id, worker: input.rec.lineage[0].worker, started_at: input.rec.lineage[0].started_at }
+            : undefined);
       const resume =
-        input.mode === 'resumed' && input.drainedText !== '' && resumeBase !== undefined
+        mode === 'resumed' && drainedText !== '' && resumeBase !== undefined
           ? {
               session: resumeBase,
               ...(input.rec.lineage !== undefined && input.rec.lineage.length > 0 ? { lineage: input.rec.lineage } : {}),
               drainedText:
-                turnIds.length >= 2 && laneDeps.pa.oneTurnContract
-                  ? `${input.drainedText}
+                withoutResumePointer(lead) + (turnIds.length >= 2 && laneDeps.pa.oneTurnContract
+                  ? `${drainedText}
 
 ${laneDeps.pa.oneTurnContract(turnIds)}`
-                  : input.drainedText,
+                  : drainedText),
               ...(input.rec.lastResult !== undefined ? { lastResult: input.rec.lastResult } : {}),
             }
           : undefined;
       // Try-again wave (2026-11-08): a resumed turn carrying the operator's
       // "Try again" answer re-dispatches on a hop that has not already stopped
       // before answering; the progress line names the model it moved to.
-      const excluded = await d.engine.retryExcludedHops(key, input.rec, input.mode, input.drainedText);
+      const excluded = await d.engine.retryExcludedHops(key, input.rec, mode, drainedText);
       const retry =
         excluded.length > 0
           ? {
@@ -651,25 +719,34 @@ ${laneDeps.pa.oneTurnContract(turnIds)}`
               },
             }
           : undefined;
-      // Follow-ups v2: a turn carrying follow-up items on a record with NO
+      // Follow-ups v2: a turn carrying waiting messages on a record with NO
       // captured session (a CLI that never reports one, or a record whose
       // first run has not happened yet) has no thread to resume — the fresh
       // build below would run the goal alone and the messages would be lost.
       // The turn instead carries the goal, what the record already answered,
       // and the messages, in order (the lane executor's fork shape).
       let job = jobFromRecord(key, input.rec);
-      const itemsThisTurn = (input.rec.pendingItems ?? []).some((i) => i.takenRunSeq === input.rec.runSeq);
-      if (input.mode === 'resumed' && input.drainedText !== '' && resume === undefined && itemsThisTurn) {
-        job = { ...job, text: composeSessionlessTurn(input.rec.goal, input.rec.lastResult, input.drainedText) };
+      if (mode === 'resumed' && drainedText !== '') {
+        if (resume === undefined) {
+          job = {
+            ...job,
+            text: liveTurn !== undefined || (notRunYet && goalOver)
+              ? lead + drainedText
+              : composeSessionlessTurn(input.rec.goal, input.rec.lastResult, drainedText, goalOver),
+          };
+        } else if (goalOver && input.rec.lastResult === undefined) {
+          // The dispatch can still fall back to a fresh prompt that prints the goal.
+          job = { ...job, text: 'The request this record started with is already finished; nothing is left to do for it.' };
+        }
       }
       if (isRedirectTurn(input.rec)) {
-        job = { ...job, redirect: input.mode === 'resumed' ? { drained: input.drainedText } : {} };
+        job = { ...job, redirect: mode === 'resumed' ? { drained: drainedText } : {} };
       }
       // Answer turns re-route like redirects (operator, 2026-12-09): the
       // signal is read from THIS turn's own text — the drained input when
       // resumed, the goal when fresh — so it cannot outlive the turn.
       const answerTurn = readAnswerTurn(
-        input.mode === 'resumed' ? input.drainedText : input.rec.goal,
+        mode === 'resumed' ? drainedText : input.rec.goal,
         input.rec.voiceTaskIds ?? [],
         answerTurnPaths(laneDeps.voiceInboxDir ?? voiceInboxDir()),
       );
@@ -681,15 +758,12 @@ ${laneDeps.pa.oneTurnContract(turnIds)}`
       }
       // In-turn step up (operator, 2026-12-18): the run before handed this turn
       // up; the note rides THIS turn's drained text, so it cannot outlive it.
-      if (input.mode === 'resumed' && d.engine.carriesStepUpNote?.(input.drainedText) === true) {
-        job = { ...job, stepUp: { leadText: input.drainedText.slice(0, STEP_UP_LEAD_MAX) } };
-        if (resume === undefined && !itemsThisTurn) {
-          job = { ...job, text: composeSessionlessTurn(input.rec.goal, input.rec.lastResult, input.drainedText) };
-        }
+      if (mode === 'resumed' && d.engine.carriesStepUpNote?.(drainedText) === true) {
+        job = { ...job, stepUp: { leadText: drainedText.slice(0, STEP_UP_LEAD_MAX) } };
         log('info', `step-up turn asks the routing brain afresh for ${key}`, { key });
       }
       if (turnIds.length > 0) job = { ...job, turn_task_ids: turnIds };
-      const prepared = await prepareLaneDispatch(job, laneDeps, log, resume, retry);
+      const prepared = await prepareLaneDispatch(job, laneDeps, log, resume, retry, input.previousStop);
       const preparedGetEnv = prepared.options.getEnv as ((w: { name: string }) => Record<string, string | undefined> | undefined) | undefined;
       const observedGetEnv = d.engine.observeHopEnv(key, input.rec.id, preparedGetEnv);
       return {
@@ -942,8 +1016,10 @@ async function claimTimeContinuation(key: string, rec: ThreadRecord, d: PwaThrea
   // keeps the record's `pwa.steer`): its turn is that input, while its goal and
   // leanGoal describe an EARLIER turn. Waking another incumbent with them and
   // cancelling this record would lose the new turn and re-answer the old one.
-  // Follow-ups v2: the same holds for waiting follow-up items.
-  if (rec.pendingInput.length > 0 || (rec.pendingItems ?? []).length > 0) return false;
+  // Follow-ups v2: the same holds for waiting follow-up items, for text a lost
+  // turn had taken, and for a record that already ran: the decider would pick
+  // the record itself, and the cancel below would then drop its message.
+  if (d.store.owedInput(rec).length > 0 || (rec.pendingItems ?? []).length > 0 || rec.session !== undefined) return false;
   // Arm 1 at steer time passes RAW text; the claim arm matches that contract —
   // strip the queue prefix when the goal still carries it. Absent seam → the
   // goal verbatim (documented residual, lane-executor.ts).

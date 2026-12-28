@@ -85,7 +85,8 @@ export function decodeRawFrameParam(d: string | null): RawFrameDecision {
 }
 
 /** Inline style/script only, no subresource loads (a CSP does not stop a
- *  document sending data out — see the header). TWIN of public/answer-shapes.js's
+ *  document sending data out — see the header; `connection-allowlist: ()` below
+ *  stops it navigating itself away, which no CSP does). TWIN of public/answer-shapes.js's
  *  RAW_FRAME_CSP (the fallback srcdoc's meta) — frame-route.test.ts pins the
  *  two copies identical. */
 export const RAW_FRAME_RESOURCE_CSP =
@@ -98,6 +99,7 @@ export const RAW_FRAME_SERVE_HEADERS: Readonly<Record<string, string>> = Object.
   'content-type': 'text/html; charset=utf-8',
   'cache-control': 'no-store',
   'content-security-policy': RAW_FRAME_CSP_HEADER,
+  'connection-allowlist': '()', // Chrome 152+
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
 });
@@ -105,6 +107,7 @@ export const RAW_FRAME_REFUSAL_HEADERS: Readonly<Record<string, string>> = Objec
   'content-type': 'text/html; charset=utf-8',
   'cache-control': 'no-store',
   'content-security-policy': RAW_FRAME_REFUSAL_CSP,
+  'connection-allowlist': '()',
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
 });

@@ -332,6 +332,14 @@ def max_count(pattern: str, text: str) -> int | None:
     return max(vals) if vals else None
 
 
+def has_terms(path: str) -> bool:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return any(ln.strip() and not ln.strip().startswith("#") for ln in f)
+    except OSError:
+        return False
+
+
 def pattern_args(pa_home: str) -> list[str]:
     pats = []
     for n in ("operator-identifiers.txt", "pii-tripwires.txt"):
@@ -624,8 +632,10 @@ def main(argv: list[str]) -> int:
         trip = os.path.join(pa_home, "pii-tripwires.txt")
         ident = os.path.join(pa_home, "operator-identifiers.txt")
         doc["lists"] = {"tripwires": sha256_file(trip), "identifiers": sha256_file(ident)}
-        if not os.path.isfile(trip) and not os.path.isfile(ident):
-            raise Setup("no private lists")
+        # The identifiers file alone is not enough: the tripwire list is what names people, and a machine
+        # without it used to read a person's name as clean.
+        if not has_terms(trip):
+            raise Setup("no tripwire list")
         repo = args.repo
         # step 0 inputs
         approval = None

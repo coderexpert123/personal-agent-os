@@ -321,7 +321,7 @@ function settingsFns(env: Env): SettingsApi {
     'topNavActions', 'isSplitViewport', 'stopPolling', 'stopLiveWatch',
     'disconnectStream', 'stopAllAudio', 'focusViewHeading', 'emptyBlock',
     'sheetEl', 'scrimEl', 'sheetTrigger', 'closeSheet', 'armSheetKeyboard',
-    `${relativeTimeSrc}\n${sliceFn(src, 'plainWorkerLabel')}\n${splitSlice}\n${workerModelSlice}\n${modelDisplaySlice}\n${prettifySlice}\n${slice}\n; return { SETTINGS_SECTIONS, settingsSectionName, settingsCliEnabled, settingsModelEnabled, settingsCliMatches, settingsCliCard, settingsToggleCli, settingsToggleModel, settingsPatch, settingsResetAll, settingsDominantPrice, settingsPriceLabel, settingsModelFact, adaptSettingsSnapshot, loadSettings,`
+    `const plainError = (e) => e && e.message;\n${relativeTimeSrc}\n${sliceFn(src, 'plainWorkerLabel')}\n${splitSlice}\n${workerModelSlice}\n${modelDisplaySlice}\n${prettifySlice}\n${slice}\n; return { SETTINGS_SECTIONS, settingsSectionName, settingsCliEnabled, settingsModelEnabled, settingsCliMatches, settingsCliCard, settingsToggleCli, settingsToggleModel, settingsPatch, settingsResetAll, settingsDominantPrice, settingsPriceLabel, settingsModelFact, adaptSettingsSnapshot, loadSettings,`
     + ` settingsToggleModelGroup, settingsModelGroups: ${guard('settingsModelGroups')}, settingsEffortMembers: ${guard('settingsEffortMembers')},`
     + ` settingsProviderFacet: ${guard('settingsProviderFacet')}, settingsFacetValues: ${guard('settingsFacetValues')},`
     + ` settingsModelFacetsOk: ${guard('settingsModelFacetsOk')}, settingsFacetFilterClis: ${guard('settingsFacetFilterClis')},`
@@ -389,10 +389,10 @@ function settingsFns(env: Env): SettingsApi {
 // ---------------------------------------------------------------------------
 
 describe('Settings view (WP3)', () => {
-   it('pins the SETTINGS_SECTIONS: Models built-first, the other seven coming later', () => {
+   it('pins the SETTINGS_SECTIONS: Models built-first, the other eight after it', () => {
     const api = settingsFns(makeEnv());
     assert.deepEqual(api.SETTINGS_SECTIONS.map((s) => s.id),
-      ['models', 'passwords', 'voice', 'notifications', 'connections', 'data', 'assistant', 'health', 'about']);
+      ['models', 'passwords', 'extras', 'voice', 'notifications', 'connections', 'data', 'assistant', 'health', 'about']);
     assert.equal(api.SETTINGS_SECTIONS[0].name, 'Models');
     assert.equal(api.SETTINGS_SECTIONS[0].id, 'models');
   });
@@ -532,6 +532,7 @@ describe('Settings view (WP3)', () => {
     const page = readFileSync(join(PKG_ROOT, 'public', 'releases.html'), 'utf8');
     assert.equal(/<h2>([\d.]+) <span class="tag current">/.exec(page)?.[1], offered);
     assert.ok(page.includes('download/VoiceInbox-' + offered + '.apk'));
+    assert.ok(page.includes('download/VoiceInbox-' + offered + '-family.apk'));
   });
 
   it('copy guard: the settings slice never says CLI, config.yaml, or declared', () => {
@@ -569,6 +570,24 @@ describe('Settings view (WP3)', () => {
     const banned = /\bCLI\b|config\.yaml|declared|CLI default is used/;
     const bad = literals.filter((s) => banned.test(s));
     assert.deepEqual(bad, [], 'operator-visible copy speaks of assistants, never CLIs');
+  });
+
+  it('AI-597: a signed-out Codex shows Sign in, and the tap asks for Codex', async () => {
+    const env = makeEnv();
+    const { settingsCliCard, adaptSettingsSnapshot } = settingsFns(env);
+    const [cli] = adaptSettingsSnapshot({ ok: true, workers: [{
+      id: 'codex', name: 'codex', enabled: true, models: [], can_sign_in: true,
+      status: { kind: 'signed-out', label: 'Signed out', detail: null, until: null },
+    }] });
+    env.state.settingsOpen.add('codex');
+    const card = settingsCliCard(cli);
+    assert.match(textOf(card), /Codex is skipped until you sign in/);
+    const button = findAll(card, 'settings-workers-auto').find((b) => textOf(b) === 'Sign in')!;
+    assert.ok(button, 'a Sign in button');
+    await (button.attrs['onclick'] as unknown as () => Promise<void>)();
+    const sent = env.apiCalls.find((c) => c.path === '/settings/models/signin')!;
+    assert.equal(sent.method, 'POST');
+    assert.deepEqual(JSON.parse(String(sent.body)), { worker: 'codex' });
   });
 
   it('settingsCliCard renders model rows and metadata when expanded', () => {

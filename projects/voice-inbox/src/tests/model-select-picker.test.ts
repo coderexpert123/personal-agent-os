@@ -429,7 +429,7 @@ function sheetApi(fixture: {
   const factory = new Function(
     'h', 'document', 'state', 'api', 'adaptSettingsSnapshot',
     'sheetEl', 'scrimEl', 'sheetTrigger', 'closeSheet', 'armSheetKeyboard',
-    `${clearMarkerDecl()}\n${splitSlices()}\n${sliceFn(APP_SRC, 'plainWorkerLabel')}\n${sliceFn(APP_SRC, 'openModelSelectSheet')}\n${sliceFn(APP_SRC, 'awaitModelSelectClear')}\n; return { openModelSelectSheet, awaitModelSelectClear, dismiss: () => { sheetEl = null; } };`,
+    `const plainError = (e) => e && e.message;\n${clearMarkerDecl()}\n${splitSlices()}\n${sliceFn(APP_SRC, 'plainWorkerLabel')}\n${sliceFn(APP_SRC, 'openModelSelectSheet')}\n${sliceFn(APP_SRC, 'awaitModelSelectClear')}\n; return { openModelSelectSheet, awaitModelSelectClear, dismiss: () => { sheetEl = null; } };`,
   );
   const api = factory(fakeH, doc, state, apiImpl, adaptSettingsSnapshot,
     null, null, null, closeSheet, armSheetKeyboard) as
@@ -526,6 +526,7 @@ function composerSheetApi(opts: { deferredPut?: boolean } = {}): ComposerSheetAp
   const factory = new Function(
     'h', 'document', 'state', 'api', 'adaptSettingsSnapshot', 'armSheetKeyboard',
     `let sheetEl = null; let scrimEl = null; let sheetTrigger = null; let sheetKeyHandler = null; let composerUi = null; let preservedComposerEl = null;
+const plainError = (e) => e && e.message;
 `
       + `${clearMarkerDecl()}
 `

@@ -113,6 +113,7 @@ function makeSandbox(notesResponse?: any): Sandbox {
     const steerableConversation = () => false;
     const followupsOn = () => false;
     const followupBusy = () => false;
+    const canChangeAnswers = () => false;
     const conversationLines = (c) => ({ title: 'Conversation ' + c.conversation_id });
     const composerModelChip = () => h('button', { class: 'composer-model-chip' }, 'Auto');
     const composerPromptChip = () => null;

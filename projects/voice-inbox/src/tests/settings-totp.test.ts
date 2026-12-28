@@ -205,6 +205,15 @@ describe('Settings → TOTP API', () => {
     assert.equal(computeTotp(' gezd gnbvgy3tqojqgezdgnbvgy3tqojq ', 59000), '287082');
   });
 
+  it('T2b: computeTotp accepts a 16-character key, with dashes too, and rejects under 10 bytes', async () => {
+    const { computeTotp } = await mod();
+    // Same literal as pa/scripts/test_totp_code.py, computed independently (python hmac).
+    for (const key of ['JBSWY3DPEHPK3PXP', 'jbsw y3dp-ehpk 3pxp', 'JBSW-Y3DP-EHPK-3PXP']) {
+      assert.equal(computeTotp(key, 1111111109 * 1000), '071271', key);
+    }
+    assert.throws(() => computeTotp('GEZDGNBV', 0), /totp secret shorter than 10 bytes/);
+  });
+
   it('T3: GET /api/v1/settings/totp returns one account and never the secret', async () => {
     const fx = makeFixture();
     try {

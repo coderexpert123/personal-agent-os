@@ -249,6 +249,25 @@ export function voiceInboxTaskStates(taskIds: readonly string[]): Map<string, Vo
   }
 }
 
+/** The tasks that retry any of `taskIds` (the retry button makes a new task and
+ *  stamps the failed one's retried_by). Read-only, fail-open to none. */
+export function voiceInboxRetriesOf(taskIds: readonly string[]): Set<string> {
+  const ids = taskIds.filter((id) => VALID_TASK_ID_RE.test(id)).slice(0, ID_CHUNK_SIZE);
+  if (ids.length === 0) return new Set();
+  let db: Database.Database | undefined;
+  try {
+    db = openSqliteDb(voiceInboxLedgerPath(), { readonly: true, fileMustExist: true });
+    db.pragma('busy_timeout = 3000');
+    const rows = db.prepare(`SELECT retried_by FROM tasks WHERE retried_by IS NOT NULL AND task_id IN (${ids.map(() => '?').join(',')})`)
+      .all(...ids) as Array<{ retried_by: string }>;
+    return new Set(rows.map((r) => r.retried_by));
+  } catch {
+    return new Set();
+  } finally {
+    try { db?.close(); } catch { /* never opened */ }
+  }
+}
+
 /** One follow-up row's ownership facts: the follow-up engine's own state for the
  *  task and the lane key it targets (followups.state / followups.target_key). */
 export interface VoiceInboxFollowupOwner {
@@ -412,7 +431,8 @@ export interface AnsweredCredentialClassRow {
 /**
  * Answered credential-class input requests (`kind IN ('secret', 'text')`)
  * with `answered_at` at or before `answeredBefore` (ISO), across every
- * tenant. This is the reaper's second retention scope (D5 + WP-5,
+ * tenant, plus `secret` questions that expired or were cancelled (due at once
+ * when they carry no time: nobody waits for them). This is the reaper's second retention scope (D5 + WP-5,
  * 2026-10-15): it covers worker-created secret widgets AND text asks whose
  * answer content is classified at reap time (credential-shaped answers are
  * purged; prose is kept), for rows that never grew a broker row under
@@ -430,9 +450,10 @@ export function voiceInboxAnsweredCredentialClassRequests(answeredBefore: string
     return db
       .prepare(
         `SELECT request_id, task_id, kind, answer_pointer, answered_at FROM input_requests
-         WHERE kind IN ('secret', 'text') AND status = 'answered' AND answered_at IS NOT NULL AND answered_at <= ?`
+         WHERE (status = 'answered' AND kind IN ('secret', 'text') AND answered_at IS NOT NULL AND answered_at <= ?)
+            OR (kind = 'secret' AND status IN ('expired', 'cancelled') AND COALESCE(answered_at, '') <= ?)`
       )
-      .all(answeredBefore) as AnsweredCredentialClassRow[];
+      .all(answeredBefore, answeredBefore) as AnsweredCredentialClassRow[];
   } catch (err) {
     logger.warn('voice-inbox-ledger', 'failed to read answered credential-class requests; failing open', {
       error: err instanceof Error ? err.message : String(err),
@@ -1167,13 +1188,17 @@ export interface ProgressLogScope {
   /** Read the tasks of this conversation (when `taskIds` is absent). */
   conversationId?: string;
   excludeTaskIds?: readonly string[];
+  /** default PROGRESS_LOG_MAX_LINES */
+  maxLines?: number;
+  /** default PROGRESS_LOG_MAX_CHARS */
+  maxChars?: number;
 }
 
 /** True for a work step: a non-empty string `step` that is not a marker. */
 export function isProgressWorkStep(payload: unknown): payload is { step: string } {
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return false;
   const p = payload as Record<string, unknown>;
-  for (const k of ['steer_outcome', 'landed', 'turn_group', 'scheduled_callback', 'scheduled_resolved', 'live_input']) {
+  for (const k of ['steer_outcome', 'landed', 'turn_group', 'scheduled_callback', 'scheduled_resolved', 'live_input', 'worker_switch']) {
     if (Object.prototype.hasOwnProperty.call(p, k)) return false;
   }
   const step = p['step'];
@@ -1218,6 +1243,8 @@ export function voiceInboxProgressLog(scope: ProgressLogScope, ledgerPath: strin
       params.push(...excluded);
     }
     params.push(PROGRESS_LOG_SCAN_MAX);
+    const maxLines = scope.maxLines ?? PROGRESS_LOG_MAX_LINES;
+    const maxChars = scope.maxChars ?? PROGRESS_LOG_MAX_CHARS;
     const rows = db.prepare(
       `SELECT e.payload_json AS payload_json FROM events e
        JOIN tasks t ON t.task_id = e.task_id AND t.tenant_id = e.tenant_id
@@ -1236,14 +1263,14 @@ export function voiceInboxProgressLog(scope: ProgressLogScope, ledgerPath: strin
         continue; // torn payload
       }
       if (!isProgressWorkStep(payload)) continue;
-      const line = payload.step.replace(/\s+/g, ' ').trim().slice(0, PROGRESS_LOG_MAX_CHARS);
+      const line = payload.step.replace(/\s+/g, ' ').trim().slice(0, maxChars);
       if (line === '') continue;
       lines.push(line);
-      if (lines.length >= PROGRESS_LOG_MAX_LINES) break;
+      if (lines.length >= maxLines) break;
     }
     lines.reverse();
     let total = lines.reduce((n, l) => n + l.length, 0);
-    while (lines.length > 0 && total > PROGRESS_LOG_MAX_CHARS) total -= lines.shift()!.length;
+    while (lines.length > 0 && total > maxChars) total -= lines.shift()!.length;
     return lines;
   } catch {
     return [];

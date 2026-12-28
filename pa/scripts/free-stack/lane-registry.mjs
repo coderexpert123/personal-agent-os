@@ -10,7 +10,7 @@
 //   node lane-registry.mjs finish     -> mark the record terminal (never relaunched): state 'done', or
 //                                        'cancelled' when LANE_REG_STATE=cancelled (stopped by a signal)
 // Env: LANE_REG_FILE LANE_REG_LABEL LANE_REG_BRIEFS LANE_REG_QUEUE LANE_REG_PID LANE_REG_STATUS
-//      LANE_REG_TASK_ID LANE_REG_CONV LANE_REG_OUTCOME LANE_REG_STATE (last two: finish only)
+//      LANE_REG_TASK_ID LANE_REG_CONV LANE_REG_RUNNER LANE_REG_OUTCOME LANE_REG_STATE (last two: finish only)
 // Exit: 0 ok | 3 registry unreadable/corrupt (left UNTOUCHED, fail open) | 1 other error.
 // Never overwrites other labels' records; the write is a temp sibling + rename (UTF-8, no BOM).
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -74,6 +74,7 @@ if (cmd === 'register') {
     // watchdog relaunch keeps carrying progress into the SAME operator turn.
     laneTaskId: env.LANE_REG_TASK_ID || (prior && prior.laneTaskId) || '',
     conversationId: env.LANE_REG_CONV || (prior && prior.conversationId) || '',
+    runner: env.LANE_REG_RUNNER || (prior && prior.runner) || '',
     pid: Number.isInteger(pid) && pid > 0 ? pid : 0,
     statusFile: status,
     initialLines: lineCount(status),

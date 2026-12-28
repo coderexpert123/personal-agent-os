@@ -276,12 +276,12 @@ describe('routing rows (v16 router_*, expanded view only — decision 33)', () =
     // S16 decision words (SPEC §2) and their S18 chip phrases. 'ladder' is
     // read-only legacy — kept rendering so a pre-phase-A row still reads.
     for (const [decision, phrase] of [
-      ['router', 'automatic routing'],
-      ['ladder', 'standard selection'],
+      ['router', 'your assistant'],
+      ['ladder', 'your assistant'],
       ['command', 'your instruction'],
-      ['floor', 'standard selection'],
+      ['floor', 'your assistant'],
       ['rule', 'a fixed rule'],
-      ['rung2', 'backup routing'],
+      ['rung2', 'your assistant'],
       ['origin', 'the conversation it belongs to'],
     ] as const) {
       const row = api.answerProvenanceRow({
@@ -427,7 +427,7 @@ describe('collapsed-state negative gate (decision 33)', () => {
       }) as FakeEl;
       const visible = collapsedText(row);
       assert.ok(visible.includes('How this was answered'), 'the plain affordance is present');
-      for (const banned of ['claude-opus-5', 'claude', 'high', 'Chosen by', 'Correction', 'Timing', 'Decided by', 'Effort note', 'Attempts', 'automatic routing', 'standard selection', 'your instruction']) {
+      for (const banned of ['claude-opus-5', 'claude', 'high', 'Chosen by', 'Correction', 'Timing', 'Decided by', 'Effort note', 'Attempts', 'your assistant', 'your instruction']) {
         assert.ok(!visible.includes(banned), `placement=${placement}: "${banned}" must not be visible collapsed — got: ${visible}`);
       }
       const details = detailsOf(row);
@@ -449,7 +449,7 @@ describe('collapsed-state negative gate (decision 33)', () => {
     assert.ok(details.attrsMap.has('hidden'), 'the technical layer exists only in the hidden details node');
     const visible = collapsedText(row);
     for (const banned of ['Chosen by', 'Correction', 'Timing', 'Decided by', 'Effort note', 'Attempts',
-      'automatic routing', 'standard selection', 'your instruction',
+      'your assistant', 'your instruction',
       'sent to the task already running', 'waited for the running task to finish', 'you did',
       'adjusted to the closest setting', 'tried 2 other assistants first',
       'claude-opus-5', 'zclaude', 'xhigh', 'spoken']) {
@@ -457,7 +457,7 @@ describe('collapsed-state negative gate (decision 33)', () => {
     }
     // And the expanded layer DOES carry it all.
     const expanded = rowText(details);
-    for (const present of ['Chosen by', 'automatic routing', 'Timing', 'waited for the running task to finish',
+    for (const present of ['Chosen by', 'your assistant', 'Timing', 'waited for the running task to finish',
       'Decided by' /* absent: router-steer */, 'Effort note', 'Attempts', 'tried 2 other assistants first']) {
       if (present === 'Decided by') {
         assert.ok(!expanded.includes(present), 'router-decided turn adds no Decided-by row');

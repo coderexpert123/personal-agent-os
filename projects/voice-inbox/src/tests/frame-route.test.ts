@@ -326,6 +326,7 @@ describe('FR3 constants', () => {
       'content-type': 'text/html; charset=utf-8',
       'cache-control': 'no-store',
       'content-security-policy': FULL_CSP,
+      'connection-allowlist': '()',
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'no-referrer',
     });
@@ -333,6 +334,7 @@ describe('FR3 constants', () => {
       'content-type': 'text/html; charset=utf-8',
       'cache-control': 'no-store',
       'content-security-policy': REFUSAL_CSP,
+      'connection-allowlist': '()',
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'no-referrer',
     });

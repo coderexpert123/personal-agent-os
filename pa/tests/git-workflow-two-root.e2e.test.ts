@@ -5,6 +5,8 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runEndOfDayCommit } from '../src/lib/maintenance/jobs/end-of-day-commit.js';
+import { runBrainSweep, type BrainSweepDeps } from '../src/lib/brain-sweep.js';
+import { PA_CLAUDE_BUDGET } from '../src/lib/docs-lint.js';
 import { runPushFlowResume } from '../src/lib/maintenance/jobs/push-flow-resume.js';
 import { runClobberSentinel } from '../src/lib/maintenance/jobs/clobber-sentinel.js';
 import { checkGitWorkflowAllowed } from '../src/lib/git-guard.js';
@@ -65,10 +67,10 @@ function eodDeps(over: Record<string, unknown> = {}) {
     acquireLockFn: async (key: string) => { lockCalls.push(key); return true; },
     releaseLockFn: async (key: string) => { releaseCalls.push(key); return true; },
     // A real sweep stand-in: commits the tracked-modified files of the repo it is pointed at,
-    // by pathspec, exactly as brain-sweep does (its repoRootFn seam picks the repo).
-    sweepFn: (async (opts: { repoRootFn?: () => Promise<string> }) => {
-      const root = opts.repoRootFn ? await opts.repoRootFn() : F;
-      sweepRoots.push(opts.repoRootFn ? root : undefined);
+    // by pathspec, exactly as brain-sweep does (its repoSetFn seam picks the repo).
+    sweepFn: (async (opts: { repoSetFn?: () => Promise<RepoEntry[]> }) => {
+      const root = opts.repoSetFn ? (await opts.repoSetFn())[0].root : F;
+      sweepRoots.push(opts.repoSetFn ? root : undefined);
       const paths = sh(root, 'diff', '--name-only').split('\n').filter(Boolean);
       if (paths.length > 0) { sh(root, 'add', '--', ...paths); sh(root, 'commit', '-q', '-m', 'eod', '--', ...paths); }
       return { committed: paths.length ? [{ label: 'g', paths }] : [], deferred: [], refId: 's-x' };
@@ -122,7 +124,7 @@ test('G13 two-root: a held F lock skips only F; P still commits under its own ke
   sh(F, 'checkout', '-q', '--', '.');
 });
 
-test('G13 single mode: only the first key, no repoRootFn to the sweep, legacy detail shape, degenerate --flow release argv', async () => {
+test('G13 single mode: only the first key, no repo set to the sweep, legacy detail shape, degenerate --flow release argv', async () => {
   dirty(F, 'seed.txt', 'single\n');
   const pBefore = commitCount(P);
   const m = eodDeps({ repoSetFn: ONE });
@@ -133,6 +135,36 @@ test('G13 single mode: only the first key, no repoRootFn to the sweep, legacy de
   assert.deepEqual(Object.keys(res.detail!).sort(), ['committed', 'deferred', 'push', 'refId']);
   assert.deepEqual(m.spawns[0].args, [join(F, 'pa', 'scripts', 'push-cadence.mjs'), '--flow', 'release', '--repo-root', F]);
   assert.equal(commitCount(P), pBefore, 'the profile repo is never touched in single mode');
+});
+
+test('two-root nightly save: the size limit holds back a framework notes file only, the data repo saves its own', async () => {
+  for (const d of [F, P]) {
+    mkdirSync(join(d, 'pa'), { recursive: true });
+    dirty(d, 'pa/CLAUDE.md', 'short\n');
+    sh(d, 'add', '--', 'pa/CLAUDE.md');
+    sh(d, 'commit', '-q', '-m', 'notes', '--', 'pa/CLAUDE.md');
+    dirty(d, 'pa/CLAUDE.md', 'x'.repeat(PA_CLAUDE_BUDGET + 1));
+    backdate(d, 'pa/CLAUDE.md', 3_600_000);
+  }
+  const fBefore = commitCount(F), pBefore = commitCount(P);
+  const alerts: string[] = [];
+  const m = eodDeps({
+    repoSetFn: TWO,
+    // The real sweep; only who edited the file and where alerts go are supplied.
+    sweepFn: (opts: BrainSweepDeps) => runBrainSweep({
+      ...opts,
+      readActiveFn: async () => [],
+      readLiveOwnersFn: (async () => new Map()) as never,
+      readLedgerFn: (async () => [{ paths: ['pa/CLAUDE.md'], owner_session: 'alice', kind: 'dispatch-close' }]) as never,
+      notifyFn: (async (subject: string) => { alerts.push(subject); return { sent: true }; }) as never,
+    }),
+  });
+  await runEndOfDayCommit({} as never, m.deps);
+  assert.equal(commitCount(F), fBefore, 'the framework file waits until it is shortened');
+  assert.equal(commitCount(P), pBefore + 1, 'the data repo has no size limit');
+  assert.deepEqual(lastFiles(P), ['pa/CLAUDE.md']);
+  assert.equal(alerts.length, 1);
+  sh(F, 'checkout', '-q', '--', '.');
 });
 
 // ---- git-guard ----

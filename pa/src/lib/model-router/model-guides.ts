@@ -5,8 +5,7 @@
 //
 // Data only. `run-level.ts` turns a guide into the options the routing brain
 // chooses from, so a model with a guide can be picked at every level named here
-// and a model without one keeps the score rules. Lookup (`modelGuide` in
-// model-resolution.ts): the capabilities overlay's `guide`, then the daily
+// and a model without one keeps the score rules. Lookup (`modelGuide` below): the capabilities overlay's `guide`, then the daily
 // research layer, then this seed; the three merge level by level.
 //
 // Keyed by the id without its effort suffix. Read 2026-12-16 from the makers'
@@ -24,6 +23,8 @@
 // a newsletter's reaction round-up (Opus 5.5), The New Stack (Fable 5.2,
 // GPT-5.6 Sol, SWE-2.1), layer3labs and deeplearning.ai (Haiku 5.5). A model
 // with no real user reviews says so. The daily research refreshes both.
+
+import type { ModelResolutionDeps } from './model-resolution.js';
 
 export interface ModelGuide {
   /** What the model is for and what it costs against its siblings. */
@@ -191,3 +192,20 @@ export const SHIPPED_MODEL_GUIDES: Readonly<Record<string, ModelGuide>> = {
     },
   },
 };
+
+/** What a model and each of its effort levels are for: the shipped seed, then
+ *  the researched layer, then the overlay, merged level by level (an empty text
+ *  removes a level). undefined = no guide, so the score rules keep the model. */
+export function modelGuide(id: string, deps: ModelResolutionDeps | undefined): ModelGuide | undefined {
+  const efforts: Record<string, string> = {};
+  const texts: { about?: string; benchmarks?: string; reviews?: string } = {};
+  let price: number | undefined;
+  for (const g of [SHIPPED_MODEL_GUIDES[id], deps?.researchedGuides?.[id], deps?.runtime?.models?.[id]?.guide]) {
+    if (!g || typeof g !== 'object') continue;
+    for (const k of ['about', 'benchmarks', 'reviews'] as const) if (typeof g[k] === 'string' && g[k].trim() !== '') texts[k] = g[k];
+    if (typeof g.price === 'number' && Number.isFinite(g.price)) price = g.price;
+    for (const [level, what] of Object.entries(g.efforts ?? {})) if (typeof what === 'string') efforts[level] = what;
+  }
+  for (const level of Object.keys(efforts)) if (efforts[level].trim() === '') delete efforts[level];
+  return Object.keys(efforts).length > 0 ? { ...texts, ...(price !== undefined ? { price } : {}), efforts } : undefined;
+}

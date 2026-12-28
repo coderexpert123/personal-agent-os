@@ -28,6 +28,7 @@ from typing import NoReturn
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _member_tenant_guard  # noqa: E402  (member-tenant fence, C32)
+from _live_runs import keeps_hold  # noqa: E402  (who works on a request)
 
 # ---------------------------------------------------------------------------
 # BEGIN SHARED LEDGER HELPER
@@ -256,12 +257,22 @@ def set_conversation_meta(conn, conversation_id: str, tenant_id: str, ts: str,
     params: list[object] = []
     if title is not None:
         value = title.strip()[:TITLE_MAX]
-        suppressed = bool(stored_title) and not force and (
+        # A provisional feedback name ("Feedback: …" never stamped) takes one
+        # curated "Feedback: …" name past every gate; the write stamps it.
+        names_feedback = (not title_if_absent and "title_updated_at" in cols
+                          and not values.get("title_updated_at")
+                          and stored_title.startswith("Feedback: ")
+                          and value.startswith("Feedback: ") and value.strip() != stored_title)
+        # The placeholder sent back is not a name, not even under force.
+        echo = (value.strip() == stored_title and stored_title.startswith("Feedback: ")
+                and "title_updated_at" in cols and not values.get("title_updated_at"))
+        suppressed = bool(stored_title) and (echo or not force) and not names_feedback and (
             title_if_absent
             or summary_containment(summary_tokens(value), summary_tokens(stored_title))
             >= TITLE_STICKY_MIN_OVERLAP
             or title_age_h < TITLE_STICKY_MIN_AGE_HOURS)
-        if not suppressed and bool(stored_title) and not force and not title_if_absent:
+        if (not suppressed and bool(stored_title) and not force and not title_if_absent
+                and not names_feedback):
             title_overlap = summary_containment(summary_tokens(value), summary_tokens(stored_title))
             if (task_count >= FLIP_GUARD_MIN_CONVERSATION_TASKS
                     and title_overlap < TITLE_FLIP_MAX_OVERLAP):
@@ -596,14 +607,22 @@ def write_event(conn: sqlite3.Connection, task: dict, kind: str,
 WORKER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
 WORKER_SWITCH_FAILOVER_STEP = "The first helper stopped before finishing — another one picked the work up"
 WORKER_SWITCH_OTHER_STEP = "Another helper took over the work"
-# Closed reason vocabulary — produced ONLY by pa's hopReasonFor
-# (pa/src/lib/routing-provenance.ts); any other value is ignored.
+# The same helper, started again after it was stopped as stuck (PA-25).
+WORKER_RESTART_STEP = "The helper stopped making progress, so it was stopped and started again"
+# Closed reason vocabulary, produced ONLY by pa's hopReasonFor
+# (pa/src/lib/routing-provenance.ts HOP_REASON_WORDS); any other value is ignored.
 HOP_REASON_STEPS = {
     "limit": "The first helper reached its usage limit, so another one is continuing",
     "signin": "The first helper needs signing in again, so another one is continuing",
     "credit": "The first helper ran out of credit, so another one is continuing",
     "busy": "The first helper was overloaded, so another one is continuing",
+    "stuck": "The first helper stopped making progress, so it was stopped and another one is continuing",
+    "resume": "The first helper could not reopen the earlier conversation, so another one is continuing",
+    "start": "The first helper could not start, so another one is continuing",
+    "stopped": WORKER_SWITCH_FAILOVER_STEP,
 }
+# A later turn was given to another helper: nothing failed.
+REROUTED_REASON = "rerouted"
 SERVED_MODEL_RE = re.compile(r"[^\x00-\x1f\x7f]{1,120}")
 
 
@@ -930,19 +949,31 @@ def main(argv: list[str] | None = None) -> None:
                 # flip, no resurrected turn); the lane's `|| true` swallows this.
                 fail(f"task {args.task} is {state}; a background run's progress is accepted only while the task is running")
 
+            # PA-58: a replaced or batch run only posts; the holder stays.
+            held = bool(resource) and not sub_call and keeps_hold(conn, args.task)
+            if held and kind == "task.failed" and dispatch_id:
+                fail(f"another helper now has this request ({args.task}): stop. Nothing was written")
+
             worker_changed = False
-            if worker_attr is not None and state == "running":
+            if worker_attr is not None and state == "running" and not held:
                 stored_cli = (task.get("worker_cli") or "").strip()
-                if (stored_cli and stored_cli != cli
+                # The same helper again, as a new process, after a stuck stop.
+                # The row takes this dispatch id below, so it is written once.
+                restarted = (hop_reason == "stuck" and stored_cli == cli == hop_from
+                             and bool(dispatch_id)
+                             and (task.get("worker_dispatch_id") or "") != dispatch_id)
+                if (stored_cli and (stored_cli != cli or restarted)
                         and WORKER_NAME_RE.fullmatch(stored_cli)
                         and WORKER_NAME_RE.fullmatch(cli)):
-                    worker_changed = True
+                    worker_changed = not restarted
                     failover = hop_from == stored_cli
                     switch = {"from": stored_cli, "to": cli}
                     if failover:
                         switch["failover"] = True
                         if hop_reason:
                             switch["reason"] = hop_reason
+                    else:
+                        switch["reason"] = REROUTED_REASON
                     stored_model = (task.get("worker_model") or "").strip()
                     stored_effort = (task.get("worker_effort") or "").strip()
                     if stored_model:
@@ -961,7 +992,9 @@ def main(argv: list[str] | None = None) -> None:
                                 already = True
                                 break
                     if not already:
-                        if failover:
+                        if restarted:
+                            template = WORKER_RESTART_STEP
+                        elif failover:
                             template = HOP_REASON_STEPS.get(hop_reason, WORKER_SWITCH_FAILOVER_STEP)
                         else:
                             template = WORKER_SWITCH_OTHER_STEP
@@ -1038,7 +1071,7 @@ def main(argv: list[str] | None = None) -> None:
             has_resume_col = "router_resume" in task_columns
             has_operator_select_col = "router_operator_select" in task_columns
             has_model_source_col = "router_model_source" in task_columns
-            if kind in ("task.progress", "task.failed") and resource:
+            if kind in ("task.progress", "task.failed") and resource and not held:
                 confidence_sql = " router_confidence = ?," if has_confidence_col else ""
                 confidence_params = (
                     (router_confidence if router_confidence in ("high", "low") else None,)
@@ -1081,7 +1114,7 @@ def main(argv: list[str] | None = None) -> None:
                      ts, args.task),
                 )
 
-            if kind == "task.progress" and "last_heartbeat_at" in task_columns:
+            if kind == "task.progress" and "last_heartbeat_at" in task_columns and not held:
                 # Progress is proof of life too (same write transaction).
                 conn.execute("UPDATE tasks SET last_heartbeat_at = ? WHERE task_id = ?",
                              (ts, args.task))

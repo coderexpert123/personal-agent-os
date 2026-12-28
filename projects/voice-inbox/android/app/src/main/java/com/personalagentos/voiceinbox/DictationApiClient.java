@@ -11,8 +11,12 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,14 +46,58 @@ public final class DictationApiClient {
   }
 
   /** The profile dictations target (contract 13.9): the stored
-   *  dictation.profile key when it names a profile, else the first profile;
-   *  null when no profile exists (today's not-signed-in behaviour). */
+   *  dictation.profile key, else the first profile; null when no profile
+   *  exists or the stored one has left the list (not signed in). */
   private Profile dictationProfile() {
     SharedPreferences prefs =
         context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE);
     Map<String, ?> all = prefs.getAll();
     List<Profile> profiles = ProfileStore.decode(all);
     return ProfileStore.find(profiles, ProfileStore.dictationKey(all, profiles));
+  }
+
+  /** What to tell the person when a dictation has nowhere to go, as a string resource; 0 when it can be sent. */
+  int signInMessage() {
+    Profile home = dictationProfile();
+    if (home != null && home.hasSession()) return 0;
+    return profileCount() == 0 ? R.string.dictation_need_signin : R.string.dictation_home_signed_out;
+  }
+
+  /** The signed-in, named profiles a dictation can call out: every one but the dictation profile. */
+  private List<Profile> otherDictationProfiles() {
+    Map<String, ?> all = context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE).getAll();
+    List<Profile> profiles = ProfileStore.decode(all);
+    String home = ProfileStore.dictationKey(all, profiles);
+    List<Profile> others = new ArrayList<Profile>();
+    for (Profile p : profiles) {
+      if (p.hasSession() && p.label != null && !p.label.isEmpty() && !p.key().equals(home)) others.add(p);
+    }
+    return others;
+  }
+
+  /** Their names ("Work, ..."). */
+  List<String> otherLabels() {
+    List<String> labels = new ArrayList<String>();
+    for (Profile p : otherDictationProfiles()) labels.add(p.label);
+    return labels;
+  }
+
+  /** The words cleaned by that profile's server; null when it gives no text. Any answer but 200 throws. */
+  String cleanAt(String label, String text, String targetApp) throws Exception {
+    Map<String, Object> body = new LinkedHashMap<String, Object>();
+    body.put("text", text);
+    if (targetApp != null && !targetApp.isEmpty()) body.put("target_app", targetApp);
+    for (Profile p : otherDictationProfiles()) {
+      if (!p.label.equals(label)) continue;
+      String answer = post(p, "api/v1/dictations/cleanup", MiniJson.write(body), 15000);
+      return answer == null ? null : DictationCallout.field(answer, "text");
+    }
+    return null;
+  }
+
+  /** The record's words as heard, before this server's cleanup; null when the server does not send them. */
+  static String rawText(String record) {
+    return DictationCallout.field(record, "raw_text");
   }
 
   /**
@@ -79,24 +127,84 @@ public final class DictationApiClient {
     return p == null ? null : new DictationTarget(p);
   }
 
-  /** The profile live mode works with: the one open in the app when it was switched on, until it ends. */
-  private String kept;
+  /** The profile live mode works with: chosen when it was switched on, moved only when that server says elsewhere. */
+  private volatile String kept;
 
   /**
-   * The profile open in the app. Live voice control works with that one, not the
-   * one dictation goes to: what it hands over lands in that assistant's inbox.
+   * Live voice control works with the profile that has the phone, whichever one is open in the app (operator, 27 Dec
+   * 2026): the open one until its server has said that live mode does not run there. Never the dictation one.
    */
   private Profile openProfile() {
     Map<String, ?> all = context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE).getAll();
     List<Profile> profiles = ProfileStore.decode(all);
-    Profile p = kept == null ? null : ProfileStore.find(profiles, kept);
-    return p != null ? p : ProfileStore.find(profiles, ProfileStore.currentKey(all, profiles));
+    String had = kept;
+    Profile p = had == null ? null : ProfileStore.find(profiles, had);
+    return p != null ? p : ProfileStore.find(profiles,
+        ProfileStore.liveKey(profiles, ProfileStore.currentKey(all, profiles), liveOff(all)));
   }
 
-  /** Taken to the other profile's work, live mode goes on with the one it began with. */
+  /** A copy of the stored set: the one prefs returns must not be changed. */
+  private static Set<String> liveOff(Map<String, ?> all) {
+    Set<String> off = new HashSet<String>();
+    Object stored = all.get(ProfileStore.KEY_LIVE_OFF);
+    if (stored instanceof Set) for (Object key : (Set<?>) stored) off.add(String.valueOf(key));
+    return off;
+  }
+
+  /** Taken to another profile's work, live mode goes on with the one that has the phone (operator, 27 Dec 2026). */
   void keepOpen() {
     Profile p = openProfile();
     kept = p == null ? null : p.key();
+  }
+
+  /** The key of the profile live mode works with, else "". */
+  String openKey() {
+    Profile p = openProfile();
+    return p == null ? "" : p.key();
+  }
+
+  /** The key of the profile open in the app, else "". */
+  String appKey() {
+    Map<String, ?> all = context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE).getAll();
+    return ProfileStore.currentKey(all, ProfileStore.decode(all));
+  }
+
+  int profileCount() {
+    return ProfileStore.decode(context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE).getAll()).size();
+  }
+
+  /**
+   * That profile's server says live mode does not run there (operator, 27 Dec 2026). It is remembered for the next
+   * start. true when live mode works with another profile now, so the request is worth sending again.
+   */
+  synchronized boolean elsewhere(String key) {
+    if (key == null || key.isEmpty()) return false;
+    SharedPreferences prefs = context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE);
+    Map<String, ?> all = prefs.getAll();
+    Set<String> off = liveOff(all);
+    if (off.add(key)) prefs.edit().putStringSet(ProfileStore.KEY_LIVE_OFF, off).apply();
+    // The other thread moved it already.
+    if (kept != null && !kept.equals(key)) return true;
+    List<Profile> profiles = ProfileStore.decode(all);
+    String next = ProfileStore.liveKey(profiles, key, off);
+    if (next.equals(key)) {
+      // Every other one is ruled out too, perhaps from before the setting was moved: only this answer counts now, and
+      // the others are asked again. The caller bounds the rounds.
+      off.clear();
+      off.add(key);
+      prefs.edit().putStringSet(ProfileStore.KEY_LIVE_OFF, off).apply();
+      next = ProfileStore.liveKey(profiles, key, off);
+      if (next.equals(key)) return false;
+    }
+    kept = next;
+    return true;
+  }
+
+  /** Its server runs live mode again: from the next start on it is used. */
+  synchronized void runsAgain(String key) {
+    SharedPreferences prefs = context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE);
+    Set<String> off = liveOff(prefs.getAll());
+    if (off.remove(key)) prefs.edit().putStringSet(ProfileStore.KEY_LIVE_OFF, off).apply();
   }
 
   /** The other one of two, when it is signed in; else null. */
@@ -126,12 +234,18 @@ public final class DictationApiClient {
   }
 
   /**
-   * Live voice control (LiveModeService): one JSON POST to the profile open in the
-   * app. The answer's text; null when nobody is signed in; any
-   * answer but 200 throws.
+   * Live voice control (LiveModeService): one JSON POST to the profile that has the
+   * phone, whichever one is open in the app (operator, 27 Dec 2026). The answer's
+   * text; null when nobody is signed in; any answer but 200 throws.
    */
   String postJson(String path, String json, int readMs) throws Exception {
     return post(openProfile(), path, json, readMs);
+  }
+
+  /** The same to the profile the caller names, so that two threads each know who answered. */
+  String postJson(String key, String path, String json, int readMs) throws Exception {
+    Map<String, ?> all = context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE).getAll();
+    return post(ProfileStore.find(ProfileStore.decode(all), key), path, json, readMs);
   }
 
   /** The same to the other profile's assistant: a request that is not for the one live mode works with. */

@@ -1568,8 +1568,8 @@ describe('pwa thread adapter on the unified lane engine (phase D WP-D12)', () =>
   // Machine-level disk/DB pressure made EVERY task_telemetry.py write exceed the
   // 30 s kill timer (vi-21c95e4b79a0): one doomed python per tick for as long as
   // the stall lasted. spawnLedgerScript resolves false for a killed write, so the
-  // beat loop's breaker counts it as a failed tick and stops after 5 in a row; a
-  // completed write resets the count. Both the kill setTimeout and the heartbeat
+  // beat loop counts it as a failed tick and, after 5 in a row, beats only every
+  // 10th interval; a completed write resets the count. Both the kill setTimeout and the heartbeat
   // setInterval are mocked: one advance() fires one tick, and a wedged child's
   // kill (30 s) lands inside that same 60 s window.
   describe('run heartbeat: wedged ledger writes trip the breaker', () => {
@@ -1589,7 +1589,7 @@ describe('pwa thread adapter on the unified lane engine (phase D WP-D12)', () =>
     };
     type Log = { level: string; msg: string; ctx?: Record<string, unknown> };
     const killWarns = (logs: Log[]): Log[] => logs.filter((l) => l.msg.includes('wedged past 30s — killed'));
-    const breakers = (logs: Log[]): Log[] => logs.filter((l) => l.msg.startsWith('run heartbeat stopped after'));
+    const breakers = (logs: Log[]): Log[] => logs.filter((l) => l.msg.startsWith('run heartbeat failing:'));
 
     afterEach(() => {
       _setPwaThreadAdapterSpawnForTest(undefined);
@@ -1652,20 +1652,44 @@ describe('pwa thread adapter on the unified lane engine (phase D WP-D12)', () =>
       return { done, release, spawns, logs };
     }
 
-    it('HB-W1: five killed writes in a row stop the heartbeat — one warn, every kill tagged as a ledger write, no further spawns', async () => {
+    it('HB-W1: five killed writes in a row slow the heartbeat — one error line, every kill tagged as a ledger write, then one beat in ten', async () => {
       mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
       const h = start([]);
       try {
         await advanceUntil(() => breakers(h.logs).length >= 1);
         const warns = breakers(h.logs);
         assert.equal(warns.length, 1, `ONE breaker warn, got ${JSON.stringify(h.logs)}`);
-        assert.equal(warns[0]!.msg, 'run heartbeat stopped after 5 consecutive failed ticks (pwa-0_5-th1)');
+        assert.equal(warns[0]!.msg, 'run heartbeat failing: 5 ticks in a row failed, trying every 10th interval from now on (pwa-0_5-th1)');
+        assert.equal(warns[0]!.level, 'error');
         assert.equal(killWarns(h.logs).length, 5, `exactly five killed writes, got ${JSON.stringify(h.logs)}`);
         for (const l of killWarns(h.logs)) assert.equal(l.ctx?.phase, 'ledger-write', JSON.stringify(l.ctx));
         const atStop = h.spawns.length;
-        await advance(3);
-        assert.equal(h.spawns.length, atStop, 'the stopped heartbeat spawns nothing');
-        assert.equal(breakers(h.logs).length, 1, 'one warn only');
+        await advance(8);
+        assert.equal(h.spawns.length, atStop, 'the slowed heartbeat skips intervals');
+        await advance(2);
+        assert.equal(h.spawns.length, atStop + 1, 'and still beats every 10th');
+        await advance(2);
+        assert.equal(breakers(h.logs).length, 1, 'one line only');
+      } finally {
+        h.release();
+        await h.done;
+        mock.timers.reset();
+      }
+    });
+
+    it('HB-W3: after the slow-down, the first completed write restores the normal pace and says so once', async () => {
+      mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+      const h = start(['wedged', 'wedged', 'wedged', 'wedged', 'wedged', 'ok', 'ok', 'ok']);
+      const back = (): Log[] => h.logs.filter((l) => l.msg === 'run heartbeat works again (pwa-0_5-th1)');
+      try {
+        await advanceUntil(() => breakers(h.logs).length >= 1);
+        await advanceUntil(() => back().length >= 1);
+        assert.equal(back().length, 1, JSON.stringify(h.logs));
+        assert.equal(back()[0]!.level, 'info');
+        const at = h.spawns.length;
+        await advance(2);
+        assert.equal(h.spawns.length, at + 2, 'every interval again');
+        assert.equal(back().length, 1);
       } finally {
         h.release();
         await h.done;

@@ -96,6 +96,7 @@ import {
   parseFragment,
   quarantineFragment,
   scanMaxId,
+  splitTargetId,
   type MergeFragmentInput,
 } from '../../backlog-merge.js';
 import {
@@ -393,7 +394,8 @@ export async function runBacklogFragmentsDrain(
             target = sf;
           }
         } else {
-          const hit = fileForTargetId(files, parseInt(frag.target!.slice(prefix.length + 1), 10));
+          const wanted = splitTargetId(frag.target!);
+          const hit = fileForTargetId(files, wanted.id, wanted.prefix);
           if (hit.kind === 'none') {
             failed.push({ stem: input.stem, error: 'unknown target' });
             continue;
@@ -615,7 +617,7 @@ export async function runBacklogFragmentsDrain(
       } else if (archivePlan !== null) {
         // The archive-only shape (same as the pre-split form).
         message = `backlog-drain: archive ${archived.length} DONE item(s) ${archiveDate} — ${archived
-          .map((m) => `${prefix}-${m.id}`)
+          .map((m) => `${m.prefix}-${m.id}`)
           .join(', ')}`;
       } else {
         // Router-table-only write (no fragments applied, no archive).

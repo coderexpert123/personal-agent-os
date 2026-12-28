@@ -43,7 +43,7 @@ lane_register_start() { # $1 = the queue argument as given to the runner
   LANE_REG_FILE="$(_lane_reg_win "$home")/lane-launches.json" \
   LANE_REG_LABEL="$LANE_REG_LABEL_VAL" LANE_REG_BRIEFS="$b" LANE_REG_QUEUE="$q" \
   LANE_REG_PID="${ASYNC_PID:-$$}" LANE_REG_STATUS="$(_lane_reg_win "$STATUS")" \
-  LANE_REG_TASK_ID="${LANE_TASK_ID:-}" LANE_REG_CONV="${LANE_CONVERSATION_ID:-}" \
+  LANE_REG_TASK_ID="${LANE_TASK_ID:-}" LANE_REG_CONV="${LANE_CONVERSATION_ID:-}" LANE_REG_RUNNER="$(basename "$0")" \
     _lane_reg_run register
 }
 

@@ -17,7 +17,9 @@ import {
   READER_STABLE,
   WALL_PROSE_MAX_CHARS,
   answerFromEvidence,
+  buildAnswerPrompt,
   buildReaderTurn,
+  templateAnswer,
   shapeForClose,
   sourceLineOf,
   type EvidenceAnswerInput,
@@ -146,6 +148,39 @@ describe('answerFromEvidence', () => {
       const nw = await run('NEEDS WORK: run the tests again');
       assert.equal(nw.outcome, 'needs_work'); assert.equal(nw.text, 'run the tests again');
       assert.equal((await run('It did X.')).outcome, 'part');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('what was already delivered', () => {
+  const delivered = ['The first sheet', 'The supplier list.', 'A price table. It has six rows.', 'The draft mail'];
+  const running = { request: 'compare', state: 'running', elapsedMinutes: 4, steps: ['ran the tests'] };
+
+  it('D1 the template leads with the last three delivered items, then the newest step', () => {
+    assert.equal(
+      templateAnswer({ question: 'how is it going?', running: { ...running, delivered } }),
+      'Already answered: The supplier list; A price table; The draft mail. The rest is still in progress. The latest step: ran the tests.',
+    );
+    assert.equal(
+      templateAnswer({ question: 'how is it going?', running: { ...running, steps: [], delivered: ['The draft mail'] } }),
+      'Already answered: The draft mail. The rest is still in progress.',
+    );
+    assert.match(
+      templateAnswer({ question: 'how is it going?', running: { ...running, waitingFor: 'which account', delivered: ['The draft mail'] } }),
+      /^Already answered: The draft mail\. It is waiting for your answer: which account\./,
+    );
+  });
+
+  it('D2 the model prompts carry one "Already delivered" line', async () => {
+    const line = 'Already delivered: The first sheet; The draft mail';
+    assert.ok(buildAnswerPrompt({ question: 'q', running: { ...running, delivered: ['The first sheet', 'The draft mail'] } }).split('\n').includes(line));
+    assert.ok(buildReaderTurn({ question: 'q', live: { ...live, delivered: ['The first sheet', 'The draft mail'] } }).split('\n').includes(line));
+    assert.ok(!buildAnswerPrompt({ question: 'q', running }).includes('Already delivered'));
+    const dir = folder();
+    try {
+      const out = await answerFromEvidence(input(dir, { live: { ...live, delivered: ['The draft mail'] } }), { readFn: readFail, textFn: textFail });
+      assert.equal(out.rung, 'template');
+      assert.match(out.text, /Already answered: The draft mail\./);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

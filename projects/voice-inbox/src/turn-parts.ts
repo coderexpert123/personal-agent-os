@@ -1,11 +1,13 @@
 /**
  * Turn parts (2026-11-30; plans/2026-11-30-turn-parts-briefs/): a turn's
- * answer is an ordered list of parts, then the final (result_summary). Pure
- * projection over rows the conversation detail already reads — no table, no
- * event kind, no schema change. Contract: CONTRACTS.md "Follow-ups v2" →
+ * answer is an ordered list of parts, then the final (result_summary).
+ * Projections over ledger rows (projectTurnParts over rows the conversation
+ * detail already read, deliveredParts reading its own) — no table, no event
+ * kind, no schema change. Contract: CONTRACTS.md "Follow-ups v2" →
  * Turn parts.
  */
-import type { GlanceLine, LedgerEventRow, TaskRow } from './ledger.js';
+import type Database from 'better-sqlite3';
+import { listConversationTasks, listEvents, type GlanceLine, type LedgerEventRow, type TaskRow } from './ledger.js';
 import type { PublicFollowup } from './followups.js';
 import { TURN_PART_KEY_RE } from './contracts.js';
 
@@ -41,19 +43,53 @@ export interface AnswerPart {
 const TASK_ID_RE = /^vi-[0-9a-f]{12}$/;
 const PART_TITLE_MAX = 200;
 
-/** A follow-up glance line renders as a part unless it is an acknowledgement
- *  or a status line. Legacy Glance lines (no follow-up) stay lines; a row
- *  without `channel` (answered before turn parts) or not yet written reads
+/** A follow-up glance line renders as a part unless it is an acknowledgement.
+ *  Legacy Glance lines (no follow-up) stay lines. The stored `channel` never
+ *  keeps an answer out: a row carrying the historic `line`, a row without
+ *  `channel` (answered before turn parts) and a row not yet written all read
  *  as a part. */
 export function askLineIsPart(f: PublicFollowup | undefined): boolean {
   if (f === undefined || f.kind !== 'ask') return false;
   if (f.answer === null) return true;
-  if (f.answer.ack) return false;
-  return f.answer.channel !== 'line';
+  return !f.answer.ack;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+export interface DeliveredPart { taskId: string; key: string; rev: number; title?: string; text: string }
+
+/** Parts delivered since `sinceIso` by ANY task of the conversation (one run
+ *  often serves several messages): the newest rev per (task, key), in order of
+ *  first publication. */
+export function deliveredParts(db: Database.Database, tenantId: string, conversationId: string, sinceIso: string): DeliveredPart[] {
+  const byKey = new Map<string, { first: number; part: DeliveredPart }>();
+  for (const task of listConversationTasks(db, tenantId, conversationId)) {
+    for (const e of listEvents(db, tenantId, task.task_id)) {
+      if (e.kind !== 'task.result_ready' || e.ts < sinceIso) continue;
+      let payload: unknown;
+      try {
+        payload = JSON.parse(e.payload_json);
+      } catch {
+        continue;
+      }
+      if (!isPlainObject(payload) || !isPlainObject(payload.part)) continue;
+      const p = payload.part;
+      if (typeof p.text !== 'string' || p.text === '') continue;
+      const key = typeof p.key === 'string' ? p.key : '';
+      const rev = typeof p.rev === 'number' ? p.rev : 0;
+      const id = `${task.task_id}/${key}`;
+      const prev = byKey.get(id);
+      if (prev !== undefined && rev < prev.part.rev) continue;
+      const title = typeof p.title === 'string' ? p.title.trim().slice(0, PART_TITLE_MAX) : '';
+      byKey.set(id, {
+        first: prev?.first ?? e.event_id,
+        part: { taskId: task.task_id, key, rev, ...(title !== '' ? { title } : {}), text: p.text },
+      });
+    }
+  }
+  return [...byKey.values()].sort((a, b) => a.first - b.first).map((v) => v.part);
 }
 
 export function projectTurnParts(input: {

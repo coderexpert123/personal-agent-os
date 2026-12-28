@@ -147,6 +147,7 @@ pa — Personal Assistant CLI Dispatcher
 
 Usage:
   pa init                       Initialize ~/.pa/ directory and config
+  pa init --provision [--answers <file>]  Also connect your assistant CLIs (the file answers every question)
   pa run <skill> [--worker <name>] [--session <label>] [-- <args>]  Run a skill with automatic worker failover
   pa list                       List all skills with schedules and last run
   pa workers                  Show available AI CLI workers

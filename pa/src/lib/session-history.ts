@@ -21,7 +21,7 @@
 import { closeSync, existsSync, openSync, readSync, readdirSync, statSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
-import { CLAUDE_FAMILY_WORKERS, cwdToClaudeProjectDir } from './session-discovery.js';
+import { CLAUDE_FAMILY_WORKERS, claudeConfigRoot, claudeProjectDir } from './session-discovery.js';
 import { parseApplyPatchPaths } from './orphan-attribution.js';
 import { redactSecrets } from './redact.js';
 import { turnTracesPath } from './turn-trace.js';
@@ -118,8 +118,10 @@ export function readTail(path: string, maxBytes = DEFAULT_MAX_BYTES): string | u
 
 // --- locating native files ---------------------------------------------------
 
-export function claudeHistoryPath(sessionId: string, cwd: string, home = homedir()): string {
-  return join(home, '.claude', 'projects', cwdToClaudeProjectDir(cwd), `${sessionId}.jsonl`);
+/** An explicit `home` means `<home>/.claude`; without one the path follows a
+ *  relocated CLAUDE_CONFIG_DIR. */
+export function claudeHistoryPath(sessionId: string, cwd: string, home?: string): string {
+  return join(claudeProjectDir(cwd, home), `${sessionId}.jsonl`);
 }
 
 const codexPathCache = new Map<string, string>();
@@ -174,14 +176,13 @@ export function agyConversationPath(sessionId: string, home = homedir()): string
 export function nativeHistoryPath(session: HistorySession, opts: HistoryOptions = {}): string | undefined {
   const id = session.session_id;
   if (!id) return undefined;
-  const home = opts.homeDir ?? homedir();
   if (CLAUDE_FAMILY_WORKERS.has(session.worker)) {
     if (!session.cwd) return undefined;
-    const p = claudeHistoryPath(id, session.cwd, home);
+    const p = claudeHistoryPath(id, session.cwd, opts.homeDir);
     return existsSync(p) ? p : undefined;
   }
   if (session.worker === 'codex') return codexRolloutPath(id, opts.codexSessionsDir);
-  if (session.worker === 'agy') return agyConversationPath(id, home);
+  if (session.worker === 'agy') return agyConversationPath(id, opts.homeDir ?? homedir());
   return undefined;
 }
 
@@ -652,16 +653,22 @@ export function findSessionReferences(text: string, max = 3): SessionReference[]
 
 /** A claude-family transcript by id, in ANY project folder (the operator's
  *  own terminal sessions run in other folders). */
-export function findClaudeHistoryById(sessionId: string, home = homedir()): string | undefined {
+export function findClaudeHistoryById(sessionId: string, home?: string): string | undefined {
   if (!/^[0-9a-f-]{36}$/i.test(sessionId)) return undefined;
-  const root = join(home, '.claude', 'projects');
-  try {
-    for (const dir of readdirSync(root)) {
-      const p = join(root, dir, `${sessionId}.jsonl`);
-      if (existsSync(p)) return p;
+  // Without a home: the configured Claude folder first, then the default one
+  // (sessions from before it was moved).
+  const roots = home !== undefined
+    ? [join(home, '.claude', 'projects')]
+    : [...new Set([join(claudeConfigRoot(), 'projects'), join(homedir(), '.claude', 'projects')])];
+  for (const root of roots) {
+    try {
+      for (const dir of readdirSync(root)) {
+        const p = join(root, dir, `${sessionId}.jsonl`);
+        if (existsSync(p)) return p;
+      }
+    } catch {
+      /* no claude store here */
     }
-  } catch {
-    /* no claude store */
   }
   return undefined;
 }
@@ -699,7 +706,7 @@ export function readReferencedSession(
     let nativePath: string | undefined;
     for (const w of order) {
       const p = CLAUDE_FAMILY_WORKERS.has(w)
-        ? findClaudeHistoryById(ref.id, home)
+        ? findClaudeHistoryById(ref.id, opts.homeDir)
         : w === 'codex' ? codexRolloutPath(ref.id, opts.codexSessionsDir)
           : w === 'agy' ? agyConversationPath(ref.id, home)
             : undefined;

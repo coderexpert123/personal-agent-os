@@ -367,7 +367,8 @@ def test_add_reminder_rejects_trigger_summary_variants(temp_pa_home, capsys):
     ]
     for action, expected in cases:
         with pytest.raises(SystemExit) as exc:
-            add_reminder.parse_resume_action_json(json.dumps(action))
+            add_reminder.add_reminder(
+                "2030-01-01T10:00:00+00:00", "m", 123, None, resume_action=action)
         assert exc.value.code == 1
         assert expected in capsys.readouterr().err
 

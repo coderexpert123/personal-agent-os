@@ -98,10 +98,19 @@ final class PhoneJobRunner {
     final Map<String, Object> progress = new LinkedHashMap<String, Object>();
     volatile Map<String, Object> result;
     final long began = SystemClock.elapsedRealtime();
+    /** Where the time went (27 Dec 2026). Only the thread that works the job adds to it. */
+    final PhoneSteps.Spent spent = new PhoneSteps.Spent(new PhoneSteps.Spent.Clock() {
+      @Override
+      public long now() {
+        return SystemClock.elapsedRealtime();
+      }
+    });
     /** The computer watching this job makes finger gestures for it (adb only). */
     volatile boolean pointer;
     /** For live mode only: see PhoneSteps.Phone. */
     boolean stopsAtPin, fullAccess, keepsOut;
+    /** The assistant that sent the job over the app's link; null over adb and in live mode. */
+    PhoneRemote.Server from;
     /** Live mode with full access: makes a real touch, over the computer's link to this phone. */
     Finger finger;
     volatile int pointerAsked = 0;
@@ -209,11 +218,25 @@ final class PhoneJobRunner {
     if (service == null) return null;
     try {
       OnPhone phone = new OnPhone(service, sid, new Job(sid));
-      byte[] jpeg = phone.picture(true);
+      // A floating note stays out of the picture by taking the app's window alone (27 Dec 2026). Where that window is
+      // not the whole screen its places would be shifted, so the whole screen is taken with the notes hidden.
+      LivePanelDeck deck = LivePanelDeck.peek();
+      byte[] jpeg = phone.picture(deck == null || !deck.up() || !appFillsScreen(service));
       return jpeg == null ? null : new Shot(jpeg, phone.shotSize);
     } catch (PhoneSteps.Stopped e) {
       return null;
     }
+  }
+
+  /** Android 14+, no keyboard, and the app's window is the screen: its own picture then has the screen's places. */
+  private static boolean appFillsScreen(DictationAccessibilityService service) {
+    if (Build.VERSION.SDK_INT < 34 || !PhoneScreenReader.keyboardArea(service).isEmpty()) return false;
+    AccessibilityNodeInfo root = service.getRootInActiveWindow();
+    if (root == null) return false;
+    Rect r = new Rect();
+    root.getBoundsInScreen(r);
+    android.util.DisplayMetrics size = screenSize(service);
+    return r.left <= 0 && r.top <= 0 && r.right >= size.widthPixels && r.bottom >= size.heightPixels;
   }
 
   /** A picture of the whole screen, its size, and how many pixels of the screen one of its own stands for. */
@@ -304,8 +327,13 @@ final class PhoneJobRunner {
   }
 
   /** "started", or why not: "busy", "no-key", "no-service", "bad-job". finger: for live mode, else null. */
+  static String start(Context context, String sid, String jobBase64, Finger finger) {
+    return start(context, sid, jobBase64, finger, null);
+  }
+
   @SuppressWarnings("unchecked")
-  static String start(final Context context, final String sid, String jobBase64, Finger finger) {
+  static String start(final Context context, final String sid, String jobBase64, Finger finger,
+      PhoneRemote.Server from) {
     final DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
     if (service == null) return "no-service";
     final String key = loadKey(context);
@@ -325,7 +353,8 @@ final class PhoneJobRunner {
     run.pointer = Boolean.TRUE.equals(job.get("pointer"));
     run.stopsAtPin = Boolean.TRUE.equals(job.get("stops_at_pin"));
     run.fullAccess = Boolean.TRUE.equals(job.get("full")) && LiveModeService.fullAccess(context);
-    run.keepsOut = job.get("full") != null && !run.fullAccess;
+    run.keepsOut = job.get("full") != null && !run.fullAccess || from != null && !LiveModeService.fullAccess(context);
+    run.from = from;
     run.finger = run.fullAccess ? finger : null;
     final Object jobId = job.get("id");
     new Thread("phone-steps") {
@@ -333,10 +362,10 @@ final class PhoneJobRunner {
       public void run() {
         Map<String, Object> result;
         try {
-          result = PhoneSteps.run((String) job.get("goal"), strings(job.get("steps")), texts(job.get("values")),
-              texts(job.get("notes")), new HashSet<String>(strings(job.get("plain"))),
-              new OnPhone(service, sid, run), new Ask(key), run.progress,
-              jobId instanceof String ? new Summary((String) jobId, run.progress) : null);
+          result = PhoneSteps.run((String) job.get("goal"), strings(job.get("steps")), strings(job.get("expect")),
+              texts(job.get("values")), texts(job.get("notes")), new HashSet<String>(strings(job.get("plain"))),
+              new OnPhone(service, sid, run), new Ask(key, run.spent), run.progress,
+              jobId instanceof String ? new Summary(context.getApplicationContext(), (String) jobId, run.progress, run.from) : null);
         } catch (RuntimeException e) {
           Log.w(TAG, "phone steps failed: " + e.getClass().getSimpleName());
           result = new LinkedHashMap<String, Object>();
@@ -344,6 +373,7 @@ final class PhoneJobRunner {
           result.put("why", "the phone app failed: " + e.getClass().getSimpleName());
         }
         result.put("phone_ms", SystemClock.elapsedRealtime() - run.began);
+        result.put("spent", run.spent.all());
         PhoneKeyboard.end(service);
         run.result = result;
       }
@@ -406,7 +436,7 @@ final class PhoneJobRunner {
       w.getBoundsInScreen(r);
       if (!PhoneSteps.floatsAt(r.left, r.top, r.right, r.bottom, size.widthPixels, size.heightPixels)) continue;
       String of = appOf(w);
-      if (!of.isEmpty() && !"android".equals(of) && !of.startsWith("com.android.systemui") && !service.getPackageName().equals(of)) drawn = w;
+      if (PhoneSteps.floatingApp(of, service.getPackageName())) drawn = w;
     }
     return drawn;
   }
@@ -447,6 +477,15 @@ final class PhoneJobRunner {
      * progress, done when "do-pointer" names its number. kind: swipe, hold or drag.
      */
     private void pointer(String kind, int x1, int y1, int x2, int y2, int ms) throws PhoneSteps.Stopped, PhoneSteps.Unable {
+      job.spent.enter("finger");
+      try {
+        pointerNow(kind, x1, y1, x2, y2, ms);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private void pointerNow(String kind, int x1, int y1, int x2, int y2, int ms) throws PhoneSteps.Stopped, PhoneSteps.Unable {
       if (!"no-link".equals(byFinger(kind, x1, y1, x2, y2, ms))) return;
       if (job.finger != null) throw new PhoneSteps.Unable(NO_LINK);
       if (!job.pointer) {
@@ -621,7 +660,8 @@ final class PhoneJobRunner {
       } finally {
         PhoneKeyboard.end(service);
       }
-      String old = field.isShowingHintText() || field.getText() == null ? "" : field.getText().toString();
+      String old = DictationTextCleaner.fieldText(field.getText() == null ? null : field.getText().toString(),
+          field.getHintText() == null ? null : field.getHintText().toString(), field.isShowingHintText());
       int from = field.getTextSelectionStart(), to = field.getTextSelectionEnd();
       if (from < 0 || to < 0 || from > old.length() || to > old.length()) from = to = old.length();
       if (from > to) {
@@ -678,10 +718,19 @@ final class PhoneJobRunner {
 
     /** most: how long a page that keeps moving may take to rest. */
     private String look(long most) throws PhoneSteps.Stopped {
+      job.spent.enter("screen");
+      try {
+        return lookNow(most);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private String lookNow(long most) throws PhoneSteps.Stopped {
       alive();
       List<AccessibilityNodeInfo> kept = new ArrayList<AccessibilityNodeInfo>();
       String[] front = {""};
-      String xml = PhoneScreenReader.readForJob(service, PhoneControlReceiver.bannerArea(), kept, front, most);
+      String xml = PhoneScreenReader.readForJob(service, PhoneControlReceiver.ourAreas(false), kept, front, most);
       nodes = kept;
       app = front[0];
       return xml;
@@ -697,7 +746,7 @@ final class PhoneJobRunner {
       return job.fullAccess;
     }
 
-    private static final String NO_LINK = "only a real finger can do that, and this phone's link to the computer is down";
+    private static final String NO_LINK = PhoneSteps.NO_LINK;
     /** Apps that ignored this app's own press and took a real touch: a real touch at once from then on. */
     private static final java.util.Set<String> FINGER_APPS =
         java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
@@ -712,6 +761,15 @@ final class PhoneJobRunner {
 
     @Override
     public String touch(PhoneSteps.Item item, int x, int y) throws PhoneSteps.Stopped, PhoneSteps.Unable {
+      job.spent.enter("press");
+      try {
+        return touchNow(item, x, y);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private String touchNow(PhoneSteps.Item item, int x, int y) throws PhoneSteps.Stopped, PhoneSteps.Unable {
       alive();
       if (item != null) {
         // This app's own press changed nothing here. "": a finger would not help either.
@@ -725,6 +783,15 @@ final class PhoneJobRunner {
 
     @Override
     public String touch(int x, int y, boolean quick) throws PhoneSteps.Stopped, PhoneSteps.Unable {
+      job.spent.enter("press");
+      try {
+        return touchNow(x, y, quick);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private String touchNow(int x, int y, boolean quick) throws PhoneSteps.Stopped, PhoneSteps.Unable {
       alive();
       String made = byFinger("tap", x, y, x, y, 0);
       Log.i(TAG, "live mode touch at a place: " + made);
@@ -745,9 +812,37 @@ final class PhoneJobRunner {
 
     @Override
     public String hold(int x, int y) throws PhoneSteps.Stopped, PhoneSteps.Unable {
+      job.spent.enter("press");
+      try {
+        return holdNow(x, y);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private String holdNow(int x, int y) throws PhoneSteps.Stopped, PhoneSteps.Unable {
       alive();
       String made = byFinger("hold", x, y, x, y, HOLD_MS);
       Log.i(TAG, "live mode hold at a place: " + made);
+      if (!landed(made)) throw new PhoneSteps.Unable(NO_LINK);
+      SystemClock.sleep(300);
+      return look(TOUCHED_MS);
+    }
+
+    @Override
+    public String doubleTouch(int x, int y) throws PhoneSteps.Stopped, PhoneSteps.Unable {
+      job.spent.enter("press");
+      try {
+        return doubleTouchNow(x, y);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private String doubleTouchNow(int x, int y) throws PhoneSteps.Stopped, PhoneSteps.Unable {
+      alive();
+      String made = byFinger("double", x, y, x, y, 0);
+      Log.i(TAG, "live mode double tap at a place: " + made);
       if (!landed(made)) throw new PhoneSteps.Unable(NO_LINK);
       SystemClock.sleep(300);
       return look(TOUCHED_MS);
@@ -758,6 +853,15 @@ final class PhoneJobRunner {
 
     @Override
     public String slide(int x1, int y1, int x2, int y2, boolean quick) throws PhoneSteps.Stopped, PhoneSteps.Unable {
+      job.spent.enter("press");
+      try {
+        return slideNow(x1, y1, x2, y2, quick);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private String slideNow(int x1, int y1, int x2, int y2, boolean quick) throws PhoneSteps.Stopped, PhoneSteps.Unable {
       alive();
       String made = byFinger("swipe", x1, y1, x2, y2, SLIDE_MS);
       Log.i(TAG, "live mode drag: " + made);
@@ -768,6 +872,15 @@ final class PhoneJobRunner {
 
     @Override
     public String closeFloating() throws PhoneSteps.Stopped, PhoneSteps.Unable {
+      job.spent.enter("press");
+      try {
+        return closeFloatingNow();
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private String closeFloatingNow() throws PhoneSteps.Stopped, PhoneSteps.Unable {
       alive();
       android.view.accessibility.AccessibilityWindowInfo small = floating(service);
       if (small == null) {
@@ -927,7 +1040,7 @@ final class PhoneJobRunner {
     private boolean moved(String was) {
       for (long until = SystemClock.elapsedRealtime() + MOVED_MS; ; SystemClock.sleep(80)) {
         List<AccessibilityNodeInfo> kept = new ArrayList<AccessibilityNodeInfo>();
-        PhoneScreenReader.readForJob(service, PhoneControlReceiver.bannerArea(), kept, new String[]{""}, 0);
+        PhoneScreenReader.readForJob(service, PhoneControlReceiver.ourAreas(false), kept, new String[]{""}, 0);
         if (!kept.isEmpty() && !marks(kept).equals(was)) return true;
         if (SystemClock.elapsedRealtime() >= until) return false;
       }
@@ -975,16 +1088,46 @@ final class PhoneJobRunner {
       return false;
     }
 
+    private String byComputer(String text) {
+      job.spent.enter("finger");
+      try {
+        return job.finger.make("type", 0, 0, 0, 0, 0, text);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private void enterByComputer() {
+      job.spent.enter("finger");
+      try {
+        job.finger.make("enter", 0, 0, 0, 0, 0, null);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
     /**
      * One move of a finger. What this app itself has lying over the spot steps aside for it: the round button did lie
      * there on 18 Dec 2026, and the person was told that the link to the computer is down.
      */
     private String byFinger(String kind, int x1, int y1, int x2, int y2, int ms) {
+      job.spent.enter("finger");
+      try {
+        return byFingerNow(kind, x1, y1, x2, y2, ms);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private String byFingerNow(String kind, int x1, int y1, int x2, int y2, int ms) {
       if (job.finger == null) return "no-link";
-      if (!mine(x1, y1)) return job.finger.make(kind, x1, y1, x2, y2, ms, null);
+      // Both ends of a swipe or a drag.
+      if (!mine(x1, y1) && !mine(x2, y2)) return job.finger.make(kind, x1, y1, x2, y2, ms, null);
       PhoneControlReceiver.aside(true);
       try {
-        for (int i = 0; i < 20 && mine(x1, y1); i++) SystemClock.sleep(25);
+        for (int i = 0; i < 20 && (mine(x1, y1) || mine(x2, y2)); i++) SystemClock.sleep(25);
+        // A note counts itself gone before the system takes touches off its window, as before a picture of the screen.
+        SystemClock.sleep(150);
         return job.finger.make(kind, x1, y1, x2, y2, ms, null);
       } finally {
         PhoneControlReceiver.aside(false);
@@ -993,7 +1136,7 @@ final class PhoneJobRunner {
 
     /** One of this app's own floating buttons covers the spot: a touch would press that one. */
     private boolean mine(int x, int y) {
-      if (PhoneControlReceiver.bannerArea().contains(x, y)) return true;
+      for (Rect ours : PhoneControlReceiver.ourAreas(true)) if (ours.contains(x, y)) return true;
       Rect r = new Rect();
       for (android.view.accessibility.AccessibilityWindowInfo w : service.getWindows()) {
         w.getBoundsInScreen(r);
@@ -1006,6 +1149,15 @@ final class PhoneJobRunner {
 
     @Override
     public boolean typeAtCursor(String text) throws PhoneSteps.Stopped {
+      job.spent.enter("press");
+      try {
+        return typeAtCursorNow(text);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private boolean typeAtCursorNow(String text) throws PhoneSteps.Stopped {
       alive();
       AccessibilityNodeInfo field = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
       if (field != null && field.isEditable()) {
@@ -1021,7 +1173,7 @@ final class PhoneJobRunner {
         if (w.getType() == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD) keyboard = true;
       }
       return keyboard && (PhoneKeyboard.type(service, app, null, text, true)
-          || job.finger != null && !"no-link".equals(job.finger.make("type", 0, 0, 0, 0, 0, text)));
+          || job.finger != null && !"no-link".equals(byComputer(text)));
     }
 
     @Override
@@ -1102,6 +1254,16 @@ final class PhoneJobRunner {
     @Override
     public String act(String kind, PhoneSteps.Item item, String text, PhoneSteps.Item to)
         throws PhoneSteps.Stopped, PhoneSteps.Unable {
+      job.spent.enter("press");
+      try {
+        return actNow(kind, item, text, to);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private String actNow(String kind, PhoneSteps.Item item, String text, PhoneSteps.Item to)
+        throws PhoneSteps.Stopped, PhoneSteps.Unable {
       alive();
       AccessibilityNodeInfo node = nodeOf(item);
       if ("back".equals(kind)) {
@@ -1139,7 +1301,7 @@ final class PhoneJobRunner {
         AccessibilityNodeInfo focus = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
         boolean went = focus != null && Build.VERSION.SDK_INT >= 30
             && focus.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
-        if (!went && job.finger != null) job.finger.make("enter", 0, 0, 0, 0, 0, null);
+        if (!went && job.finger != null) enterByComputer();
       } else if ("scroll_down".equals(kind) || "scroll_up".equals(kind)) {
         scroll("scroll_down".equals(kind));
       } else if ("type".equals(kind) && node != null) {
@@ -1154,7 +1316,8 @@ final class PhoneJobRunner {
         if (field == null || !field.isEditable() || field.isPassword() || !Rect.intersects(was, is)) field = node;
         // A note, a mail or a message body keeps what it holds: the text goes after it, never over it (19 Dec 2026:
         // typing into Keep replaced a list that was there). A one-line box, such as a search, is replaced.
-        String old = field.isShowingHintText() || field.getText() == null ? "" : field.getText().toString();
+        String old = DictationTextCleaner.fieldText(field.getText() == null ? null : field.getText().toString(),
+            field.getHintText() == null ? null : field.getHintText().toString(), field.isShowingHintText());
         boolean adds = field.isMultiLine() && !old.trim().isEmpty() && !PhoneSteps.holds(old, text);
         String put = adds && !old.endsWith("\n") ? "\n" + text : text;
         if (adds) {
@@ -1192,6 +1355,15 @@ final class PhoneJobRunner {
 
     @Override
     public void pause(long ms) throws PhoneSteps.Stopped {
+      job.spent.enter("pause");
+      try {
+        pauseNow(ms);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private void pauseNow(long ms) throws PhoneSteps.Stopped {
       long until = SystemClock.elapsedRealtime() + ms;
       while (SystemClock.elapsedRealtime() < until) {
         SystemClock.sleep(Math.min(100, Math.max(1, until - SystemClock.elapsedRealtime())));
@@ -1217,6 +1389,15 @@ final class PhoneJobRunner {
 
     /** whole: everything on the screen, so a place in the picture is a place on the screen. */
     byte[] picture(boolean whole) throws PhoneSteps.Stopped {
+      job.spent.enter("picture");
+      try {
+        return pictureNow(whole);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    private byte[] pictureNow(boolean whole) throws PhoneSteps.Stopped {
       alive();
       if (Build.VERSION.SDK_INT < 30) return null;
       for (int attempt = 0; attempt < 2; attempt++) {
@@ -1233,6 +1414,13 @@ final class PhoneJobRunner {
           if (root != null) window = root.getWindowId();
         }
         final boolean ownWindow = window >= 0;
+        // Floating notes are in a picture of the whole screen: they step out of it and come back.
+        LivePanelDeck notes = ownWindow ? null : LivePanelDeck.peek();
+        if (notes != null && !notes.up()) notes = null;
+        if (notes != null) {
+          notes.aside(true);
+          SystemClock.sleep(150);
+        }
         try {
           android.accessibilityservice.AccessibilityService.TakeScreenshotCallback reply =
               new android.accessibilityservice.AccessibilityService.TakeScreenshotCallback() {
@@ -1265,6 +1453,8 @@ final class PhoneJobRunner {
           Log.w(TAG, "phone picture failed: " + e.getClass().getSimpleName());
           if (ownWindow && attempt == 0) continue; // the whole screen instead
           return null;
+        } finally {
+          if (notes != null) notes.aside(false);
         }
         if (buffer[0] == null) {
           Log.w(TAG, "phone picture refused: " + problem[0]);
@@ -1324,10 +1514,14 @@ final class PhoneJobRunner {
     final Map<String, Object> progress;
     private final java.util.concurrent.atomic.AtomicBoolean busy = new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile Map<String, Object> newest;
+    private final Context context;
+    private final PhoneRemote.Server from;
 
-    Summary(String jobId, Map<String, Object> progress) {
+    Summary(Context context, String jobId, Map<String, Object> progress, PhoneRemote.Server from) {
+      this.context = context;
       this.jobId = jobId;
       this.progress = progress;
+      this.from = from;
     }
 
     @Override
@@ -1350,7 +1544,7 @@ final class PhoneJobRunner {
             sent.put("summary", before == null ? "" : before.get("text"));
             sent.put("covered", covered);
             sent.put("actions", lines);
-            String text = PhoneRemote.summary(MiniJson.write(sent));
+            String text = PhoneRemote.summary(context, from, MiniJson.write(sent));
             if (text == null) return;
             Map<String, Object> made = new LinkedHashMap<String, Object>();
             made.put("text", text);
@@ -1377,9 +1571,11 @@ final class PhoneJobRunner {
 
   private static final class Ask implements PhoneSteps.Asker {
     final String key;
+    private final PhoneSteps.Spent spent;
 
-    Ask(String key) {
+    Ask(String key, PhoneSteps.Spent spent) {
       this.key = key;
+      this.spent = spent;
     }
 
     @Override
@@ -1390,6 +1586,16 @@ final class PhoneJobRunner {
 
     @Override
     public Map<String, Object> ask(Map<String, Object> state, Map<String, Object> questions, byte[] picture)
+        throws PhoneSteps.Unavailable {
+      spent.enter("jev");
+      try {
+        return send(state, questions, picture);
+      } finally {
+        spent.exit();
+      }
+    }
+
+    private Map<String, Object> send(Map<String, Object> state, Map<String, Object> questions, byte[] picture)
         throws PhoneSteps.Unavailable {
       Map<String, Object> sent = new LinkedHashMap<String, Object>();
       sent.put("model", PhoneSteps.JEV_MODEL);

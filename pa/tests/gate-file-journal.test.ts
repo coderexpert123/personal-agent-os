@@ -182,6 +182,25 @@ describe('F7: harvested greens persist before the tee is truncated', () => {
     }));
 });
 
+describe('each file keeps the concurrency it ran under (AI-538)', () => {
+  it('a harvested green of a killed serial run and a later parallel green record their own values', () =>
+    withDir('gate-fj-conc-', (dir) => {
+      const a = join(dir, 'a.test.mjs');
+      const b = join(dir, 'b.test.mjs');
+      writeFileSync(a, PASS_SRC);
+      writeFileSync(b, PASS_SRC);
+      const passed = (file: string, concurrency: number | string) =>
+        [{ type: 'run', concurrency }, { type: 'file:done', file, success: true }].map((e) => JSON.stringify(e)).join('\n') + '\n';
+      writeFileSync(prepare('shaC', dir, [a, b]).eventsPath, passed(a, 1));
+      const second = prepare('shaC', dir, [a, b]); // harvests a, then runs b in parallel
+      writeFileSync(second.eventsPath, passed(b, 'node-default'));
+      record(second);
+      const files = load(second.docPath)!.files as Record<string, { concurrency?: unknown }>;
+      assert.equal(files[normKey(a)].concurrency, 1);
+      assert.equal(files[normKey(b)].concurrency, 'node-default');
+    }));
+});
+
 describe('F8: path keys normalize identically; basename fail is a failure', () => {
   it('real producer + junction: events spelled via a junction and via the real path agree', () =>
     withDir('gate-fj-junction-', (dir) => {

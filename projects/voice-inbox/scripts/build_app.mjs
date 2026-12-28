@@ -2,8 +2,7 @@
 /**
  * build_app.mjs — builds the Android app (the wrapper with live mode) on Mac, Linux or Windows.
  *
- * The same steps as android/build.ps1, without PowerShell or Gradle:
- * aapt2 -> javac -> d8 -> zipalign -> apksigner, straight from the Android SDK.
+ * Without Gradle: aapt2 -> javac -> d8 -> zipalign -> apksigner, straight from the Android SDK.
  * A newcomer needs a JDK (17 or newer) and an Android SDK with build-tools and one
  * platform; Android Studio installs both.
  *
@@ -13,12 +12,19 @@
  *   --gateway <url>     REQUIRED. Your sign-in gateway (https://<host>, no path). The app signs in with
  *                       Google through it; see docs/LIVE-MODE.md.
  *   --version <x.y.z>   version name (default 1.0.0); the version code follows from it.
+ *   --family            build the family version, without phone control: same app id, key and version
+ *                       code, named VoiceInbox-<x.y.z>-family.apk. Accessibility services, the
+ *                       notification listener, live mode, "Hey buddy" and the dictation bubble are left out of
+ *                       the manifest (and the wake engine and model out of the file), so a phone accepts a first
+ *                       install from a link.
  *   --sdk <dir>         Android SDK (default: ANDROID_HOME, ANDROID_SDK_ROOT, then the usual install places).
  *   --keystore <file>   signing key (default <PA_HOME>/voice-inbox/apk/voice-inbox-release.keystore).
  *                       Made on the first build when missing; its password goes into <PA_HOME>/secrets.env
  *                       as APK_KEYSTORE_PASSWORD. Keep both: an update must be signed with the same key.
  *   --out <dir>         where the finished app is copied (default projects/voice-inbox/public/download,
- *                       so your phone can download it from your own inbox).
+ *                       so your phone can download it from your own inbox). Where several computers share the code
+ *                       (a git remote named "private"), a build into that folder stops while app changes are not
+ *                       committed or are still only on another computer; any other folder gives a trial app.
  *
  * Prints the signing fingerprint at the end: the gateway needs it (gateway_setup.mjs deploy --app-cert).
  */
@@ -36,15 +42,26 @@ const LIBS = [
   { name: 'okhttp-3.12.13.jar', url: 'https://repo1.maven.org/maven2/com/squareup/okhttp3/okhttp/3.12.13/okhttp-3.12.13.jar', sha256: '508234e024ef7e270ab1a6d5b356f5b98e786511239ca986d684fd1e2cf7bc82' },
   { name: 'okio-1.17.6.jar', url: 'https://repo1.maven.org/maven2/com/squareup/okio/okio/1.17.6/okio-1.17.6.jar', sha256: '8e88b055523cc80613dfb844d598740e10ada62f4bd98304cdd140c5854cc3b6' },
 ];
+// "Hey buddy", in the full version only: the sherpa-onnx keyword spotter (Java API, its arm64 library) and its model.
+const SHERPA = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/';
+const KWS = 'sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01';
+const WAKE_LIBS = [
+  { name: 'sherpa-onnx-jvm-2.0.4.jar', url: SHERPA + 'v2.0.4/sherpa-onnx-jvm-2.0.4.jar', sha256: 'fcafcfc2f038d3b6837f6169fb1a1ff58fa67d75dc1461b0045a9f40669df899' },
+  { name: 'sherpa-onnx-static-link-onnxruntime-2.0.4.aar', url: SHERPA + 'v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar', sha256: '0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087' },
+  { name: KWS + '.tar.bz2', url: SHERPA + 'kws-models/' + KWS + '.tar.bz2', sha256: 'f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a' },
+];
+const WAKE_MODEL = [['encoder', 'encoder.onnx'], ['decoder', 'decoder.onnx'], ['joiner', 'joiner.onnx']]
+  .map(([part, as]) => [part + '-epoch-12-avg-2-chunk-16-left-64.int8.onnx', as]).concat([['tokens.txt', 'tokens.txt']]);
+const WAKE_KEYWORDS = '\u2581HE Y \u2581BU D D Y :3.0 #0.05\n';
 
 function fail(message) { console.error('build: ' + message); process.exit(1); }
 function arg(name, fallback = '') {
   const i = process.argv.indexOf('--' + name);
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
 }
-function run(cmd, args, what) {
+function run(cmd, args, what, cwd) {
   // .bat tools (d8, apksigner on Windows) need a shell there; nothing here takes outside text into a shell.
-  const r = spawnSync(cmd, args, { stdio: 'inherit', shell: WIN && /\.(bat|cmd)$/i.test(cmd) });
+  const r = spawnSync(cmd, args, { stdio: 'inherit', cwd, shell: WIN && /\.(bat|cmd)$/i.test(cmd) });
   if (r.status !== 0) fail(what + ' failed' + (r.error ? ': ' + r.error.message : ''));
 }
 function output(cmd, args) {
@@ -70,6 +87,73 @@ const versionName = arg('version', '1.0.0');
 const vn = /^(\d+)\.(\d+)\.(\d+)$/.exec(versionName);
 if (!vn) fail('--version must look like 1.0.0');
 const versionCode = Number(vn[1]) * 10000 + Number(vn[2]) * 100 + Number(vn[3]);
+const family = process.argv.includes('--family');
+const fullName = family ? versionName + '-family' : versionName;
+const out = resolve(arg('out', join(PKG, 'public', 'download')));
+
+// --- release gate -----------------------------------------------------------------------------------------
+// App files once went to the phone without fixes that only another computer had. So where several computers
+// share the code (a remote named "private", docs/release-flow.md), an app for the phones, meaning one built into the
+// download folder, needs every app change committed here and brought in from there.
+const APP_FILES = ['android/app', 'scripts/build_app.mjs'];
+function git(...args) {
+  const r = spawnSync('git', ['-C', PKG, ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  return r.status === 0 ? r.stdout.trimEnd() : null;
+}
+// Unpacked from a download instead of cloned: there is no history to compare with.
+const tracked = git('ls-files', 'scripts/build_app.mjs');
+const commit = tracked ? git('rev-parse', 'HEAD') : null;
+const uncommitted = commit ? git('status', '--porcelain', '--', ...APP_FILES) : '';
+// Git itself may not run here: then the remote is looked up in its file, and the failing fetch below stops the release.
+function namesPrivate() {
+  try { return readFileSync(join(PKG, '..', '..', '.git', 'config'), 'utf8').includes('[remote "private"]'); } catch { return false; }
+}
+const shared = tracked === null ? namesPrivate() : tracked !== '' && git('remote', 'get-url', 'private') !== null;
+const missing = [];
+if (shared) {
+  if (uncommitted !== '') missing.push('Not committed yet:\n' + (uncommitted ?? 'could not be read'));
+  // Every branch, and none that was deleted there: a computer that is gone must not hold up releases for ever.
+  if (git('fetch', '--quiet', '--no-tags', '--prune', 'private', '+refs/heads/*:refs/remotes/private/*') === null) missing.push('Your other computers could not be asked for their latest changes ("git fetch private" failed).');
+  for (const ref of (git('for-each-ref', '--format=%(refname)', 'refs/remotes/private/') || '').split('\n')) {
+    const name = (/^refs\/remotes\/private\/([^/]+)$/.exec(ref) || [])[1];
+    if (!name || name === 'HEAD') continue;
+    const there = git('log', '--cherry-pick', '--right-only', '--no-merges', '--format=%h %s', 'HEAD...' + ref, '--', ...APP_FILES);
+    if (there !== '') missing.push('Only on "' + name + '" so far (bring it in with "pa update --from peers"):\n' + (there ?? 'could not be read'));
+  }
+}
+if (missing.length) {
+  const text = 'the app code is not ready for a release.\n' + missing.join('\n');
+  if (out === join(PKG, 'public', 'download')) fail(text + '\nFor a trial app pass --out <another folder>.');
+  console.warn('build: ' + text);
+}
+// The name says it too: a trial app built elsewhere is easily copied into the download folder by hand.
+const fileName = 'VoiceInbox-' + fullName + (missing.length ? '-trial' : '') + '.apk';
+
+// --- family manifest --------------------------------------------------------------------------------------
+// What the family version leaves out. Each must be in the source manifest exactly once.
+const FAMILY_REMOVES = [
+  ...['.LiveMedia', '.DictationAccessibilityService', '.TouchBackupService', '.LiveModeService', '.DictationService', '.WakeService'].map((n) => ['service', n]),
+  ['activity', '.LiveModeActivity'],
+  ['activity', '.WakeStartActivity'],
+  ['receiver', '.PhoneControlReceiver'],
+  ['meta-data', 'android.app.shortcuts'],
+  ...['SYSTEM_ALERT_WINDOW', 'WRITE_SECURE_SETTINGS', 'FOREGROUND_SERVICE_MICROPHONE'].map((n) => ['uses-permission', 'android.permission.' + n]),
+];
+const FORBIDDEN = ['BIND_ACCESSIBILITY_SERVICE', 'BIND_NOTIFICATION_LISTENER_SERVICE'];
+function familyManifest(xml) {
+  // Comments go first, so that nothing is matched (or counted) inside one.
+  let text = xml.replace(/<!--[\s\S]*?-->/g, '');
+  const attrs = '(?:[^<>"]|"[^"]*")*?';
+  for (const [tag, name] of FAMILY_REMOVES) {
+    const element = new RegExp('<' + tag + '(?=\\s)' + attrs + '\\sandroid:name="' + name.replace(/\./g, '\\.') + '"' + attrs +
+      '(?:/>|>[\\s\\S]*?</' + tag + '>)', 'g');
+    const found = text.match(element) || [];
+    if (found.length !== 1) fail('--family: expected ' + tag + ' ' + name + ' once in AndroidManifest.xml, found ' + found.length);
+    text = text.replace(element, '');
+  }
+  for (const word of FORBIDDEN) if (text.includes(word)) fail('--family: the manifest still declares ' + word);
+  return text;
+}
 
 // --- tools ------------------------------------------------------------------------------------------------
 function javaTool(name) {
@@ -114,10 +198,10 @@ const jar = javaTool('jar');
 const keytool = javaTool('keytool');
 
 // --- libraries (pinned) -----------------------------------------------------------------------------------
-async function fetchLibs() {
+async function fetchLibs(libs) {
   const dir = join(homedir(), '.cache', 'vi-android-libs');
   mkdirSync(dir, { recursive: true });
-  for (const lib of LIBS) {
+  for (const lib of libs) {
     const path = join(dir, lib.name);
     if (existsSync(path) && sha256(path) === lib.sha256) continue;
     const res = await fetch(lib.url);
@@ -128,7 +212,7 @@ async function fetchLibs() {
     copyFileSync(tmp, path); rmSync(tmp, { force: true });
     console.log('fetched ' + lib.name);
   }
-  return LIBS.map((l) => join(dir, l.name));
+  return libs.map((l) => join(dir, l.name));
 }
 
 // --- signing key ------------------------------------------------------------------------------------------
@@ -158,7 +242,9 @@ function signingKey() {
 }
 
 // --- build ------------------------------------------------------------------------------------------------
-const [okhttp, okio] = await fetchLibs();
+const [okhttp, okio] = await fetchLibs(LIBS);
+// The family version compiles against the engine's Java API and carries none of it.
+const [sherpaJar, sherpaAar, kwsTar] = await fetchLibs(family ? WAKE_LIBS.slice(0, 1) : WAKE_LIBS);
 const { keystore, password } = signingKey();
 process.env.APK_KS_PASS = password;
 const build = join(ANDROID, 'build', 'apk');
@@ -182,19 +268,36 @@ const filter = '\n      <intent-filter android:autoVerify="true">\n        <acti
   '        <category android:name="android.intent.category.DEFAULT" />\n        <category android:name="android.intent.category.BROWSABLE" />\n' +
   '        <data android:scheme="https" android:host="' + esc(host) + '" android:pathPrefix="/app/" />\n      </intent-filter>';
 const manifest = join(build, 'AndroidManifest.xml');
-writeFileSync(manifest, manifestXml.slice(0, at) + filter + manifestXml.slice(at));
+const fullManifest = manifestXml.slice(0, at) + filter + manifestXml.slice(at);
+writeFileSync(manifest, family ? familyManifest(fullManifest) : fullManifest);
 
 console.log('SDK          ' + sdk + '\nbuild-tools  ' + bt + '\nandroid.jar  ' + platform + '\njavac        ' + javac + '\ngateway      ' + gw.origin);
 const resZip = join(build, 'res.zip'), configZip = join(build, 'res-config.zip'), unsigned = join(build, 'app-unsigned.apk');
-const aligned = join(build, 'app-aligned.apk'), classesJar = join(build, 'classes.jar'), apk = join(build, 'VoiceInbox-' + versionName + '.apk');
+const aligned = join(build, 'app-aligned.apk'), classesJar = join(build, 'classes.jar'), apk = join(build, fileName);
 run(aapt2, ['compile', '--dir', join(src, 'res'), '-o', resZip], 'aapt2 compile');
 run(aapt2, ['compile', '--dir', join(build, 'res-config'), '-o', configZip], 'aapt2 compile (config)');
+// The engine's library and the model, taken out of the pinned downloads.
+const wake = join(build, 'wake'), assets = join(build, 'assets'), wakeLib = join(wake, 'apk');
+mkdirSync(assets);
+// Which code is in this file, readable from the file itself: unzip -p <app>.apk assets/build.json
+writeFileSync(join(assets, 'build.json'), JSON.stringify({ commit, uncommitted: uncommitted !== '', builtAt: new Date().toISOString() }) + '\n');
+if (!family) {
+  const aar = join(wake, 'aar'), model = join(wake, 'model');
+  for (const d of [aar, model, join(assets, 'wake'), join(wakeLib, 'lib', 'arm64-v8a')]) mkdirSync(d, { recursive: true });
+  const so = 'jni/arm64-v8a/libsherpa-onnx-jni.so';
+  run(jar, ['xf', sherpaAar, so], 'unpacking the wake engine', aar);
+  copyFileSync(join(aar, so), join(wakeLib, 'lib', 'arm64-v8a', 'libsherpa-onnx-jni.so'));
+  run('tar', ['-xjf', kwsTar, ...WAKE_MODEL.map(([file]) => KWS + '/' + file)], 'unpacking the wake model', model);
+  for (const [file, as] of WAKE_MODEL) copyFileSync(join(model, KWS, file), join(assets, 'wake', as));
+  writeFileSync(join(assets, 'wake', 'keywords.txt'), WAKE_KEYWORDS);
+}
+
 run(aapt2, ['link', '-o', unsigned, '-I', platform, '--manifest', manifest, '-R', resZip, '-R', configZip, '--java', gen, '--auto-add-overlay',
-  '--min-sdk-version', '26', '--target-sdk-version', '34', '--version-code', String(versionCode), '--version-name', versionName], 'aapt2 link');
+  '--min-sdk-version', '26', '--target-sdk-version', '34', '--version-code', String(versionCode), '--version-name', fullName, '-A', assets, ...(family ? [] : ['-0', 'onnx'])], 'aapt2 link');
 const pkgDir = join(gen, 'com', 'personalagentos', 'voiceinbox');
 mkdirSync(pkgDir, { recursive: true });
 writeFileSync(join(pkgDir, 'BuildConfig.java'), 'package com.personalagentos.voiceinbox;\n\npublic final class BuildConfig {\n  public static final String VERSION_NAME = "' +
-  versionName + '";\n  public static final int VERSION_CODE = ' + versionCode + ';\n}\n');
+  fullName + '";\n  public static final int VERSION_CODE = ' + versionCode + ';\n}\n');
 const sources = [];
 (function walk(d) { for (const e of readdirSync(d)) { const p = join(d, e); if (statSync(p).isDirectory()) walk(p); else if (p.endsWith('.java')) sources.push(p); } })(join(src, 'java'));
 sources.push(join(pkgDir, 'R.java'), join(pkgDir, 'BuildConfig.java'));
@@ -202,19 +305,25 @@ const list = join(build, 'sources.txt');
 writeFileSync(list, sources.map((s) => '"' + s.replace(/\\/g, '/') + '"').join('\n'));
 const sep = WIN ? ';' : ':';
 // --release 8 needs no bootclasspath warning dance; android.jar still has to come first.
-run(javac, ['-encoding', 'UTF-8', '-source', '8', '-target', '8', '-nowarn', '-bootclasspath', platform, '-classpath', okhttp + sep + okio, '-d', classes, '@' + list], 'javac');
+run(javac, ['-encoding', 'UTF-8', '-source', '8', '-target', '8', '-nowarn', '-bootclasspath', platform, '-classpath', okhttp + sep + okio + sep + sherpaJar, '-d', classes, '@' + list], 'javac');
 run(jar, ['cf', classesJar, '-C', classes, '.'], 'jar');
-run(d8, ['--release', '--lib', platform, '--min-api', '26', '--output', dex, classesJar, okhttp, okio], 'd8');
+run(d8, ['--release', '--lib', platform, '--min-api', '26', '--output', dex, classesJar, okhttp, okio, ...(family ? [] : [sherpaJar])], 'd8');
 run(jar, ['uMf', unsigned, '-C', dex, 'classes.dex'], 'adding classes.dex');
+if (!family) run(jar, ['uMf', unsigned, '-C', wakeLib, 'lib'], 'adding the wake engine');
 run(zipalign, ['-f', '-p', '4', unsigned, aligned], 'zipalign');
 run(apksigner, ['sign', '--ks', keystore, '--ks-key-alias', 'voiceinbox', '--ks-pass', 'env:APK_KS_PASS', '--key-pass', 'env:APK_KS_PASS', '--out', apk, aligned].map(String), 'apksigner sign');
 run(apksigner, ['verify', apk], 'apksigner verify');
+if (family) {
+  // Read back from the signed file itself: what a phone will be asked to install.
+  const tree = output(aapt2, ['dump', 'xmltree', '--file', 'AndroidManifest.xml', apk]);
+  if (!tree) fail('--family: could not read the manifest back from ' + apk);
+  for (const word of FORBIDDEN) if (tree.includes(word)) fail('--family: ' + apk + ' declares ' + word);
+}
 
-const out = arg('out', join(PKG, 'public', 'download'));
 mkdirSync(out, { recursive: true });
-copyFileSync(apk, join(out, 'VoiceInbox-' + versionName + '.apk'));
+copyFileSync(apk, join(out, fileName));
 const certs = output(apksigner, ['verify', '--print-certs', apk]);
 const fp = (/SHA-256 digest:\s*([0-9a-f]{64})/i.exec(certs) || [])[1] || '';
 const colon = fp.toUpperCase().match(/../g)?.join(':') ?? '';
-console.log('\nBuilt      ' + apk + '\nCopied to  ' + join(out, 'VoiceInbox-' + versionName + '.apk') + '\nApp SHA-256 ' + sha256(apk));
+console.log('\nBuilt      ' + apk + '\nCopied to  ' + join(out, fileName) + '\nApp SHA-256 ' + sha256(apk));
 console.log('Signing fingerprint (give it to the gateway: gateway_setup.mjs deploy --app-cert ...):\n  ' + colon);

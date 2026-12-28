@@ -11,6 +11,7 @@
 
 import type Database from 'better-sqlite3';
 import { listEvents, listInputRequests, listVisibleConversationTasks, type TaskRow } from './ledger.js';
+import { currentTurns } from './answer-versions.js';
 
 export const TURN_ANSWER_MAX = 20000;
 
@@ -55,11 +56,12 @@ export function workLogSteps(
   tenantId: string,
   taskId: string,
   opts: { maxSteps?: number; stepMax?: number } = {},
-): { steps: string[]; firstAt?: string } {
+): { steps: string[]; firstAt?: string; lastAt?: string } {
   const maxSteps = opts.maxSteps ?? 5;
   const stepMax = opts.stepMax ?? 300;
   const steps: string[] = [];
   let firstAt: string | undefined;
+  let lastAt: string | undefined;
   for (const ev of listEvents(db, tenantId, taskId)) {
     if (ev.kind !== 'task.progress') continue;
     const payload = parseObject(ev.payload_json);
@@ -73,9 +75,12 @@ export function workLogSteps(
           ? ev.summary
           : '';
     if (firstAt === undefined) firstAt = ev.ts;
-    if (step.trim() !== '') steps.push(step.trim().slice(0, stepMax));
+    if (step.trim() !== '') {
+      steps.push(step.trim().slice(0, stepMax));
+      lastAt = ev.ts;
+    }
   }
-  return { steps: steps.slice(-maxSteps), ...(firstAt !== undefined ? { firstAt } : {}) };
+  return { steps: steps.slice(-maxSteps), ...(firstAt !== undefined ? { firstAt } : {}), ...(lastAt !== undefined ? { lastAt } : {}) };
 }
 
 function requestLabel(db: Db, tenantId: string, task: TaskRow): string {
@@ -102,8 +107,11 @@ export function closedTurns(
   const answerMax = opts.answerMax ?? TURN_ANSWER_MAX;
   const tasks = listVisibleConversationTasks(db, tenantId, conversationId);
   const out: ClosedTurn[] = [];
+  // Answer versions (2026-12-25): only the newest answered version of a turn is history.
+  const current = currentTurns(db, tenantId, tasks);
+  const kept = new Set(current.tasks.map((t) => t.task_id));
   tasks.forEach((task, index) => {
-    if (task.state !== 'done') return;
+    if (task.state !== 'done' || !kept.has(task.task_id)) return;
     const completed = listEvents(db, tenantId, task.task_id).filter((e) => e.kind === 'task.completed');
     if (completed.length === 0) return;
     const newest = completed[completed.length - 1];
@@ -116,7 +124,7 @@ export function closedTurns(
       taskId: task.task_id,
       completedEventId,
       createdAt: task.created_at,
-      request: requestLabel(db, tenantId, task),
+      request: current.words.get(task.task_id) ?? requestLabel(db, tenantId, task),
       steps: workLogSteps(db, tenantId, task.task_id, { maxSteps, stepMax }).steps,
       answer,
       files: stringsOf(payload.attachments),

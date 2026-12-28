@@ -44,7 +44,7 @@ import {
 } from './pwa-thread-adapter.js';
 import { handlePwaThreadCancel, steerIntoPwaThreads, type PwaThreadSteerDeps } from './pwa-thread-steer.js';
 import { manualSelectsForTasks, openLedger, priorConversationPicks, tenantRoleCached, type TenantRole } from './ledger.js';
-import { briefingForReleasedSteer } from './conversation-briefing.js';
+import { briefingForReleasedSteer, detectFeedbackShape, effectiveFeedbackRef, isSystemTurn } from './conversation-briefing.js';
 import { buildTargetInjectionText, type DeviceMetaInput } from './bridge-writer.js';
 import { decideDeadRecord, dropRunningPwaThreads, isAdoptionWatched, listAdoptionWatched, scanRunningPwaThreads, type RestartAdoptionDeps } from './restart-adoption.js';
 import { reconcilePwaLanes, type LaneReconcileDeps } from './lane-reconcile.js';
@@ -54,6 +54,7 @@ import { createThreadNotesEngine, type ThreadNotesEngine } from './thread-notes-
 import { evidenceAnswerLike, followupEngineDeps, followupStoreHooks, releaseUndecidedFollowups } from './followup-wiring.js';
 import type Database from 'better-sqlite3';
 import { repoRootFromModule } from './repo-root.js';
+import { phoneControlledBy, rulesForPhone } from './phone-home.js';
 import { createRelatedHelper, type RelatedHelper } from './related-helper.js';
 
 type ThreadRecord = import('../../../pa/dist/src/lib/lane-engine/thread-store.js').ThreadRecord;
@@ -192,10 +193,6 @@ export interface PaSurface {
    *  env, the same pa-core hook the Telegram threads use. OPTIONAL —
    *  absent, no stamp (the worker's own telemetry call remains). */
   makeVoiceRunningStampHook?: typeof import('../../../pa/dist/src/lib/voice-running-stamp.js').makeVoiceRunningStampHook;
-  /** Promise critic (2026-10-16): the vi-side unarmed_promise detector at the
-   *  PA_META harvest seam. Optional like the seams above; loadEnginePa always
-   *  fills it. */
-  runPromiseCritic?: typeof import('../../../pa/dist/src/lib/promise-critic.js').runPromiseCritic;
   voiceInboxConversationAdmission: typeof import('../../../pa/dist/src/lib/voice-inbox-ledger.js').voiceInboxConversationAdmission;
   voiceInboxTaskConversationIds: typeof import('../../../pa/dist/src/lib/voice-inbox-ledger.js').voiceInboxTaskConversationIds;
   /** Optional so hand-built test surfaces compile; `loadEnginePa` always sets it (pin: channel-engine-pa-surface). */
@@ -225,6 +222,7 @@ export interface PaSurface {
   captureLaneSession?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').captureLaneSession;
   isLaneSessionValid?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').isLaneSessionValid;
   laneResumeArgsFor?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').resumeArgsForWorker;
+  laneSessionHasAnswer?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').laneSessionHasAnswer;
   /** WP2c (2026-12-07): the resume-attach gate's availability seam — pa's ONE
    *  worker-cooldown reader (identical type `LaneExecutorPa` declares).
    *  loadEnginePa always fills it (workers.js re-export); channel-engine-pa-
@@ -377,7 +375,7 @@ export async function loadEnginePa(): Promise<PaSurface> {
     dispatchDecision, dispatchHops, routingProvenance, brain,
     conversationEvents, routingConfig,
     threadStoreMod, laneEngineMod, pwaLanesMod, steerComposeMod, laneKeyMod,
-    sessionResumeMod, continuationMod, tunablesMod, promiseCritic,
+    sessionResumeMod, continuationMod, tunablesMod,
     observationsMod, steerResolveMod, laneLivenessMod, modelCatalogMod,
     voiceRunningStampMod, feedbackRulesMod,
     followupClassifyMod, followupAnswerMod, sessionHistoryMod, memberEnvMod,
@@ -423,9 +421,6 @@ export async function loadEnginePa(): Promise<PaSurface> {
     import('../../../pa/dist/src/lib/lane-engine/session-resume.js').catch(() => undefined),
     import('../../../pa/dist/src/lib/lane-engine/conversation-continuation.js').catch(() => undefined),
     import('../../../pa/dist/src/lib/tunables.js').catch(() => undefined),
-    // Promise critic (2026-10-16): still a lazy dynamic import — the
-    // pa-free-at-import-time doctrine holds.
-    import('../../../pa/dist/src/lib/promise-critic.js'),
     // Restart adoption liveness (vi-ccef30fbacac): absent module = the scan
     // fail-opens to today's blanket drop, never an import failure.
     import('../../../pa/dist/src/lib/observations.js').catch(() => undefined),
@@ -503,7 +498,9 @@ export async function loadEnginePa(): Promise<PaSurface> {
     extractVoiceInboxTaskIds: entries.extractVoiceInboxTaskIds,
     VOICE_INBOX_ENTRY_PREFIX: drain.VOICE_INBOX_ENTRY_PREFIX,
     PWA_LANE_RESOURCE_RE: entries.PWA_LANE_RESOURCE_RE,
-    PWA_WORKER_RULES: rules.PWA_WORKER_RULES,
+    // A getter: on a profile that hands the phone to another one the phone bullet says so, read at each dispatch so
+    // that the setting needs no restart (operator, 27 Dec 2026; phone-home.ts).
+    get PWA_WORKER_RULES() { return rulesForPhone(rules.PWA_WORKER_RULES, phoneControlledBy()); },
     // Member-tenant leak fence (WP-5, 2026-11-18): the member-variant rules
     // (WP-4's export) + the tenant-partitioned lane-key helpers (WP-2's
     // module) — the ONE production arming path for every member fence seam
@@ -550,6 +547,7 @@ export async function loadEnginePa(): Promise<PaSurface> {
           captureLaneSession: sessionResumeMod.captureLaneSession,
           isLaneSessionValid: sessionResumeMod.isLaneSessionValid,
           laneResumeArgsFor: sessionResumeMod.resumeArgsForWorker,
+          laneSessionHasAnswer: sessionResumeMod.laneSessionHasAnswer,
           // AI-431 SR-WPB (WP-D verify finding 1): the whitelist missed this
           // NEW export — without it the fork branch's briefing pointer was
           // dead in production while both test harnesses passed (they inject
@@ -597,8 +595,6 @@ export async function loadEnginePa(): Promise<PaSurface> {
     ...(voiceRunningStampMod !== undefined
       ? { makeVoiceRunningStampHook: voiceRunningStampMod.makeVoiceRunningStampHook }
       : {}),
-    // Promise critic (2026-10-16): pa's ONE critic, shared with the bot lane.
-    runPromiseCritic: promiseCritic.runPromiseCritic,
     ...(observationsMod !== undefined ? { observations: observationsMod } : {}),
     ...(steerResolveMod !== undefined ? { resolveSteerAuto: steerResolveMod.resolveSteerAuto } : {}),
     ...(followupClassifyMod !== undefined ? { followupClassify: followupClassifyMod } : {}),
@@ -1239,7 +1235,24 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
         device_timezone: task.device_timezone || null,
         device_locale: task.device_locale || null,
       };
+      let feedbackShaped: boolean | undefined;
+      let systemTurn = false;
+      let feedback: ReturnType<typeof effectiveFeedbackRef>;
+      let db: ReturnType<typeof openLedger> | undefined;
+      try {
+        db = openLedger(join(viDir, 'ledger.sqlite'));
+        feedbackShaped = detectFeedbackShape(db, task.tenant_id, task.task_id, task.request_text);
+        systemTurn = isSystemTurn(db, task.tenant_id, task.task_id);
+        feedback = effectiveFeedbackRef(db, task.tenant_id, task.task_id);
+      } catch {
+        // unreadable ledger: the builder detects on the wording
+      } finally {
+        try { db?.close(); } catch { /* already closed */ }
+      }
       return buildTargetInjectionText({
+        ...(feedbackShaped !== undefined ? { feedbackShaped } : {}),
+        ...(feedback !== undefined ? { feedback } : {}),
+        systemTurn,
         taskId: task.task_id,
         requestText: task.request_text,
         reason: task.reason,

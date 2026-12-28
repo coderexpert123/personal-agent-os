@@ -3,6 +3,7 @@ package com.personalagentos.voiceinbox;
 import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -14,6 +15,8 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Log;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -27,6 +30,7 @@ import java.net.NetworkInterface;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Set;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -51,12 +55,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * works even when the phone is locked or the banner is gone). Full access
  * ("live-full") stays on adb only. A real finger gesture still needs adb. The
  * same banner, Stop button and session rules apply as over adb.
+ *
+ * Only a profile the person allowed (the profile screen; seeded once with the
+ * one in use) gets anything, and while full access is off no step reads or
+ * touches a private app.
  */
 final class PhoneRemote {
 
   private static final String TAG = "VoiceInbox";
   private static final Handler MAIN = new Handler(Looper.getMainLooper());
-  private static final AtomicBoolean BUSY = new AtomicBoolean(false);
+  /** The assistants whose steps are being fetched now: one at work must not keep another out of the line. */
+  private static final Set<String> BUSY = Collections.synchronizedSet(new HashSet<String>());
   /** After a step, keep asking for the next one this long: steps come back to back. */
   private static final long LINGER_MS = 30_000;
   private static final long LINGER_EVERY_MS = 700;
@@ -204,26 +213,85 @@ final class PhoneRemote {
     return port[0];
   }
 
+  // --- Which assistants may control this phone ---------------------------------------
+  private static final String ALLOW_PREFS = "phone-control";
+  private static final String ALLOWED = "allowed";
+
+  /** The allowed profile keys; written the first time a profile is in use. */
+  static synchronized Set<String> allowedProfiles(Context context) {
+    SharedPreferences own = context.getSharedPreferences(ALLOW_PREFS, Context.MODE_PRIVATE);
+    Set<String> stored = own.getStringSet(ALLOWED, null);
+    String current = "";
+    if (stored == null) {
+      Map<String, ?> all = context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE).getAll();
+      current = ProfileStore.currentKey(all, ProfileStore.decode(all));
+    }
+    Set<String> allowed = PhoneLinkPolicy.seed(stored, current);
+    if (allowed == null) return new HashSet<String>();
+    if (stored == null) own.edit().putStringSet(ALLOWED, allowed).apply();
+    return allowed;
+  }
+
+  /** A family build starts with nobody allowed, so the full version put over it finds phone control off. */
+  static synchronized void allowNoneUnlessSet(Context context) {
+    SharedPreferences own = context.getSharedPreferences(ALLOW_PREFS, Context.MODE_PRIVATE);
+    if (!own.contains(ALLOWED)) own.edit().putStringSet(ALLOWED, new HashSet<String>()).apply();
+  }
+
+  static boolean allowed(Context context, String profileKey) {
+    return allowedProfiles(context).contains(profileKey);
+  }
+
+  /** A sign-in can change a profile's key (MainActivity.persistProfiles): the permission goes with it. */
+  static synchronized void carryAllowed(Context context, List<Profile> before, List<Profile> after) {
+    SharedPreferences own = context.getSharedPreferences(ALLOW_PREFS, Context.MODE_PRIVATE);
+    Set<String> stored = own.getStringSet(ALLOWED, null);
+    if (stored == null) return;
+    Set<String> carried = PhoneLinkPolicy.carry(stored, before, after);
+    if (!carried.equals(stored)) own.edit().putStringSet(ALLOWED, carried).apply();
+  }
+
+  static synchronized void allow(Context context, String profileKey, boolean on) {
+    Set<String> next = allowedProfiles(context);
+    if (on) next.add(profileKey);
+    else next.remove(profileKey);
+    context.getSharedPreferences(ALLOW_PREFS, Context.MODE_PRIVATE).edit().putStringSet(ALLOWED, next).apply();
+  }
+
+  /** The assistant a step came from. */
+  static final class Server {
+    final String origin, token, profileKey;
+
+    Server(String origin, String token, String profileKey) {
+      this.origin = origin;
+      this.token = token;
+      this.profileKey = profileKey;
+    }
+  }
+
   // --- The job's running summary, written by the assistant's server ------------------
-  /** Every assistant this phone is signed in to, as last polled: origin to session token. */
-  private static final Map<String, String> SERVERS =
-      Collections.synchronizedMap(new LinkedHashMap<String, String>());
+  /** Every assistant this phone is signed in to, as last polled, by profile key. */
+  private static final Map<String, Server> SERVERS =
+      Collections.synchronizedMap(new LinkedHashMap<String, Server>());
 
   /**
    * Asks the assistant that started the job for its running summary (operator, 18 Dec
-   * 2026: the phone sends the action lines, the server asks a small model). Only the
-   * server whose machine handed the job over knows its id; the others answer 404, so
-   * one profile's lines never stay with another. Null when none answers. Blocks:
-   * PhoneJobRunner calls it off the job's own thread.
+   * 2026: the phone sends the action lines, the server asks a small model), and no
+   * other. A job started over adb does not say whose it is (from is null): the profiles
+   * allowed to control this phone are asked one after another, and only the server
+   * that started it knows its id. Null when none answers. Blocks: PhoneJobRunner calls
+   * it off the job's own thread.
    */
-  static String summary(String json) {
-    Map<String, String> servers;
+  static String summary(Context context, Server from, String json) {
+    Map<String, Server> known;
     synchronized (SERVERS) {
-      servers = new LinkedHashMap<String, String>(SERVERS);
+      known = new LinkedHashMap<String, Server>(SERVERS);
     }
-    for (Map.Entry<String, String> server : servers.entrySet()) {
+    for (String key : PhoneLinkPolicy.summaryTo(from == null ? null : from.profileKey, known.keySet(),
+        allowedProfiles(context))) {
+      Server server = from == null ? known.get(key) : from;
       try {
-        String body = http("POST", server.getKey() + "/api/v1/phone/summary", server.getValue(), json, 30000);
+        String body = http("POST", server.origin + "/api/v1/phone/summary", server.token, json, 30000);
         if (body == null) continue;
         Object parsed = MiniJson.parse(body);
         Object text = parsed instanceof Map ? ((Map<?, ?>) parsed).get("summary") : null;
@@ -236,11 +304,15 @@ final class PhoneRemote {
   }
 
   /** Called after each poll of a profile; returns at once. */
-  static void check(final Context context, final String origin, final String token) {
+  static void check(final Context context, final String origin, final String token, String profileKey) {
     if (origin == null || origin.isEmpty() || token == null || token.isEmpty()) return;
-    SERVERS.put(origin, token);
-    reportAdbPort(context, origin, token);
-    if (!BUSY.compareAndSet(false, true)) return;
+    final Server from = new Server(origin, token, profileKey);
+    SERVERS.put(profileKey, from);
+    // A family build has no phone control: no port report and no port scan.
+    if (AppParts.phoneControl(context)) {
+      if (allowed(context, profileKey)) reportAdbPort(context, origin, token);
+    }
+    if (!BUSY.add(origin)) return;
     final Context app = context.getApplicationContext();
     new Thread("phone-remote") {
       @Override
@@ -248,19 +320,23 @@ final class PhoneRemote {
         try {
           long lastStep = 0;
           while (true) {
-            Map<String, Object> op = next(origin, token);
+            final Map<String, Object> op = next(origin, token);
             if (op != null) {
-              String result;
-              try {
-                result = handle(app, op);
-              } catch (RuntimeException e) {
-                Log.w(TAG, "phone step failed: " + e.getClass().getSimpleName());
-                result = "failed";
+              if ("do".equals(text(op, "op"))) {
+                // A job takes minutes; meanwhile another task may ask for its place in line.
+                new Thread("phone-remote-job") {
+                  @Override
+                  public void run() {
+                    try {
+                      answer(app, from, op);
+                    } catch (IOException | RuntimeException e) {
+                      Log.w(TAG, "phone job link: " + e.getClass().getSimpleName());
+                    }
+                  }
+                }.start();
+              } else {
+                answer(app, from, op);
               }
-              Map<String, Object> answer = new LinkedHashMap<String, Object>();
-              answer.put("id", String.valueOf(op.get("id")));
-              answer.put("result", result);
-              http("POST", origin + "/api/v1/phone/result", token, MiniJson.write(answer));
               lastStep = SystemClock.elapsedRealtime();
               continue;
             }
@@ -270,10 +346,25 @@ final class PhoneRemote {
         } catch (IOException | RuntimeException e) {
           Log.w(TAG, "phone steps link: " + e.getClass().getSimpleName());
         } finally {
-          BUSY.set(false);
+          BUSY.remove(origin);
         }
       }
     }.start();
+  }
+
+  /** Runs one step and posts what came of it. */
+  private static void answer(Context app, Server from, Map<String, Object> op) throws IOException {
+    String result;
+    try {
+      result = handle(app, from, op);
+    } catch (RuntimeException e) {
+      Log.w(TAG, "phone step failed: " + e.getClass().getSimpleName());
+      result = "failed";
+    }
+    Map<String, Object> answer = new LinkedHashMap<String, Object>();
+    answer.put("id", String.valueOf(op.get("id")));
+    answer.put("result", result);
+    http("POST", from.origin + "/api/v1/phone/result", from.token, MiniJson.write(answer));
   }
 
   @SuppressWarnings("unchecked")
@@ -291,36 +382,48 @@ final class PhoneRemote {
     return value == null ? "" : String.valueOf(value);
   }
 
-  static String handle(final Context context, Map<String, Object> op) {
+  static String handle(final Context context, Server from, Map<String, Object> op) {
     final String kind = text(op, "op");
     final String sid = text(op, "sid");
+    // A family build has no phone control: every request, ping included, is refused.
+    if (!AppParts.phoneControl(context)) return "not-allowed";
+    if (PhoneLinkPolicy.refuses(kind, allowed(context, from.profileKey))) return "not-allowed";
     if ("ping".equals(kind)) return "pong";
     if (sid.isEmpty()) return "bad-op";
     KeyguardManager keyguard = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
     boolean locked = keyguard != null && keyguard.isKeyguardLocked();
-    if (locked && !"end".equals(kind) && !"beat".equals(kind) && !"live-end".equals(kind)) return "locked";
+    // "queue" says "locked" itself, and keeps a place already held.
+    if (locked && !"queue".equals(kind) && !"end".equals(kind) && !"beat".equals(kind) && !"live-end".equals(kind)) return "locked";
     final String purpose = text(op, "purpose");
     final boolean bottom = "bottom".equals(text(op, "edge"));
-    if ("start".equals(kind) || "beat".equals(kind) || "end".equals(kind) || "status".equals(kind)) {
+    if ("start".equals(kind) || "queue".equals(kind) || "beat".equals(kind) || "end".equals(kind) || "status".equals(kind)) {
       return banner(context, kind, sid, purpose, bottom);
     }
     // Live mode over the app's own link, the backup for adb: these four names and no other
     // ("live-full" stays adb-only). Turning it off goes before the session check, like "end".
-    if ("live-end".equals(kind)) return live(context, kind, "");
+    if ("live-end".equals(kind)) {
+      return PhoneControlSession.BUSY.equals(banner(context, "held-by-other", sid, "", bottom))
+          ? PhoneControlSession.BUSY : live(context, kind, "");
+    }
     String status = banner(context, "beat", sid, "", bottom);
+    // Not plain "busy": a single move answers that while a job runs.
+    if (PhoneControlSession.BUSY.equals(status)) return "phone-busy";
     if (!PhoneControlSession.ACTIVE.equals(status)) return status;
     if ("live-start".equals(kind) || "live-say".equals(kind) || "live-status".equals(kind)) {
       return live(context, kind, text(op, "text"));
     }
+    final boolean screenMove = PhoneLinkPolicy.screenMove(kind, text(op, "name"));
+    if (screenMove && privateInFront(context)) return "private-app";
     if ("read".equals(kind)) {
       DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
       if (service == null) return "no-service";
-      String tree = PhoneScreenReader.read(service, PhoneControlReceiver.bannerArea());
+      String tree = PhoneScreenReader.read(service, PhoneControlReceiver.ourAreas(false));
+      if (privateInFront(context)) return "private-app"; // it came up while being read
       String after = banner(context, "status", sid, "", bottom);
       return PhoneControlSession.ACTIVE.equals(after) ? tree : after;
     }
     if ("do".equals(kind)) {
-      String started = PhoneJobRunner.start(context, sid, text(op, "job"));
+      String started = PhoneJobRunner.start(context, sid, text(op, "job"), null, from);
       if (!"started".equals(started)) return started;
       long until = SystemClock.elapsedRealtime() + JOB_LIMIT_MS;
       String last = "job-none";
@@ -333,6 +436,7 @@ final class PhoneRemote {
     }
     if (PhoneJobRunner.SINGLE.contains(kind)) {
       String made = PhoneJobRunner.single(sid, kind, op);
+      if ("picture".equals(kind) && privateInFront(context)) return "private-app";
       String after = banner(context, "status", sid, "", bottom);
       return PhoneControlSession.ACTIVE.equals(after) ? made : after;
     }
@@ -359,6 +463,30 @@ final class PhoneRemote {
           : PhoneControlSession.STOPPED;
     }
     return "bad-op";
+  }
+
+  /** A private app is on screen (or nothing can be told) and full access is off. */
+  private static boolean privateInFront(Context context) {
+    if (LiveModeService.fullAccess(context)) return false;
+    DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
+    if (service == null) return false; // the step itself answers no-service
+    try {
+      AccessibilityNodeInfo root = service.getRootInActiveWindow();
+      // A window just opening has no root for a moment: wait as a read would.
+      for (long until = SystemClock.elapsedRealtime() + PhoneScreenReader.SETTLE_LIMIT_MS;
+          root == null && SystemClock.elapsedRealtime() < until; root = service.getRootInActiveWindow()) {
+        SystemClock.sleep(120);
+      }
+      if (root == null || root.getPackageName() == null
+          || LiveModeService.isPrivate(context, root.getPackageName().toString())) return true;
+      for (AccessibilityWindowInfo window : service.getWindows()) {
+        if (window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION
+            && LiveModeService.isPrivate(context, PhoneJobRunner.appOf(window))) return true;
+      }
+      return false;
+    } catch (RuntimeException e) {
+      return true;
+    }
   }
 
   @SuppressWarnings("unchecked")

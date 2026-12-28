@@ -418,6 +418,28 @@ describe('ask reader end to end', { skip: SKIP }, () => {
     notes.stop();
   });
 
+  it('E9b parts a later message delivered reach parts.md, and the template names them (PA-21)', async () => {
+    const eng = makeEngine({
+      reader: { stubAnswer: async (i) => {
+        const file = join(i.evidenceDir, 'parts.md');
+        partsSeen = existsSync(file) ? readFileSync(file, 'utf-8') : '';
+        return readerDeps({ resolve: false }).answer(i);
+      } },
+    });
+    let partsSeen = '';
+    const { conv } = await startConversation(op, KEY_OP, { steps: ['read the brief'] });
+    const sibling = createTask(db, op, { source: 'text', requestText: 'also list the suppliers', conversationId: conv, supersedeAtJoin: false });
+    transitionTask(db, op, sibling.task_id, 'routed', { eventKind: 'task.routed', routedTo: LANE });
+    transitionTask(db, op, sibling.task_id, 'running', { eventKind: 'task.progress', eventSummary: 'working' });
+    // Older than the running turn, so the part is not under the message that counts as "the work".
+    db.prepare("UPDATE tasks SET created_at = '2026-11-30T09:00:00.000Z' WHERE task_id = ?").run(sibling.task_id);
+    assert.equal(await runLedgerScript(repoRoot, 'task_complete.py', ['--task', sibling.task_id, '--part', 'suppliers', '--title', 'The supplier list', '--long', 'Three suppliers can deliver this month.']), 0);
+    waitingTextFn = () => undefined;
+    const r = await ask(eng, op, conv, 'how is it going?');
+    assert.match(partsSeen, /Three suppliers can deliver this month\./);
+    assert.match(String(getTask(db, op, r.taskId)!.result_summary), /Already answered: The supplier list\./);
+  });
+
   it('E9 reader unavailable falls back to the tool-less call fed from the folder, then the template', async () => {
     const eng = makeEngine({ reader: { resolve: false } });
     const { conv } = await startConversation(op, KEY_OP, { steps: steps40 });
@@ -455,7 +477,7 @@ describe('ask reader end to end', { skip: SKIP }, () => {
     assert.equal(a.json.channel, 'ack');
     const s = await ask(eng, op, conv, 'STATUS-ONLY how far along?');
     assert.equal(s.json.outcome, 'status');
-    assert.equal(s.json.channel, 'line');
+    assert.equal(s.json.channel, 'part');
   });
 
   it('E12 config', () => {

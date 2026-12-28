@@ -72,6 +72,10 @@ vault-key-backup/
 /*_report.md
 /brain_recheck_report.md
 
+# Leftovers of tools run from the root (an SDK copy, an unexpanded temp path).
+/Android/
+/%TempDir%/
+
 # === Repo-root hygiene: nothing personal/ephemeral lives at the root ===
 # See docs/CONVENTIONS.md (public) + CLAUDE.md "Repository hygiene" (private).
 # Repo root is reserved for repo-level files only: README, LICENSE, CLAUDE.md,
@@ -253,6 +257,9 @@ projects/google-oauth-redirect/config.js
 # BACKLOG.md pending fragments — per-thread queue state, merged+deleted by the
 # backlog-fragments-drain maintenance job (plans/2026-09-12-brain-file-lock-contention-SPEC.md)
 /backlog/fragments/
+
+# A household's own fasting calendar (projects/family-features/data/fasting_calendar.example.json shows the shape).
+projects/family-features/data/fasting_calendar.json
 
 # Plan records are private: ${PA_PROFILE_ROOT}/plans/<date>-<topic>[-briefs]/ (docs/placement.md).
 /plans/*

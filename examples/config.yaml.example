@@ -175,7 +175,7 @@ workers:
     state_dir: "~/.claude/projects"   # for session-mode rate-limit detection
     state_pattern: "*.jsonl"
     # === secret_allowlist (optional, defense-in-depth) ===
-    # If absent, this worker receives ALL secrets from secrets.env.
+    # If absent or empty, this worker receives NO secret from secrets.env.
     # If present, ONLY the named secrets are injected into the worker's environment.
     # Secret names must match pattern [A-Z0-9_]+ (uppercase alphanumeric + underscore).
     # LLM workers (agy, claude, codex, zclaude): this field controls which secrets

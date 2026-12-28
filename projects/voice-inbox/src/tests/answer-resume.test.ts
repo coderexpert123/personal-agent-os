@@ -10,7 +10,7 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { answerAndResume } from '../answer-resume.js';
@@ -72,6 +72,9 @@ function makeRunningTaskWithRequest(fx: Fixture): { taskId: string; requestId: s
   });
   return { taskId: task.task_id, requestId: created.request.request_id };
 }
+
+/** pa auth wait may have handed the same answer to the run that is still working. */
+const USED_ONCE = ' If a pa auth wait already gave you this answer, it is used: do not enter it again and do not ask for another one.';
 
 function setWorkerResource(fx: Fixture, taskId: string, resource: string | null): void {
   fx.db.prepare('UPDATE tasks SET worker_resource = ? WHERE task_id = ?').run(resource, taskId);
@@ -151,7 +154,7 @@ describe('answerAndResume — writes 0600, answers, and queues one steer', () =>
         entry.text,
         `[Voice inbox task ${taskId}] Answer for ${requestId} is at ${pointer}` +
           ' — read it; never repeat its value in chat. Continue the task from where it paused, ' +
-          'then finish with task_complete.py.'
+          'then finish with task_complete.py.' + USED_ONCE
       );
     } finally {
       fx.cleanup();
@@ -253,6 +256,8 @@ describe('answerAndResume — writes 0600, answers, and queues one steer', () =>
       const blocker = join(fx.dir, 'blocker');
       writeFileSync(blocker, 'not a directory', 'utf8');
       const brokenQueuePath = join(blocker, 'route-queue.jsonl');
+      const priorHome = process.env.PA_HOME;
+      process.env.PA_HOME = fx.dir; // the append failure is written to pa's app log
 
       const result = await answerAndResume(
         fx.db,
@@ -267,6 +272,23 @@ describe('answerAndResume — writes 0600, answers, and queues one steer', () =>
       assert.equal(result.request.status, 'answered');
       const requestRow = getInputRequest(fx.db, fx.tenantId, taskId, requestId);
       assert.equal(requestRow?.status, 'answered');
+      if (priorHome === undefined) delete process.env.PA_HOME;
+      else process.env.PA_HOME = priorHome;
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('answering an expired secret question throws and leaves no answer file', async () => {
+    const fx = makeFixture();
+    try {
+      const { taskId, requestId } = makeRunningTaskWithRequest(fx);
+      fx.db.prepare("UPDATE input_requests SET status = 'expired' WHERE request_id = ?").run(requestId);
+      await assert.rejects(answerAndResume(
+        fx.db, fx.tenantId, taskId, requestId, { kind: 'value', value: '482913' },
+        { routeQueuePath: fx.routeQueuePath, answersDir: fx.answersDir }
+      ));
+      assert.equal(existsSync(join(fx.answersDir, taskId, `${requestId}.txt`)), false);
     } finally {
       fx.cleanup();
     }
@@ -299,7 +321,7 @@ describe('answerAndResume — writes 0600, answers, and queues one steer', () =>
         entry.text,
         `[Voice inbox task ${taskId}] Answer for ${requestId} is at ${pointer}` +
           ' — read it; never repeat its value in chat. Continue the task from where it paused, ' +
-          'then finish with task_complete.py.' +
+          'then finish with task_complete.py.' + USED_ONCE +
           ` The operator took over the live page at ${new Date(inputAt).toISOString()} — re-check the actual page state before continuing; they may have already acted on the blocker.`
       );
     } finally {
@@ -334,7 +356,7 @@ describe('answerAndResume — writes 0600, answers, and queues one steer', () =>
           entry.text,
           `[Voice inbox task ${taskId}] Answer for ${requestId} is at ${pointer}` +
             ' — read it; never repeat its value in chat. Continue the task from where it paused, ' +
-            'then finish with task_complete.py.'
+            'then finish with task_complete.py.' + USED_ONCE
         );
       } finally {
         fx.cleanup();

@@ -10,7 +10,7 @@ with the git-status provider SEAMED (STATUS_PROVIDER) so no test ever spawns
 real git or touches this repo's own checkout.
 
 Import note: the module file is named `checkout-guard.py` (hyphenated,
-matching the hook command that will be registered in .claude/settings.json),
+matching the command `pa bus hooks install` registers through pa-hook.sh),
 which a bare `import checkout_guard` cannot locate. Loaded via
 importlib.util.spec_from_file_location under the module name `checkout_guard`,
 the same pattern test_reservation_guard.py uses.
@@ -556,6 +556,75 @@ class MainHookTestCase(unittest.TestCase):
         self.assertIn('[pa checkout-guard]', ctx)
         self.assertIn('claude@repo#99', ctx)
 
+    def test_session_elsewhere_still_blocked_when_it_reaches_into_this_checkout(self):
+        self._make_file('pa/src/x.ts')
+        self._write_reservations([self._claim()])
+        checkout_guard.STATUS_PROVIDER = lambda: [(' M', 'pa/src/x.ts')]
+        elsewhere = str(self.pa_home)
+        for command in (
+            f'cd {self.repo_root} && git checkout -- pa/src/x.ts',
+            f'git -C "{self.repo_root}" restore pa/src/x.ts',
+        ):
+            exit_code, _, err = self._run_hook(self._bash_payload(command, cwd=elsewhere))
+            self.assertEqual(exit_code, 2, command)
+            self.assertIn('r-claim1', err)
+
+    def test_git_in_another_project_is_silent(self):
+        elsewhere = str(self.pa_home)
+        for command, cwd in (
+            ('git checkout main', elsewhere),
+            (f'cd {elsewhere} && git restore .', elsewhere),
+            (f'git -C {elsewhere} clean -fd', str(self.repo_root)),
+        ):
+            exit_code, out, err = self._run_hook(self._bash_payload(command, cwd=cwd))
+            self.assertEqual((exit_code, out, err), (0, '', ''), command)
+
+    def test_a_cd_in_a_subshell_does_not_switch_the_guard_off(self):
+        self._make_file('pa/src/x.ts')
+        self._write_reservations([self._claim()])
+        checkout_guard.STATUS_PROVIDER = lambda: [(' M', 'pa/src/x.ts')]
+        command = f'(cd {self.pa_home} && ls); git checkout -- pa/src/x.ts'
+        exit_code, _, err = self._run_hook(self._bash_payload(command))
+        self.assertEqual(exit_code, 2)
+        self.assertIn('r-claim1', err)
+
+    def _clone(self, where):
+        """Another working copy with the same files, as a build session makes."""
+        (where / '.git').mkdir(parents=True)
+        (where / 'pa' / 'src').mkdir(parents=True)
+        (where / 'pa' / 'src' / 'x.ts').write_text('x', encoding='utf-8')
+        return where
+
+    def test_session_in_this_checkout_is_never_blocked_for_work_in_another_copy(self):
+        self._make_file('pa/src/x.ts')
+        self._write_reservations([self._claim()])
+        checkout_guard.STATUS_PROVIDER = lambda: [(' M', 'pa/src/x.ts')]
+        clone = self._clone(self.pa_home / 'copy')
+        git = 'git checkout -- pa/src/x.ts'
+        for command in (f'cd {clone} && {git}', f'cd "{clone}"; {git}', f'(cd {clone} && {git})',
+                        f'cd {clone}\nls; {git}'):
+            exit_code, out, err = self._run_hook(self._bash_payload(command))
+            self.assertEqual((exit_code, out, err), (0, '', ''), command)
+        # Not known before the command runs: said, never blocked.
+        for command in (f'D={clone}; cd "$D" && {git}', f'git clone a new-copy && cd new-copy && {git}',
+                        f'pushd {clone} && {git}', f'if cd {clone}; then {git}; fi', f'cd && {git}'):
+            exit_code, out, _ = self._run_hook(self._bash_payload(command))
+            self.assertEqual(exit_code, 0, command)
+            self.assertIn('r-claim1', out, command)
+
+    def test_a_copy_nested_in_this_checkout_is_another_project(self):
+        nested = self._clone(self.repo_root / 'wt' / 'copy')
+        exit_code, out, err = self._run_hook(self._bash_payload('git checkout main', cwd=str(nested)))
+        self.assertEqual((exit_code, out, err), (0, '', ''))
+
+    def test_a_finished_subshell_does_not_move_the_paths(self):
+        self._make_file('pa/src/x.ts')
+        self._write_reservations([self._claim()])
+        checkout_guard.STATUS_PROVIDER = lambda: [(' M', 'pa/src/x.ts')]
+        exit_code, _, err = self._run_hook(self._bash_payload('(cd pa && ls) && git checkout -- pa/src/x.ts'))
+        self.assertEqual(exit_code, 2)
+        self.assertIn('r-claim1', err)
+
     def test_clean_path_passes_silently(self):
         self._make_file('pa/src/x.ts')
         self._write_reservations([self._claim()])
@@ -655,6 +724,51 @@ class MainHookTestCase(unittest.TestCase):
         self.assertEqual(exit_code, 0, 'own claim must never block')
         self.assertEqual(out, '')
         self.assertEqual(err, '')
+
+
+class LauncherTestCase(unittest.TestCase):
+    """The user-level wiring runs the guard through pa-hook.sh: drive the real launcher."""
+
+    def test_launcher_runs_the_guard(self):
+        import subprocess
+        home = Path(tempfile.mkdtemp(prefix='cg-launch-'))
+        self.addCleanup(shutil.rmtree, home, True)
+        (home / 'bus').mkdir()
+        (home / 'bus' / 'hooks-dir').write_text(f'{_HOOKS_DIR}\n', encoding='utf-8')
+        payload = {'tool_name': 'Bash', 'cwd': str(checkout_guard.REPO_ROOT),
+                   'tool_input': {'command': 'git checkout main'}}
+        proc = subprocess.run(
+            ['sh', str(_HOOKS_DIR / 'pa-hook.sh'), 'checkout-guard.py', 'PreToolUse'],
+            input=json.dumps(payload), capture_output=True, text=True, timeout=30,
+            env={**os.environ, 'PA_HOME': str(home), 'PYTHON': sys.executable})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('[pa checkout-guard]', proc.stdout)
+
+    def test_a_damaged_checkout_never_stops_a_command(self):
+        """Exit 2 blocks the command, and Python exits 2 by itself when it cannot open the script."""
+        import subprocess
+        home = Path(tempfile.mkdtemp(prefix='cg-launch-'))
+        self.addCleanup(shutil.rmtree, home, True)
+        hooks = home / 'hooks'
+        shutil.copytree(_HOOKS_DIR, hooks, ignore=shutil.ignore_patterns('__pycache__'))
+        (home / 'bus').mkdir()
+        (home / 'bus' / 'hooks-dir').write_text(f'{hooks}\n', encoding='utf-8')
+
+        def run_ls():
+            proc = subprocess.run(
+                ['sh', str(_HOOKS_DIR / 'pa-hook.sh'), 'checkout-guard.py', 'PreToolUse'],
+                input=json.dumps({'tool_name': 'Bash', 'cwd': str(home), 'tool_input': {'command': 'ls'}}),
+                capture_output=True, text=True, timeout=30,
+                env={**os.environ, 'PA_HOME': str(home), 'PYTHON': sys.executable})
+            return proc.returncode, proc.stdout, proc.stderr
+
+        (hooks / '_host_pid.py').unlink()  # the shared helper module no longer loads
+        self.assertEqual(run_ls(), (0, '', ''))
+        if os.name != 'nt' and os.geteuid() != 0:
+            (hooks / 'checkout-guard.py').chmod(0)
+            self.assertEqual(run_ls(), (0, '', ''))
+        shutil.rmtree(hooks)
+        self.assertEqual(run_ls(), (0, '', ''))
 
 
 if __name__ == '__main__':

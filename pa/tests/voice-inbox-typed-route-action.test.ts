@@ -11,7 +11,7 @@ import { flushLog } from '../src/lib/log.js';
 import { createTempPaHome, cleanup } from './helpers.js';
 import type { TopicRegistryEntry } from '../src/lib/topic-registry.js';
 import type { PaConfig } from '../src/types.js';
-import type { RunScriptFn } from '../src/lib/voice-inbox-transcribe.js';
+import { defaultRunScript, type RunScriptFn } from '../src/lib/voice-inbox-transcribe.js';
 import {
   routeVoiceInboxTaskTyped,
   readConversationTopic,
@@ -266,6 +266,24 @@ describe('voice-inbox placement action (unified routing brain phase E)', () => {
       assert.equal(typeof rows[0].durationMs, 'number');
       assert.equal(rows[0].durationMs as number >= 0, true);
     } finally {
+      await cleanup(tmpHome);
+    }
+  });
+
+  it('AE11d (PA-50): a route script killed by a signal is logged with the signal', { skip: process.platform === 'win32' }, async () => {
+    const tmpHome = await createTempPaHome();
+    const dir = mkdtempSync(join(tmpdir(), 'route-killed-'));
+    try {
+      const script = join(dir, 'killed.py');
+      writeFileSync(script, 'import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n');
+      const { deps } = floorDeps({ runScript: (_s, _args, env, timeoutMs) => defaultRunScript(script, [], env, timeoutMs) });
+      const outcome = await routeVoiceInboxTaskTyped('vi-111111111111', CTX, deps);
+      assert.equal(outcome.kind, 'script-failed');
+      const rows = await readActionRows(tmpHome, 'typed-route-script-failed');
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].signal, 'SIGKILL');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
       await cleanup(tmpHome);
     }
   });

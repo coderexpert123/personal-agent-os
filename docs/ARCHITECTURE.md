@@ -140,7 +140,7 @@ registering chat/thread, redacted, `_Ref:`-stamped, sent before the status write
 
 ## Condition-gated resume (`projects/reminders/condition_resume.py`, 2026-09-12)
 
-A reminder can carry `resume_action: {type: "voice_inbox_resume", conversation_id, prompt}` (`add_reminder.py --resume-action-json`). At fire time `reminder-resume-drain` runs `prompt` as a new turn of that app conversation through `create_conversation_task.py` — that is how a reminder autonomously DOES something, not just notifies. The Telegram `topic_resume` type is retired (2026-11-17): mint refuses it.
+A reminder can carry `resume_action: {type: "voice_inbox_resume", conversation_id, prompt}` (`condition_resume.py arm`). At fire time `reminder-resume-drain` runs `prompt` as a new turn of that app conversation through `create_conversation_task.py` — that is how a reminder autonomously DOES something, not just notifies. The Telegram `topic_resume` type is retired (2026-11-17): mint refuses it.
 
 At fire time the drain shells out to
 `projects/voice-inbox/scripts/create_conversation_task.py --conversation-id <id> --text
@@ -189,7 +189,7 @@ Renewal is tri-state (AI-179, 2026-09-03): `renewHeartbeat()` returns `'updated'
 
 ## Conversation archive + DLQ
 
-- **Archive**: `~/.pa/conversation-history.jsonl` — append-only log of every bot turn (one JSON object per line). Read nightly by memory-consolidation for KB synthesis.
+- **Conversations**: live in the voice-inbox ledger. `~/.pa/conversation-history.jsonl` is the removed bot's frozen archive.
 - **Per-topic state**: `~/.pa/telegram-bot-topic-{chatId}_{threadId}.json` — rolling 20-turn window for the bot's context window.
 - **DLQ**: `~/.pa/telegram-dlq.jsonl` — bot replies that failed to send are appended here. On bot startup, the DLQ is sequentially retried via `dlq.ts`.
 - **Delivery DLQ** (2026-09-27, channel wave W3): `~/.pa/voice-inbox/delivery-dlq.jsonl` — plausibly-transient delivery failures (`send-failed`, `card-failed`) from the `deliverOperatorOutput` demux (`pa/src/lib/operator-output.ts`, the single door for `notifyUser`/`pa notify`/`operator_output` skill cards/attention-pwaCard sends). `pa/src/lib/delivery-dlq.ts`: dir-lockfile `delivery-dlq.jsonl.lock` serializes cross-process appends and rewrites, 24 h TTL-at-read, consume-after-redeliver, quarantine at 5 attempts + one `pwa-dlq-quarantined:<ref_id>` page. Replayed by `voice-inbox-fallback` on every pass (each replay re-resolves through the demux).
@@ -262,7 +262,7 @@ prompt (`projects/telegram-bot/src/context.ts`).
 
 Store: `~/.pa/feedback-rules.yaml` (add-only, supersede-by-key). Nightly triage compiles from corrections + ≥2 👎 decisions. Deterministic → active; semantic → pending until `pa rules accept`. Injection: fresh yaml per `buildPrompt` (40-rule/6000-char cap; a drop is logged).
 
-Per-reply critic: `rules-critic.ts` at the `main.ts` send seam (O(regex), never blocks/throws). Violations land in `rules-violations.jsonl`; weekly digest via `pa rules weekly`. Store/critic/analyzer are code-fixer-protected.
+No critic grades replies against the rules. The digest lists the pending ones (`pa rules list --json`). Store/analyzer are code-fixer-protected.
 
 ## SLO report (`pa slo report`, 2026-08-27)
 

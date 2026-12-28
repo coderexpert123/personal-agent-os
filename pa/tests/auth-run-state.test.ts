@@ -10,7 +10,7 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { createTempPaHome, cleanup } from './helpers.js';
+import { createTempPaHome, cleanup, spawnSleeper, killPids, pidGone } from './helpers.js';
 import {
   acquireRun,
   clearRunLink,
@@ -355,5 +355,35 @@ describe('relogin-run-state — verifyRunLive pid-identity + family fields + cle
     await clearRunLink('agy', process.pid);
     const after = JSON.parse(readFileSync(stateFilePath(), 'utf8'));
     assert.deepEqual(after, before, 'nothing published — the file is untouched');
+  });
+});
+
+// A sign-in run that crashed leaves its CLI child holding the old challenge.
+describe('relogin-run-state — the crashed run\'s leftover sign-in program', () => {
+  const spawned: number[] = [];
+  beforeEach(async () => { dir = await createTempPaHome(); });
+  afterEach(async () => { killPids(spawned); await cleanup(dir); });
+
+  /** A dead holder's record naming a real process as its child. */
+  async function takeOver(startedMs: number, holderAlive = false): Promise<number> {
+    const child = spawnSleeper();
+    spawned.push(child);
+    writeStateFile({ active: { agy: seededRecord({ child_pid: child, child_started_ms: startedMs }) } });
+    await acquireRun('agy', { pid: process.pid, source: 'manual' }, holderAlive
+      ? { isAlive: () => true, snapshotFn: async () => new Map([[60001, { parentPid: 0, cmdline: 'node pa.js auth relogin --provider agy' }]]) }
+      : { isAlive: () => false });
+    return child;
+  }
+
+  it('is stopped when the run is taken over', async () => {
+    assert.equal(await pidGone(await takeOver(Date.now())), true);
+  });
+
+  it('is left alone when its start time does not match (the number was reused)', async () => {
+    assert.equal(await pidGone(await takeOver(Date.now() - 10 * 60_000), 1_500), false);
+  });
+
+  it('is left alone while its run is still alive', async () => {
+    assert.equal(await pidGone(await takeOver(Date.now(), true), 1_500), false);
   });
 });

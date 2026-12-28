@@ -13,7 +13,7 @@
 
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,6 +81,52 @@ function parseFrame(raw: string): { event?: string } {
 }
 
 describe('WS endpoint (real server)', () => {
+  const url = (path: string) => `http://127.0.0.1:${port}${path}`;
+  const post = (path: string, bytes: number, auth?: string) =>
+    fetch(url(path), {
+      method: 'POST',
+      headers: auth ? { authorization: auth } : {},
+      body: Buffer.alloc(bytes, 97),
+    }).then((r) => r.status);
+
+  it('buffers at most 64 KB of an /api/ body without a session; signed in keeps the old cap', async () => {
+    assert.equal(await post('/api/v1/tasks', 200_000), 413);
+    // A session that is no longer good is told so, as for a small request.
+    assert.equal(await post('/api/v1/tasks', 200_000, 'Bearer junk'), 401);
+    assert.equal(await post('/api/v1/live/vi-000000000000/frame', 200_000, 'Bearer junk'), 401);
+    // The answer reaches a sender that is still sending, never a reset connection.
+    for (let i = 0; i < 25; i += 1) assert.equal(await post('/api/v1/tasks', 5_000_000, 'Bearer junk'), 401);
+    assert.equal(await post('/api/v1/tasks', 1000), 401);
+    // Signed in: the whole body arrives and the router answers for itself.
+    assert.equal(await post('/api/v1/tasks', 200_000, `Bearer ${token}`), 400);
+    // The screencast bridge carries the ingest token, not a session.
+    assert.equal(await post('/api/v1/live/vi-000000000000/frame', 200_000, 'Bearer ingest-test-token'), 404);
+  });
+
+  it('serves no markdown from public/', async () => {
+    for (const path of ['/CLAUDE.md', '/claude.MD']) {
+      assert.equal((await fetch(url(path))).status, 404, path);
+    }
+    assert.equal((await fetch(url('/share.js'))).status, 200);
+  });
+
+  it('logout closes the open sockets of the revoked session', async () => {
+    const { ws } = connectAndCollect(`/api/v1/ws?token=${token}`);
+    await once(ws, 'open');
+    let closed = false;
+    ws.on('close', () => { closed = true; });
+    const res = await fetch(url('/api/v1/auth/logout'), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: '{"everywhere":true}',
+    });
+    assert.equal(res.status, 200);
+    assert.ok(await waitFor(() => closed, 3000), 'the socket stayed open');
+    const again = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws?token=${token}`);
+    const [err] = await once(again, 'error') as [Error];
+    assert.match(err.message, /401/);
+  });
+
   let serverProc: ChildProcess | undefined;
   let port: number;
   let token: string;
@@ -94,6 +140,12 @@ describe('WS endpoint (real server)', () => {
     const tenant = upsertTenant(db, { telegramUserId: 1, telegramChatId: -1001, displayName: 'Test' });
     token = mintJwt(tenant.tenant_id, 168);
     db.close();
+
+    writeFileSync(
+      join(wsDir, 'config.yaml'),
+      'voice_inbox:\n  inbox_topic: "-1001234567890_1"\n  screencast_ingest_token: ingest-test-token\n',
+      'utf8'
+    );
 
     port = await getFreePort();
 

@@ -12,6 +12,7 @@ import {
   createVoiceInboxTranscribeDrain,
   fireAndForgetNotify,
   mintTranscribeSuccessorTask,
+  mintRetranscribeTask,
   voiceInboxRouteHoldStates,
   drainAttemptDeadlineMs,
   DRAIN_SCAN_MIN_INTERVAL_MS,
@@ -360,7 +361,7 @@ async function loadViLedger(): Promise<ViLedgerModule> {
 
 const WP6_TRANSCRIPT = 'summarize my standup notes';
 
-async function seedVoiceTask(state: 'transcribing' | 'transcribe_failed'): Promise<{
+async function seedVoiceTask(state: 'transcribing' | 'transcribe_failed', feedbackAbout?: string): Promise<{
   dbPath: string;
   tenantId: string;
   predId: string;
@@ -376,6 +377,7 @@ async function seedVoiceTask(state: 'transcribing' | 'transcribe_failed'): Promi
       source: 'voice',
       requestText: '(recording — awaiting transcription)',
       initialState: 'transcribing',
+      ...(feedbackAbout !== undefined ? { feedbackAbout } : {}),
     });
     if (state === 'transcribe_failed') {
       vi.transitionTask(db, tenant.tenant_id, task.task_id, 'transcribe_failed', { eventKind: 'task.failed' });
@@ -650,5 +652,49 @@ describe('voice-inbox-transcribe-drain: refused-write-back successor mint (WP-6 
     );
     assert.deepEqual(result, { minted: false, reason: 'state-transcribing' });
     assert.equal(countRows(fx.dbPath).total, 1);
+  });
+});
+
+describe('voice-inbox-transcribe-drain: a retried voice feedback note keeps its instruction', () => {
+  const ABOUT = 'vi-0123456789ab';
+
+  function successorMark(dbPath: string, tenantId: string, taskId: string): Promise<string> {
+    return loadViLedger().then((vi) => {
+      const db = vi.openLedger(dbPath);
+      try {
+        return (vi as unknown as { feedbackMarkOf(d: Database.Database, t: string, i: string): string })
+          .feedbackMarkOf(db, tenantId, taskId);
+      } finally {
+        db.close();
+      }
+    });
+  }
+
+  it('the refused-write-back mint passes feedback_about on', async () => {
+    const fx = await seedVoiceTask('transcribe_failed', ABOUT);
+    const { mint } = await realMintWithFakeBridge(fx);
+    const result = await mint(WP6_TRANSCRIPT);
+    assert.ok(result.minted, JSON.stringify(result));
+    assert.equal(await successorMark(fx.dbPath, fx.tenantId, result.taskId), ABOUT);
+  });
+
+  it('the retranscribe mint passes feedback_about on', async () => {
+    const fx = await seedVoiceTask('transcribe_failed', ABOUT);
+    const vi = await loadViLedger();
+    const result = await mintRetranscribeTask(
+      { task_id: fx.predId, tenant_id: fx.tenantId },
+      {
+        ledgerPath: fx.dbPath,
+        queuePath: join(tempDir, 'voice-inbox', 'route-queue.jsonl'),
+        filesRoot: join(tempDir, 'voice-inbox', 'files'),
+        loadModulesFn: async () => ({
+          ledger: vi,
+          bridgeWriter: { appendRouteEntry: async () => ({}), buildInboxRouteMarkerText: () => '' },
+        }),
+      },
+      REPO_ROOT
+    );
+    assert.ok(result.minted, JSON.stringify(result));
+    assert.equal(await successorMark(fx.dbPath, fx.tenantId, result.taskId), ABOUT);
   });
 });

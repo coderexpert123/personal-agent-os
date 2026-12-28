@@ -115,9 +115,9 @@ function buildOriginalWordsNodes(task: Record<string, unknown>): { nodes: Record
   };
   const fakeState = { expandedOriginals: new Set<string>() };
   const factory = new Function(
-    'document', 'state', slice + '\n; return originalWordsNodes;'
+    'document', 'state', 'exactWordsIcon', slice + '\n; return originalWordsNodes;'
   );
-  const originalWordsNodesFn = factory(fakeDocument, fakeState) as (t: unknown) => RecorderNode[];
+  const originalWordsNodesFn = factory(fakeDocument, fakeState, () => makeNode('svg')) as (t: unknown) => RecorderNode[];
   const nodes = originalWordsNodesFn(task);
   return { nodes, innerHTMLWrites };
 }
@@ -255,15 +255,10 @@ describe('request-text-display: cleaned request_text over raw transcript (app.js
     assert.equal(innerHTMLWrites, 0, 'nothing may assign innerHTML with the transcript');
   });
 
-  it('renderTurnContent places the exact-words disclosure right after the spoken turn', () => {
+  it('renderTurnContent puts play and exact words on one line under the spoken message', () => {
     const slice = renderTurnContentSlice();
-    const saidIdx = slice.indexOf('nodes.push(said);');
-    const originalIdx = slice.indexOf('originalWordsNodes(task)');
-    const voiceIdx = slice.indexOf("task.source === 'voice'");
-    assert.ok(saidIdx >= 0, 'nodes.push(said); not found');
-    assert.ok(originalIdx >= 0, 'originalWordsNodes(task) not found');
-    assert.ok(voiceIdx >= 0, "task.source === 'voice' not found");
-    assert.ok(saidIdx < originalIdx, 'said must be pushed before originalWordsNodes');
-    assert.ok(originalIdx < voiceIdx, 'originalWordsNodes must come before the audio-player voice check');
+    const at = (s: string) => { const i = slice.indexOf(s); assert.ok(i >= 0, s + ' not found'); return i; };
+    assert.ok(at("return h('div', { class: 'turn-msg' }, said,") < at("audioPlayer(t.task_id, bar), bar, wordsBtn, acts) : null, words)"),
+      'under the words: one line with play and exact words, then the exact words when open');
   });
 });

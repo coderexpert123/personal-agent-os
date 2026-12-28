@@ -61,6 +61,21 @@ describe('parseRunCliArgs (backlog P2 — worker flag before skill name)', () =>
     assert.ok(parsed.usageError, '--worker followed by -- must set usageError, not consume the separator');
   });
 
+  it('T7b: an unknown option before -- is refused, not silently dropped (a --message typed there was lost)', () => {
+    for (const args of [
+      ['run', 'commit', '--message', 'fix: x', '--', 'a.ts'],
+      ['run', 'commit', '-m', 'fix: x', '--', 'a.ts'],
+      ['run', 'commit', '--message=fix: x', '--', 'a.ts'],
+    ]) {
+      const parsed = parseRunCliArgs(args);
+      assert.match(parsed.usageError ?? '', /after the --/, args.join(' '));
+    }
+    // After the separator it is the commit skill's own flag and passes through.
+    const ok = parseRunCliArgs(['run', 'commit', '--', '--message', 'fix: x', 'a.ts']);
+    assert.equal(ok.usageError, undefined);
+    assert.deepEqual(ok.extraArgs, ['--message', 'fix: x', 'a.ts']);
+  });
+
   it('T8: bare `pa run` leaves skillName undefined (runCommand still throws its own Usage)', () => {
     const parsed = parseRunCliArgs(['run']);
     assert.equal(parsed.skillName, undefined);

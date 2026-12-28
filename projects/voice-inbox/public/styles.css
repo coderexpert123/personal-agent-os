@@ -577,12 +577,25 @@ a.cmp-act[target="_blank"]::after { content: "\2197"; font-size: 0.9em; line-hei
 .turn-said { display: flex; align-items: flex-start; gap: 8px; }
 .turn-assistant { margin-left: 22px; display: flex; flex-direction: column; gap: 12px; }
 
-/* Holds the single play/stop toggle button (see audioPlayer() in app.js) —
-   margin/alignment match .turn-assistant; .act-row (shared class) gives it
-   the same flex/gap treatment as the other per-turn action rows. The native
-   <audio controls> bar this used to hold is gone, so there is no player-bar
-   sizing rule here anymore. */
-.turn-audio { margin-left: 22px; align-self: flex-start; margin-top: 0; }
+/* One message: its words, then (a spoken one) a single line of icons. The play
+   bar takes the free room of that line while the recording plays. */
+.turn-msg { display: flex; flex-direction: column; gap: 2px; }
+.turn-msgs { display: flex; flex-direction: column; gap: 8px; }
+.turn-msgs > .turn-msg + .turn-msg { border-top: 1px solid var(--hairline); padding-top: 12px; }
+.msg-acts { display: flex; align-items: center; gap: 4px; margin-left: 12px; }
+.msg-side { display: inline-flex; align-items: center; flex: none; margin-left: auto; }
+.msg-act {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 40px; min-height: 40px; padding: 0;
+  border: 0; border-radius: var(--r-full); background: transparent;
+  color: var(--dim); cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.msg-act:disabled { opacity: .5; }
+.msg-act[aria-expanded="true"] { background: var(--raised); color: var(--ink); }
+.play-bar { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; font-size: var(--text-xs); color: var(--dim); font-variant-numeric: tabular-nums; }
+.play-bar[hidden] { display: none; }
+.play-bar input { flex: 1; min-width: 0; height: 32px; accent-color: var(--accent); }
+.play-bar span { flex: none; }
 
 .work {
   margin-left: 22px; align-self: flex-start;
@@ -853,7 +866,11 @@ a.cmp-act[target="_blank"]::after { content: "\2197"; font-size: 0.9em; line-hei
   white-space: nowrap;
 }
 .live-exit { margin-left: auto; }
-.live-kbd[aria-pressed="true"] { background: var(--accent-tint); color: var(--accent-ink); border-color: var(--accent-ink); font-weight: 600; }
+.live-kbd[aria-pressed="true"], .live-displays [aria-pressed="true"] { background: var(--accent-tint); color: var(--accent-ink); border-color: var(--accent-ink); font-weight: 600; }
+.live-displays { display: flex; flex-wrap: wrap; gap: 8px; }
+.live-pane:fullscreen .live-displays,
+.live-pane.live-fullscreen .live-displays { padding: 0 12px 8px; flex: none; }
+.live-computer .live-page-only { display: none; }
 .live-url {
   flex: 1 1 120px; min-width: 0; min-height: 40px; padding: 0 12px;
   background: var(--ground); color: var(--ink);
@@ -939,8 +956,7 @@ a.cmp-act[target="_blank"]::after { content: "\2197"; font-size: 0.9em; line-hei
   .answer-chevron { transition: transform 140ms ease; }
 }
 .answer-toggle[aria-expanded="true"] .answer-chevron { transform: rotate(90deg); }
-.said-original-toggle { align-self: flex-start; margin-left: 22px; font-size: var(--text-xs); }
-.said-original { margin: 2px 0 0 22px; white-space: pre-wrap; }
+.said-original { margin: 0 0 6px 22px; line-height: 1.45; white-space: pre-wrap; }
 
 /* --- inline attachment images (2026-10-30, :::img lane) ---------------- */
 .answer-inline-img { margin: 8px 0; }
@@ -1393,7 +1409,6 @@ a.menu-row { text-decoration: none; }
   color: var(--faint); cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
-.turn-said .turn-fb { margin-left: auto; flex: none; }
 /* Folded history card (2026-12-18, vi-e82039cc8249): the flag sits on the
    top border's right end, cut into it like the time label on the left, so
    the header text runs the full card width. */
@@ -1830,6 +1845,22 @@ button.attach-chip { cursor: pointer; }
   .split-detail-empty-inner { text-align: center; color: var(--dim); }
   .split-detail-empty-title { font-size: 17px; font-weight: 600; color: var(--ink); margin: 12px 0 4px; }
   .split-detail-empty-sub { font-size: var(--text-sm); color: var(--dim); margin: 0; }
+  /* Hide / show the message list: a handle on the divider. The hidden list keeps
+     its 400px box (only invisible, column 0) so its scroll place survives. */
+  .split-toggle {
+    position: fixed; left: 400px; top: 50%; transform: translate(-50%, -50%); z-index: 5;
+    display: flex; align-items: center; justify-content: center;
+    width: 24px; height: 56px; padding: 0; cursor: pointer;
+    border: 1px solid var(--ring); border-radius: var(--r-full);
+    background: var(--raised); color: var(--dim);
+  }
+  .split-toggle:hover { background: var(--raised-hover); color: var(--accent-ink); border-color: var(--accent-ink); }
+  .split-toggle:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 2px; }
+  .split-wrap.list-hidden { grid-template-columns: 0 minmax(0, 1fr); }
+  .split-wrap.list-hidden .split-list { width: 400px; visibility: hidden; }
+  .split-wrap.list-hidden .split-detail { grid-column: 2; }
+  .split-wrap.list-hidden .split-detail .footer { left: 0; }
+  .split-wrap.list-hidden .split-toggle { left: 4px; transform: translateY(-50%); }
   /* The selected row reads as the open conversation (two-pane idiom). */
   .split-list .row.row-current {
     background: var(--accent-tint-soft);
@@ -1841,8 +1872,7 @@ button.attach-chip { cursor: pointer; }
 /* --- Answer annotations (highlight-to-comment), 2026-10-17 annotate wave ---
    Floating selection chip, answer marks, the review pill and rows, and the
    dim reply preview. Tokens only, no colour literals; this block sits
-   IMMEDIATELY BEFORE .wizard-drop-zone-active { border-color: var(--accent-ink); }
-.chip-flash, which stays the LAST rule in the file. */
+   before .chip-flash, which stays the LAST rule in the file. */
 .ann-chip {
   position: fixed;
   z-index: 6; /* above sticky headers (3), below the scrim (10) */
@@ -3331,7 +3361,7 @@ textarea.notes-editor-text:focus { outline: none; border-color: var(--accent-ink
    split panes and the record footer all stop short of it. */
 @media (min-width: 900px) {
   .notes-dock {
-    top: 0; left: auto; width: 380px; height: auto;
+    top: 0; bottom: 0; left: auto; width: 380px; height: auto; /* bottom:0 bounds the column so .notes-body scrolls */
     border-top: 0; border-bottom: 0; border-left: 1px solid var(--hairline); border-radius: 0;
     box-shadow: none; padding-top: 6px; padding-bottom: 6px; animation: none;
   }
@@ -3365,6 +3395,9 @@ textarea.notes-editor-text:focus { outline: none; border-color: var(--accent-ink
    .chip-flash rule — theme-icons T4c pins .chip-flash as the file's LAST rule. */
 .list-group-label { margin: 0 0 -12px; font-size: var(--text-sm); font-weight: 600; color: var(--dim); }
 .list-band-pinned > .list-group-label + * { border-top: 0; padding-top: 0; }
+/* A ringed card (ready / failed / selected) keeps its own top padding, or the
+   ring sits on the title. */
+.list-band-pinned > .list-group-label + :is(.row-ready, .row-failed, .row-selected) { padding-top: 10px; }
 .row-pin { display: inline-flex; align-items: center; color: var(--accent-ink); }
 
 /* Notes search (2026-12-02): one compact row (field, close) opened from the header magnifier. */
@@ -3520,8 +3553,6 @@ button.turn-timing {
 .formset .act-row .act-primary { flex: 1 1 auto; min-height: 48px; }
 .wizard-step-title { font-weight: 600; line-height: 1.4; }
 .wizard-step-locked { display: flex; align-items: center; gap: 6px; font-size: var(--text-xs); color: var(--ink); }
-/* The flex column must not stretch the plain Attach button. */
-.wizard-step > .wizard-att { align-self: flex-start; }
 
 /* Settings screen: one left edge, and rows that point onward rather than
    looking like they unfold. */
@@ -3632,4 +3663,10 @@ a.set-line:active, button.set-line:active { background-color: var(--raised-hover
 .fit-act > .act { flex: 1; }
 .fit-pick { flex: 1; min-height: 44px; padding: 0 6px; }
 .fit-pick[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+/* Answer versions: an update's label in front of its words, and the arrows. */
+.said-update { color: var(--accent-ink); font-weight: 600; }
+.answer-versions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: -12px 0; font-size: var(--text-xs); color: var(--faint); }
+.answer-versions .linkish { font-size: inherit; }
+.answer-versions .icon-btn { min-width: 40px; min-height: 40px; }
+.answer-versions .icon-btn:disabled { opacity: .35; }
 .chip-flash { background-color: var(--accent-tint-hover); }

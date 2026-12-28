@@ -52,7 +52,7 @@ describe('isProtectedPath', () => {
       'pa/src/self-improver.ts', 'pa/src/validator.ts', 'pa/src/analyzer.ts',
       'pa/src/failure-analyzer.ts', 'pa/src/feedback-analyzer.ts',
       'pa/src/lib/feedback-rules.ts', 'pa/src/commands/rules.ts',
-      'pa/src/drafts.ts',
+      'pa/src/lib/operator-turns.ts', 'pa/src/drafts.ts',
       'pa/src/lib/improvement-audit.ts', 'pa/src/code-fixer.ts',
       'pa/src/commands/improvements.ts', 'pa/bin/pa.ts',
     ]) {

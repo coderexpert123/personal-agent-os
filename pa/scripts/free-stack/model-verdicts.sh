@@ -71,6 +71,61 @@ nooutput_strike(){
   return 1
 }
 nooutput_clear(){ rm -f "$VERDICTDIR/strikes-$1" 2>/dev/null || true; }
+# Why a candidate failed, from its own log (2026-12-28: 30 OpenCode probes rejected by our own
+# flag were all reported as "rate-limited"). Exactly one of limit | not-running | setup | no-reply;
+# limit wins. Wording and counts only: benches and governor penalties stay keyed on ratelimited();
+# and governor penalties skip a spent quota (running fewer at once does not bring it back).
+fail_class(){ # $1 = log file
+  local f="$1"
+  [ -f "$f" ] || { echo no-reply; return 0; }
+  if { command -v ratelimited >/dev/null 2>&1 && ratelimited "$f"; } || quota_exhausted_log "$f"; then echo limit
+  elif grep -a 'has posted no events yet\|^kgclaude: ' "$f" 2>/dev/null | grep -qv '^kgclaude: warning'; then echo not-running
+  elif grep -aqE "Invalid value for flag|Unknown argument|command not found|No such file or directory|ENOENT|authentication token is invalid|sign in again|Model not found|Model is unavailable" "$f" 2>/dev/null; then echo setup
+  else echo no-reply; fi
+}
+verdict_class(){ # $1 = verdict key; the stored class, no-reply when the file carries none
+  local c; c=$(sed -nE 's/.*"class":"([a-z-]+)".*/\1/p' "$VERDICTDIR/$1.json" 2>/dev/null | head -n1)
+  echo "${c:-no-reply}"
+}
+oc_flag_rejected(){ # $1 = log file, $2 = seconds the call ran; opencode refused our --log-level value
+  # A refusal comes at once and leaves only usage text. A run that worked and merely quotes these
+  # words (a brief about this code) must never be repeated, so both limits gate the rerun.
+  [ "${2:-0}" -le "${LANE_OC_REJECT_SECS:-60}" ] || return 1
+  [ "$(wc -c < "$1" 2>/dev/null || echo 0)" -le 16384 ] || return 1
+  grep -aq 'Invalid value for flag' "$1" 2>/dev/null && return 0
+  grep -aq 'Invalid value' "$1" 2>/dev/null && grep -aq -- '--log-level' "$1" 2>/dev/null
+}
+# Per-brief tally of why each candidate did not deliver: one "<tag> <class>" line per candidate,
+# the latest wins (a second attempt never counts a candidate twice). Classes: the four above plus
+# not-installed, busy, quiet.
+REASONS=""
+reason_note(){ # $1 = candidate tag, $2 = class
+  REASONS="$(printf '%s\n' "$REASONS" | awk -v k="$1" 'NF==2 && $1!=k'; printf '%s %s' "$1" "$2")"
+}
+reason_summary(){ # "2 not running, 1 rate-limited": biggest count first, ties in the order below
+  printf '%s\n' "$REASONS" | awk '
+    BEGIN { n=split("limit not-running not-installed setup no-reply busy quiet", o, " ")
+            split("rate-limited|not running|not installed|setup error|no reply|busy (cap/other lane)|quiet window", label, "|") }
+    NF==2 { c[$2]++ }
+    END { for (;;) { best=0; bi=0; for (i=1;i<=n;i++) if (c[o[i]]>best) { best=c[o[i]]; bi=i }
+            if (!bi) break; out = out (out=="" ? "" : ", ") best " " label[bi]; c[o[bi]]=0 }
+          print (out=="" ? "no helper to try" : out) }'
+}
+reason_stuck(){ # $1 = display name; the operator's final sentence
+  if printf '%s\n' "$REASONS" | awk 'NF==2 { n++; if ($2!="limit") other=1 } END { exit !(n && !other) }'; then
+    printf '%s' "Stuck: $1 could not get free capacity — every free helper is rate-limited. Flagged for a different approach."
+  else
+    printf '%s' "Stuck: $1 could not get a free helper — $(reason_summary). Flagged for a different approach."
+  fi
+}
+skip_words(){ # $1 = class of a failed probe -> the lane.status SKIP tail
+  case "$1" in
+    limit) printf '%s' "probe rate-limited";;
+    not-running) printf '%s' "probe failed: not running on this machine";;
+    setup) printf '%s' "probe failed: could not start (setup error)";;
+    *) printf '%s' "probe failed: no reply";;
+  esac
+}
 verdict_write_dead(){
   local key="$1"; local logfile="$2"; local writer="$3"; local now=$(date +%s); local adv=$(advertised_reset_raw "$logfile"); local wait=$VERDICT_DEAD_DEFAULT
   if [ -n "$adv" ] && [ "$adv" -ge 60 ] 2>/dev/null; then if [ "$adv" -gt $VERDICT_RESET_CAP ]; then wait=$VERDICT_RESET_CAP; else wait=$adv; fi
@@ -81,12 +136,12 @@ verdict_write_dead(){
   if [ -z "$evline" ] && [ -s "$logfile" ]; then evline=$(grep -v '^[[:space:]]*$' "$logfile" 2>/dev/null | tail -n1 | tr -d '"' | tr -d "'" | cut -c1-200); fi
   [ -z "$evline" ] && evline=""
   local tmp="$VERDICTDIR/.tmp.dead.$$.$RANDOM"; local resetjson="null"; if [ -n "$adv" ] && [ "$adv" -ge 60 ] 2>/dev/null; then if [ "$adv" -gt $VERDICT_RESET_CAP ]; then resetjson=$VERDICT_RESET_CAP; else resetjson=$adv; fi; fi
-  printf '{"state":"dead","until":%s,"checked":%s,"reset":%s,"writer":"%s","evidence":"%s"}\n' "$until" "$now" "$resetjson" "$writer" "$evline" > "$tmp" && mv "$tmp" "$VERDICTDIR/$key.json" || rm -f "$tmp"
+  printf '{"state":"dead","until":%s,"checked":%s,"reset":%s,"writer":"%s","evidence":"%s","class":"%s"}\n' "$until" "$now" "$resetjson" "$writer" "$evline" "$(fail_class "$logfile")" > "$tmp" && mv "$tmp" "$VERDICTDIR/$key.json" || rm -f "$tmp"
   # Governor drop on the tag the caller CLAIMED ($4, the lane's $mtag — its per-CLI pooling for
   # kg*/dclaude). Absent/empty => NO governor write: a plain probe failure (timeout, malformed
   # reply) is not concurrency evidence, and pass 1's default-to-the-verdict-key penalize learned
   # into a tag no run claims (deep-recheck 2026-10-30 pass 2).
-  [ -n "${4:-}" ] && command -v pa >/dev/null 2>&1 && pa model-cap --penalize "$4" >/dev/null 2>&1; true
+  [ -n "${4:-}" ] && ! quota_exhausted_log "$logfile" && command -v pa >/dev/null 2>&1 && pa model-cap --penalize "$4" >/dev/null 2>&1; true
 }
 verdict_write_alive(){
   local key="$1"; local writer="$2"; local now=$(date +%s); local until=$((now+VERDICT_ALIVE_TTL)); local tmp="$VERDICTDIR/.tmp.alive.$$.$RANDOM"

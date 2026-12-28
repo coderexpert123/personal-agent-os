@@ -14,16 +14,13 @@ public final class InsertPlan {
     CLIPBOARD_NOTICE
   }
 
-  /**
-   * Choose the insertion method.
-   *
-   * @param canSetText whether ACTION_SET_TEXT is supported on the focused node
-   * @param canPaste   whether ACTION_PASTE is supported
-   * @return the chosen method
-   */
-  public static Method decide(boolean canSetText, boolean canPaste) {
-    if (canSetText) return Method.SET_TEXT;
-    if (canPaste) return Method.PASTE;
+  /** One attempt each; true when the text is in the field. */
+  public interface Actions { boolean setText(); boolean paste(); }
+
+  /** Type; when that is refused, paste; else the clipboard. Returns what put the text in. */
+  public static Method run(boolean canSetText, boolean canPaste, Actions actions) {
+    if (canSetText && actions.setText()) return Method.SET_TEXT;
+    if (canPaste && actions.paste()) return Method.PASTE;
     return Method.CLIPBOARD_NOTICE;
   }
 }

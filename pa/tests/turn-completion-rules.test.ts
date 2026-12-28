@@ -160,7 +160,6 @@ describe('turn-completion-rules', () => {
     for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('PA_WORKER_')) env[k] = v;
     env.PA_HOME = home;
     env.PA_NOTIFY_DISABLED = '1';
-    env.PA_VAULT_VALUES_CMD = `${py} -c "print('[]')"`;
     return spawnSync(py, [script!, ...flags], { env, windowsHide: true, encoding: 'utf8' });
   }
 

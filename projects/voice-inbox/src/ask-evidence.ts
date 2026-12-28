@@ -29,6 +29,7 @@ import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import type Database from 'better-sqlite3';
 import { closedTurns, renderTurn, workLogSteps } from './conversation-context.js';
+import { deliveredParts } from './turn-parts.js';
 import { listConversationFollowups } from './followups.js';
 import { listEvents, listInputRequests, listConversationTasks, type TaskRow } from './ledger.js';
 import { listNotes, priorQa } from './thread-notes-store.js';
@@ -96,6 +97,7 @@ export interface LiveStateLike {
   totalSteps?: number;
   waitingFor?: string;
   queued?: readonly string[];
+  delivered?: readonly string[];
   recentAsks?: ReadonlyArray<{ question: string; answer: string }>;
 }
 export type AnswerOutcomeLike = 'ack' | 'status' | 'part' | 'not_found' | 'needs_work';
@@ -418,24 +420,9 @@ export async function materializeAskEvidence(deps: AskEvidenceDeps, input: AskEv
 
     // 4. parts.md
     if (running !== undefined) {
-      const newest = new Map<string, { rev: number; text: string }>();
-      for (const ev of listEvents(db, t, running.task_id)) {
-        if (ev.kind !== 'task.result_ready') continue;
-        let payload: unknown;
-        try {
-          payload = JSON.parse(ev.payload_json);
-        } catch {
-          continue;
-        }
-        const part = (payload as { part?: { key?: unknown; text?: unknown; rev?: unknown } } | null)?.part;
-        if (part === undefined || part === null || typeof part.text !== 'string' || part.text === '') continue;
-        const key = typeof part.key === 'string' ? part.key : '';
-        const rev = typeof part.rev === 'number' ? part.rev : 0;
-        const prev = newest.get(key);
-        if (prev === undefined || rev >= prev.rev) newest.set(key, { rev, text: part.text });
-      }
-      if (newest.size > 0) {
-        const body = [...newest.entries()].map(([key, v]) => `### ${key === '' ? 'part' : key} (rev ${v.rev})\n${v.text}`).join('\n\n');
+      const delivered = deliveredParts(db, t, c, running.created_at);
+      if (delivered.length > 0) {
+        const body = delivered.map((p) => `### ${p.key === '' ? 'part' : p.key} (rev ${p.rev})\n${p.text}`).join('\n\n');
         put('parts.md', body);
         scan.push(body);
       }

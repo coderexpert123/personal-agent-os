@@ -3,8 +3,10 @@
 //    optional service-env.sh seam → exec — LF-joined with a trailing newline,
 //    every interpolated value through the 'a'\''b' single-quote rule.
 //  * buildViLaunchdPlist emits a well-formed <plist> carrying Label,
-//    ProgramArguments /bin/sh + wrapper, KeepAlive/RunAtLoad true, both log
-//    paths under {logDir}; interpolated values are XML-escaped.
+//    ProgramArguments /bin/sh + wrapper, KeepAlive/RunAtLoad true,
+//    both log paths under {logDir}; interpolated values are XML-escaped.
+//    LimitLoadToSessionType Aqua+Background (loadable in user/<uid>) appears
+//    only with backgroundSession.
 //  * viLaunchdLabel() rides scheduledTaskName('com.pa.voice-inbox'):
 //    a non-default PA_HOME hash-suffixes; the default home stays unsuffixed.
 // WP-11 (cloud-gateway) — the twin relay-poller arm: buildRelayPollerSh adds
@@ -116,8 +118,24 @@ describe('buildViLaunchdPlist', () => {
     assert.ok(plist.includes('<array><string>/bin/sh</string><string>/Users/me/.pa/voice-inbox/run-server.sh</string></array>'));
     assert.ok(plist.includes('<key>KeepAlive</key><true/>'));
     assert.ok(plist.includes('<key>RunAtLoad</key><true/>'));
+    assert.equal(plist.includes('LimitLoadToSessionType'), false, 'no session types by default');
     assert.ok(plist.includes('<key>StandardOutPath</key><string>/Users/me/.pa/logs/voice-inbox-server.log</string>'));
     assert.ok(plist.includes('<key>StandardErrorPath</key><string>/Users/me/.pa/logs/voice-inbox-server.log</string>'));
+  });
+
+  it('backgroundSession adds Aqua+Background directly after RunAtLoad', () => {
+    const plist = buildViLaunchdPlist({
+      label: 'com.pa.voice-inbox',
+      wrapperPath: '/w.sh',
+      logDir: '/logs',
+      backgroundSession: true,
+    });
+    assert.ok(plist.includes(
+      '  <key>RunAtLoad</key><true/>\n' +
+      '  <key>LimitLoadToSessionType</key>\n' +
+      '  <array><string>Aqua</string><string>Background</string></array>\n' +
+      '  <key>StandardOutPath</key>'),
+      'LimitLoadToSessionType must follow RunAtLoad');
   });
 
   it('xml-escapes &<>"\' inside interpolated values', () => {
@@ -245,9 +263,25 @@ describe('buildRelayLaunchdPlist (WP-11)', () => {
     assert.ok(plist.includes('<array><string>/bin/sh</string><string>/Users/me/.pa/voice-inbox/run-relay-poller.sh</string></array>'));
     assert.ok(plist.includes('<key>KeepAlive</key><true/>'));
     assert.ok(plist.includes('<key>RunAtLoad</key><true/>'));
+    assert.equal(plist.includes('LimitLoadToSessionType'), false, 'no session types by default');
     assert.ok(plist.includes('<key>ThrottleInterval</key><integer>30</integer>'), 'ThrottleInterval 30 pinned');
     assert.ok(plist.includes('<key>StandardOutPath</key><string>/Users/me/.pa/voice-inbox/logs/relay-poller.log</string>'));
     assert.ok(plist.includes('<key>StandardErrorPath</key><string>/Users/me/.pa/voice-inbox/logs/relay-poller.err</string>'));
+  });
+
+  it('backgroundSession adds Aqua+Background directly after RunAtLoad', () => {
+    const plist = buildRelayLaunchdPlist({
+      label: 'com.pa.voice-inbox-relay',
+      wrapperPath: '/w.sh',
+      logDir: '/logs',
+      backgroundSession: true,
+    });
+    assert.ok(plist.includes(
+      '  <key>RunAtLoad</key><true/>\n' +
+      '  <key>LimitLoadToSessionType</key>\n' +
+      '  <array><string>Aqua</string><string>Background</string></array>\n' +
+      '  <key>ThrottleInterval</key>'),
+      'LimitLoadToSessionType must follow RunAtLoad');
   });
 
   it("xml-escapes &<>\"' inside interpolated values", () => {

@@ -3,7 +3,7 @@ Condition-gated resume: "wait for a condition, then run an action" as a
 callable capability instead of hand-composed reminder text each time.
 
 Built on top of the existing AI-185 executable-reminder mechanism
-(`add_reminder.py --resume-action-json`, `resume_action.type == "voice_inbox_resume"`)
+(`add_reminder(resume_action=...)`, `resume_action.type == "voice_inbox_resume"`)
 — it does not add any new trust surface. The `voice_inbox_resume` prompt injected
 at fire time is always the short, fixed "run `condition_resume.py check --id
 <id>` and follow the printed instructions" string; the caller-supplied
@@ -214,7 +214,7 @@ def _append_progress_event(task_id: str, tenant_id: str, payload: dict) -> None:
             print("WARNING: _append_progress_event: tasks table missing, proceeding without ledger write", file=sys.stderr)
             return
         ref_id = "s-" + uuid.uuid4().hex[:12]
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "+00:00"
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
         conn.execute(
             "INSERT INTO events (tenant_id, task_id, ref_id, kind, summary, payload_json, ts) "
             "VALUES (?, ?, ?, 'task.progress', NULL, ?, ?)",
@@ -780,7 +780,7 @@ def _apply_member_ancestry(new_card: bool = False) -> None:
 # observable external state) and business-time schedules (an absolute instant
 # via --due-at-iso, a named schedule) stay allowed. Classification is
 # DETERMINISTIC REGEX-SHAPE, never an LLM. An ambiguous shape FAILS OPEN but
-# logs one rules-violations.jsonl row for the weekly digest. Interactive/
+# logs one rules-violations.jsonl row for a manual look. Interactive/
 # orchestrator arms (no worker-turn provenance env) and every non-build tier
 # are untouched.
 #
@@ -808,6 +808,7 @@ EXTERNAL_SIGNAL_RES = (
     "\\bpr\\s?#?\\d+\\b",
     "\\b(?:issue|bug)\\s?#?\\d+\\b",
     "[A-Za-z]:[\\\\/]",
+    "(?:^|[\\s'\"`(])/[\\w.@~+-]+(?:/[\\w.@~+-]+)+",
     "\\b[\\w./\\\\-]+\\.(?:log|json|jsonl|md|ts|js|mjs|py|txt|sqlite|yaml|yml|csv|lock)\\b",
 )
 
@@ -873,7 +874,7 @@ def _serving_turn_build_tier():
 
 
 # F2 (2026-11-05 wave recheck): the ambiguous-deferral excerpt lands in
-# rules-violations.jsonl — operator-facing egress (the weekly digest reads it).
+# rules-violations.jsonl, a file the operator may open.
 # The TS twin (pa/src/lib/build-tier-deferral.ts logAmbiguousDeferral) passes the
 # excerpt through redactSecrets (pa/src/lib/redact.ts) before writing; this
 # python twin applies the SAME masking: literal secret values from

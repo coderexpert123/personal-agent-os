@@ -357,10 +357,16 @@ Written only by `task_telemetry.py`; callers pass env/flags, never JSON:
 - An attributed call on a running task whose stored `worker_cli` differs first
   writes ONE `worker_switch` line: `{from, to, failover?, reason?,
   from_model?, from_effort?}`. `failover` present only when
-  `PA_ROUTING_HOP_FROM == from`; `reason` only then, and only a closed word
-  (`limit|signin|credit|busy` via `hopReasonFor`; unknown ⇒ absent, never
-  guessed); `from_model`/`from_effort` snapshot the closing hop's best-known
-  identity when the row had them.
+  `PA_ROUTING_HOP_FROM == from`. On a failover line `reason` is one of
+  `limit|signin|credit|busy|stuck|resume|start|stopped`: pa's `hopReasonFor`
+  always answers, with `stopped` when nothing better is known. The writer
+  ignores an absent or other word (no `reason`, default sentence). A
+  non-failover line carries `reason: "rerouted"`. `from_model`/`from_effort`
+  snapshot the closing hop's best-known identity when the row had them.
+- Restart line (PA-25): the same helper started again after a stuck stop
+  (`reason` `stuck`, `PA_ROUTING_HOP_FROM` = stored `worker_cli` = the caller,
+  and a new dispatch id) writes one `worker_switch` with `from == to`,
+  `failover: true`, and no second `started` line.
 - `served-model`: the run's claude-family init model, recorded raw. Row-only
   (never an event), stamped by the served hook; the same-hop completion gate
   (dispatch id match) keeps a stored non-NULL `worker_model` over the env
@@ -426,7 +432,8 @@ dispatch has none, and queues nothing; `pa auth wait` is its consumer instead). 
 itself needs no `worker_resource` — `steerIntoWork` re-resolves the lane from the ledger
 and injects queue-mode immediately, so the queue line is the only re-dispatch path once
 the resource is cleared (WP-2, 2026-09-22). `steer_mode` is always `"queue"` — an answer never
-interrupts. The queued line's `text` wraps the answer-pointer sentence:
+interrupts. The queued line's `text` wraps the answer-pointer sentence (for a `secret` it also says not to use an
+answer `pa auth wait` already gave):
 
 ```json
 {"q_id":"rq-…","ts":"…","task_id":"vi-…","tenant_id":"t-…","chat_id":-100…,"thread_id":29,"text":"[Voice inbox task vi-…] Answer for ir-… is at <path> — read it; never repeat its value in chat. Continue the task from where it paused, then finish with task_complete.py.","ref_id":"s-…","kind":"steer","steer_mode":"queue","steer_conversation":"vi-…"}
@@ -496,16 +503,18 @@ widget's `provider` param accepts `google` and `codex` (`OAUTH_PROVIDERS`, contr
 provider: its card is display-only — it shows the `auth_url` and `user_code` the auth
 broker merged in post-create, and the codex CLI owns the exchange, so no callback fires
 and no token file is written here. `form` is the
-one-sheet questionnaire: `params.steps` is an array of 1..8 steps — non-locked steps
-`{id, title, decide, options:[{label, note}], preselected?}` (id
+one-sheet questionnaire: `params.steps` is an array of 1..8 steps — non-locked steps are
+`choice` (the default: `{id, title, decide, type?, options:[{label, note}], preselected?}`) or
+`text` / `file` (exactly `{id, title, decide, type}`; one file per file step) (id
 `^[a-z0-9][a-z0-9-]{0,39}$` unique; title ≤60; decide ≤200; 1..6 options, label ≤60,
 note ≤200; preselected must equal exactly one label), locked steps exactly
 `{id, title, decide, locked: true, answer}` (answer 1..200, no options). Unknown
 fields reject at every level. The serialized steps array caps at 20 000 chars.
 
 Answers: the client sends `{kind:"form", answers:{<stepId>:"<label or free text>"}}`
-— non-locked steps only. Each entry is a 1..10000-char string; free text is always
-valid, even when it matches no option. The server composes locked steps' recorded
+— non-locked, non-file steps only. Each entry is a 1..10000-char string; free text is always
+valid, even when it matches no option. A form with a file step is sent as multipart, one part per
+answer named by step id (pictures, PDF, Word, text, CSV; 10 MB); a JSON body may not name files. The server composes locked steps' recorded
 answers itself at validation time — a client entry for a locked id is IGNORED, never
 stored. It stores ONE canonical JSON object mapping EVERY step id to its answer,
 through the unchanged value path (answer file + pointer + resume steer, § Answer
@@ -548,9 +557,30 @@ stored marker, never from request text; since 2026-10-25 the framing segment ALS
 `is_feedback_shaped_text` shape on `request_text` — and the `{work_contract}` template
 slot swaps to the same contract. Priority: stored `feedback_about` → parenthetical +
 contract; unmarked shape → bare contract; else the status-chase check, exactly as
-before):
+before. The unmarked shape never applies to a turn the system wrote: its wording opens
+like one (`MACHINE_TEXT_RE`, three copies pinned by `sync-twins.test.ts`), or its
+`task.received` payload has `origin` "system"):
+A carrier that mixes system and operator messages is judged per message at creation: `createTask`
+stamps `feedback_shaped` on its `task.received` payload (its retry copies it), and every reader
+(TS `detectFeedbackShape`, python `is_feedback_turn_shaped`, pa's fallback through the former)
+uses the stamp instead of the joined text. An explicit `feedback_about` mark overrides it.
+A `buildTargetInjectionText` caller that omits `feedbackShaped` judges wording alone, so a
+new caller must pass it for system turns.
 
 2026-11-24: the feedback framing applies only to the turn that carried feedback_about (task_id == conversation_id); inherited follow-ups route as normal turns with their own conversation's briefing.
+
+**Feedback turn (2026-12-25).** A task is a feedback turn when `feedback_about` is non-empty AND
+it is its conversation's root OR its newest `task.received` payload has `carries_feedback: true`.
+`createTask` stamps that key when the new task has `feedback_about` and either its `retryOf` task
+is a feedback turn, or at least one `startedInsteadOf` task is one and every other is a system turn
+(newest `task.received` `origin: "system"`); an ordinary operator message, a missing row or bad JSON
+among them means no stamp (a Retry or redirect carrier gets a new id, which the root rule alone
+reads as a follow-up). Readers, one per language: TS `effectiveFeedbackRef`
+(conversation-briefing.ts, over ledger `feedbackMarkOf`), python `effective_feedback_about`. Every
+render of an existing row passes it: the reroute handler, the channel-engine carrier self-heal,
+and pa's fallback replay (which also lifts its clamp by `feedbackRouteTextMax`).
+`route_task.py --continues` stamps the same key when it moves a feedback turn into another
+conversation, and pa's two re-transcribe mints pass `feedback_about` on with `retryOf`.
 
 | Form | Exact string (`<about>` = stored `feedback_about` value) |
 |---|---|
@@ -622,7 +652,8 @@ sentence. `TARGET_INJECTION_TEMPLATE` spells it `{work_contract}`;
 `buildTargetInjectionText` interpolates `${workContract}`. Ordinary turns render
 `ORIGINAL_WORK_CONTRACT`/`WORK_CONTRACT` byte-identically. Feedback turns —
 `feedback_about` set, or the unmarked shape (`is_feedback_shaped_text`:
-`\bfeedback\b` + any system word) — render `FEEDBACK_TURN_CONTRACT` in the slot AND inside
+`\bfeedback\b` + any system word, and not a system-written turn: `MACHINE_TEXT_RE` opening
+or `task.received` origin "system") — render `FEEDBACK_TURN_CONTRACT` in the slot AND inside
 the `{framing}` segment (parenthetical + ' ' + contract when the marker is set, bare
 contract otherwise), so `lean_text` carries it via the framing seam. The contract's two
 copies earn their own bytes back in the briefing budget (`route_text_max_for_framing` /
@@ -675,8 +706,7 @@ model's guess.
 pending ask. The LANDING (`task_steer.py land`/`outcome`) enforces it: every
 `awaiting_input` sibling outside the landed batch is superseded unconditionally —
 transitioned to `cancelled` with a `task.cancelled` event whose payload is
-`{superseded_by: <new task_id>}` (summary "Superseded by a newer request in this
-conversation."). The sibling's pending `input_requests` flip to `cancelled` via the
+`{superseded_by: <new task_id>}` (summary "Replaced by a newer message"). The sibling's pending `input_requests` flip to `cancelled` via the
 existing awaiting→cancelled cleanup above — the whole task is cancelled, not merely its
 ask, because an ask-less `awaiting_input` row on a dead dispatch would otherwise be
 resurrected by the fallback sweep. Joining a conversation (`createTask` with
@@ -731,13 +761,13 @@ contributes at most one rank, and the thread shows the lowest rank present:
 | rank | token | word | band | contributed by |
 |---|---|---|---|---|
 | 1 | `needs_you` | Needs You | live | a task in `awaiting_input`, or a pending input request, or a stored `next_action` that would otherwise have read ready/viewed/concluded/done — while the freshest needs-you signal is inside `needs_you_stale_ms` (WP-8) |
-| 2 | `recorded` / `transcribing` / `routed` | Recorded / Transcribing / Routed | live | a task in `received` / `transcribing` / `routed`; the newest such task names the token |
-| 3 | `failed` | Failed | live | a task in `failed` / `transcribe_failed` with `retried_by` NULL and no `too_short` code |
-| 4 | `running` | Running | live | a task in `running` |
+| 2 | `recorded` / `transcribing` / `routed` | Received / Received / Starting | live | a task in `received` / `transcribing` / `routed`; the newest such task names the token |
+| 3 | `failed` | Didn’t work | live | a task in `failed` / `transcribe_failed` with `retried_by` NULL and no `too_short` code |
+| 4 | `running` | Working | live | a task in `running` |
 | 5 | `ready` | Ready | live | a done task exists and the thread is not viewed for the newest done task's answer, at any age — **only when no member is live** |
 | 6 | `waiting` | Waiting | live | a needs-you signal (pending ask, parked awaiting_input member, stored `next_action`) whose freshest datable signal is older than `needs_you_stale_ms` — a parked decision, kept visible below ready |
-| 7 | `viewed` | Viewed | history | viewed less than 1 hour ago (`VIEWED_WINDOW_MS`) — only when no member is live |
-| 8 | `concluded` | Concluded | history | viewed 1 hour or more ago, thread updated within 24 hours (`RECENT_WINDOW_MS`) — only when no member is live |
+| 7 | `viewed` | Done | history | viewed less than 1 hour ago (`VIEWED_WINDOW_MS`) — only when no member is live |
+| 8 | `concluded` | Done | history | viewed 1 hour or more ago, thread updated within 24 hours (`RECENT_WINDOW_MS`) — only when no member is live |
 | 9 | `cancelled` | Cancelled | history | a task in `cancelled`, thread updated within 24 hours — only when no member is live |
 | 10 | `done` | Done | older | viewed 1 hour or more ago, or a cancelled task, with the thread last updated over 24 hours ago — only when no member is live |
 
@@ -831,6 +861,21 @@ attaches each Glance answer to its target turn as
 entry, `[]` when the turn has none, and absent from the public share payload. A
 Glance-answered task itself is not a turn — `hiddenTurnSql` (ledger.ts) keeps it out of
 the detail's task list.
+
+**Latest-first reads (2026-12-27).** `GET /api/v1/conversations/:id` accepts optional
+`?recent=N` (a positive integer) and `?from=<task_id>`; with neither the response is
+byte-identical to the earlier shape. With `recent=N`, `tasks[]` starts at the smallest of
+`len - N`, the first non-terminal turn (a pending follow-up counts as non-terminal), the
+first turn with a pending input request, and the first turn whose `updated_at` is after
+the conversation's `viewed_at` (never viewed applies the other rules only); with
+`from=<task_id>` it starts at that turn (unknown id falls back to `recent=8`). Both widen
+the cut backward until no answer-version chain is split (a returned turn revising an
+earlier turn includes that turn, repeatedly). A sliced payload adds
+`conversation.omitted_count` (number of turns left out) and, only when sliced,
+`conversation.revision_count` (tasks across ALL turns carrying a `revises` link, so the
+header's message count stays exact); `task_count`, summary fields and `latest_task_id`
+stay computed over all turns, while per-turn events, attachments, input requests and
+answer parts are built only for returned turns. The share payload never takes the params.
 
 **Recent list.** `GET /api/v1/conversations?view=recent` returns every live- and
 history-band thread, sorted `status_rank ASC, updated_at DESC, conversation_id DESC`, and
@@ -980,7 +1025,7 @@ plus, only past the ten-minute deadline, `injected-after-deadline`.
 
 Conversations are serial: the engine admits ONE running dispatch per conversation. Admission is claimed in the shared drain, so the telegram drain and the pwa `channel-engine.ts` cannot both start work in one conversation; a follow-up whose conversation is busy is held with NO age cap (a held follow-up never expires), and released follow-ups go out as ONE batch whose header is `[Batched: <n> messages, in the order they were sent]`. `steer_mode: "answer"` is exempt from the hold — answering the operator's question is not new work.
 
-A held steer is honest on the board (dead-air wave, 2026-11-12). The drain stamps a `queued` waiting marker on a steer's FIRST generic hold, so the task shows the waiting card between routing and the deadline instead of a hollow bare `routed` row. When a serial hold outlives its deadline behind busy work, the hold-expiry degrade records `queued-instead` for an interrupt steer — the "Couldn't interrupt — queued instead" label is written at hold expiry, never only on the landing path. A steer-kind entry is NEVER fallback-eligible (no fallback-reroute backstop), but it IS release-eligible: the drain's steer pass releases it on a realizer verdict or at the deadline — those two arms are its only recovery.
+A held steer is honest on the board (dead-air wave, 2026-11-12). The drain stamps a `queued` waiting marker on a steer's FIRST generic hold, so the task shows the waiting card between routing and the deadline instead of a hollow bare `routed` row. When a serial hold outlives its deadline behind busy work, the hold-expiry degrade records `queued-instead` for an interrupt steer — the "Couldn’t stop the current work, so this will wait" label is written at hold expiry, never only on the landing path. A steer-kind entry is NEVER fallback-eligible (no fallback-reroute backstop), but it IS release-eligible: the drain's steer pass releases it on a realizer verdict or at the deadline — those two arms are its only recovery.
 
 Realizer release (same wave): a realizer that proves a steer can NEVER land returns `{settled: false, release: true}`, and the drain releases it immediately through the deadline arm — bypassing the busy hold, which is advisory only. Permanent classes only: a dead or absent target with no live registered worker, an oversize steer, an unaddressable identity. `released` is a realizer-side settled word — the drain never maps it into the `steer_outcome` payload vocabulary below; the `queued` marker written on hold IS a recorded outcome.
 
@@ -1104,11 +1149,10 @@ id — never "newest file in the folder") plus ledger progress, via pa `followup
 the run is untouched; it completes through `task_complete.py --glance --glance-for <running
 turn>`. "thanks"/"ok" ⇒ `ack: true`, no text. Sessions the question names are read in too.
 The follow-up row's `answer_json` is `{ack, source, by, channel}` with `channel` one of `ack | line | part | not_found`.
-`askChannel` (followup-engine.ts; interim until slice B, where the reading agent returns its own outcome) picks it:
-`ack` when acknowledged; `not_found` when the answer says it cannot find it; `line` when the Ask was routed by the brain
-(or matches the shared chase vocabulary) and the answer is one line of at most 300 characters and two sentences;
-everything else is a `part` (a long status answer is promoted, never cut). Rows answered before 2026-11-30 carry no
-`channel` and read as parts unless `ack`.
+`askChannel` (followup-engine.ts) picks it, from the reading agent's outcome when there is one:
+`ack` when acknowledged; `not_found` when the answer says it cannot find it; every other answer is a `part`, a short
+status answer included. `line` is historic: stored rows carry it, nothing writes it, and they read as parts. Rows
+answered before 2026-11-30 carry no `channel` and read as parts unless `ack`.
 
 **Answer — replying to a question the worker is waiting on.** When a worker stops to ask the
 operator something through a typed free-text question (`task_input.py create --kind text`,
@@ -1146,8 +1190,8 @@ otherwise the key is absent (never null) and the PWA renders the earlier layout.
 Each part: `id` (`ask-<ask task id>` or `w-<turn task id>-<key>`), `origin` (`ask`|`worker`), `order` (event_id of the event
 that first published it), `at`, `rev`, `text` (full markdown; travels only here), `folded`, `after_final`, plus `title`,
 `for_task` (worker) or `question`, `source_line`, `ask_task_id` (ask). Sorted by `order`, ties by `id`.
-Sources: an Ask part is an answered Ask's glance line whose follow-up is not an ack or a `line` (historic rows without
-`channel` read as parts). A worker part is a `task.result_ready` event whose payload carries `part {key, rev?, text, title?,
+Sources: an Ask part is an answered Ask's glance line whose follow-up is not an ack (historic rows with `channel: line` or
+no `channel` read as parts too). A worker part is a `task.result_ready` event whose payload carries `part {key, rev?, text, title?,
 for_task?}` (key matches `TURN_PART_KEY_RE`, text non-blank; invalid ones are skipped); parts group by `key`, the highest
 `rev` wins (tie: higher event_id) and the part keeps the order of its first publication. Publishing a part never closes the turn and changes no task column; the close stays the complete answer. The writer is task_complete.py --task <turn> --part <key> [--title] [--for <task>] with the text on --long/--long-file: same text guards as a completion; refused on a terminal task or from a run other than the dispatch stamped on the task (a row with no dispatch accepts; a stamped row refuses a caller with no PA_WORKER_DISPATCH_ID); at most 12 keys and 40 revisions per task, 20,000 characters per text; an unchanged republish writes nothing. Workers learn it from the fifth TURN_COMPLETION_RULES bullet.
 `folded` = a worker part on a `done` turn published before the final; `after_final` = published after the turn's newest
@@ -1483,7 +1527,32 @@ classified BEFORE any member write:
   OR the member already carries a worker `task.progress` step newer than its turn marker
   (system rows never count - `SYSTEM_PROGRESS_STEPS`/`SYSTEM_PROGRESS_KEYS`).
 - **declared uncovered** = `--uncovered <id>`: left exactly as it is (no event, no transition) for its own answer; it is listed in the caller's `turn_uncovered`. An explicit `--uncovered` beats any coverage.
-- A `routed|running` member that is neither covered nor declared uncovered REFUSES the whole close
+- **held by another live run** (AI-615) = the member's `worker_dispatch_id` is set, differs from the caller's
+  `PA_WORKER_DISPATCH_ID`, and a `<PA_HOME>/worker-pids/*.json` row with that `dispatchId` has a running `pid`
+  (`scripts/_live_runs.py`; anything unreadable or unknown = not held). Within one lane (caller's
+  `PA_WORKER_RESOURCE` = the holder row's `skill`) start order decides: the holder counts only if it started later
+  than the caller. A run's start time is its registry row's `startedAt`, or, for a caller whose row pa removed,
+  `PA_WORKER_STARTED_AT`. An unknown or equal start time = not held, because losing the real answer is worse. A live
+  holder on another lane holds a member whatever the order, as it does against a caller without a dispatch id (a
+  missing or `unknown` lane, pa's name for a run without a resource, proves no other lane: start order decides). Its
+  progress steps are that run's own work, so it is never covered: it stays exactly as it is, does not refuse the
+  close, and is listed in `turn_uncovered` (event payload and printed result) with a stderr line. `--covers <id>`
+  naming it refuses the close; `--covers-all` skips it; `--repair-covers` refuses it; a `--part ... --for <id>`
+  leaves it open.
+- The final close of `--task` itself (PA-10) and a `--part` of it are guarded more narrowly (`final_close=True`): a
+  caller is refused (exit 1, nothing written) only while a live run of its OWN lane that started later holds the task.
+  A holder on another lane, or a missing or `unknown` lane on either side, never blocks it: moving a request to
+  another topic starts a run on another lane while the old run may live on, so either may answer first. The price: a
+  stale run on another lane can still answer before the new one. A caller without a dispatch id (operator,
+  maintenance job, the server's own closes) is never refused a close, and neither is a
+  `--replace-routing-receipt` of a real routing receipt.
+- **Who takes the hold** (PA-58, `keeps_hold`): `task_telemetry.py` stamps the row with the posting run unless a
+  live run already holds it and the poster did not replace it: same or unproven lane and the holder started later;
+  another lane, unless the poster's lane is on the task's topic and the holder's is not (the request was moved); or
+  a poster without a dispatch id. Such a poster still writes its step, but no identity, switch line or heartbeat, and
+  its `task.failed` is refused. Known gap: a newer run in ANOTHER conversation of the same topic is kept off until
+  the old process ends; its next step then takes the hold.
+- A `routed|running` member that is neither covered nor declared uncovered nor held REFUSES the whole close
   (2026-11-09, "it should fail during the reply itself"): `fail()` inside the transaction, so the caller stays
   live and nothing is written (not even the markers). The message names each such id with an
   excerpt of its request and the two exits. A member is NEVER moved to `failed` by the closure any more
@@ -1514,7 +1583,7 @@ no `--summary`) re-closes members the retired behaviour failed as uncovered. Eac
 `failed` with its newest `task.failed` carrying `uncovered: true` and the anchor's `turn_group`,
 be in the anchor's newest `turn_tasks`, and carry that same group as its own newest marker; the anchor must be
 `done`. Any violation refuses the whole call with nothing written. It writes the coverage marker (step =
-`Coverage declared after the fact: <reason>`), then `failed -> done` through `allow_failed_turn_member`
+`Added afterwards: <reason>`), then `failed -> done` through `allow_failed_turn_member`
 with the anchor's answer copied, and moves the ids from `turn_uncovered` to `turn_tasks` on the anchor's
 newest `task.completed` payload. A real dispatch failure (no `uncovered: true`) is never repaired this way.
 
@@ -1897,6 +1966,7 @@ ALL of, per request:
 |---|---|
 | Loopback remote (`127.0.0.1`/`::1`/`::ffff:127.0.0.1`) | `404 {"ok":false,"error":"not found"}` |
 | Loopback `Host` literal (DNS-rebinding guard) | `404 not found` |
+| No `x-forwarded-for`, `x-forwarded-host`, `forwarded` or `tailscale-*` header (`tailscale serve` passes a loopback Host through) | `404 not found` |
 | `pairGateFn` truthy — prod: `pairGateOpen(config)` (`src/pair-gate.ts`): false whenever `ssoAllowlist` is non-empty, because the loopback gates do not hold behind the relay poller or `tailscale serve` | `404 not found` |
 | `pairMintHits` sliding window — 5 POSTs/min/IP | `429 {"ok":false,"error":"rate limited"}` |
 
@@ -1934,9 +2004,28 @@ Secret: get-or-create `~/.pa/voice-inbox/jwt-secret` (`randomBytes(32)`
 base64url, mode 0600); `VOICE_INBOX_JWT_SECRET` overrides it. Rotation =
 delete the file and restart — every session is invalidated and devices
 re-pair. A set `VOICE_INBOX_JWT_SECRET` must be changed instead of the file; the
-secret is cached per process, so any rotation takes effect on restart. There is no per-device sign-out: a leaked token is valid until
-`exp` (≤ `session_ttl_hours`, default 168 h); the audit row's `token_hash` is
-the hook a future revocation check would use.
+secret is cached per process, so any rotation takes effect on restart.
+
+**Revocation (schema v36).** After the signature and claims pass,
+`authenticateSession` also refuses:
+
+- a token named in `session_revocations` (`token_hash` = sha256 of the signed
+  part `header.payload`, so a respelled signature cannot dodge it);
+- a token issued at or before a tenant-wide row (`token_hash` NULL). Issue time
+  is the `iat_ms` claim; older tokens without it use `iat`;
+- a tenant whose `google_email` is set and missing from a NON-EMPTY
+  `sso.allowlist` (case-insensitive). Paired tenants are unaffected.
+
+`POST /api/v1/auth/logout` (authenticated), body `{"everywhere": bool}`
+(default false) → `200 {"ok":true}`; revokes the calling token, or all of the
+tenant's tokens, and closes the matching open websockets. A non-boolean value
+or bad JSON → 400.
+
+**Bodies before sign-in.** `server.ts` buffers at most 64 KB of an `/api/` body
+unless the request carries a valid session, or is a screencast frame ingest with
+the ingest token; beyond it → 413, or 401 when the request names a session that is no
+longer good. The rest of the body is read and dropped, so the answer reaches the sender.
+The shared-limits exchange keeps its own 4 MB.
 
 ## Google SSO login (telegram-elimination WP-01, 2026-11-14)
 
@@ -1946,7 +2035,13 @@ is absent the ONLY traces are the unmounted endpoint's cloaked 404 and the
 unused schema columns — zero upgrade change.
 
 - `GET /api/v1/auth/sso/google/start` — pre-auth, NOT loopback-gated (remote
-  and relay sign-ins are the point), 5/min/IP. Answers the exact 404
+  and relay sign-ins are the point), 5/min per visitor: relay traffic is keyed
+  `relay:<cf-connecting-ip>` (an IPv6 address by its /64), direct traffic
+  `direct:<socket address>`; each way in also stops at six visitors' worth (30/min).
+  The pair exchange and pass door use the same key and ceiling.
+  Sets `vi_sso_<state>` (HttpOnly, SameSite=Lax, Path=/api/v1/auth, 10 min,
+  Secure on https origins); the login callback refuses a browser without the
+  matching cookie and leaves the row pending. Answers the exact 404
   fall-through body while unconfigured. The Host header must exactly match
   one configured `redirect_origins` authority (403 `origin not allowed`
   otherwise); the match builds `redirect_uri = <origin>/api/v1/auth/callback`.
@@ -2599,6 +2694,8 @@ Schema: `conversation_meta.forked_from TEXT` — v30, additive and nullable (`mi
 
 **Seed.** After `createTask` and BEFORE the route entry exists (routes.ts — routing never sees a fork without its seed): `seedForkConversation` (ledger.ts) writes lineage, a title and a recap. Recap, in both naming cases: `Forked from "<parent title>". <parent recap, if any>` (straight double quotes, trimmed), or `Forked from an earlier conversation. <parent recap, if any>` when the parent has no title; `recap_updated_at` stays NULL, so the first answer may rewrite it freely. Title, operator-named (`fork_title` given): a title equal to the parent's verbatim keeps `title_updated_at` NULL and sets no `recap_refresh_at`; a different title stamps `title_updated_at` = now (the sticky gates then protect it like any operator rename) and sets `recap_refresh_at` = now. Title, unnamed (`fork_title` absent): `provisionalForkTitle(parentTitle, requestText)` — `Fork: <request text>` (whitespace collapsed) when the typed text is non-empty, else `Fork: <parent title>`, else `Fork`; cut to 60 characters at the last space at or before character 59 with a trailing `…` (total at most 60) — with `title_updated_at` and `recap_refresh_at` both NULL, so the fork's first answer renames it. A voice create has no transcript yet, so it takes the parent-title form. `seedForkNotes` (thread-notes-store.ts) writes a lineage note FIRST — automatic, pinned, locked, carrying the parent's full-record lookup line (`Forked from: "<parent title>"` + the `lookupLine` text) — then copies the parent's active notes; a member tenant's lineage note carries her tenant-filtered lookup line. No seed writer moves `conversation_meta.updated_at` on an existing row (the needs-you freshness of `next_action`).
 
+**Provisional feedback name (2026-12-28).** A feedback thread's title is PROVISIONAL while it starts with `Feedback: ` and `title_updated_at` is NULL: `route_task.py` seeds `Feedback: <topic> — <clipped request>` (one prefix only) and leaves the stamp NULL when it wrote the title itself. The feedback ROOT turn's framing carries `FEEDBACK_TITLE_RULE` ahead of `FEEDBACK_TURN_CONTRACT`, asking the worker for a curated name. The first non-initial write that starts with `Feedback: ` and differs from the stored placeholder, through any worker script's `set_conversation_meta`, passes the age, containment and flip gates and stamps the column; the normal gates protect it afterwards. The placeholder sent back writes neither title nor stamp, even with `--revise-summary` or `--repair-title`. A worker close (`task_complete.py --task` with `PA_WORKER_DISPATCH_ID`, not `--glance` or `--replace-routing-receipt`) on a still-provisional conversation is refused, writing nothing, unless `--title` is a new `Feedback: <topic> — <ask>` of at most 60 characters; the refusal is also printed plain on stderr, because the JSON line escapes the em dash. The API reroute render and the TypeScript `setConversationMeta` carry neither the rule nor the bypass.
+
 **Routing.** pa `voice-inbox-typed-route-action.ts`: a fork ROOT takes its own arm BEFORE the keyword pin and the placement brain — it routes to the parent ROOT's `routed_to` (else the default place; a folded lane retargets to the chat bucket so the fork is placed, never failed), basis `fork` / `brain-fork` (the placement carry), and is NEVER given `--continues` — a join would merge the fork back into its parent. The lineage read is fail-open: only a ROOT consults `conversation_meta`, and a ledger older than v30 has no such column, so every task then reads "not a fork" and the pre-v30 path serves untouched.
 
 **Framing.** `FORK_TURN_CONTRACT` (byte-twin in `scripts/route_task.py` and `src/bridge-writer.ts`, pinned byte-equal by `sync-twins.test.ts`): the fork's FIRST turn is briefed from the PARENT and carries the fork framing; the `{work_contract}` slot keeps the standing work order. `route_text_max_for_framing` earns back `len(FORK_TURN_CONTRACT)` (conversation-briefing.ts, the same `ROUTE_TEXT_MAX` ceiling). The self-reroute hand-off folds the parent's lookup line into the framing. Later turns of a fork are ordinary turns — the lineage reaches them through the notes digest.
@@ -2619,3 +2716,13 @@ Schema: `conversation_meta.forked_from TEXT` — v30, additive and nullable (`mi
 - A new non-empty note on a `done` answer rewrites `result_summary`/`result_short` of that task with a tool-less model call (`src/answer-rewrite.ts`), clearing `result_structured`. It only reshapes what the answer says.
 - The first text is kept in `$PA_HOME/answer-rewrites/<task>.json`; `DELETE /api/v1/tasks/:id/rewrite` puts it back (409 when there is none).
 - Task entries carry `answer_rewrite {state, rewritten, note}` once a rewrite was asked for; state is `working|done|needs-work|unchanged|failed|restored` (`working` older than 5 min reads `failed`).
+
+## Answer versions (2026-12-25)
+
+- A new version of an answer is an ordinary task of the same conversation, linked to the task it replaces by an event-payload key: `revises: {task_id, kind: edit|tweak, by: operator|brain}`; `task_id: null` = a message of its own. The newest one wins. No schema change.
+- Writers: `createTask` on `task.received` (the operator's pick), `route_task.py --revises <task>` on `task.routed` (the assistant's decision), `detachRevision` on a step-less `task.progress` marker (undo). Reader: `revisionLinkOf` (`src/answer-versions.ts`), `revision_link` in `route_task.py`.
+- `POST /api/v1/tasks` (JSON and multipart): `revises` = `last` | a task id | `none`, `revise_kind` = `edit` | `tweak`; needs `continues`. 409 while the conversation has live work, 404 for a task outside it. An edit gets copies of the original's attachments.
+- `POST /api/v1/tasks/:id/detach` makes a version its own message; 409 when it is not one.
+- Conversation detail: `answer_versions: true` (the client shows the controls only then) and `revises` on a task that is a version.
+- With no pick, placement asks one quick choice (`pa/src/lib/model-router/revision-classify.ts`): a new version only at 0.75 confidence or more; anything else, no answer in 12 s, a message over 1,200 characters, live work or a machine-written turn is a new turn.
+- What later turns and shares read (`currentTurns`): the newest answered version, with its composed words (each update after `Update: `).

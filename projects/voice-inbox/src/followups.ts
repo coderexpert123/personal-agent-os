@@ -223,7 +223,8 @@ export const ACTION_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 // --- the public shape the PWA renders ------------------------------------------------------
 
-/** Turn parts (2026-11-30): where an answered Ask renders — answer_json.channel. */
+/** Turn parts (2026-11-30): where an answered Ask renders — answer_json.channel.
+ *  `line` is historic: stored rows carry it, nothing writes it (2026-12-28). */
 export type AskChannel = 'ack' | 'line' | 'part' | 'not_found';
 export const ASK_CHANNELS: readonly AskChannel[] = ['ack', 'line', 'part', 'not_found'];
 

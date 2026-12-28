@@ -176,7 +176,9 @@ export interface VoiceRunningStamp {
  *  hop stamped the OUTER dispatch's model. stamp.env is the sole writer of hop
  *  identity: this base strips every hop-owned provenance key before stamp.env
  *  spreads over it. */
-const HOP_PROVENANCE_ENV_KEYS = ['PA_WORKER_CLI', 'PA_WORKER_MODEL', 'PA_WORKER_EFFORT'] as const;
+const HOP_PROVENANCE_ENV_KEYS = [
+  'PA_WORKER_CLI', 'PA_WORKER_MODEL', 'PA_WORKER_EFFORT', 'PA_WORKER_STARTED_AT',
+] as const;
 
 function hopStampBaseEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };

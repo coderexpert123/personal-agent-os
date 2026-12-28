@@ -2,12 +2,15 @@ import './test-env-guard.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'child_process';
-import { writeFile, mkdir } from 'fs/promises';
+import { writeFile, mkdir, readFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { createTempPaHome, createTempSecrets, cleanup } from './helpers.js';
-import { executeWorker, selectKillTargets, _setOrphanSweepDepsForTest } from '../src/workers.js';
-import { isProcessAlive } from '../src/worker-pids.js';
+import { createTempPaHome, createTempSecrets, createTempConfig, cleanup } from './helpers.js';
+import { executeWorker, runWithFailover, clearRateLimitCache, selectKillTargets, _setOrphanSweepDepsForTest, WORKER_ALREADY_ACTIVE_ERROR } from '../src/workers.js';
+import { _setLadderLivenessForTest } from '../src/worker-exec.js';
+import { isProcessAlive, listWorkerPids } from '../src/worker-pids.js';
+import { getProcessSnapshot } from '../src/process-tree.js';
+import { flushLog } from '../src/lib/log.js';
 import type { WorkerConfig } from '../src/types.js';
 
 describe('selectKillTargets (pure)', () => {
@@ -127,5 +130,145 @@ describe('AI-112: kill reaches tracked descendants, not just the wrapper', { con
       _setOrphanSweepDepsForTest(null);
       try { standIn.kill('SIGKILL'); } catch { /* already dead — expected */ }
     }
+  });
+});
+
+/** A real worker that ignores SIGTERM (or not) and a child of it that always
+ *  ignores SIGTERM. The child holds none of the worker's pipes, so nothing but
+ *  a kill ends it. The worker prints 'ready' (restarting its idle timer) only
+ *  once the child is up, and writes both pids for the test to read. */
+async function writeFamily(name: string, onTerm: 'ignore' | 'die'): Promise<{ script: string; pids: () => Promise<number[]> }> {
+  const pidFile = join(scriptDir, `${name}.pids`);
+  const child = await writeScript(`${name}-child.js`, `
+process.on('SIGTERM', () => {});
+require('fs').writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify([process.ppid, process.pid]));
+setInterval(() => {}, 1000);
+`);
+  const script = await writeScript(`${name}.js`, `
+${onTerm === 'ignore' ? "process.on('SIGTERM', () => {});" : ''}
+require('child_process').spawn(process.execPath, [${JSON.stringify(child)}], { stdio: 'ignore' });
+const t = setInterval(() => {
+  if (!require('fs').existsSync(${JSON.stringify(pidFile)})) return;
+  clearInterval(t);
+  process.stdout.write('ready');
+}, 20);
+setInterval(() => {}, 1000);
+`);
+  return { script, pids: async () => JSON.parse(await readFile(pidFile, 'utf8')) as number[] };
+}
+
+const sigkill = (pid: number): void => { try { process.kill(pid, 'SIGKILL'); } catch { /* already dead */ } };
+
+describe('PA-10: a timed-out worker is dead before its replacement starts', { concurrency: false, skip: process.platform === 'win32' && 'POSIX signals' }, () => {
+  let family: { script: string; pids: () => Promise<number[]> } | undefined;
+
+  beforeEach(() => {
+    clearRateLimitCache();
+    // A worker with a live child is extended for ever; these are stuck ones.
+    _setLadderLivenessForTest({ hasChildProcesses: async () => false });
+  });
+  afterEach(async () => {
+    _setLadderLivenessForTest(null);
+    _setOrphanSweepDepsForTest(null);
+    for (const pid of await family?.pids().catch(() => []) ?? []) sigkill(pid);
+    family = undefined;
+  });
+
+  /** Times out the family through the real failover; the second worker records
+   *  which of the first one's pids it finds alive as its first act. */
+  async function aliveWhenReplacementStarts(input: 'arg' | 'stdin-text', onTerm: 'ignore' | 'die'): Promise<unknown> {
+    family = await writeFamily('first', onTerm);
+    const seen = join(scriptDir, 'seen.json');
+    const second = await writeScript('second.js', `
+const fs = require('fs');
+const alive = JSON.parse(fs.readFileSync(${JSON.stringify(join(scriptDir, 'first.pids'))}, 'utf8')).filter((p) => {
+  try { process.kill(p, 0); return true; } catch { return false; }
+});
+fs.writeFileSync(${JSON.stringify(seen)}, JSON.stringify(alive));
+process.stdout.write('replacement answer');
+`);
+    await createTempConfig(tempDir, [
+      { name: 'w1', command: 'node', args: [family.script], check: 'echo ok', priority: 1, input_mode: input },
+      { name: 'w2', command: 'node', args: [second], check: 'echo ok', priority: 2 },
+    ]);
+    const { result, worker } = await runWithFailover('unused', {
+      timeout: 60, idleTimeout: 2, resource: `pa10-${input}-${process.pid}`,
+    });
+    assert.equal(worker, 'w2', `the replacement must have answered, got ${JSON.stringify(result)}`);
+    assert.ok(result.output.includes('replacement answer'));
+    return JSON.parse(await readFile(seen, 'utf8'));
+  }
+
+  it('a worker and a child that both ignore SIGTERM', async () => {
+    assert.deepEqual(await aliveWhenReplacementStarts('arg', 'ignore'), [], 'pids of the first worker still alive when the second started');
+  });
+
+  it('a stdin worker (no process group) whose child outlives it', async () => {
+    assert.deepEqual(await aliveWhenReplacementStarts('stdin-text', 'die'), [], 'pids of the first worker still alive when the second started');
+  });
+
+  it('the same with a process list that takes 1.5 s: the child is still found', async () => {
+    _setOrphanSweepDepsForTest({ getProcessSnapshot: async (fresh) => {
+      await new Promise((r) => setTimeout(r, 1_500));
+      return getProcessSnapshot(undefined, fresh);
+    } });
+    assert.deepEqual(await aliveWhenReplacementStarts('stdin-text', 'die'), [], 'pids of the first worker still alive when the second started');
+  });
+
+  it('a polite exit during the wait: reported at once, dead, and still a failure', async () => {
+    const pidFile = join(scriptDir, 'polite.pid');
+    const script = await writeScript('polite.js', `
+process.on('SIGTERM', () => setTimeout(() => { process.stdout.write('late answer', () => process.exit(0)); }, 400));
+require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.stdout.write('ready');
+setInterval(() => {}, 1000);
+`);
+    let last = 0;
+    _setLadderLivenessForTest({ hasChildProcesses: async () => { last = Date.now(); return false; } }); // asked right before the kill
+    const result = await executeWorker(makeWorker({ args: [script] }), '', { timeout: 30, idleTimeout: 1.5, resource: `pa10-polite-${process.pid}` });
+    const waitedMs = Date.now() - last;
+    assert.equal(isProcessAlive(Number(await readFile(pidFile, 'utf8'))), false, 'the worker must be dead when its result arrives');
+    assert.ok(waitedMs < 2500, `a polite exit must not cost the whole grace, waited ${waitedMs}ms`);
+    assert.equal(result.success, false, 'exit code 0 after the kill does not make it a success');
+    assert.match(result.error ?? '', /idle timeout/);
+    assert.equal(result.output, 'ready');
+  });
+
+  it('a survivor keeps the registry row, is logged, and blocks a second worker on the same resource', async () => {
+    family = await writeFamily('survivor', 'ignore');
+    let childPid = 0;
+    // Everything but the child really dies: the wrapper is gone, its child is not.
+    _setOrphanSweepDepsForTest({ killProcessTree: (pid: number) => { if (pid !== childPid) sigkill(pid); } });
+    _setLadderLivenessForTest({ hasChildProcesses: async () => { childPid = (await family!.pids())[1]; return false; } });
+    const resource = `pa10-survivor-${process.pid}`;
+    const worker = makeWorker({ args: [family.script] });
+
+    const result = await executeWorker(worker, '', { timeout: 30, idleTimeout: 1.5, resource });
+    assert.equal(result.success, false);
+    assert.equal(isProcessAlive(childPid), true, 'precondition: the child survived');
+
+    const row = (await listWorkerPids()).find((e) => e.skill === resource);
+    assert.ok(row, 'the row must stay while something of the worker is alive');
+    await flushLog();
+    const errors = (await readFile(join(tempDir, 'app.log.jsonl'), 'utf8')).split('\n').filter(Boolean)
+      .map((l) => JSON.parse(l)).filter((e) => e.module === 'worker-exec' && e.level === 'error');
+    assert.deepEqual(errors.map((e) => e.survivors), [[childPid]]);
+
+    // The duplicate guard reads the same row.
+    const again = await executeWorker(worker, '', { timeout: 30, idleTimeout: 1.5, resource });
+    assert.equal(again.error, WORKER_ALREADY_ACTIVE_ERROR);
+  });
+
+  it('a process snapshot that never answers delays the result by a bounded time', async () => {
+    family = await writeFamily('blind', 'ignore');
+    let last = 0;
+    _setLadderLivenessForTest({ hasChildProcesses: async () => { last = Date.now(); return false; } });
+    _setOrphanSweepDepsForTest({ getProcessSnapshot: () => new Promise(() => {}) });
+    const resource = `pa10-blind-${process.pid}`;
+    const result = await executeWorker(makeWorker({ args: [family.script] }), '', { timeout: 30, idleTimeout: 1.5, resource });
+    const waitedMs = Date.now() - last;
+    assert.equal(result.success, false);
+    assert.ok(waitedMs < 7000, `bounded at about 6s, waited ${waitedMs}ms`);
+    assert.ok((await listWorkerPids()).some((e) => e.skill === resource), 'unconfirmed: the row stays');
   });
 });

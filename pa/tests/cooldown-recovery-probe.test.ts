@@ -13,6 +13,8 @@ import './test-env-guard.js';
 
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFile } from 'fs/promises';
+import { join } from 'path';
 import { createTempPaHome, createTempSecrets, cleanup } from './helpers.js';
 import { findJob } from '../src/lib/maintenance/registry.js';
 import {
@@ -136,6 +138,21 @@ describe('cooldown-recovery-probe run behavior', () => {
     assert.equal(after['probew'], undefined, 'bare cooldown cleared');
     assert.equal(after[modelCooldownKey('probew', 'glm-x')], undefined, 'model bench cleared');
     assert.equal(r.detail && (r.detail as any).probed?.probew?.outcome, 'cleared');
+  });
+
+  it('the default probe gives a worker with no secret_allowlist no secrets.env key', async () => {
+    await createTempSecrets(tempDir, 'PROBE_API_KEY=k\n');
+    await recordRateLimit('probew', 120, 'usage limit', 'usage-limit-session');
+    const script = join(tempDir, 'probe-env.js');
+    await writeFile(script, 'process.stdout.write(process.env.PROBE_API_KEY === undefined ? "OK" : "");', 'utf8');
+    process.env.PROBE_API_KEY = 'k'; // inherited by the host too
+    try {
+      const worker = makeWorker({ command: 'node', args: [script] });
+      const r = await runCooldownRecoveryProbe({ now: Date.now(), everyMs: 3_600_000 }, deps([worker]));
+      assert.equal((r.detail as any)?.probed?.probew?.outcome, 'cleared');
+    } finally {
+      delete process.env.PROBE_API_KEY;
+    }
   });
 
   it('PROBE-C2: a failed probe keeps the cooldown and records the attempt', async () => {

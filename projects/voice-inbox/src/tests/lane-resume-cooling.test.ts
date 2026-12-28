@@ -79,7 +79,7 @@ function writeClaudeSession(): void {
   const workdir = join(dir, 'topic-brains', LANE);
   const p = sessionResume.claudeSessionPath(SESSION_ID, workdir);
   mkdirSync(join(p, '..'), { recursive: true });
-  writeFileSync(p, '{}\n', 'utf8');
+  writeFileSync(p, '{"type":"assistant","message":{"model":"claude-x","content":[]}}\n', 'utf8');
 }
 
 function resumeFixture(over: Partial<LaneResume> = {}): LaneResume {
@@ -196,7 +196,7 @@ describe('lane resume consults worker availability (WP2c)', () => {
     // zclaude is claude-family: the SAME transcript path serves its session file.
     const siblingPath = sessionResume.claudeSessionPath(SIBLING_SESSION, join(dir, 'topic-brains', LANE));
     mkdirSync(join(siblingPath, '..'), { recursive: true });
-    writeFileSync(siblingPath, '{}\n', 'utf8');
+    writeFileSync(siblingPath, '{"type":"assistant","message":{"model":"claude-x","content":[]}}\n', 'utf8');
     assert.equal(await rateLimits.isWorkerCoolingDown('claude'), true, 'fixture sanity: the bench is active');
     assert.equal(await rateLimits.isWorkerCoolingDown('zclaude'), false, 'fixture sanity: the sibling is healthy');
 

@@ -195,6 +195,8 @@ export interface AuthRequestRow {
   auth_id: string | null;
   answer_pointer: string | null;
   delivered_at: string | null;
+  /** Login rows: the value of the cookie set on the browser that started the sign-in. */
+  browser_nonce?: string;
 }
 
 function authRequestsDir(): string {
@@ -260,6 +262,7 @@ export function writeAuthRequestRow(row: AuthRequestRow): void {
     auth_id: row.auth_id,
     answer_pointer: row.answer_pointer,
     delivered_at: row.delivered_at,
+    ...(row.browser_nonce !== undefined ? { browser_nonce: row.browser_nonce } : {}),
   };
   const target = authRequestPath(row.request_id);
   const tmp = `${target}.tmp`;

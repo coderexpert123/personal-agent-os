@@ -23,6 +23,12 @@ public class BootReceiver extends BroadcastReceiver {
     } catch (Exception e) {
       Log.w("VoiceInbox", "boot start refused", e);
     }
+    // "Hey buddy" goes on listening after a restart or an update.
+    try {
+      WakeService.afterBoot(context);
+    } catch (Exception e) {
+      Log.w("VoiceInbox", "wake: boot start refused", e);
+    }
     // Re-assert USB + wireless debugging (silent no-op without the pm grant).
     DevAccess.ensureDebugging(context);
   }

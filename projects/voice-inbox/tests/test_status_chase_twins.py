@@ -48,7 +48,7 @@ CHASE_FILLER_SOURCE = (
 )
 CHASE_EXACT_ONLY = ("update", "updates")
 
-SUMMARY_SUPERSEDED = "Superseded by a newer request in this conversation."
+SUMMARY_SUPERSEDED = "Replaced by a newer message"
 SERIAL_CONFIG = "voice_inbox:\n  inbox_topic: 0_0\n"
 
 

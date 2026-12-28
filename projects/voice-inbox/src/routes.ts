@@ -70,9 +70,12 @@ import {
   createDictation,
   readDictation,
   generateId,
+  dictationRawText,
 } from './dictation-store.js';
 import {
   buildTargetInjectionTextWithBriefing,
+  effectiveFeedbackRef,
+  resolveFeedbackRef,
   ledgerPathOf,
   lookupLine,
 } from './conversation-briefing.js';
@@ -88,7 +91,7 @@ import {
   watchHeldVoiceAnswer,
 } from './voice-answer.js';
 import { conversationIsBusy, conversationLaneKey, type FollowupActionName, type FollowupEngine } from './followup-engine.js';
-import { ACTION_ID_RE, FOLLOWUP_REQUESTED, findFollowupAction, getFollowup, listConversationFollowups, publicFollowup, recordFollowupAction, transitionFollowup, type FollowupRequested, type FollowupRow } from './followups.js';
+import { ACTION_ID_RE, FOLLOWUP_REQUESTED, FOLLOWUP_TERMINAL_STATES, findFollowupAction, getFollowup, listConversationFollowups, publicFollowup, recordFollowupAction, transitionFollowup, type FollowupRequested, type FollowupRow } from './followups.js';
 import { projectTurnParts } from './turn-parts.js';
 import type { ThreadNotesEngine } from './thread-notes-engine.js';
 import {
@@ -109,6 +112,7 @@ import {
 } from './thread-notes-store.js';
 import { parseFlag, readFlag, saveFlag } from './answer-flags.js';
 import { restoreAnswer, rewriteView, startRewrite, type RewriteModel } from './answer-rewrite.js';
+import { countRevisionTasks, currentTurns, detachRevision, isRevisionMarker, lastAnsweredTask, revisionLinkOf, editedMessages, type RevisionPick } from './answer-versions.js';
 import { clearDoneTodos, createTodo, deleteTodo, listTodos, setTodo, TodoError, TODO_SHORT_MAX } from './todos.js';
 import { kickEngine } from './bridge-writer.js';
 import {
@@ -155,6 +159,7 @@ import {
   listEvents,
   TERMINAL_TASK_STATES,
   listInputRequests,
+  listPendingInputRequestTaskIds,
   listCancellableTasks,
   listArmedScheduledCallbacks,
   clearConversationScheduledCallbacks,
@@ -190,6 +195,9 @@ import {
   createSession,
   exchangePairingCode,
   authenticateSession,
+  bearerToken,
+  revokeSessions,
+  sessionTokenHash,
   resolveSsoTenant,
 } from './identity.js';
 import { mintOauthAuthUrl, pollOauthResolutions, readSecretKey } from './oauth-mint.js';
@@ -202,10 +210,13 @@ import {
 import { getSystemStatus, type SystemStatus } from './system-status.js';
 import { readKnowledgeBaseFor, type KbRoots } from './kb.js';
 import { auditReveal, isValidPasswordService, listPasswords, revealPassword } from './settings-passwords.js';
+import { extrasInstalled, listExtras, setExtra } from './settings-extras.js';
+import { cleanDictation } from './dictation-cleanup.js';
 import { totpSnapshot } from './settings-totp.js';
 import {
   applyModelPrefsBody,
   buildSettingsModelsSnapshot,
+  type SettingsModelSignin,
   readBrainView,
   isCliEnabled,
   isModelEnabled,
@@ -214,6 +225,7 @@ import {
   readModelPrefs,
   readModelRoster,
   type SettingsModelsSnapshot,
+  canSignIn,
 } from './settings-models.js';
 import type { ScreencastStore } from './screencast-store.js';
 import type { ScreencastInputStore } from './screencast-input-store.js';
@@ -222,6 +234,7 @@ import { handleFrameTicketRoute } from './frame-ticket-route.js';
 import { handlePhoneRoute, handlePhoneSummary, phoneQueueDir, repinPhoneLink } from './phone-remote-route.js';
 import { defaultLiveDeps, handleVoiceLiveRoute, liveDir } from './live-mode-route.js';
 import type { LiveOutcome } from './live-mode.js';
+import { defaultVoiceDeps, handleLiveVoice, warmVoice } from './live-voice.js';
 import { createCommandPalette } from './command-palette.js';
 import { createClientLogger, formatClientLogLine } from './client-log.js';
 import { handleDoctorRun, handleDoctorStatus, type DoctorDeps } from './doctor.js';
@@ -291,7 +304,7 @@ function publicEvent(e: LedgerEventRow): PublicEventRow {
  * names the lane, worker_dispatch_id names the dispatch. steer_mode DOES
  * leave — it is operator-set metadata the PWA renders.
  * The v16 router_* metadata fields flow through this rest-spread — they are
- * AUTHENTICATED-ONLY surface and are dropped by publicShareTask below. */
+ * AUTHENTICATED-ONLY surface: publicShareTask below never names them. */
 function publicTask(row: TaskRow) {
   const { worker_resource: _dropResource, worker_dispatch_id: _dropDispatch, ...rest } = row;
   return rest;
@@ -339,20 +352,6 @@ function isTooShortFailure(db: Database.Database, tenantId: string, row: Convers
   } catch {
     return false;
   }
-}
-
-// §3 of the feedback spec (2026-09-13): level resolution. A feedback task
-// whose `feedback_about` names a mid-conversation task renders task-level
-// framing; a conversation root (or an unknown id) renders conversation-level.
-// Title comes from conversation_meta of the resolved conversation.
-function resolveFeedbackRef(db: Database.Database, tenantId: string, about: string): FeedbackRef {
-  const refTask = getTask(db, tenantId, about);
-  if (refTask && refTask.conversation_id !== about) {
-    const meta = getConversationMeta(db, tenantId, refTask.conversation_id);
-    return { about, title: meta?.title ?? null, level: 'task', conversationId: refTask.conversation_id };
-  }
-  const meta = getConversationMeta(db, tenantId, about);
-  return { about, title: meta?.title ?? null, level: 'conversation', conversationId: about };
 }
 
 /** A conversation summary row plus its too_short flag (AI-223 — see isTooShortFailure), and (t-3, 2026-09-18)
@@ -458,7 +457,8 @@ function detailInputRequest(r: InputRequestRow, answersDir: string): Record<stri
     let text = 'answered';
     if (ANSWER_TEXT_KINDS.has(r.kind) && r.answer_pointer) {
       try {
-        const pointer = resolve(r.answer_pointer);
+        // Found by the ids, not the stored pointer, which may name a path of another machine.
+        const pointer = resolve(answersDir, r.task_id, `${r.request_id}.txt`);
         if (pointer.startsWith(resolve(answersDir) + sep)) {
           text = readFileSync(pointer, 'utf8').slice(0, ANSWER_TEXT_MAX);
         }
@@ -470,47 +470,13 @@ function detailInputRequest(r: InputRequestRow, answersDir: string): Record<stri
 }
 
 /**
- * AI-227: the public share view's task shaping — strictly stricter than
- * `publicTask` above. Drops everything internal-routing-shaped
- * (`tenant_id`, `routed_to`, `routing_reason`, `worker_resource`,
- * `worker_dispatch_id`) since an unauthenticated viewer must never learn
- * which tenant, chat, or worker lane a conversation belongs to.
- * Schema v16: the six `router_*` metadata columns join the drop list —
- * `router_target` is routing internals of exactly the class AI-227 drops
- * (a `routed_to`-shaped conversation id), and the rest are worker-selection
- * internals an unauthenticated viewer has no business seeing.
+ * AI-227: the public share view's task shaping. An ALLOW-list of exactly what
+ * public/share.js reads, so a new column stays private until it is named here.
+ * No events: share.js reads none, and they carry device, worker and lane data.
  */
 function publicShareTask(task: TaskRow): Record<string, unknown> {
-  const {
-    tenant_id: _dropTenant,
-    routed_to: _dropRoutedTo,
-    routing_reason: _dropRoutingReason,
-    worker_resource: _dropResource,
-    worker_dispatch_id: _dropDispatch,
-    last_heartbeat_at: _dropLastHeartbeat,
-    router_decision: _dropRouterDecision,
-    router_placement: _dropRouterPlacement,
-    router_target: _dropRouterTarget,
-    router_steer: _dropRouterSteer,
-    router_steer_by: _dropRouterSteerBy,
-    router_effort_proj: _dropRouterEffortProj,
-    router_failovers: _dropRouterFailovers,
-    router_confidence: _dropRouterConfidence,
-    router_decline: _dropRouterDecline,
-    router_resume: _dropRouterResume,
-    // Schema v24 (operator model select, 2026-11-13): this is an EXPLICIT
-    // destructure — every UNLISTED field leaks to the public page. The
-    // conversation's pick (manual_select) and the serving turn's honored
-    // word (router_operator_select) are worker-selection internals of
-    // exactly the class this drop-list exists for (SPEC correction 10).
-    // Schema v31 (prompt-model-steering, 2026-12-06): the bare-pick
-    // model-source word (router_model_source) joins them — same class.
-    manual_select: _dropManualSelect,
-    router_operator_select: _dropRouterOperatorSelect,
-    router_model_source: _dropRouterModelSource,
-    ...rest
-  } = task;
-  return rest;
+  const { task_id, state, created_at, request_text, result_summary, result_short } = task;
+  return { task_id, state, created_at, request_text, result_summary, result_short };
 }
 
 /** WP-L recheck F1 (2026-11-06): the one label for a machine-written turn's
@@ -521,26 +487,6 @@ function publicShareTask(task: TaskRow): Record<string, unknown> {
  *  REPLACED by the turn's trigger (or this label), so the prompt never
  *  leaves the server. */
 const SYSTEM_TURN_LABEL = 'Automatic follow-up';
-
-/**
- * AI-227: task.routed / task.rerouted event payloads carry `routed_to` /
- * `from` / `to` / `reason` (see contracts.ts's TaskRoutedPayload /
- * TaskReroutedPayload) — routing internals the spec's overview explicitly
- * forbids on the public share view alongside the row-level `routed_to`
- * column. The spec's WP2 mechanical instruction names plain `publicEvent`
- * for turn assembly, but that passes the raw payload through and would leak
- * exactly what the overview forbids; this wrapper is the deviation that
- * keeps the two consistent — see the builder report for AI-227 WP2.
- */
-const SHARE_ROUTING_EVENT_KINDS: ReadonlySet<string> = new Set(['task.routed', 'task.rerouted']);
-
-function publicShareEvent(e: LedgerEventRow): PublicEventRow {
-  const base = publicEvent(e);
-  if (SHARE_ROUTING_EVENT_KINDS.has(e.kind)) {
-    return { ...base, payload: {} };
-  }
-  return base;
-}
 
 /**
  * AI-227: the public share view's input-request shaping. A pending request
@@ -934,6 +880,8 @@ export interface ApiResponse {
   /** When present, server.ts serves this HTML verbatim and ignores `body`
    * (C1 — the callback's phone-facing landing page, §3.5). */
   html?: string;
+  /** Extra response headers (the sign-in cookie). */
+  headers?: Record<string, string>;
   /** When present, server.ts streams this file verbatim and ignores `body`
    * (the original-recording playback route). `downloadName`, when present,
    * makes server.ts send a Content-Disposition attachment header so the
@@ -943,10 +891,15 @@ export interface ApiResponse {
   /** When present, server.ts writes these bytes verbatim with the given
    * content-type + no-store and ignores `body` (AI-246: the live-screencast
    * frame pull — a raw in-memory JPEG, never a file). */
-  buffer?: { data: Buffer; contentType: string };
+  buffer?: { data: Buffer; contentType: string; headers?: Record<string, string> };
 }
 
 export interface RouteDeps {
+  /** Claude's own sign-in for Settings, Models: read it, and raise its sign-in card on a tap. */
+  claudeSignin?: { read: () => Promise<SettingsModelSignin | null> };
+  /** Starts an assistant's sign-in for a tap; its card arrives in the inbox. Never
+   *  imported here, so a test cannot fall through to a real sign-in. */
+  startSignin?: (worker: string) => Promise<{ spawned: boolean; reason?: string }>;
   /** The flags on answers (answer-flags.ts); PA_HOME/answer-flags.jsonl by default. */
   answerFlagsPath?: string;
   /** Where rewritten answers keep their first text, and the model that rewrites
@@ -1050,6 +1003,8 @@ export interface RouteDeps {
    *  arm (`cr-XXXXXXXX`). When provided it replaces the real
    *  `condition_resume.py resolve … cancelled` spawn; fail-open either way. */
   cancelScheduledFn?: (crId: string) => Promise<void>;
+  /** Sign-out: close the live sockets of one revoked token, or (null) of the whole tenant. */
+  onSessionsRevoked?: (tenantId: string, tokenHash: string | null) => void;
 }
 
 export const UNAUTHORIZED = { ok: false, error: 'unauthorized' } as const;
@@ -1101,6 +1056,48 @@ function hostPartOf(hostHeader: string): string {
   return trimmed.split(':')[0];
 }
 
+/** Headers a proxy adds (`tailscale serve` among them); a request made on this box has none. */
+function cameThroughProxy(headers: ApiRequest['headers']): boolean {
+  return Object.keys(headers).some(
+    (name) => ['x-forwarded-for', 'x-forwarded-host', 'forwarded'].includes(name) || name.startsWith('tailscale-')
+  );
+}
+
+/** Limiter key for the pre-auth routes: relay traffic apart from direct, per
+ *  visitor. Cloudflare sets cf-connecting-ip on the relay leg. A tailnet client
+ *  can forge the relay stamp and that header, but `tailscale serve` marks it. */
+function rateKeyOf(req: ApiRequest): string {
+  const via = edgeFactsOf(req.headers).via;
+  const served = Object.keys(req.headers).some((n) => n === 'x-forwarded-host' || n.startsWith('tailscale-'));
+  const visitor = via === 'relay' && !served ? headerOf(req.headers, 'cf-connecting-ip') : undefined;
+  return `${via}:${visitor ? visitorNetwork(visitor) : req.remoteAddress ?? 'unknown'}`;
+}
+
+/** An IPv6 visitor holds a whole /64: count the network, not the address. */
+function visitorNetwork(ip: string): string {
+  if (!ip.includes(':')) return ip;
+  const [head, tail] = ip.toLowerCase().split('::').map((half) => half.split(':').filter(Boolean));
+  const groups = tail ? [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), ...tail] : head;
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '')).join(':');
+}
+
+/** Sliding window per visitor, plus a ceiling of six visitors' worth for all of
+ *  one way in, so changing addresses buys no endless tries, rows or map entries. */
+function overRateLimit(hits: Map<string, number[]>, key: string, limit: number, windowMs: number, nowMs: number): boolean {
+  const via = key.slice(0, key.indexOf(':') + 1);
+  let all = 0;
+  for (const [k, times] of hits) {
+    const recent = times.filter((t) => nowMs - t < windowMs);
+    if (recent.length === 0) hits.delete(k);
+    else hits.set(k, recent);
+    if (k.startsWith(via)) all += recent.length;
+  }
+  const mine = hits.get(key) ?? [];
+  if (mine.length >= limit || all >= limit * 6) return true;
+  hits.set(key, [...mine, nowMs]);
+  return false;
+}
+
 /** Strip the scheme (and any trailing slash) from a configured
  *  `sso_redirect_origins` entry, leaving its authority — scheme + host +
  *  port, lowercased — for the exact-match Host comparison on the SSO start
@@ -1128,9 +1125,9 @@ export function errorBody(status: number, error: string): ApiResponse {
   return { status, body: { ok: false, error } };
 }
 
-/** 400 for a validateInputAnswer refusal; carries its plain-words `message`. */
-function answerRefusal({ error, message }: { error: string; message?: string }): ApiResponse {
-  return { status: 400, body: { ok: false, error, ...(message ? { message } : {}) } };
+/** A refused answer (400 by default); carries its plain-words `message`. */
+function answerRefusal({ error, message }: { error: string; message?: string }, status = 400): ApiResponse {
+  return { status, body: { ok: false, error, ...(message ? { message } : {}) } };
 }
 
 /** LedgerError → HTTP status. */
@@ -1160,6 +1157,14 @@ function asObject(body: Buffer): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+/** The phone's foreground package at mic-press (2026-11-06), which selects the cleanup formatting profile.
+ *  Sanitized by FULL match, not by stripping: only [A-Za-z0-9._], 1-120 chars after trimming. Anything else is
+ *  treated as absent (null, the default profile), so a hostile value can never be partially kept. */
+function dictationTargetApp(value: unknown): string | null {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  return /^[A-Za-z0-9._]{1,120}$/.test(trimmed) ? trimmed : null;
 }
 
 function contentTypeOf(headers: ApiRequest['headers']): string | undefined {
@@ -1630,15 +1635,9 @@ export function createRouter(deps: RouteDeps): Router {
     }
 
     if (rest.length === 2 && rest[0] === 'pair' && rest[1] === 'exchange' && method === 'POST') {
-      const rateKey = req.remoteAddress ?? 'unknown';
+      const rateKey = rateKeyOf(req);
       const nowMs = (deps.now ?? (() => new Date()))().getTime();
-      const hits = (exchangeHits.get(rateKey) ?? []).filter((t) => nowMs - t < EXCHANGE_WINDOW_MS);
-      if (hits.length >= EXCHANGE_RATE_LIMIT) {
-        exchangeHits.set(rateKey, hits);
-        return errorBody(429, 'rate limited');
-      }
-      hits.push(nowMs);
-      exchangeHits.set(rateKey, hits);
+      if (overRateLimit(exchangeHits, rateKey, EXCHANGE_RATE_LIMIT, EXCHANGE_WINDOW_MS, nowMs)) return errorBody(429, 'rate limited');
 
       const body = asObject(req.body);
       if (!body) return errorBody(400, 'invalid json');
@@ -1674,6 +1673,8 @@ export function createRouter(deps: RouteDeps): Router {
       if (!LOOPBACK_ADDRESSES.has(req.remoteAddress ?? '')) {
         return errorBody(404, 'not found');
       }
+      // `tailscale serve` connects from loopback and passes the client's Host through.
+      if (cameThroughProxy(req.headers)) return errorBody(404, 'not found');
       // DNS-rebinding gate: the Host header must name a loopback literal too
       // — a browser rebound to 127.0.0.1 carries the attacker's Host while
       // still arriving on a loopback socket, and could read the minted code.
@@ -1719,16 +1720,10 @@ export function createRouter(deps: RouteDeps): Router {
       if (method !== 'GET') return errorBody(405, 'method not allowed');
       const origins = deps.config.ssoRedirectOrigins;
       if (!origins || origins.length === 0) return errorBody(404, 'not found');
-      // Rate limit: the pair-mint sliding window re-derived (5/min/IP).
-      const rateKey = req.remoteAddress ?? 'unknown';
+      // Rate limit: the pair-mint sliding window re-derived (5/min/visitor).
+      const rateKey = rateKeyOf(req);
       const nowMs = (deps.now ?? (() => new Date()))().getTime();
-      const hits = (ssoStartHits.get(rateKey) ?? []).filter((t) => nowMs - t < SSO_START_WINDOW_MS);
-      if (hits.length >= SSO_START_RATE_LIMIT) {
-        ssoStartHits.set(rateKey, hits);
-        return errorBody(429, 'rate limited');
-      }
-      hits.push(nowMs);
-      ssoStartHits.set(rateKey, hits);
+      if (overRateLimit(ssoStartHits, rateKey, SSO_START_RATE_LIMIT, SSO_START_WINDOW_MS, nowMs)) return errorBody(429, 'rate limited');
       // Host → redirect origin: exact authority match against the configured
       // origins (host + port, scheme stripped) — 'origin not allowed'
       // otherwise. The matched CONFIG origin builds the OAuth redirect_uri.
@@ -1769,6 +1764,8 @@ export function createRouter(deps: RouteDeps): Router {
       }
       // prompt=select_account: a family member can pick the right account.
       url.searchParams.set('prompt', 'select_account');
+      // Binds the callback to this browser.
+      const browserNonce = randomBytes(16).toString('hex');
       writeAuthRequestRow({
         request_id: 'sso-' + randomBytes(6).toString('hex'),
         task_id: '',
@@ -1785,14 +1782,26 @@ export function createRouter(deps: RouteDeps): Router {
         auth_id: null,
         answer_pointer: null,
         delivered_at: null,
+        browser_nonce: browserNonce,
       });
-      return json({ ok: true, auth_url: url.toString() });
+      const secure = originBase.startsWith('https://') ? '; Secure' : '';
+      return {
+        ...json({ ok: true, auth_url: url.toString() }),
+        headers: {
+          'set-cookie': `vi_sso_${state}=${browserNonce}; Max-Age=600; Path=/api/v1/auth; HttpOnly; SameSite=Lax${secure}`,
+        },
+      };
     }
 
     if (rest.length === 2 && rest[0] === 'auth' && rest[1] === 'callback') {
       if (method !== 'GET') return errorBody(405, 'method not allowed');
+      const state = req.query.get('state');
+      const cookie = (headerOf(req.headers, 'cookie') ?? '')
+        .split(';')
+        .map((c) => c.trim())
+        .find((c) => c.startsWith(`vi_sso_${state}=`));
       const r = await handleAuthCallback(
-        { state: req.query.get('state'), code: req.query.get('code'), error: req.query.get('error') },
+        { state, code: req.query.get('code'), error: req.query.get('error'), browserNonce: cookie?.slice(cookie.indexOf('=') + 1) },
         authCallbackDeps,
       );
       return { status: r.status, body: null, html: r.html };
@@ -1825,15 +1834,9 @@ export function createRouter(deps: RouteDeps): Router {
       if (method !== 'POST') return errorBody(405, 'method not allowed');
       const gw = deps.config.gateway;
       if (!gw) return errorBody(404, 'not found');
-      const rateKey = `${edgeFactsOf(req.headers).via}:${req.remoteAddress ?? 'unknown'}`;
+      const rateKey = rateKeyOf(req);
       const nowMs = (deps.now ?? (() => new Date()))().getTime();
-      const hits = (passHits.get(rateKey) ?? []).filter((t) => nowMs - t < PASS_WINDOW_MS);
-      if (hits.length >= PASS_RATE_LIMIT) {
-        passHits.set(rateKey, hits);
-        return errorBody(429, 'rate limited');
-      }
-      hits.push(nowMs);
-      passHits.set(rateKey, hits);
+      if (overRateLimit(passHits, rateKey, PASS_RATE_LIMIT, PASS_WINDOW_MS, nowMs)) return errorBody(429, 'rate limited');
       const verdict = await redeemPass(asObject(req.body)?.['pass'], {
         db: deps.db,
         config: deps.config,
@@ -1904,8 +1907,18 @@ export function createRouter(deps: RouteDeps): Router {
 
     // --- Authenticated endpoints ---------------------------------------------
 
-    const tenant = authenticateSession(deps.db, headerOf(req.headers, 'authorization'), deps.now);
+    const tenant = authenticateSession(deps.db, headerOf(req.headers, 'authorization'), deps.now, deps.config.ssoAllowlist);
     if (!tenant) return { status: 401, body: UNAUTHORIZED };
+    // Sign-out: revoke this token, or every token of the account.
+    if (rest.length === 2 && rest[0] === 'auth' && rest[1] === 'logout') {
+      if (method !== 'POST') return errorBody(405, 'method not allowed');
+      const everywhere = asObject(req.body)?.['everywhere'] ?? false;
+      if (asObject(req.body) === null || typeof everywhere !== 'boolean') return errorBody(400, 'invalid json');
+      const tokenHash = everywhere ? null : sessionTokenHash(bearerToken(headerOf(req.headers, 'authorization'))!);
+      revokeSessions(deps.db, tenant.tenant_id, tokenHash, deps.now);
+      deps.onSessionsRevoked?.(tenant.tenant_id, tokenHash);
+      return json({ ok: true });
+    }
     // Raw-html frame tickets (2026-11-23): frame-ticket-route.ts owns the mint.
     if (rest[0] === 'frames') return handleFrameTicketRoute(req, method, rest, tenant.tenant_id, deps.now);
     // Phone jobs through the app's own link, adb's backup (phone-remote-route.ts).
@@ -1917,6 +1930,9 @@ export function createRouter(deps: RouteDeps): Router {
     // Live voice control of the phone (live-mode.ts): what the phone heard comes here and
     // the answer says what it does next. Words for the assistant become a normal message.
     if (rest[0] === 'voice-live') {
+      // Hands-free: an answer will be spoken, so the voice provider's connection is opened now (never waited for).
+      if (method === 'POST' && tenant.role === 'operator' && /"hands_free": ?true/.test(req.body.toString('latin1'))) warmVoice();
+      if (rest[1] === 'voice') return handleLiveVoice(req, method, rest, tenant.role, defaultVoiceDeps(liveDir(deps.db)));
       const toAssistant = async (text: string, continues?: string): Promise<boolean | string> => {
         const made = await createTaskHandler({
           ...req, method: 'POST', pathname: '/api/v1/tasks', query: new URLSearchParams(),
@@ -1984,21 +2000,7 @@ export function createRouter(deps: RouteDeps): Router {
         }
       }
 
-      // Optional target_app from the query string: the phone's foreground
-      // package at mic-press (2026-11-06), which selects the cleanup formatting
-      // profile. Sanitized by FULL-MATCH, not by stripping: the value is only
-      // accepted when every character is in [A-Za-z0-9._] and it is 1-120 chars
-      // after trimming. Anything else (path characters, shell metacharacters,
-      // spaces, empty) is treated as absent -> null -> the default profile, so a
-      // hostile value can never be partially kept.
-      let targetApp: string | null = null;
-      const targetAppStr = req.query.get('target_app');
-      if (targetAppStr !== null) {
-        const trimmedApp = targetAppStr.trim();
-        if (/^[A-Za-z0-9._]{1,120}$/.test(trimmedApp)) {
-          targetApp = trimmedApp;
-        }
-      }
+      const targetApp = dictationTargetApp(req.query.get('target_app'));
 
       // Determine audio extension from the uploaded file name
       const filename = audioParts[0].filename;
@@ -2039,6 +2041,19 @@ export function createRouter(deps: RouteDeps): Router {
       }
     }
 
+    // POST /api/v1/dictations/cleanup — words transcribed by another profile, cleaned here; nothing is stored.
+    if (rest.length === 2 && rest[0] === 'dictations' && rest[1] === 'cleanup' && method === 'POST') {
+      const body = asObject(req.body);
+      const text = typeof body?.['text'] === 'string' ? body['text'].trim() : '';
+      if (!text || text.length > 20_000) return errorBody(400, 'text must be 1 to 20000 characters');
+      try {
+        return json({ text: await cleanDictation(deps.repoRoot, text, dictationTargetApp(body?.['target_app'])) });
+      } catch (err) {
+        console.error('dictation cleanup failed:', err instanceof Error ? err.message : String(err));
+        return errorBody(502, 'the cleanup did not answer');
+      }
+    }
+
     // GET /api/v1/dictations/:id — Bearer + tenant-gated
     // rest = ['dictations', '<id>'] when pathname is /api/v1/dictations/:id
     if (rest.length === 2 && rest[0] === 'dictations' && /^dic-[0-9a-f]{12}$/.test(rest[1]) && method === 'GET') {
@@ -2049,7 +2064,7 @@ export function createRouter(deps: RouteDeps): Router {
       // Tenant gate: record's tenant_id must match session tenant
       if (record.tenant_id !== tenant.tenant_id) return errorBody(404, 'not found');
 
-      return json(record);
+      return json({ ...record, raw_text: dictationRawText(`${deps.filesDir}/dictation/${dictationId}`, record) });
     }
 
     if (rest.length === 1 && rest[0] === 'me' && method === 'GET') {
@@ -2060,6 +2075,8 @@ export function createRouter(deps: RouteDeps): Router {
       return json({
         ok: true, tenant_id: tenant.tenant_id, display_name: tenant.display_name, role: tenant.role,
         ...(gwLabel ? { instance_label: gwLabel } : {}),
+        // Settings has an Extras page only where the family pack is installed.
+        ...(tenant.role === 'operator' && extrasInstalled() ? { extras: true } : {}),
       });
     }
 
@@ -2207,7 +2224,7 @@ export function createRouter(deps: RouteDeps): Router {
         // already carries.
         if (tenant.role !== 'operator') return errorBody(403, 'operator role required');
         try {
-          return json({ ok: true, ...(await buildSettingsModelsSnapshot()) });
+          return json({ ok: true, ...(await buildSettingsModelsSnapshot({ claudeSignin: deps.claudeSignin?.read })) });
         } catch {
           return errorBody(500, 'model settings unavailable');
         }
@@ -2229,13 +2246,31 @@ export function createRouter(deps: RouteDeps): Router {
         if (!result.ok) return errorBody(result.status, result.error);
         let snapshot: SettingsModelsSnapshot;
         try {
-          snapshot = await buildSettingsModelsSnapshot();
+          snapshot = await buildSettingsModelsSnapshot({ claudeSignin: deps.claudeSignin?.read });
         } catch {
           return errorBody(500, 'model settings unavailable');
         }
         return json({ ok: true, changed: result.changed, ...snapshot });
       }
       return errorBody(405, 'method not allowed');
+    }
+
+    // "Sign in again" on Claude's card. Answers at once; the
+    // sign-in card follows in the inbox.
+    if (rest.length === 3 && rest[0] === 'settings' && rest[1] === 'models' && rest[2] === 'signin') {
+      if (tenant.role !== 'operator') return errorBody(403, 'operator role required');
+      if (method !== 'POST') return errorBody(405, 'method not allowed');
+      const worker = asObject(req.body)?.['worker'];
+      if (typeof worker !== 'string' || !canSignIn(worker)) return errorBody(400, 'this assistant has no sign-in from the app');
+      if (!deps.startSignin) return errorBody(503, 'sign-in is not available on this server');
+      const started = await deps.startSignin(worker).catch((e) => {
+        console.error(`voice-inbox: sign-in for ${worker} failed:`, e instanceof Error ? e.message : e);
+        return { spawned: false, reason: 'failed' };
+      });
+      if (started.spawned) return json({ ok: true });
+      // A card or a run for it is already under way.
+      if (started.reason === 'live-request' || started.reason === 'run-active') return json({ ok: true, already: true });
+      return errorBody(503, 'the sign-in did not start');
     }
 
     // What the routing brain reads about the models (2026-12-17): the overview,
@@ -2291,6 +2326,30 @@ export function createRouter(deps: RouteDeps): Router {
         });
       }
       return errorBody(404, 'not found');
+    }
+
+    // Settings → Extras: the family pack's features, on or off per account
+    // (settings-extras.ts). Same position and role gate as Settings → Models;
+    // 404 on an account without the pack.
+    if (rest.length === 2 && rest[0] === 'settings' && rest[1] === 'extras') {
+      if (tenant.role !== 'operator') return errorBody(403, 'operator role required');
+      if (!extrasInstalled()) return errorBody(404, 'not found');
+      if (method !== 'GET' && method !== 'PATCH') return errorBody(405, 'method not allowed');
+      if (method === 'PATCH') {
+        const body = asObject(req.body);
+        if (!body) return errorBody(400, 'invalid json');
+        const { id, on } = body;
+        if (typeof on !== 'boolean') return errorBody(400, 'on must be true or false');
+        const known = await listExtras();
+        if (!known) return errorBody(500, 'extras unavailable');
+        // Only an id from the list ever reaches the process.
+        const feature = known.features.find((f) => f.id === id);
+        if (!feature) return errorBody(400, 'unknown id');
+        if (!(await setExtra(feature.id, on))) return errorBody(500, 'extras unavailable');
+      }
+      const listed = await listExtras();
+      if (!listed) return errorBody(500, 'extras unavailable');
+      return json({ ok: true, ...listed });
     }
 
     // Settings → TOTP login codes (2026-11-11, vi-d4dfcf7ed163): live 6-digit
@@ -2621,7 +2680,7 @@ export function createRouter(deps: RouteDeps): Router {
       }
       if (rest.length === 2) {
         if (method !== 'GET') return errorBody(405, 'method not allowed');
-        return conversationDetailHandler(tenant, rest[1]);
+        return conversationDetailHandler(tenant, rest[1], req.query);
       }
       // AI-227: POST /conversations/:id/share and .../unshare — authenticated,
       // tenant-scoped mint/revoke of the public read-only share link.
@@ -2748,6 +2807,12 @@ export function createRouter(deps: RouteDeps): Router {
       if (tenant.role !== 'operator') return errorBody(403, 'operator role required');
       if (method !== 'DELETE') return errorBody(405, 'method not allowed');
       return restoreAnswer({ db: deps.db, dir: rewriteDir }, task) ? json({ ok: true }) : errorBody(409, 'nothing to put back');
+    }
+
+    // POST /tasks/:id/detach — an answer version becomes a message of its own.
+    if (rest.length === 3 && rest[2] === 'detach') {
+      if (method !== 'POST') return errorBody(405, 'method not allowed');
+      return detachRevision(deps.db, tenant.tenant_id, task.task_id) ? json({ ok: true }) : errorBody(409, 'this message replaces no answer');
     }
 
     // GET /tasks/:id/audio — the original recording, voice tasks only.
@@ -3318,6 +3383,9 @@ export function createRouter(deps: RouteDeps): Router {
     let steerMode: 'queue' | 'interrupt' | 'auto' | undefined;
     // Follow-ups v2: `intent` (auto | queue | redirect | ask | answer).
     let intentRaw: string | undefined;
+    // Answer versions (2026-12-25): 'last' | a task id | 'none', and 'edit' | 'tweak'.
+    let revisesRaw: string | undefined;
+    let reviseKind: string | undefined;
     // routing-brain-owns-dispatch §0.4 (2026-10-19): the sending shell's
     // version — the operator-pick gate below reads it; an invalid value is
     // ignored (degrade, never a 400).
@@ -3453,6 +3521,8 @@ export function createRouter(deps: RouteDeps): Router {
         const value = intentPart.data.toString('utf8').trim();
         if (value.length > 0) intentRaw = value;
       }
+      revisesRaw = parts.find((p) => p.name === 'revises')?.data.toString('utf8').trim() || undefined;
+      reviseKind = parts.find((p) => p.name === 'revise_kind')?.data.toString('utf8').trim();
       // §0.4: the shell version part — steer's twin allowlist applies in the
       // gate below (/^v\d+$/ else ignored).
       const shellPart = parts.find((p) => p.name === 'shell');
@@ -3544,6 +3614,8 @@ export function createRouter(deps: RouteDeps): Router {
       if (intent !== undefined && intent !== null && intent !== '') {
         intentRaw = typeof intent === 'string' ? intent : String(intent);
       }
+      if (typeof body['revises'] === 'string' && body['revises'] !== '') revisesRaw = body['revises'];
+      if (typeof body['revise_kind'] === 'string') reviseKind = body['revise_kind'];
       // §0.4: the shell version field, stringified like `steer` so a
       // non-string degrades through the same allowlist instead of 400ing.
       const shell = body['shell'];
@@ -3734,6 +3806,23 @@ export function createRouter(deps: RouteDeps): Router {
       }
     }
 
+    // Answer versions (2026-12-25): the operator edited a message or picked
+    // "Update the answer" / "New message". Without a pick the placement step
+    // decides from the words (pa voice-inbox-typed-route-action.ts).
+    let revises: RevisionPick | undefined;
+    if (revisesRaw === 'none') revises = { task_id: null };
+    else if (revisesRaw !== undefined) {
+      if (conversationId === undefined) return errorBody(400, 'revises requires continues');
+      const target = revisesRaw === 'last'
+        ? lastAnsweredTask(deps.db, tenant.tenant_id, conversationId)
+        : getTask(deps.db, tenant.tenant_id, revisesRaw);
+      if (!target || target.conversation_id !== conversationId) return errorBody(404, 'the message to change was not found');
+      if (conversationIsBusy(deps.db, tenant.tenant_id, conversationId) || !['done', 'failed', 'cancelled'].includes(target.state)) {
+        return errorBody(409, 'work is still running here; wait for it to finish, or redirect it');
+      }
+      revises = { task_id: target.task_id, kind: reviseKind === 'edit' ? 'edit' : 'tweak' };
+    }
+
     // Follow-ups v2 (2026-11-15): a message into a BUSY pwa conversation is a
     // follow-up — decided once (the operator's pick, else the routing brain)
     // and acted on by the follow-up engine. It never supersede-cancels a task
@@ -3751,12 +3840,13 @@ export function createRouter(deps: RouteDeps): Router {
     let task: TaskRow;
     try {
       const steer = followupRequested === undefined ? steerMode : undefined;
+      const versionPick = revises !== undefined ? { revises } : {};
       task = createTask(
         deps.db,
         tenant.tenant_id,
         source === 'voice'
-          ? { source, requestText, initialState: 'transcribing', conversationId, steerMode: steer, feedbackAbout, surface, deviceOs, deviceInstall, deviceTimezone, deviceLocale, clientRequestId, supersedeAtJoin: false, ...(modelSelectText !== undefined ? { manualSelectOverride: modelSelectText } : {}) }
-          : { source, requestText, conversationId, steerMode: steer, feedbackAbout, surface, deviceOs, deviceInstall, deviceTimezone, deviceLocale, clientRequestId, supersedeAtJoin: false, ...(modelSelectText !== undefined ? { manualSelectOverride: modelSelectText } : {}) }
+          ? { ...versionPick, source, requestText, initialState: 'transcribing', conversationId, steerMode: steer, feedbackAbout, surface, deviceOs, deviceInstall, deviceTimezone, deviceLocale, clientRequestId, supersedeAtJoin: false, ...(modelSelectText !== undefined ? { manualSelectOverride: modelSelectText } : {}) }
+          : { ...versionPick, source, requestText, conversationId, steerMode: steer, feedbackAbout, surface, deviceOs, deviceInstall, deviceTimezone, deviceLocale, clientRequestId, supersedeAtJoin: false, ...(modelSelectText !== undefined ? { manualSelectOverride: modelSelectText } : {}) }
       );
     } catch (e) {
       return ledgerErrorResponse(e);
@@ -3866,6 +3956,20 @@ export function createRouter(deps: RouteDeps): Router {
     // a voice task to transcribe_failed, a text task to failed with a
     // task.failed event — and the response reports that state, never a 500.
     const storedAttachmentPaths: string[] = [];
+    // An edited message keeps the files it was first sent with. A file that is
+    // gone from disk is skipped: the words still go.
+    if (revises !== undefined && revises.task_id !== null && revises.kind === 'edit') {
+      const first = getTask(deps.db, tenant.tenant_id, revises.task_id);
+      const taskDir = join(deps.filesDir, task.task_id);
+      for (const id of first ? editedMessages(deps.db, tenant.tenant_id, first) : []) {
+        for (const name of retryAttachmentNames(id)) {
+          try {
+            mkdirSync(taskDir, { recursive: true });
+            copyFileSync(join(deps.filesDir, id, name), join(taskDir, storedAttachmentName(taskDir, name)));
+          } catch { /* best effort */ }
+        }
+      }
+    }
     if (fileParts.length > 0) {
       const taskDir = join(deps.filesDir, task.task_id);
       let tmpPath: string | undefined;
@@ -4247,7 +4351,8 @@ export function createRouter(deps: RouteDeps): Router {
 
   async function conversationDetailHandler(
     tenant: { tenant_id: string },
-    conversationId: string
+    conversationId: string,
+    query?: URLSearchParams
   ): Promise<ApiResponse> {
     // summarizeConversationById reads the FULL task list by conversation_id
     // (no 500-row cap), so this stays correct even for a tenant beyond
@@ -4261,7 +4366,6 @@ export function createRouter(deps: RouteDeps): Router {
     );
     if (summary === undefined) return errorBody(404, 'not found');
     const tasksAsc = listVisibleConversationTasks(deps.db, tenant.tenant_id, conversationId);
-    const glanceLines = glanceLinesByTurn(deps.db, tenant.tenant_id, conversationId, tasksAsc);
     // Follow-ups v2: each follow-up's public state, by task id, and the
     // redirect markers — a redirect that stopped a dispatch is marked in the
     // work log of the turn that dispatch served.
@@ -4269,6 +4373,83 @@ export function createRouter(deps: RouteDeps): Router {
     // showing their last status would be stale.
     const followupRows = deps.followups !== undefined ? listConversationFollowups(deps.db, tenant.tenant_id, conversationId) : [];
     const followupByTask = new Map(followupRows.map((f) => [f.task_id, publicFollowup(f)] as const));
+    // Latest-first reads (2026-12-27): ?recent=N and ?from=<task_id> cut the
+    // returned turns; neither param keeps the full-list response byte-for-byte.
+    const recentRaw = query?.get('recent') ?? null;
+    const fromRaw = query?.get('from') ?? null;
+    const positiveInt = recentRaw !== null && /^[1-9][0-9]*$/.test(recentRaw.trim()) ? Number(recentRaw.trim()) : null;
+    let cut = 0;
+    let sliced = false;
+    let widenRecent = false;
+    const len = tasksAsc.length;
+    if (fromRaw !== null && fromRaw !== '') {
+      const fromIdx = tasksAsc.findIndex((t) => t.task_id === fromRaw);
+      if (fromIdx >= 0) {
+        cut = fromIdx;
+        sliced = true;
+      } else {
+        // Unknown id: fall back to the latest 8 (the shared widening below).
+        sliced = true;
+        widenRecent = true;
+        cut = Math.max(0, len - 8);
+      }
+    } else if (positiveInt !== null) {
+      sliced = true;
+      widenRecent = true;
+      cut = Math.max(0, len - positiveInt);
+    }
+    const viewedAt = summary.viewed_at;
+    function applyRecentCut(initial: number): number {
+      let c = initial;
+      for (let i = 0; i < len; i += 1) {
+        const t = tasksAsc[i]!;
+        const f = followupByTask.get(t.task_id);
+        const pendingFollowup = f !== undefined && !FOLLOWUP_TERMINAL_STATES.has(f.state);
+        if (!TERMINAL_TASK_STATES.has(t.state) || pendingFollowup) { c = Math.min(c, i); break; }
+      }
+      const pendingAskIds = new Set(listPendingInputRequestTaskIds(deps.db, tenant.tenant_id, conversationId));
+      if (pendingAskIds.size > 0) {
+        for (let i = 0; i < len; i += 1) {
+          if (pendingAskIds.has(tasksAsc[i]!.task_id)) { c = Math.min(c, i); break; }
+        }
+      }
+      const viewedMs = viewedAt ? Date.parse(viewedAt) : NaN;
+      if (Number.isFinite(viewedMs)) {
+        for (let i = 0; i < len; i += 1) {
+          const updatedMs = Date.parse(tasksAsc[i]!.updated_at);
+          if (Number.isFinite(updatedMs) && updatedMs > viewedMs) { c = Math.min(c, i); break; }
+        }
+      }
+      return c;
+    }
+    if (widenRecent) cut = applyRecentCut(cut);
+    // Widen the cut so no answer-version chain is split: if a returned turn
+    // revises an earlier turn, include that earlier turn too (repeat until
+    // stable). Events are read only for returned turns (cached for the loop).
+    const rawEventsByTask = new Map<string, ReturnType<typeof listEvents>>();
+    const eventsFor = (taskId: string) => {
+      let evs = rawEventsByTask.get(taskId);
+      if (evs === undefined) {
+        evs = listEvents(deps.db, tenant.tenant_id, taskId);
+        rawEventsByTask.set(taskId, evs);
+      }
+      return evs;
+    };
+    if (sliced && cut > 0) {
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (let i = cut; i < len; i += 1) {
+          const link = revisionLinkOf(eventsFor(tasksAsc[i]!.task_id));
+          if (link === null) continue;
+          const targetIdx = tasksAsc.findIndex((t) => t.task_id === link.task_id);
+          if (targetIdx >= 0 && targetIdx < cut) { cut = targetIdx; changed = true; }
+        }
+      }
+    }
+    const returnedTasks = sliced ? tasksAsc.slice(cut) : tasksAsc;
+    const omittedCount = sliced ? cut : 0;
+    const glanceLines = glanceLinesByTurn(deps.db, tenant.tenant_id, conversationId, returnedTasks);
     const redirectMarks = new Map<string, Array<{ at: string; task_id: string; continued_on: { from: string; to: string } | null }>>();
     for (const f of followupRows) {
       if (f.kind !== 'redirect' || f.target_dispatch === null || !['redirected', 'picked_up'].includes(f.state)) continue;
@@ -4282,11 +4463,12 @@ export function createRouter(deps: RouteDeps): Router {
     // Turn parts (CONTRACTS.md): answer_parts rides whenever follow-ups run.
     const partsOn = deps.followups !== undefined;
     const tasks: Array<Record<string, unknown>> = [];
-    for (const t of tasksAsc) {
+    for (const t of returnedTasks) {
       await serviceOauth(t);
       const fresh = getTask(deps.db, tenant.tenant_id, t.task_id) ?? t;
-      const rawEvents = listEvents(deps.db, tenant.tenant_id, t.task_id);
-      const mappedEvents = rawEvents.map(publicEvent);
+      const rawEvents = eventsFor(t.task_id);
+      const revision = revisionLinkOf(rawEvents);
+      const mappedEvents = rawEvents.filter((e) => !isRevisionMarker(e)).map(publicEvent);
       const turnGlance = glanceLines.get(t.task_id) ?? [];
       // WP-L readable triggers (2026-11-06): the newest system-origin
       // task.received payload's trigger — the user-readable summary the PWA
@@ -4323,6 +4505,7 @@ export function createRouter(deps: RouteDeps): Router {
         ...(partsOn ? { answer_parts: projectTurnParts({ turn: fresh, glanceLines: turnGlance, followupByTask, events: rawEvents }) } : {}),
         ...(followupByTask.has(t.task_id) ? { followup: followupByTask.get(t.task_id) } : {}),
         ...rewriteView(rewriteDir, t.task_id),
+        ...(revision ? { revises: revision } : {}),
         ...(redirectMarks.has(t.task_id) ? { redirect_marks: redirectMarks.get(t.task_id) } : {}),
       });
     }
@@ -4356,9 +4539,18 @@ export function createRouter(deps: RouteDeps): Router {
         manual_select: conversationManualSelect(tenant.tenant_id, conversationId),
         status_detail: latestTask ? deriveStatusDetail(latestTask, laneStatusFor(latestTask.task_id)) : null,
         tasks,
+        ...(omittedCount > 0 ? { omitted_count: omittedCount } : {}),
+        // Latest-first reads (2026-12-27): the header's message count is
+        // task_count minus revised answers across ALL turns; a sliced payload
+        // carries that all-turn revision count so omitted revisions are not
+        // miscounted as messages. Absent on the full (no-params) response.
+        ...(omittedCount > 0
+          ? { revision_count: countRevisionTasks(deps.db, tenant.tenant_id, tasksAsc.map((t) => t.task_id)) }
+          : {}),
         // Follow-ups v2: the composer offers its send menu only when on (the
         // key is absent when off — the pre-v2 payload shape, byte for byte).
         ...(deps.followups !== undefined ? { followups_v2: true } : {}),
+        answer_versions: true,
         // Conversation Notes (2026-11-30): the count/state summary the PWA's
         // Notes button reads; absent when the feature is off.
         ...(deps.notesEngine !== undefined ? { notes: notesSummary(deps.db, tenant.tenant_id, conversationId) } : {}),
@@ -4387,32 +4579,13 @@ export function createRouter(deps: RouteDeps): Router {
     if (fullSummary === undefined) return errorBody(404, 'not found');
     const tasksAsc = listVisibleConversationTasks(deps.db, tenantId, conversationId);
     const meta = getConversationMeta(deps.db, tenantId, conversationId);
-    // Strict privacy: routed_to never reaches the public payload, and neither does
-    // the operator's view time or the status derived from it (v14).
-    const {
-      routed_to: _dropRoutedTo,
-      viewed_at: _dropViewedAt,
-      status: _dropStatus,
-      status_rank: _dropStatusRank,
-      band: _dropBand,
-      answer_landed_at: _dropAnswerLandedAt,
-      failed_unresolved: _dropFailedUnresolved,
-      queued_count: _dropQueuedCount,
-      // Async-work visibility (2026-10-28): the orchestration chip's server
-      // hint is a LIST-ROW rendering cue with no share consumer — the same
-      // rule SA8 pins for queued_count, one line in the same drop-list.
-      orchestration_active: _dropOrchestrationActive,
-      // Pinned conversations (v29): the pin is the operator's own handling of
-      // the thread, like viewed_at — never on the public share payload.
-      pinned_at: _dropPinnedAt,
-      // Fork mark (2026-12-14): fork_of_title is ANOTHER conversation's title - never on a public share.
-      forked: _dropForked,
-      fork_of_title: _dropForkOfTitle,
-      // Linked to-dos: the operator's own handling, like the pin.
-      on_todo_list: _dropOnTodoList,
-      ...summary
-    } = fullSummary;
-    const turns = tasksAsc.map((t) => {
+    // Strict privacy: only what public/share.js reads, so a new summary field
+    // (a worker's step, a skill, a view time) stays private until named here.
+    const { state, request_text, result_summary } = fullSummary;
+    const summary = { conversation_id: conversationId, state, request_text, result_summary };
+    // Answer versions: a shared page shows each turn once, with its newest answer.
+    const current = currentTurns(deps.db, tenantId, tasksAsc);
+    const turns = current.tasks.map((t) => {
       // WP-L recheck F1 (2026-11-06): the SAME read seam the detail handler
       // uses — the newest system-origin task.received payload's trigger.
       // listEvents is event_id ASC, so the LAST match is the newest (the
@@ -4422,7 +4595,8 @@ export function createRouter(deps: RouteDeps): Router {
       // SYSTEM_TURN_LABEL sentence when no trigger exists) — the raw prompt
       // never leaves the server. The `system_turn`/`trigger` fields ride
       // alongside so share.js can prefer them the way the PWA does.
-      const events = listEvents(deps.db, tenantId, t.task_id).map(publicShareEvent);
+      // Read here for the trigger only; events never leave the server.
+      const events = listEvents(deps.db, tenantId, t.task_id).map(publicEvent);
       const systemReceived = events.filter(
         (e) => e.kind === 'task.received' && e.payload.origin === 'system'
       );
@@ -4432,13 +4606,12 @@ export function createRouter(deps: RouteDeps): Router {
       const hasTrigger = typeof newestTrigger === 'string' && newestTrigger.trim() !== '';
       const requestText = systemReceived.length > 0
         ? (hasTrigger ? (newestTrigger as string).trim() : SYSTEM_TURN_LABEL)
-        : t.request_text;
+        : current.words.get(t.task_id) ?? t.request_text;
       return {
         ...publicShareTask(t),
         request_text: requestText,
         system_turn: systemReceived.length > 0,
         ...(typeof newestTrigger === 'string' ? { trigger: newestTrigger } : {}),
-        events,
         input_requests: listInputRequests(deps.db, tenantId, t.task_id).map(publicShareInputRequest),
       };
     });
@@ -5105,36 +5278,47 @@ export function createRouter(deps: RouteDeps): Router {
       if (!parts) return errorBody(400, 'invalid multipart body');
 
       const answers: Record<string, string> = {};
-      const files: Record<string, string> = {};
-      const dir = join(deps.filesDir, task.task_id);
-      mkdirSync(dir, { recursive: true });
-
+      const uploads: Array<{ stepId: string; filename: string; data: Buffer }> = [];
+      // Every part is checked before any file is written.
       for (const part of parts) {
         const stepId = part.name;
         if (!stepId) continue;
-        if (part.filename !== undefined) {
-          if (part.data.length === 0) continue;
-          const ext = fileNameExtension(part.filename);
-          if (FORM_FILE_EXTENSIONS.indexOf(ext) === -1 || ext === '') {
-            return errorBody(
-              400,
-              `file extension ${ext || '(none)'} is not allowed (allowed: ${FORM_FILE_EXTENSIONS.join(', ')})`,
-            );
-          }
-          if (part.data.length > INPUT_LIMITS.FORM_FILE_MAX_BYTES) {
-            return errorBody(413, `upload exceeds ${INPUT_LIMITS.FORM_FILE_MAX_BYTES} byte cap`);
-          }
-          const target = join(dir, sanitizeUploadName(part.filename));
-          writeFileSync(target, part.data);
-          files[stepId] = target;
-        } else {
+        if (part.filename === undefined) {
           answers[stepId] = part.data.toString('utf8');
+          continue;
         }
+        if (part.data.length === 0) continue;
+        const ext = fileNameExtension(part.filename);
+        if (FORM_FILE_EXTENSIONS.indexOf(ext) === -1 || ext === '') {
+          return answerRefusal({
+            error: `file extension ${ext || '(none)'} is not allowed (allowed: ${FORM_FILE_EXTENSIONS.join(', ')})`,
+            message: 'This kind of file can’t be sent here. Allowed: pictures, PDF, Word, text and CSV.',
+          });
+        }
+        if (part.data.length > INPUT_LIMITS.FORM_FILE_MAX_BYTES) {
+          return answerRefusal({
+            error: `upload exceeds ${INPUT_LIMITS.FORM_FILE_MAX_BYTES} byte cap`,
+            message: 'That file is larger than 10 MB.',
+          }, 413);
+        }
+        uploads.push({ stepId, filename: part.filename, data: part.data });
+      }
+
+      const dir = join(deps.filesDir, task.task_id);
+      mkdirSync(dir, { recursive: true });
+      const files: Record<string, string> = {};
+      for (const upload of uploads) {
+        const target = join(dir, storedAttachmentName(dir, upload.filename));
+        writeFileSync(target, upload.data);
+        files[upload.stepId] = target;
       }
 
       const contract = { kind: request.kind, prompt: request.prompt, params: safeParams(request) };
       const validated = validateInputAnswer(contract as unknown as InputRequest, { kind: 'form', answers, files });
-      if (!validated.ok) return answerRefusal(validated);
+      if (!validated.ok) {
+        for (const target of Object.values(files)) rmSync(target, { force: true });
+        return answerRefusal(validated);
+      }
       // confirm/oauth answers carry {confirmed}, not {value} — form answers
       // always carry a value string composed from the step map.
       if (validated.value.kind === 'confirm') {
@@ -5149,6 +5333,8 @@ export function createRouter(deps: RouteDeps): Router {
       const contract = { kind: request.kind, prompt: request.prompt, params: safeParams(request) };
       const body = asObject(req.body);
       if (!body) return errorBody(400, 'invalid json');
+      // A JSON body could otherwise name any path on this machine as its file.
+      if (request.kind === 'form' && body['files'] !== undefined) return errorBody(400, 'form files are uploads, not JSON');
       const validated = validateInputAnswer(contract as unknown as InputRequest, body);
       if (!validated.ok) return answerRefusal(validated);
       // confirm/oauth answers carry {confirmed}, not {value} — serialize the
@@ -5269,15 +5455,12 @@ export function createRouter(deps: RouteDeps): Router {
           ...(fork !== undefined
             ? { conversationId: fork.conversationId, fork: { from: fork.conversationId, title: fork.title } }
             : { conversationId: task.conversation_id }),
-          // 2026-11-24: the feedback framing applies only to the turn that
-          // carried feedback_about (task_id == conversation_id); an inherited
-          // follow-up reroutes as a normal turn (its own conversation's
-          // briefing, the standing work contract). The client's origin banner
-          // keeps reading the inherited value elsewhere (publicConversationSummary).
-          feedback: task.feedback_about !== null
-            && task.task_id === task.conversation_id
-            ? resolveFeedbackRef(deps.db, tenant.tenant_id, task.feedback_about)
-            : undefined,
+          // 2026-11-24: the feedback framing applies only to a feedback turn;
+          // an inherited follow-up reroutes as a normal turn (its own
+          // conversation's briefing, the standing work contract). The client's
+          // origin banner keeps reading the inherited value elsewhere
+          // (publicConversationSummary).
+          feedback: effectiveFeedbackRef(deps.db, tenant.tenant_id, task.task_id),
           device: {
             device_os: task.device_os,
             device_install: task.device_install,

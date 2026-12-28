@@ -51,7 +51,7 @@ const render = statusNodes(h, fuLine, undoLeft, cliName, () => {}) as (t: unknow
 const fu = (over: Record<string, unknown>) => ({ task_id: 'vi-0123456789ab', followup: { state: 'new', kind: null, decided_by: null, reason: null, undo_until: null, continued_on: null, answer: null, last_error: null, ...over } });
 
 describe('follow-ups v2 UI — one status per follow-up', () => {
-  it('queued: no status line (the Queued tag on the message says it)', () => {
+  it('queued: no status line (the Waiting tag on the message says it)', () => {
     assert.deepEqual(render(fu({ state: 'queued', kind: 'queue' })), []);
   });
 
@@ -139,7 +139,7 @@ describe('follow-ups v2 UI — a waiting follow-up in the conversation', () => {
     const fn = sliceFn('renderTurnContent');
     const early = /if \(task\.followup && \(isPendingFollowup\(task\)[\s\S]*?return nodes;\r?\n  \}/.exec(fn)?.[0];
     assert.ok(early, 'the pending follow-up branch exists');
-    assert.match(early!, /task\.source === 'voice'[\s\S]*audioPlayer\(task\.task_id\)/);
+    assert.match(fn.slice(0, fn.indexOf(early!)), /const voice = t\.source === 'voice';[\s\S]*audioPlayer\(t\.task_id, bar\)/, 'the message itself carries it, before the early return');
     assert.ok(fn.indexOf(early!) < fn.indexOf('workBlock(task, conv)'), 'no work log or answer region before it is picked up');
   });
 
@@ -156,8 +156,7 @@ describe('follow-ups v2 UI — a waiting follow-up in the conversation', () => {
     const fn = sliceFn('renderTurnContent');
     const multi = /if \(turnRequests\.length >= 2\) \{[\s\S]*?\r?\n    \} else \{/.exec(fn)?.[0];
     assert.ok(multi, 'the multi-request branch exists');
-    assert.match(multi!, /reqTask\.source === 'voice' && reqTask\.task_id !== task\.task_id[\s\S]*?audioPlayer\(reqTask\.task_id\)/,
-      'a voice request that is not the turn itself carries an audio row inside the joined turn');
+    assert.match(multi!, /for \(const reqTask of [\s\S]*?messageNode\(reqTask, /, 'every request is a message with its own play button');
   });
 });
 

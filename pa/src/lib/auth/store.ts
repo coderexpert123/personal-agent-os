@@ -70,6 +70,8 @@ export interface AuthRequestRow {
   auth_id: string | null;
   answer_pointer: string | null;
   delivered_at: string | null;
+  /** Set by voice-inbox for a browser sign-in: the return is refused without it, so a rewrite here must keep it. */
+  browser_nonce?: string;
 }
 
 /** The §3.3 key order, pinned by a test. Never spreads an unknown key. */
@@ -90,6 +92,7 @@ function orderRow(row: AuthRequestRow): AuthRequestRow {
     auth_id: row.auth_id,
     answer_pointer: row.answer_pointer,
     delivered_at: row.delivered_at,
+    ...(row.browser_nonce !== undefined ? { browser_nonce: row.browser_nonce } : {}),
   };
 }
 

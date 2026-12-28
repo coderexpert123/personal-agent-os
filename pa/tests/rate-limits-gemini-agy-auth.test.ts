@@ -41,6 +41,12 @@ describe('classifyGeminiError — agy OAuth expiry (Rule A)', () => {
     assert.ok(result!.raw && result!.raw.includes('Authentication required'));
   });
 
+  it('a refused sign-in without any sign-in address is an auth error too, not spent quota', () => {
+    const result = classifyGeminiError('quota check failed: HTTP 401 unauthorized_client');
+    assert.equal(result?.classification, 'auth-error');
+    assert.equal(result?.minutes, 360);
+  });
+
   it('no regression: the quota specimen still classifies as quota-exhausted', () => {
     const quota = 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 53h9m30s.';
     const result = classifyGeminiError(quota);

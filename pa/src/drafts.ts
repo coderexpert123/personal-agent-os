@@ -16,6 +16,15 @@ function draftMetaPath(name: string): string {
   return join(draftsDir(), name, 'draft.meta.json');
 }
 
+/** A draft name is one plain path segment. */
+export function isValidDraftName(name: string): boolean {
+  return !!name && name !== '.' && !/[\/\\]|\.\./.test(name);
+}
+
+function assertDraftName(name: string): void {
+  if (!isValidDraftName(name)) throw new Error(`Invalid draft name: '${name}'`);
+}
+
 export function computeFingerprint(_name: string, prompt: string): string {
   return createHash('sha256')
     .update(prompt.slice(0, 200).toLowerCase().trim())
@@ -47,6 +56,7 @@ export function serializeSkillMd(frontmatter: Partial<SkillFrontmatter>, prompt:
   if (frontmatter.idle_timeout) fm.idle_timeout = frontmatter.idle_timeout;
   if (frontmatter.trigger_description) fm.trigger_description = frontmatter.trigger_description;
   if (frontmatter.inject_triggers) fm.inject_triggers = frontmatter.inject_triggers;
+  if (frontmatter.may_trigger && frontmatter.may_trigger.length > 0) fm.may_trigger = frontmatter.may_trigger;
   if (frontmatter.worker) fm.worker = frontmatter.worker;
   if (frontmatter.worker_pin) fm.worker_pin = frontmatter.worker_pin;
   if (frontmatter.no_fallback) fm.no_fallback = frontmatter.no_fallback;
@@ -95,10 +105,12 @@ export async function saveDraft(
   proposal: DraftProposal,
   sourceType: 'conversation' | 'failure' | 'feedback'
 ): Promise<void> {
+  assertDraftName(proposal.name);
   const dir = join(draftsDir(), proposal.name);
   await mkdir(dir, { recursive: true });
 
-  const skillContent = serializeSkillMd(proposal.frontmatter, proposal.prompt);
+  // may_trigger is the operator's grant; a proposal never writes its own.
+  const skillContent = serializeSkillMd({ ...proposal.frontmatter, may_trigger: undefined }, proposal.prompt);
   await writeFile(draftSkillPath(proposal.name), skillContent, 'utf8');
 
   const meta: DraftMeta = {
@@ -115,9 +127,7 @@ export async function saveDraft(
 }
 
 export async function loadDraft(name: string): Promise<{ skill: Skill; meta: DraftMeta }> {
-  if (!name || /[\/\\]|\.\./.test(name)) {
-    throw new Error(`Invalid draft name: '${name}'`);
-  }
+  assertDraftName(name);
 
   const skillPath = draftSkillPath(name);
   const metaPath = draftMetaPath(name);
@@ -286,5 +296,5 @@ export async function updateDraftPrompt(
   frontmatter: Partial<SkillFrontmatter>,
   newPrompt: string
 ): Promise<void> {
-  await writeFile(draftSkillPath(name), serializeSkillMd(frontmatter, newPrompt), 'utf8');
+  await writeFile(draftSkillPath(name), serializeSkillMd({ ...frontmatter, may_trigger: undefined }, newPrompt), 'utf8');
 }

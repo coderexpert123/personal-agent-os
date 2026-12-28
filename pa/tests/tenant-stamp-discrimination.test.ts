@@ -147,7 +147,7 @@ describe('WP-12 (a): member resource registers and is stopped through the REAL w
     return {
       list: listWorkerPids,               // REAL registry read (files under the temp PA_HOME)
       alive: (pid) => alive.has(pid),     // fake OS liveness
-      kill: (pid) => { killed.push(pid); }, // fake tree kill (a real kill is not testable)
+      kill: async (pid) => { killed.push(pid); return []; }, // fake tree kill (a real kill is not testable)
       removeEntry: removeWorkerPid,       // REAL registry removal
       snapshot: async () => snapshot,     // fake membership source (AI-328 verification)
     };

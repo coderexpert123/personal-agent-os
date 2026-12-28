@@ -25,6 +25,7 @@ import {
 } from '../src/lib/lane-engine/thread-store.js';
 import {
   claudeHistoryPath,
+  nativeHistoryPath,
   digestHistory,
   digestSessionSince,
   findSessionReferences,
@@ -229,6 +230,23 @@ describe('follow-ups v2: session history', () => {
     assert.match(digest, /ran: npm test/);
     assert.match(digest, /edited: src\/a\.ts/);
     assert.equal(historyPathHint({ worker: 'claude', session_id: 's-1', cwd: '/work/dir' }, { homeDir: home }), p);
+  });
+
+  it('a Claude folder moved with CLAUDE_CONFIG_DIR is read, by folder and by id alone', () => {
+    const saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'moved-claude');
+    try {
+      const id = '0199aaaa-bbbb-cccc-dddd-eeeeffff0001';
+      const p = join(home, 'moved-claude', 'projects', '-work-dir', `${id}.jsonl`);
+      mkdirSync(join(p, '..'), { recursive: true });
+      writeFileSync(p, JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Moved store.' }] } }) + '\n');
+      assert.equal(nativeHistoryPath({ worker: 'claude', session_id: id, cwd: '/work/dir' }), p);
+      const found = readReferencedSession({ id });
+      assert.equal(found.nativePath, p);
+      assert.match(found.text, /Moved store/);
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = saved;
+    }
   });
 
   it('codex rollout by id; a binary agy store falls back to the run-output log', () => {
@@ -566,5 +584,9 @@ describe('follow-ups v2: classify + answer', () => {
     assert.equal(floor.by, 'template');
     assert.equal(floor.summary, shapeGlanceAnswer(templateAnswer(ev)));
     assert.match(templateAnswer(ev), /latest step: ran the tests\. It has been running for about 4 minutes\.$/);
+    assert.equal(
+      templateAnswer({ ...ev, running: { ...ev.running, delivered: ['The draft mail'] } }),
+      'Already answered: The draft mail. The rest is still in progress. The latest step: ran the tests.',
+    );
   });
 });

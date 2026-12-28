@@ -266,12 +266,22 @@ def set_conversation_meta(conn, conversation_id: str, tenant_id: str, ts: str,
     params: list[object] = []
     if title is not None:
         value = title.strip()[:TITLE_MAX]
-        suppressed = bool(stored_title) and not force and (
+        # A provisional feedback name ("Feedback: …" never stamped) takes one
+        # curated "Feedback: …" name past every gate; the write stamps it.
+        names_feedback = (not title_if_absent and "title_updated_at" in cols
+                          and not values.get("title_updated_at")
+                          and stored_title.startswith("Feedback: ")
+                          and value.startswith("Feedback: ") and value.strip() != stored_title)
+        # The placeholder sent back is not a name, not even under force.
+        echo = (value.strip() == stored_title and stored_title.startswith("Feedback: ")
+                and "title_updated_at" in cols and not values.get("title_updated_at"))
+        suppressed = bool(stored_title) and (echo or not force) and not names_feedback and (
             title_if_absent
             or summary_containment(summary_tokens(value), summary_tokens(stored_title))
             >= TITLE_STICKY_MIN_OVERLAP
             or title_age_h < TITLE_STICKY_MIN_AGE_HOURS)
-        if not suppressed and bool(stored_title) and not force and not title_if_absent:
+        if (not suppressed and bool(stored_title) and not force and not title_if_absent
+                and not names_feedback):
             title_overlap = summary_containment(summary_tokens(value), summary_tokens(stored_title))
             if (task_count >= FLIP_GUARD_MIN_CONVERSATION_TASKS
                     and title_overlap < TITLE_FLIP_MAX_OVERLAP):
@@ -639,6 +649,9 @@ def _check_placeholder(value: object) -> str | None:
     return None
 
 
+FORM_STEP_TYPES = ("choice", "text", "file")
+
+
 def validate_form_steps(steps: object) -> str | None:
     """The `form` steps validator — the exact-key mirror of contracts.ts's
     checkFormSteps (§ the form contract); returns an error string or None.
@@ -660,7 +673,11 @@ def validate_form_steps(steps: object) -> str | None:
                 if key not in allowed:
                     return f'{where}: unknown field "{key}" for a locked step'
         else:
-            allowed = ["id", "title", "decide", "options", "preselected"]
+            if "type" in step and step["type"] not in FORM_STEP_TYPES:
+                return f"{where}.type must be one of {', '.join(FORM_STEP_TYPES)}"
+            allowed = (["id", "title", "decide", "type", "options", "preselected"]
+                       if step.get("type", "choice") == "choice"
+                       else ["id", "title", "decide", "type"])
             for key in step_keys:
                 if key not in allowed:
                     return f'{where}: unknown field "{key}"'
@@ -685,9 +702,9 @@ def validate_form_steps(steps: object) -> str | None:
             if "options" in step or "preselected" in step:
                 return f"{where}: a locked step carries no options"
             continue
-        # Non-locked step: validate options (the contract carries NO per-step
-        # kind — every non-locked step is a choice step; see contracts.ts
-        # checkFormSteps, the exact-key twin this mirrors).
+        # A text or file step has no options; only a choice step does.
+        if step.get("type", "choice") != "choice":
+            continue
         options = step.get("options")
         if not isinstance(options, list) or not (
                 1 <= len(options) <= INPUT_LIMITS["CHOICE_OPTIONS_MAX"]):
@@ -868,8 +885,8 @@ def cmd_create(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
     # Action-needed page: a pending widget sat invisible until the app was
     # opened (2026-09-11) — the mirror is what reaches the operator.
     fire_attention_ping(
-        args.title or "PA needs your input",
-        f"{args.prompt}\nTask: {args.task}",
+        args.title or "Needs You",
+        args.prompt,
     )
 
     emit({"task_id": args.task, "request_id": request_id, "kind": args.kind,

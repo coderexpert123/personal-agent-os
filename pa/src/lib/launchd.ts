@@ -13,7 +13,11 @@
  * verbs; tests exercise the builders directly. Contracts:
  *   - the launchd label reuses scheduledTaskName() (phase-1 contract 6), so
  *     a non-default PA_HOME hash-suffixes the agent label the same way it
- *     does the task name — two installs can never collide in gui/<uid>.
+ *     does the task name — two installs can never collide in one launchd domain.
+ *     The domain is gui/<uid>, else user/<uid> (no screen login). Only a plist
+ *     written for user/<uid> declares the Aqua and Background session types
+ *     (backgroundSession): on a Mac with a screen login that key can make
+ *     launchd auto-load the service in user/<uid> at the next login.
  *   - the generated wrapper sources `$PA_HOME/service-env.sh` when present
  *     (contract 5 — the optional operator env seam pa NEVER writes).
  */
@@ -169,11 +173,14 @@ function xmlEscape(value: string): string {
  *  restart on crash AND on login. ProgramArguments run /bin/sh on the
  *  generated wrapper — the plist holds no env (the wrapper pins PA_HOME/PATH
  *  and sources service-env.sh itself, so the plist needs no
- *  EnvironmentVariables block the way the telegram-bot example has). */
+ *  EnvironmentVariables block the way the telegram-bot example has).
+ *  backgroundSession adds LimitLoadToSessionType (Aqua, Background) so the
+ *  file bootstraps into user/<uid> when the account has no screen login. */
 export function buildViLaunchdPlist(opts: {
   label: string;
   wrapperPath: string;
   logDir: string;
+  backgroundSession?: boolean;
 }): string {
   const logFile = `${xmlEscape(opts.logDir)}/voice-inbox-server.log`;
   const lines = [
@@ -186,6 +193,12 @@ export function buildViLaunchdPlist(opts: {
     `  <array><string>/bin/sh</string><string>${xmlEscape(opts.wrapperPath)}</string></array>`,
     '  <key>KeepAlive</key><true/>',
     '  <key>RunAtLoad</key><true/>',
+    ...(opts.backgroundSession
+      ? [
+        '  <key>LimitLoadToSessionType</key>',
+        '  <array><string>Aqua</string><string>Background</string></array>',
+      ]
+      : []),
     `  <key>StandardOutPath</key><string>${logFile}</string>`,
     `  <key>StandardErrorPath</key><string>${logFile}</string>`,
     '</dict>',
@@ -197,11 +210,13 @@ export function buildViLaunchdPlist(opts: {
 /** The relay LaunchAgent plist (cloud-gateway WP-11, contract 9.5) — the vi
  *  plist skeleton with split stdout/stderr log paths (relay-poller.log /
  *  relay-poller.err under the vi logs dir) and ThrottleInterval 30 so a
- *  crash-looping poller respawns no faster than every 30 s. */
+ *  crash-looping poller respawns no faster than every 30 s.
+ *  backgroundSession: as in buildViLaunchdPlist. */
 export function buildRelayLaunchdPlist(opts: {
   label: string;
   wrapperPath: string;
   logDir: string;
+  backgroundSession?: boolean;
 }): string {
   const outFile = `${xmlEscape(opts.logDir)}/relay-poller.log`;
   const errFile = `${xmlEscape(opts.logDir)}/relay-poller.err`;
@@ -215,6 +230,12 @@ export function buildRelayLaunchdPlist(opts: {
     `  <array><string>/bin/sh</string><string>${xmlEscape(opts.wrapperPath)}</string></array>`,
     '  <key>KeepAlive</key><true/>',
     '  <key>RunAtLoad</key><true/>',
+    ...(opts.backgroundSession
+      ? [
+        '  <key>LimitLoadToSessionType</key>',
+        '  <array><string>Aqua</string><string>Background</string></array>',
+      ]
+      : []),
     '  <key>ThrottleInterval</key><integer>30</integer>',
     `  <key>StandardOutPath</key><string>${outFile}</string>`,
     `  <key>StandardErrorPath</key><string>${errFile}</string>`,

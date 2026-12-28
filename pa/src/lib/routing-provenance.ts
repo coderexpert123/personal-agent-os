@@ -277,31 +277,44 @@ export function deriveRoutingDecision(f: { command: boolean; routed: boolean; ap
   return 'floor';
 }
 
-/** Failover reason words (2026-10-30, operator Q4): a CLOSED vocabulary over
- *  failure classes pa already detects structurally (RateLimitClassification,
- *  pa/src/rate-limits.ts). Anything else — a plain failure, `unknown`, a class
- *  added later — has NO reason; the UI shows none rather than a guess. */
-export const HOP_REASON_WORDS = ['limit', 'signin', 'credit', 'busy'] as const;
+/** Failover reason words (2026-10-30, operator Q4; AI-617, 2026-12-28): a
+ *  CLOSED vocabulary. Every switch carries one word; 'stopped' is the value
+ *  when nothing better is known. Failure classes come from what pa already
+ *  detects structurally (RateLimitClassification, pa/src/rate-limits.ts) and
+ *  from a short list of error texts below. */
+export const HOP_REASON_WORDS = ['limit', 'signin', 'credit', 'busy', 'stuck', 'resume', 'start', 'stopped'] as const;
 export type HopReasonWord = (typeof HOP_REASON_WORDS)[number];
 
-export function hopReasonFor(kind: string, classification?: string): HopReasonWord | undefined {
-  if (kind !== 'rate-limit' || typeof classification !== 'string') return undefined;
-  switch (classification) {
-    case 'quota-daily':
-    case 'quota-per-minute':
-    case 'quota-exhausted':
-    case 'usage-limit-session':
-    case 'free-tier-exhausted':
-      return 'limit';
-    case 'auth-error':
-      return 'signin';
-    case 'account-exhausted':
-      return 'credit';
-    case 'server-overload':
-      return 'busy';
-    default:
-      return undefined;
+// pa itself ended the run for lack of progress. A closed list, anchored at the
+// start of the error: pa also kills for other causes (a total time limit, an
+// evaluator verdict), and a plain SIGKILL prints "Killed: 9" on macOS.
+const STUCK_DETAIL_RE = /^(?:exit:\S+ — )?(?:Killed: (?:no sign of work|no activity|agy-)|lane worker idle ceiling|worker first-output deadline exceeded)/;
+const RESUME_DETAIL_RE = /Failed to resume session|No conversation found/i;
+const START_DETAIL_RE = /^exit:(?:126|127|9009)\b|Settings file not found|Cannot start|Failed to start|spawn \S+ ENOENT/i;
+
+/** Why a helper gave the work up. `detail` is the run error or the switch
+ *  payload's reasonText. Always answers; 'stopped' when nothing better is known. */
+export function hopReasonFor(kind: string, classification?: string, detail?: string): HopReasonWord {
+  if (classification === 'auth-error') return 'signin';
+  if (kind === 'rate-limit') {
+    switch (classification) {
+      case 'quota-daily':
+      case 'quota-per-minute':
+      case 'quota-exhausted':
+      case 'usage-limit-session':
+      case 'free-tier-exhausted':
+        return 'limit';
+      case 'account-exhausted':
+        return 'credit';
+      case 'server-overload':
+        return 'busy';
+    }
   }
+  const text = detail ?? '';
+  if (STUCK_DETAIL_RE.test(text)) return 'stuck';
+  if (RESUME_DETAIL_RE.test(text)) return 'resume';
+  if (START_DETAIL_RE.test(text)) return 'start';
+  return 'stopped';
 }
 
 /**
@@ -311,9 +324,11 @@ export function hopReasonFor(kind: string, classification?: string): HopReasonWo
  * human-lane dispatch, the PWA lane executor). Per hop it produces:
  *   PA_ROUTING_FAILOVERS  — hops of this cascade that reached `starting`
  *                           before this one (decimal >= 1; absent on hop 1)
- *   PA_ROUTING_HOP_FROM   — the previous started hop's worker (absent on hop 1)
- *   PA_ROUTING_HOP_REASON — hopReasonFor() of that hop's failure (absent when
- *                           unknown)
+ *   PA_ROUTING_HOP_FROM   — the previous started hop's worker; on hop 1 the
+ *                           seed's helper (the attempt before), absent without
+ *                           a seed
+ *   PA_ROUTING_HOP_REASON — hopReasonFor() of that helper's failure; present
+ *                           whenever HOP_FROM is ('stopped' = no better word)
  * Facts are FROZEN per worker name at that worker's `starting`; a worker
  * appears at most once per cascade, so a lazily evaluated getEnv or ledger
  * stamp for an earlier hop never reads a later hop's facts. Switch payloads
@@ -321,11 +336,13 @@ export function hopReasonFor(kind: string, classification?: string): HopReasonWo
  */
 export interface FailoverHopTracker {
   onPhase(ev: { phase: string; worker: string }): void;
-  onWorkerSwitch(p: { from: string; kind: string; classification?: string }): void;
+  onWorkerSwitch(p: { from: string; kind: string; classification?: string; reasonText?: string }): void;
   envFor(worker: string): Record<string, string>;
 }
 
-export function createFailoverHopTracker(): FailoverHopTracker {
+/** `seed`: the helper of the attempt before this cascade. Its first hop then
+ *  names it (HOP_FROM, HOP_REASON) but carries no FAILOVERS count. */
+export function createFailoverHopTracker(seed?: { worker: string; reason: HopReasonWord }): FailoverHopTracker {
   const started: string[] = [];
   const facts = new Map<string, Record<string, string>>();
   const reasons = new Map<string, HopReasonWord>();
@@ -334,21 +351,20 @@ export function createFailoverHopTracker(): FailoverHopTracker {
       if (!ev || ev.phase !== 'starting' || typeof ev.worker !== 'string' || ev.worker === '') return;
       if (facts.has(ev.worker)) return;
       const env: Record<string, string> = {};
-      if (started.length > 0) {
-        const prev = started[started.length - 1];
-        env.PA_ROUTING_FAILOVERS = String(started.length);
-        env.PA_ROUTING_HOP_FROM = prev;
-        const reason = reasons.get(prev);
-        if (reason) env.PA_ROUTING_HOP_REASON = reason;
+      const prev = started.length > 0
+        ? { worker: started[started.length - 1], reason: reasons.get(started[started.length - 1]) ?? 'stopped' }
+        : seed;
+      if (started.length > 0) env.PA_ROUTING_FAILOVERS = String(started.length);
+      if (prev !== undefined) {
+        env.PA_ROUTING_HOP_FROM = prev.worker;
+        env.PA_ROUTING_HOP_REASON = prev.reason;
       }
       started.push(ev.worker);
       facts.set(ev.worker, env);
     },
     onWorkerSwitch(p) {
       if (!p || typeof p.from !== 'string' || p.from === '') return;
-      const reason = hopReasonFor(p.kind, p.classification);
-      if (reason) reasons.set(p.from, reason);
-      else reasons.delete(p.from);
+      reasons.set(p.from, hopReasonFor(p.kind, p.classification, p.reasonText));
     },
     envFor(worker) {
       return { ...(facts.get(worker) ?? {}) };

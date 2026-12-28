@@ -2,7 +2,7 @@ import { writeFile, readFile, readdir, unlink, mkdir, stat } from 'fs/promises';
 import { mkdirSync, renameSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { paHome } from './paths.js';
-import { killProcessTree, getProcessSnapshot, partitionVerifiedTreeMembers } from './process-tree.js';
+import { killProcessTree, getProcessSnapshot, partitionVerifiedTreeMembers, processCreationWithin } from './process-tree.js';
 import type { ProcessRecord } from './process-tree.js';
 import { log } from './lib/log.js';
 import { renameWithRetry } from './lib/atomic-write.js';
@@ -27,6 +27,10 @@ export interface WorkerPidEntry {
    * spawner while the real CLI child keeps running (observed 2026-07-04: cmd
    * wrapper 35304 dead, claude 27220 alive → reaper false-negatived liveness). */
   descendants?: number[];
+  /** Creation time (epoch ms) of each recorded descendant, keyed by pid, from
+   *  the heartbeat's own process snapshot. A pid whose holder was created at
+   *  another time is a different process. */
+  descendantsCreatedMs?: Record<string, number>;
   /** AI-114: ISO deadline (set via RunOptions.harvestWindowMs at registration
    * time) protecting this entry from cleanupOrphanedWorkers even when the
    * spawner has died, as long as a tracked pid is still alive — lets a
@@ -111,16 +115,41 @@ export function isDurableAwaitingHost(
   return age < (working ? DURABLE_HOSTLESS_MAX_MS : DURABLE_FINISHED_WAIT_MS);
 }
 
+/** isDurableAwaitingHost for callers without a snapshot: one is fetched only
+ *  once the age passes the finished-run bound, where a recycled wrapper pid
+ *  changes the answer. An unreadable or empty snapshot keeps the pid-only answer. */
+export async function durableRunAwaitsHost(
+  entry: WorkerPidEntry,
+  now: number,
+  getSnapshot: () => Promise<ReadonlyMap<number, ProcessRecord>>,
+): Promise<boolean> {
+  if (!isDurableAwaitingHost(entry, now)) return false;
+  if (now - (entry.heartbeatAt ?? Date.parse(entry.startedAt)) < DURABLE_FINISHED_WAIT_MS) return true;
+  let snapshot: ReadonlyMap<number, ProcessRecord>;
+  try {
+    snapshot = await getSnapshot();
+  } catch {
+    return true;
+  }
+  return isDurableAwaitingHost(entry, now, snapshot);
+}
+
 /**
  * Refresh the live-descendants list on a registered worker's pid file.
  * Best-effort: called from executeWorker's heartbeat so a crash leaves the
  * last-known worker tree on disk for the orphan reaper's liveness check.
  */
-export async function updateWorkerPidDescendants(pid: number, descendants: number[]): Promise<void> {
+export async function updateWorkerPidDescendants(
+  pid: number,
+  descendants: number[],
+  createdMs?: Record<string, number>,
+): Promise<void> {
   const target = join(workerPidsDir(), `${pid}.json`);
   try {
     const entry: WorkerPidEntry = JSON.parse(await readFile(target, 'utf8'));
     entry.descendants = descendants;
+    if (createdMs !== undefined) entry.descendantsCreatedMs = createdMs;
+    else delete entry.descendantsCreatedMs;
     const tmp = join(workerPidsDir(), `${pid}.json.tmp`);
     await writeFile(tmp, JSON.stringify(entry), 'utf8');
     await renameWithRetry(tmp, target);
@@ -253,9 +282,11 @@ const ORPHAN_HARVEST_WINDOW_MS = 50 * 60 * 1000;
  *  the dispatcher itself uses (deep-recheck F7, 2026-11-14). */
 export const ADOPTION_HARVEST_REARM_MS = ORPHAN_HARVEST_WINDOW_MS;
 
-/** The wrapper pid is created BEFORE its entry is registered, so a process
- *  holding `entry.pid` that was created later than `startedAt` + this slack
- *  is a recycled pid, not the worker. */
+/** A process holding `entry.pid` that was created more than this far from
+ *  `startedAt` is a recycled pid, not the worker. The slack applies on both
+ *  sides because pids are unique while their process lives, so a holder born
+ *  shortly before the stamp is the wrapper itself, registered late by a stalled
+ *  event loop. */
 const WRAPPER_CREATED_SLACK_MS = 2 * 60 * 1000;
 
 /** False only on positive evidence that the process now holding `entry.pid`
@@ -265,13 +296,38 @@ export function isPlausibleWorkerWrapperPid(entry: WorkerPidEntry, rec: ProcessR
   const startedMs = Date.parse(entry.startedAt);
   const created = rec?.createdMs;
   if (created === undefined || Number.isNaN(startedMs)) return true;
-  return created >= startedMs - 5_000 && created <= startedMs + WRAPPER_CREATED_SLACK_MS;
+  return processCreationWithin(rec, startedMs, WRAPPER_CREATED_SLACK_MS);
+}
+
+/** How far apart two readings of one process's creation time may be (POSIX
+ *  derives it from whole elapsed seconds). */
+const CREATED_MATCH_SLACK_MS = 5_000;
+
+/** True when the chain from `pid` reaches `rootPid` through a child created
+ *  after the process that now holds that number: its child, not the worker's. */
+function bornUnderImpostor(
+  pid: number,
+  rootPid: number,
+  impostorMs: number,
+  snapshot: ReadonlyMap<number, ProcessRecord>,
+): boolean {
+  const seen = new Set<number>();
+  for (let cur = pid; !seen.has(cur);) {
+    seen.add(cur);
+    const rec = snapshot.get(cur);
+    if (!rec) return false;
+    if (rec.parentPid === rootPid) return rec.createdMs !== undefined && rec.createdMs >= impostorMs;
+    cur = rec.parentPid;
+  }
+  return false;
 }
 
 /** The `pids` that belong to this entry's process family, in input order.
- *  Off Windows an orphan is re-parented to pid 1, so parentage can no longer
- *  prove a recorded descendant foreign: it counts unless it was created before
- *  the run. Windows never rewrites the parent pid. */
+ *  A pid with no snapshot record, created before the run, or created at
+ *  another time than the one recorded for it never counts. Off Windows an
+ *  orphan is re-parented, so parentage proves nothing for a recorded
+ *  descendant whose creation time matches. Without a recorded time it counts
+ *  when re-parented to pid 1. Windows never rewrites the parent pid. */
 export function verifiedEntryDescendants(
   entry: WorkerPidEntry,
   pids: readonly number[],
@@ -282,13 +338,36 @@ export function verifiedEntryDescendants(
   const notBeforeMs = Number.isNaN(startedMs) ? undefined : startedMs - 5_000;
   const recorded = entry.descendants ?? [];
   const { verified } = partitionVerifiedTreeMembers([...pids], entry.pid, [entry.pid, ...recorded], snapshot, notBeforeMs);
+  const holder = snapshot.get(entry.pid);
+  const impostorMs = isPlausibleWorkerWrapperPid(entry, holder) ? undefined : holder?.createdMs;
   return pids.filter((pid) => {
-    if (verified.includes(pid)) return true;
-    if (plat === 'win32' || !recorded.includes(pid)) return false;
     const rec = snapshot.get(pid);
-    if (rec?.parentPid !== 1) return false;
-    return rec.createdMs === undefined || notBeforeMs === undefined || rec.createdMs >= notBeforeMs;
+    if (!rec) return false;
+    if (rec.createdMs !== undefined && notBeforeMs !== undefined && rec.createdMs < notBeforeMs) return false;
+    const recordedMs = entry.descendantsCreatedMs?.[String(pid)];
+    if (recordedMs !== undefined && rec.createdMs !== undefined) {
+      if (Math.abs(rec.createdMs - recordedMs) > CREATED_MATCH_SLACK_MS) return false;
+      if (plat !== 'win32' && recorded.includes(pid)) return true;
+    }
+    if (verified.includes(pid)) {
+      return impostorMs === undefined || !bornUnderImpostor(pid, entry.pid, impostorMs, snapshot);
+    }
+    return plat !== 'win32' && recordedMs === undefined && recorded.includes(pid) && rec.parentPid === 1;
   });
+}
+
+/** The `pids` that are still this entry's worker, in input order: the wrapper
+ *  by its start window, every other pid by verifiedEntryDescendants. The one
+ *  identity rule for anything that kills by a registry pid. */
+export function verifiedEntryPids(
+  entry: WorkerPidEntry,
+  pids: readonly number[],
+  snapshot: ReadonlyMap<number, ProcessRecord>,
+  plat: NodeJS.Platform = process.platform,
+): number[] {
+  const others = new Set(verifiedEntryDescendants(entry, pids.filter((p) => p !== entry.pid), snapshot, plat));
+  return pids.filter((pid) =>
+    pid === entry.pid ? isPlausibleWorkerWrapperPid(entry, snapshot.get(pid)) : others.has(pid));
 }
 
 /** Tracked pids (wrapper + recorded descendants) that are alive AND plausibly
@@ -455,8 +534,14 @@ export async function cleanupOrphanedWorkers(
 
   const now = opts?.now ?? Date.now();
   // Lazily fetched on first survivors-bearing entry — one OS query for the
-  // whole sweep, skipped entirely when nothing needs killing.
-  let snapshot: ReadonlyMap<number, ProcessRecord> | null | undefined;
+  // whole sweep, skipped entirely when nothing needs killing. Empty =
+  // unavailable.
+  let snapshot: ReadonlyMap<number, ProcessRecord> | undefined;
+  const sweepSnapshot = async (): Promise<ReadonlyMap<number, ProcessRecord>> => {
+    snapshot ??= opts?.snapshot
+      ?? (await getProcessSnapshot(undefined, true).catch(() => new Map<number, ProcessRecord>()));
+    return snapshot;
+  };
   let killed = 0;
   for (const file of files) {
     if (!file.endsWith('.json')) continue;  // skips .json.tmp crash artifacts
@@ -466,8 +551,12 @@ export async function cleanupOrphanedWorkers(
       if (excludeSkills?.has(entry.skill)) continue; // reaper-protected (AI-095)
       if (entry.durable !== undefined) {
         const heartbeatAt = (await stat(join(dir, file))).mtimeMs;
-        if (isDurableAwaitingHost({ ...entry, heartbeatAt }, now, snapshot ?? opts?.snapshot)) continue;
-        if (!isProcessAlive(entry.spawnedBy)) removeDurableRunFiles(entry.durable);
+        if (await durableRunAwaitsHost({ ...entry, heartbeatAt }, now, sweepSnapshot)) continue;
+        // An entry kept for want of a snapshot (below) keeps its files too.
+        if (!isProcessAlive(entry.spawnedBy)
+          && (![entry.pid, ...(entry.descendants ?? [])].some(isProcessAlive) || (await sweepSnapshot()).size > 0)) {
+          removeDurableRunFiles(entry.durable);
+        }
       }
       // Only act if the spawning process is dead. If the spawner is alive, the
       // worker is still actively managed — leave the file alone so it can be
@@ -487,11 +576,10 @@ export async function cleanupOrphanedWorkers(
         // to today's raw isProcessAlive check, but the adopter-pid exclusion
         // still applies (a pid comparison needs no snapshot — the incident's
         // phantom clears even blind).
-        if (snapshot === undefined) snapshot = opts?.snapshot ?? (await getProcessSnapshot(undefined, true).catch(() => null));
-        const blind = !snapshot || snapshot.size === 0;
-        const adoptedAlive = blind
+        const snap = await sweepSnapshot();
+        const adoptedAlive = snap.size === 0
           ? [entry.pid, ...(entry.descendants ?? [])].some((pid) => pid !== entry.spawnedBy && isProcessAlive(pid))
-          : liveTrackedPids(entry, snapshot, { supervisorPids: [entry.spawnedBy], requireVerifiedWorker: true }).length > 0;
+          : liveTrackedPids(entry, snap, { supervisorPids: [entry.spawnedBy], requireVerifiedWorker: true }).length > 0;
         if (!adoptedAlive) {
           // The adopted worker exited (or its only "live" pid was the
           // supervisor): just drop the leftover entry (no child hunt - a dead
@@ -518,41 +606,23 @@ export async function cleanupOrphanedWorkers(
         // individually rather than relying on one walk from the wrapper.
         const survivors = [entry.pid, ...(entry.descendants ?? [])].filter(isProcessAlive);
 
-        // Stale-PPID guard (AI-328): `descendants` was enumerated while the
-        // worker lived, but Windows ParentProcessId is immutable — pid reuse
-        // can mis-attribute foreign/system processes into the persisted list
-        // (observed: svchost/services in a 211-pid descendant set). A process
-        // created BEFORE this worker's startedAt cannot be its descendant —
-        // exclude those from the kill set. The registry entry stays the
-        // membership authority (no ancestry re-walk here): the recorded
-        // descendants were verified by their own spawner's enumeration, and
-        // post-hoc ancestry is ambiguous once intermediates die. Snapshot
-        // unavailable/empty → kill survivors as before (degraded > blind).
+        // Identity (verifiedEntryPids): a pid on this list may since have been
+        // handed to another process. Without a snapshot nothing can be told
+        // apart, so nothing is killed and the entry waits for the next sweep —
+        // a wrong kill is worse than a delay.
         let killable = survivors;
+        let blind = false;
         if (survivors.length > 0) {
-          if (snapshot === undefined) {
-            snapshot = opts?.snapshot ?? (await getProcessSnapshot(undefined, true).catch(() => null));
-          }
-          if (snapshot && snapshot.size > 0) {
-            const notBefore = Date.parse(entry.startedAt) - 5_000;
-            killable = survivors.filter(pid => {
-              const rec = snapshot!.get(pid);
-              // Recycled wrapper pid: the wrapper is created before its entry
-              // is registered, so one created well AFTER startedAt is not it.
-              if (pid === entry.pid && rec?.createdMs !== undefined && rec.createdMs > notBefore + 5_000 + WRAPPER_CREATED_SLACK_MS) {
-                log('warn', 'worker-pids', 'Skipping recycled wrapper pid in orphan reap (created after worker start)', {
-                  pid, worker: entry.worker, skill: entry.skill,
-                });
-                return false;
-              }
-              if (rec?.createdMs !== undefined && rec.createdMs < notBefore) {
-                log('warn', 'worker-pids', 'Skipping stale-PPID phantom in orphan reap (predates worker start)', {
-                  pid, entryPid: entry.pid, worker: entry.worker, skill: entry.skill,
-                });
-                return false;
-              }
-              return true;
-            });
+          const snap = await sweepSnapshot();
+          blind = snap.size === 0;
+          if (!blind) {
+            killable = verifiedEntryPids(entry, survivors, snap);
+            if (killable.length < survivors.length) {
+              log('warn', 'worker-pids', 'Skipping pids that are not this worker in orphan reap', {
+                entryPid: entry.pid, worker: entry.worker, skill: entry.skill,
+                skipped: survivors.filter((pid) => !killable.includes(pid)),
+              });
+            }
           }
         }
 
@@ -572,6 +642,8 @@ export async function cleanupOrphanedWorkers(
           continue;
         }
 
+        if (blind) continue;
+
         if (killable.length > 0) {
           log('warn', 'worker-pids', 'Killing orphaned worker', {
             pid: entry.pid, worker: entry.worker, skill: entry.skill,
@@ -584,29 +656,19 @@ export async function cleanupOrphanedWorkers(
         // When descendants were never recorded, try to find unrecorded children
         // from the OS process tree before falling back to entry removal.
         if (entry.descendants === undefined) {
-          // Attempt to fetch the snapshot if not already available; the
-          // no-descendants branch now gets a chance to request it too.
-          if (snapshot === undefined || snapshot === null) {
-            snapshot = opts?.snapshot ?? (await getProcessSnapshot(undefined, true).catch(() => null));
-          }
+          const snap = await sweepSnapshot();
           let childKilled = false;
-          if (snapshot && snapshot.size > 0) {
-            const notBefore = Date.parse(entry.startedAt) - 5_000;
-            const childPids: number[] = [];
-            for (const [pid, rec] of snapshot) {
-              if (rec.parentPid === entry.pid && isProcessAlive(pid) &&
-                  (rec.createdMs === undefined || rec.createdMs >= notBefore)) {
-                childPids.push(pid);
-              }
-            }
-            if (childPids.length > 0) {
-              childKilled = true;
-              log('warn', 'worker-pids', 'Killing unrecorded orphan child (spawner died before first heartbeat)', {
-                pid: entry.pid, childPids, worker: entry.worker, skill: entry.skill,
-              });
-              for (const pid of childPids) killProcessTree(pid);
-              killed++;
-            }
+          const candidates = [...snap]
+            .filter(([pid, rec]) => rec.parentPid === entry.pid && isProcessAlive(pid))
+            .map(([pid]) => pid);
+          const childPids = verifiedEntryDescendants(entry, candidates, snap);
+          if (childPids.length > 0) {
+            childKilled = true;
+            log('warn', 'worker-pids', 'Killing unrecorded orphan child (spawner died before first heartbeat)', {
+              pid: entry.pid, childPids, worker: entry.worker, skill: entry.skill,
+            });
+            for (const pid of childPids) killProcessTree(pid);
+            killed++;
           }
           // When children were found, skip the "possible leaked CLI child" log
           // (it would be a lie — the child was found and killed).

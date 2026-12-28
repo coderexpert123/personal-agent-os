@@ -6,13 +6,14 @@ import {
 
 /**
  * The owner's side: the numbers of every linked computer, in memory, answered one request at a time.
- * `memory.json` is a backup written a second after a change, so a restart carries on where it was.
+ * `memory.json` is a backup, so a restart carries on where it was: a granted place is in it before the
+ * answer goes out, anything else a second after the change.
  * This computer is an owner exactly while `owner.json` names at least one computer.
  */
 export interface OwnerFile { machines: Record<string, { key_sha256: string }> }
 interface Held { n: number; at: number; heard: number }
 interface Machine { seen: number; hash: string | null; usage: UsageReport | null; held: Map<string, Held> }
-interface Backup { settings: Settings; machines: Record<string, { seen: number; hash: string | null; usage: UsageReport | null }> }
+interface Backup { settings: Settings; machines: Record<string, Omit<Machine, 'held'> & { held?: Record<string, Held> }> }
 
 export interface OwnerAnswer {
   status: number;
@@ -48,19 +49,20 @@ export function createLimitsOwner(home: string, clock: () => number = Date.now):
   let settingsRev: string | null = null;
   const machines = new Map<string, Machine>();
   for (const [name, m] of Object.entries(backup?.machines ?? {})) {
-    const held = new Map([...(m.usage ? busyOf(m.usage) : [])].map(([tag, n]) => [tag, { n, at: 0, heard: m.seen }]));
-    machines.set(name, { ...m, held });
+    machines.set(name, { ...m, held: new Map(Object.entries(m.held ?? {})) });
   }
   let saving: ReturnType<typeof setTimeout> | null = null;
 
   const flush = (): void => {
-    if (saving === null) return;
-    clearTimeout(saving);
+    if (saving !== null) write();
+  };
+  const write = (): void => {
+    if (saving !== null) clearTimeout(saving);
     saving = null;
     try {
       writeJson(sharedPath(home, 'memory'), {
         settings,
-        machines: Object.fromEntries([...machines].map(([n, m]) => [n, { seen: m.seen, hash: m.hash, usage: m.usage }])),
+        machines: Object.fromEntries([...machines].map(([n, m]) => [n, { ...m, held: Object.fromEntries(m.held) }])),
       } satisfies Backup);
     } catch (e) {
       console.error('shared limits: backup not written:', e instanceof Error ? e.message : e);
@@ -136,7 +138,10 @@ export function createLimitsOwner(home: string, clock: () => number = Date.now):
       if (h && now - Math.max(h.heard, o.seen) <= PEER_FRESH_MS) elsewhere += h.n;
     }
     const granted = req.holding + elsewhere <= req.cap;
-    if (granted) setHeld(m, req.tag, count(req.holding), req.at, now);
+    if (granted) {
+      setHeld(m, req.tag, count(req.holding), req.at, now);
+      write(); // a restart right after must not give the same place away again
+    }
     return { status: 200, body: { ok: true, granted, elsewhere }, changed: false };
   };
 

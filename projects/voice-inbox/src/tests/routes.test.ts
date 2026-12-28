@@ -2298,6 +2298,10 @@ describe('form answers (schema v9)', () => {
     }
   });
 
+  /** The same form with one choice step turned into a file step. */
+  const withFileStep = (id: string) => FORM_SEVEN_STEPS.map((s) =>
+    s.id === id ? { id, title: s.title, decide: s.decide, type: 'file' } : s);
+
   // --- can-fail proofs (brief § Can-fail proofs) ---------------------------------
 
   it('can-fail: form step file upload is stored and pointer-recorded in the answer file', async () => {
@@ -2312,7 +2316,7 @@ describe('form answers (schema v9)', () => {
       const { taskId, requestId } = makeRunningTaskWithRequest(fx, 't-424242', {
         kind: 'form',
         prompt: 'Form with a file upload step',
-        params: { steps: FORM_SEVEN_STEPS },
+        params: { steps: withFileStep(fileStep.id) },
       });
 
       const parts: Array<{ name: string; data: string | Buffer; filename?: string }> = [
@@ -2352,7 +2356,7 @@ describe('form answers (schema v9)', () => {
       const { taskId, requestId } = makeRunningTaskWithRequest(fx, 't-424242', {
         kind: 'form',
         prompt: 'Form with an oversized file',
-        params: { steps: FORM_SEVEN_STEPS },
+        params: { steps: withFileStep(fileStep.id) },
       });
 
       const parts: Array<{ name: string; data: string | Buffer; filename?: string }> = restSteps.map((s) => ({
@@ -2382,7 +2386,7 @@ describe('form answers (schema v9)', () => {
       const { taskId, requestId } = makeRunningTaskWithRequest(fx, 't-424242', {
         kind: 'form',
         prompt: 'Form with a disallowed extension',
-        params: { steps: FORM_SEVEN_STEPS },
+        params: { steps: withFileStep(fileStep.id) },
       });
 
       const parts: Array<{ name: string; data: string | Buffer; filename?: string }> = restSteps.map((s) => ({
@@ -3479,8 +3483,8 @@ describe('conversation sharing (AI-227)', () => {
       };
       assert.equal(body.ok, true);
       assert.equal(body.conversation.summary['conversation_id'], task.conversation_id);
-      assert.equal('routed_to' in body.conversation.summary, false);
-      assert.equal('tenant_id' in body.conversation.summary, false);
+      assert.deepEqual(Object.keys(body.conversation.summary).sort(),
+        ['conversation_id', 'request_text', 'result_summary', 'state']);
       assert.equal(body.conversation.turns.length, 1);
       const turn = body.conversation.turns[0];
       assert.equal(turn['request_text'], 'plan the trip');
@@ -3501,6 +3505,11 @@ describe('conversation sharing (AI-227)', () => {
       assert.equal('router_failovers' in turn, false);
       // Schema v21: the decline cause joins the same drop list.
       assert.equal('router_decline' in turn, false);
+      // An allow-list: exactly what public/share.js reads (no device, worker, lane or event data).
+      assert.deepEqual(Object.keys(turn).sort(), [
+        'created_at', 'input_requests', 'request_text', 'result_short', 'result_summary',
+        'state', 'system_turn', 'task_id',
+      ]);
     } finally {
       fx.cleanup();
     }
@@ -3538,7 +3547,7 @@ describe('conversation sharing (AI-227)', () => {
         'Automatic follow-up - check the booking',
         'the trigger REPLACES the machine prompt in the share payload request_text'
       );
-      const dumped = JSON.stringify(sysTurn);
+      const dumped = JSON.stringify(res.body);
       assert.ok(!dumped.includes('Condition-gated resume'), 'the machine prompt never reaches the share payload');
       assert.ok(!dumped.includes('run python'), 'the raw prompt body never reaches the share payload');
       const rootTurn = turns.find((t) => t['task_id'] === root.task_id) as Record<string, unknown>;
@@ -3709,6 +3718,67 @@ describe('conversation sharing (AI-227)', () => {
       assert.equal('prompt' in req, false);
       assert.equal('params' in req, false);
       assert.equal(JSON.stringify(req).includes(oauthPrompt), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+describe('session revocation (POST /api/v1/auth/logout)', () => {
+  const get = (fx: Fixture, auth: string) => fx.handle(makeReq(fx, 'GET', '/api/v1/conversations', { auth }));
+  const logout = (fx: Fixture, auth: string, json: unknown = {}) =>
+    fx.handle(makeReq(fx, 'POST', '/api/v1/auth/logout', { auth, json }));
+
+  it('revokes the calling token only, or all of the tenant tokens; other tenants and later sign-ins are untouched', async () => {
+    const fx = makeFixture();
+    try {
+      let clock = Date.parse('2026-01-05T10:00:00.100Z');
+      const now = () => new Date(clock);
+      fx.deps.now = now;
+      const handle = createRouter(fx.deps);
+      const run: Fixture = { ...fx, handle };
+      upsertTenant(fx.db, { telegramUserId: 1, telegramChatId: -1, displayName: 'A' });
+      upsertTenant(fx.db, { telegramUserId: 2, telegramChatId: -2, displayName: 'B' });
+      const mint = (tenant: string) => `Bearer ${createSession(fx.db, tenant, 168, now).token}`;
+      const [a1, a2, a3, b] = [mint('t-1'), mint('t-1'), mint('t-1'), mint('t-2')];
+
+      assert.equal((await logout(run, a1)).status, 200);
+      assert.equal((await get(run, a1)).status, 401, 'the revoked token');
+      assert.equal((await get(run, a2)).status, 200);
+      // The same signature bytes spelled differently must not slip past the revocation.
+      const last = a1.slice(-1);
+      for (const c of 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_') {
+        if (c !== last) assert.equal((await get(run, a1.slice(0, -1) + c)).status, 401, `respelled ${c}`);
+      }
+
+      clock += 200; // same second as the mints
+      assert.equal((await logout(run, a2, { everywhere: true })).status, 200);
+      assert.equal((await get(run, a2)).status, 401);
+      assert.equal((await get(run, a3)).status, 401, 'minted before, in the same second');
+      assert.equal((await get(run, b)).status, 200, 'another tenant');
+      clock += 100; // still the same second
+      assert.equal((await get(run, mint('t-1'))).status, 200, 'a sign-in after the revocation');
+      assert.equal((await logout(run, mint('t-1'), { everywhere: 'yes' })).status, 400);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('refuses a Google tenant that left a non-empty allowlist; paired tenants and an empty list are unaffected', async () => {
+    const fx = makeFixture();
+    try {
+      const google = seedSession(fx, 1, -1, 'G');
+      const paired = seedSession(fx, 2, -2, 'P');
+      fx.db.prepare("UPDATE tenants SET google_email = 'Sam@Example.com' WHERE tenant_id = 't-1'").run();
+      assert.equal((await get(fx, google)).status, 200, 'absent list');
+      fx.config.ssoAllowlist = [];
+      assert.equal((await get(fx, google)).status, 200, 'empty list');
+      fx.config.ssoAllowlist = [{ email: 'sam@example.com', role: 'operator' }];
+      assert.equal((await get(fx, google)).status, 200, 'listed, case-insensitively');
+      fx.config.ssoAllowlist = [{ email: 'alex@example.com', role: 'operator' }];
+      assert.equal((await get(fx, google)).status, 401);
+      assert.equal((await get(fx, paired)).status, 200);
+      assert.equal((await fx.handle(makeReq(fx, 'GET', '/api/v1/live/vi-000000000000', { auth: google }))).status, 401);
     } finally {
       fx.cleanup();
     }
@@ -4451,6 +4521,24 @@ describe('task detail — answer_text + snap_event_ids (WP-5)', () => {
       const pending = reqs.find((r) => r['status'] === 'pending')!;
       assert.equal('answer_text' in pending, false, 'a pending row carries no answer_text key');
       assert.equal('prompt' in pending, true, 'pending rows keep their public prompt');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('RT-S1c: an answer whose stored pointer is from another machine is read at its id path', async () => {
+    const fx = makeFixture();
+    try {
+      const auth = seedSession(fx, 424242, -1001234567890, 'Op');
+      const tenantId = 't-424242';
+      const { taskId, requestId } = makeRunningTaskWithRequest(fx, tenantId, { kind: 'text', prompt: 'q', params: {} });
+      answerRequestWithFile(fx, tenantId, taskId, requestId, 'pick blue');
+      fx.db.prepare('UPDATE input_requests SET answer_pointer = ? WHERE request_id = ?')
+        .run(`D:/example/.pa/voice-inbox/answers/${taskId}/${requestId}.txt`, requestId);
+
+      const res = await fx.handle(makeReq(fx, 'GET', `/api/v1/tasks/${taskId}`, { auth }));
+      const reqs = (res.body as { task: { input_requests: Array<Record<string, unknown>> } }).task.input_requests;
+      assert.equal(reqs[0]['answer_text'], 'pick blue');
     } finally {
       fx.cleanup();
     }

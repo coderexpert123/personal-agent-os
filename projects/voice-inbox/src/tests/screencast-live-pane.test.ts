@@ -8,8 +8,8 @@
  * first, and the loader strips the second — the smoke drives the live pane
  * by hand instead of booting the app.
  *
- * The invariant under test (SPEC gate 4): NO input POST leaves the client
- * while the pane is not fullscreen. Two independent checks enforce it — the
+ * The invariant under test (SPEC gate 4): NO page input leaves the client
+ * while the pane is not fullscreen (choosing a screen is not page input). Two independent checks enforce it — the
  * strictly-remote listeners (pane keydown, type-field input) attach only on
  * fullscreen entry and detach on exit, and postInput() (the single funnel
  * every command exits through) refuses to send while liveInput.on is false.
@@ -261,8 +261,13 @@ interface Harness {
   };
 }
 
-function loadApp(): Harness {
-  const paneSrc = readFileSync(join(PKG_ROOT, 'public', 'live-pane.js'), 'utf8');
+function loadApp(opts: { dragPostMs?: number } = {}): Harness {
+  let paneSrc = readFileSync(join(PKG_ROOT, 'public', 'live-pane.js'), 'utf8');
+  if (opts.dragPostMs !== undefined) {
+    const shortened = paneSrc.replace(/const LIVE_DRAG_POST_MS = \d+;/, `const LIVE_DRAG_POST_MS = ${opts.dragPostMs};`);
+    assert.notEqual(shortened, paneSrc, 'the drag POST limit was not found to shorten');
+    paneSrc = shortened;
+  }
   // APP_JS (inline-links.test.ts convention) points the loader at a different
   // app.js — used when a concurrent session has the real file mid-rewrite.
   const appJsEnv = process.env.APP_JS;
@@ -301,6 +306,7 @@ function loadApp(): Harness {
       ' onLiveDblClick, onLiveTypeInput, onLiveKeyDown, sendLiveKey,' +
       ' sendLiveScroll, insertedDelta, mountLivePane, deactivateLive,' +
       ' syncLiveSpinner, onLiveImgLoad, LIVE_STALL_MS,' +
+      ' liveStatusTick, liveFrameTick,' +
       ' LIVE_KEYS, LIVE_TAP_MAX_PX, LIVE_TAP_MAX_MS, LIVE_LONGPRESS_MS,' +
       ' LIVE_SCROLL_FLUSH_MS, LIVE_DRAG_ARM_MS, LIVE_DRAG_FLUSH_MS, LIVE_DRAG_MARK_MS,' +
       ' LIVE_INPUT_INFLIGHT_MAX, LIVE_DBLTAP_MS,' +
@@ -314,7 +320,10 @@ function loadApp(): Harness {
       // wp-fix-lp defect 2: the drag serializer must be observed while a POST
       // is still in flight — fetch must defer. Same rebinding caveat as
       // openComposer: assign inside the factory scope.
-      ' stubFetch: (fn) => { fetch = fn; } };'
+      ' stubFetch: (fn) => { fetch = fn; },' +
+      // The page-hold tests drive the REAL refreshConversation; only the body
+      // render (too big for this mock DOM) is stood in for.
+      ' refreshConversation, stubRenderConversationBody: (fn) => { renderConversationBody = fn; } };'
   );
 
   const doc = makeDocument();
@@ -997,6 +1006,97 @@ describe('drag send-path (wp-fix-lp)', () => {
   });
 });
 
+// --- a drag that is given up still releases the remote button ------------------
+
+describe('abandoned drag (AI-506/507/508)', () => {
+  /** A drag in progress: dragstart and one dragmove sent, one more move still coalescing. */
+  async function midDrag(h: Harness) {
+    h.arm();
+    h.app.enterLiveFullscreen(TASK);
+    h.app.onLiveTouchStart(ev({ touches: [pt(100, 100)] }));
+    await sleep(h.app.LIVE_DRAG_ARM_MS + 50);
+    h.app.onLiveTouchMove(ev({ touches: [pt(120, 110)] }));
+    await sleep(0);
+    h.app.onLiveTouchMove(ev({ touches: [pt(130, 115)] }));
+    assert.deepEqual(h.bodies().map((b) => b.type), ['dragstart', 'dragmove']);
+  }
+
+  async function assertReleasedOnce(h: Harness) {
+    await sleep(h.app.LIVE_DRAG_FLUSH_MS + 40);
+    assert.deepEqual(h.bodies().map((b) => b.type), ['dragstart', 'dragmove', 'dragend']);
+    assert.deepEqual(h.bodies()[2], { type: 'dragend', x: 260, y: 230 });
+  }
+
+  it('touchcancel mid-drag releases at the last point', async () => {
+    const h = loadApp();
+    await midDrag(h);
+    h.app.onLiveTouchCancel();
+    await assertReleasedOnce(h);
+    h.app.exitLiveFullscreen();
+  });
+
+  it('a second finger mid-drag releases at the last point', async () => {
+    const h = loadApp();
+    await midDrag(h);
+    h.app.onLiveTouchStart(ev({ touches: [pt(130, 115), pt(200, 100)] }));
+    await assertReleasedOnce(h);
+    h.app.exitLiveFullscreen();
+  });
+
+  it('a layout change mid-drag releases at the last point', async () => {
+    const h = loadApp();
+    await midDrag(h);
+    (h.win as any).innerWidth = 800;
+    h.win.fire('resize');
+    await assertReleasedOnce(h);
+    h.app.exitLiveFullscreen();
+  });
+
+  it('leaving fullscreen with a dragmove in flight still releases, on the same task', async () => {
+    const h = loadApp();
+    h.arm();
+    const d = deferredFetch(h.app, h.calls);
+    h.app.enterLiveFullscreen(TASK);
+    h.app.onLiveTouchStart(ev({ touches: [pt(100, 100)] }));
+    await sleep(h.app.LIVE_DRAG_ARM_MS + 50);
+    h.app.onLiveTouchMove(ev({ touches: [pt(120, 110)] }));
+    d.releaseAt(0);
+    await sleep(0);
+    h.app.teardownLiveInput();
+    d.releaseAll();
+    await sleep(h.app.LIVE_DRAG_FLUSH_MS + 40);
+    assert.deepEqual(h.bodies().map((b) => b.type), ['dragstart', 'dragmove', 'dragend']);
+    assert.deepEqual(h.bodies()[2], { type: 'dragend', x: 240, y: 220 });
+    assert.equal(h.calls[2]!.url, h.calls[0]!.url);
+  });
+
+  it('a POST that never settles is given up, and the next drag is sent', async () => {
+    const h = loadApp({ dragPostMs: 60 });
+    h.arm();
+    let hung = false;
+    h.app.stubFetch((url: string, opts: any) => {
+      h.calls.push({ url, opts });
+      if (!hung) {
+        hung = true;
+        return new Promise((_res, rej) => {
+          opts.signal?.addEventListener('abort', () => rej(new Error('timed out')));
+        });
+      }
+      return Promise.resolve({ status: 200, ok: true, json: () => Promise.resolve({ ok: true }) });
+    });
+    h.app.enterLiveFullscreen(TASK);
+    h.app.onLiveMouseDown(ev({ clientX: 100, clientY: 100 }));
+    h.app.onLiveMouseMove(ev({ clientX: 130, clientY: 115, buttons: 1 }));
+    h.app.onLiveMouseUp(ev({ clientX: 130, clientY: 115 }));
+    await sleep(200);
+    h.app.onLiveMouseDown(ev({ clientX: 100, clientY: 100 }));
+    h.app.onLiveMouseMove(ev({ clientX: 140, clientY: 120, buttons: 1 }));
+    await sleep(h.app.LIVE_DRAG_FLUSH_MS + 40);
+    assert.equal(h.bodies().filter((b) => b.type === 'dragstart').length, 2, 'the second drag left the client');
+    h.app.exitLiveFullscreen();
+  });
+});
+
 // --- escape → exit ---------------------------------------------------------------------
 
 describe('Escape key', () => {
@@ -1420,5 +1520,296 @@ describe('loading indicator', () => {
     const rule = css.match(/\.live-spinner \{[^}]*\}/);
     assert.ok(rule && /pointer-events:\s*none/.test(rule[0]), '.live-spinner is pointer-events:none');
     assert.match(css, /@media \(prefers-reduced-motion: no-preference\)\s*\{\s*\.live-spinner-ring \{[^}]*animation/);
+  });
+});
+
+// --- a computer with several screens ------------------------------------------------
+
+/** The server as the pane sees it: the status, the frame pull and the input post. */
+function screens(h: Harness) {
+  const server = {
+    displays: { count: 2, current: 1 } as { count: number; current: number } | null,
+    frameTs: '111',
+    failPost: false,
+    frameUrls: [] as string[],
+  };
+  h.app.stubFetch((url: string, opts: Harness['calls'][number]['opts']) => {
+    if (url.includes('/frame')) {
+      server.frameUrls.push(url);
+      return Promise.resolve({
+        status: 200,
+        ok: true,
+        headers: { get: (k: string) => (k === 'x-frame-ts' ? server.frameTs : null) },
+        blob: () => Promise.resolve(new Blob(['frame'])),
+      });
+    }
+    if (opts.method === 'POST') {
+      h.calls.push({ url, opts });
+      if (server.failPost) return Promise.reject(new Error('down'));
+    }
+    const body = opts.method === 'POST'
+      ? { ok: true, seq: 1 }
+      : { ok: true, live: true, width: 800, height: 400, ...(server.displays ? { displays: server.displays } : {}) };
+    return Promise.resolve({ status: 200, ok: true, json: () => Promise.resolve(body) });
+  });
+  const pane = h.arm();
+  h.doc.hidden = true; // no interval timers: the test drives each beat
+  h.app.state.view = 'conversation';
+  h.app.liveWatch.tasks = [TASK];
+  const row = () => {
+    const r = pane.pane.querySelector('.live-displays') as (MockElement & { hidden: boolean }) | null;
+    assert.ok(r, 'the pane has a row for the screen buttons');
+    return r;
+  };
+  const buttons = () => row().children as MockElement[];
+  const labels = () => buttons().map((b) => (b.children[0] as { textContent: string }).textContent);
+  const pressed = () => buttons().map((b) => b.attrs['aria-pressed']);
+  const press = (i: number) => buttons()[i].dispatch('click', {});
+  return { ...pane, server, row, buttons, labels, pressed, press, tick: () => h.app.liveStatusTick() as Promise<void> };
+}
+
+describe('screen buttons', () => {
+  it('appear in the inline card with the shown screen pressed, and follow the status', async () => {
+    const h = loadApp();
+    const s = screens(h);
+    assert.equal(s.row().hidden, true, 'hidden before anything is known');
+    await s.tick();
+    assert.equal(h.app.liveInput.on, false);
+    assert.equal(s.row().hidden, false);
+    assert.equal(s.row().attrs['aria-label'], 'Screens');
+    assert.deepEqual(s.labels(), ['Screen 1', 'Screen 2', 'Both']);
+    assert.deepEqual(s.pressed(), ['true', 'false', 'false']);
+    assert.ok(s.pane.classes.has('live-computer'));
+    for (const label of ['Back', 'Forward', 'Reload']) {
+      const b = (s.pane.querySelector('.live-toolbar')!.children as MockElement[]).find(
+        (c) => (c.children[0] as { textContent?: string })?.textContent === label);
+      assert.match(b!.className, /\blive-page-only\b/, label);
+    }
+    assert.match(s.urlInput.className, /\blive-page-only\b/);
+
+    const first = s.buttons()[0];
+    s.server.displays = { count: 2, current: 0 };
+    await s.tick();
+    assert.equal(s.buttons()[0], first, 'the same buttons, only pressed state changes');
+    assert.deepEqual(s.pressed(), ['false', 'false', 'true']);
+    h.app.mountLivePane(TASK); // the already-mounted path
+    assert.deepEqual(s.pressed(), ['false', 'false', 'true']);
+    s.server.displays = { count: 3, current: 3 };
+    await s.tick();
+    assert.deepEqual(s.labels(), ['Screen 1', 'Screen 2', 'Screen 3', 'All']);
+    assert.deepEqual(s.pressed(), ['false', 'false', 'true', 'false']);
+    s.server.displays = null;
+    await s.tick();
+    assert.equal(s.row().hidden, true);
+    assert.equal(s.pane.classes.has('live-computer'), false);
+  });
+
+  it('a press posts the choice outside fullscreen, while a tap there still sends nothing', async () => {
+    const h = loadApp();
+    const s = screens(h);
+    await s.tick();
+    h.app.liveView.s = 3;
+    s.press(1);
+    assert.deepEqual(s.pressed(), ['false', 'true', 'false'], 'pressed at once');
+    assert.equal(h.app.liveView.s, 1, 'the zoom resets');
+    h.app.onLiveMouseDown(ev(pt(100, 50)));
+    h.app.onLiveMouseUp(ev(pt(100, 50)));
+    await sleep(h.app.LIVE_DBLTAP_MS + 60);
+    assert.deepEqual(h.bodies(), [{ type: 'display', index: 2 }]);
+    assert.equal(h.calls[0].url.endsWith(`/live/${TASK}/input`), true);
+  });
+
+  it('ignores a status that still names the old choice, for 4 seconds', async () => {
+    const h = loadApp();
+    const s = screens(h);
+    await s.tick();
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      s.press(1);
+      await s.tick();
+      assert.deepEqual(s.pressed(), ['false', 'true', 'false']);
+      s.server.displays = { count: 2, current: 0 }; // neither the old nor the new choice
+      await s.tick();
+      assert.deepEqual(s.pressed(), ['false', 'false', 'true']);
+      s.server.displays = { count: 2, current: 1 };
+      s.press(0);
+      s.press(1); // pressed over at once: a status naming screen 1 or Both is now behind
+      await s.tick();
+      s.server.displays = { count: 2, current: 0 };
+      await s.tick();
+      assert.deepEqual(s.pressed(), ['false', 'true', 'false']);
+      s.server.displays = { count: 2, current: 1 };
+      await s.tick();
+      assert.deepEqual(s.pressed(), ['false', 'true', 'false']);
+      now += 4_001;
+      await s.tick();
+      assert.deepEqual(s.pressed(), ['true', 'false', 'false']);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it('a failed post returns the pressed state to what the status says', async () => {
+    const h = loadApp();
+    const s = screens(h);
+    await s.tick();
+    s.server.failPost = true;
+    s.press(1);
+    await sleep(0);
+    assert.deepEqual(s.pressed(), ['true', 'false', 'false']);
+  });
+
+  it('a press in fullscreen cancels a pending tap and releases a held drag', async () => {
+    const h = loadApp();
+    const s = screens(h);
+    await s.tick();
+    h.app.enterLiveFullscreen(TASK);
+    h.app.onLiveMouseDown(ev(pt(100, 50)));
+    h.app.onLiveMouseUp(ev(pt(100, 50))); // a tap waiting out the double-tap window
+    s.press(1);
+    await sleep(h.app.LIVE_DBLTAP_MS + 60);
+    assert.deepEqual(h.bodies().map((b) => b.type), ['display']);
+    h.calls.length = 0;
+    h.app.onLiveMouseDown(ev(pt(100, 50)));
+    h.app.onLiveMouseMove(ev({ ...pt(140, 80), buttons: 1 }));
+    await sleep(0);
+    s.press(0);
+    h.app.onLiveMouseMove(ev({ ...pt(180, 90), buttons: 1 }));
+    await sleep(h.app.LIVE_DRAG_FLUSH_MS + 60);
+    const types = h.bodies().map((b) => b.type);
+    assert.deepEqual(types.filter((x) => x !== 'dragmove').sort(), ['display', 'dragend', 'dragstart']);
+    assert.ok(types.lastIndexOf('dragmove') < types.indexOf('dragend'), 'no move after the release');
+    h.app.exitLiveFullscreen();
+  });
+});
+
+describe('unchanged pictures', () => {
+  it('asks only for a newer frame, and for any frame again after a remount without a picture', async () => {
+    const h = loadApp();
+    const s = screens(h);
+    await h.app.liveFrameTick();
+    await h.app.liveFrameTick();
+    assert.ok(s.server.frameUrls[0].endsWith('/frame'));
+    assert.ok(s.server.frameUrls[1].endsWith('/frame?since=111'));
+    h.app.deactivateLive(TASK);
+    h.arm();
+    await h.app.liveFrameTick();
+    assert.ok(s.server.frameUrls[2].endsWith('/frame'), s.server.frameUrls[2]);
+  });
+});
+
+// --- the page holds still while the operator controls the screen (vi-c3a3c7b73d7c) -
+
+/** An open conversation served to the real refreshConversation; every accepted
+ *  input adds an event to the task, which changes the page signature. */
+async function openPage(opts: { fullscreenApi?: boolean } = {}) {
+  const h = loadApp();
+  const server = { events: 1 };
+  h.app.stubFetch((url: string, o: Harness['calls'][number]['opts']) => {
+    if (url.endsWith('/input')) h.calls.push({ url, opts: o });
+    const body = url.endsWith('/input') ? { ok: true, seq: 1 } : {
+      ok: true,
+      conversation: {
+        conversation_id: 'c1', state: 'running', status: 'working', updated_at: '2026-01-01T00:00:00Z', task_count: 1,
+        tasks: [{
+          task_id: TASK, state: 'running', updated_at: '2026-01-01T00:00:00Z',
+          events: Array.from({ length: server.events }, () => ({ kind: 'task.progress', payload: {} })),
+        }],
+      },
+    };
+    return Promise.resolve({ status: 200, ok: true, headers: { get: () => null }, json: () => Promise.resolve(body) });
+  });
+  h.arm();
+  h.doc.hidden = true; // no interval timers
+  Object.assign(h.app.state, { view: 'conversation', conversationId: 'c1', openScrolled: true });
+  const renders: number[] = []; // the event count each rebuild was drawn from
+  h.app.stubRenderConversationBody((conv: { tasks: Array<{ events: unknown[] }> }) => {
+    renders.push(conv.tasks[0].events.length);
+    if (h.app.liveInput.pane) h.app.liveInput.pane.isConnected = false;
+    h.doc.byId.set('live-slot-' + TASK, h.doc.createElement('div'));
+  });
+  await h.app.refreshConversation();
+  renders.length = 0;
+  const pane = h.app.liveInput.pane as MockElement;
+  const field = h.app.liveInput.typeInput as MockElement;
+  if (opts.fullscreenApi !== false) {
+    pane.requestFullscreen = () => {
+      h.doc.fullscreenElement = pane;
+      h.doc.fire('fullscreenchange');
+      return Promise.resolve();
+    };
+  }
+  const type = (value: string, into: MockElement = field) => {
+    into.value = value;
+    into.dispatch('input', {});
+  };
+  const typed = () => h.bodies().map((b) => b.text);
+  const nextEvent = () => {
+    server.events += 1;
+    return h.app.refreshConversation() as Promise<boolean>;
+  };
+  return { ...h, pane, field, type, typed, renders, nextEvent };
+}
+
+/** Take over, Keyboard on, two letters, then a push carrying one more event. */
+async function typingWhileAnEventLands() {
+  const p = await openPage();
+  p.app.enterLiveFullscreen(TASK);
+  p.app.setLiveKeyboard(true);
+  p.type('a');
+  p.type('ab');
+  await p.nextEvent();
+  return p;
+}
+
+describe('the page holds still during take-over', () => {
+  it('a: a new event keeps the same pane and focused type field, and typing goes on', async () => {
+    const p = await typingWhileAnEventLands();
+    assert.equal(p.renders.length, 0, 'no rebuild under the take-over');
+    assert.equal(p.app.liveInput.pane, p.pane);
+    assert.equal(p.app.liveInput.typeInput, p.field);
+    assert.equal(p.field.focused, true);
+    p.type('abc');
+    assert.deepEqual(p.typed(), ['a', 'b', 'c']);
+    p.app.exitLiveFullscreen();
+    await sleep(10);
+  });
+
+  it('b: leaving take-over rebuilds the page once with the newest payload', async () => {
+    const p = await typingWhileAnEventLands();
+    await p.nextEvent();
+    assert.deepEqual(p.renders, [], 'held');
+    p.app.exitLiveFullscreen();
+    await sleep(10);
+    assert.deepEqual(p.renders, [3]);
+  });
+
+  it('c: the same event while not taking over rebuilds at once', async () => {
+    const p = await openPage();
+    await p.nextEvent();
+    assert.deepEqual(p.renders, [2]);
+  });
+
+  it('d: a held render happens after the stream ends', async () => {
+    const p = await typingWhileAnEventLands();
+    assert.deepEqual(p.renders, [], 'held');
+    p.app.deactivateLive(TASK);
+    await sleep(10);
+    assert.deepEqual(p.renders, [2]);
+  });
+
+  it('e: a pane remounted under take-over posts the same first letter again', async () => {
+    const p = await openPage({ fullscreenApi: false });
+    p.app.enterLiveFullscreen(TASK);
+    p.type('a');
+    p.doc.byId.set('live-slot-' + TASK, p.doc.createElement('div'));
+    p.app.mountLivePane(TASK);
+    const fresh = p.app.liveInput.typeInput as MockElement;
+    assert.notEqual(fresh, p.field);
+    p.type('a', fresh);
+    assert.deepEqual(p.typed(), ['a', 'a']);
+    p.app.exitLiveFullscreen();
   });
 });

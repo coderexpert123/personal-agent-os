@@ -3,7 +3,9 @@
 // blocks dispatch.
 
 import { appendFileSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
+import { loadConfig } from '../../config.js';
+import { paHome } from '../../paths.js';
 import type { CapabilityTier, EffortScore } from '../../types.js';
 import type { ContextStore } from './context-reader.js';
 
@@ -96,6 +98,12 @@ export interface ShadowRecord {
 }
 
 const MAX_LINE = 2000;
+
+/** Where the router writes: `model_router.shadow_path`, else under PA_HOME. */
+export async function shadowLogPath(): Promise<string> {
+  const fallback = join(paHome(), 'model-router-shadow.jsonl');
+  try { return (await loadConfig()).model_router?.shadow_path ?? fallback; } catch { return fallback; }
+}
 
 /**
  * Append ONE line, best-effort, never throws, never blocks dispatch.

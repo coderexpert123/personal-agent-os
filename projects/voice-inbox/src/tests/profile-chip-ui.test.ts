@@ -250,7 +250,7 @@ describe('profile chip — tap', () => {
 describe('About — Add a profile', () => {
   function about(state: Record<string, unknown>, win: Record<string, unknown>): FakeEl {
     const factory = new Function('h', 'state', 'window', 'location', 'SHELL_VERSION', 'renderSettingsBody',
-      `${adapterBlock()}\nconst ANDROID_APP_VERSION = '9.9.9';\nfunction settingsDictationBubbleRow() { return null; }\nfunction settingsLiveAccessRow() { return null; }\nfunction settingsChevron() { return h('i', null); }\n${sliceFn('settingsLine')}\n${sliceFn('settingsAppVersion')}\n${sliceFn('settingsAboutPane')}\n; return settingsAboutPane;`);
+      `${adapterBlock()}\nconst ANDROID_APP_VERSION = '9.9.9';\nfunction settingsDictationBubbleRow() { return null; }\nfunction settingsLiveAccessRow() { return null; }\nfunction settingsWakeRow() { return null; }\nfunction settingsChevron() { return h('i', null); }\n${sliceFn('settingsLine')}\n${sliceFn('settingsAppVersion')}\n${sliceFn('settingsAboutPane')}\n; return settingsAboutPane;`);
     // renderSettingsBody: the adapter's async re-render callback — the pane's
     // profileCount read passes it as nativeSyncValue's onAnswer, so an absent
     // identifier would throw inside the pane's try and read as count 0.
@@ -295,6 +295,30 @@ describe('About — Add a profile', () => {
     const { bridge } = spyBridge({ profileCount: () => 1, signIn: undefined });
     assert.equal(buttonIn(about(opts, { VoiceInboxNative: bridge }), 'Add a profile'), undefined);
     assert.equal(buttonIn(about(opts, {}), 'Add a profile'), undefined);
+  });
+
+  it('a family install is offered the family file, with no live mode line and a Phone control explanation', () => {
+    const paneFor = (version: string) => about(opts, { VoiceInboxNative: spyBridge({
+      appVersion: () => version, profileCount: () => 1, bridgeGuarded: () => true,
+    }).bridge });
+    const hrefs = (root: FakeEl) => walk(root).map((e) => String(e.attrs['href'] ?? ''));
+    const older = paneFor('9.9.8-family');
+    assert.ok(hrefs(older).some((u) => u.endsWith('/download/VoiceInbox-9.9.9-family.apk')), 'links the family file');
+    assert.ok(!textOf(older).includes('Live mode'), 'no Live mode line');
+    assert.ok(textOf(older).includes('Phone control'), 'the Phone control line is there');
+    assert.ok(textOf(older).includes('Not in this version of the app yet.'), 'and says why it is missing');
+    assert.equal(buttonIn(older, 'Phone control'), undefined, 'it is not a button');
+    assert.ok(!textOf(paneFor('9.9.9')).includes('Not in this version'), 'the full version keeps its own line');
+    assert.ok(buttonIn(paneFor('9.9.9'), 'Phone control'), 'which is a button');
+    assert.ok(!textOf(about(opts, {})).includes('Phone control'), 'a browser shows neither');
+    assert.ok(textOf(paneFor('9.9.9-family')).includes('This phone has the latest version'));
+    assert.ok(hrefs(paneFor('9.9.8')).some((u) => u.endsWith('/download/VoiceInbox-9.9.9.apk')));
+  });
+
+  it('a plain browser is sent to the releases page, not to one of the two files', () => {
+    const hrefs = walk(about(opts, {})).map((e) => String(e.attrs['href'] ?? ''));
+    assert.ok(hrefs.filter((u) => u.endsWith('/releases.html')).length === 2, 'download line and Older versions');
+    assert.ok(!hrefs.some((u) => u.endsWith('.apk')), 'no direct file');
   });
 });
 
@@ -361,5 +385,51 @@ describe('doSignOut — account-scoped caches', () => {
     assert.equal(state['settingsModels'], null);
     assert.equal(state['meInstanceLabel'], null);
     assert.deepEqual(calls, ['clear', 'login:Signed out.']);
+  });
+});
+
+describe('signOut — the server session ends too', () => {
+  function load(respond: (signal: AbortSignal) => Promise<{ ok: boolean }>) {
+    const calls: string[] = [];
+    const fetchStub = (url: string, init: { headers: Record<string, string>; body: string; signal: AbortSignal }) => {
+      calls.push(`${url} ${init.headers.Authorization} ${init.body}`);
+      return respond(init.signal);
+    };
+    const factory = new Function('API', 'getToken', 'fetch', 'doSignOut', 'showLogin', 'showNotice', 'AUTH_OPTIONS_TIMEOUT_MS',
+      `${sliceFn('endServerSession')}\n${sliceFn('signOut')}\n; return signOut;`);
+    const signOut = factory('/api/v1', () => 'tok-1', fetchStub, () => calls.push('local'),
+      (m: string) => calls.push('login:' + m), () => undefined, 30) as (everywhere: boolean) => Promise<void>;
+    return { calls, signOut };
+  }
+  const POST = '/api/v1/auth/logout Bearer tok-1 ';
+
+  it('posts the logout with the current token, then clears locally', async () => {
+    const t = load(async () => ({ ok: true }));
+    await t.signOut(false);
+    await t.signOut(true);
+    assert.deepEqual(t.calls, [POST + '{"everywhere":false}', 'local', POST + '{"everywhere":true}', 'local']);
+  });
+
+  it('a server without the route (or unreachable) never blocks; everywhere says so', async () => {
+    for (const respond of [async () => ({ ok: false }), async () => { throw new Error('offline'); }]) {
+      const t = load(respond);
+      await t.signOut(false);
+      assert.deepEqual(t.calls, [POST + '{"everywhere":false}', 'local']);
+      t.calls.length = 0;
+      await t.signOut(true);
+      assert.deepEqual(t.calls, [POST + '{"everywhere":true}', 'local',
+        'login:Signed out here. Other devices may still be signed in.']);
+    }
+  });
+
+  it('a server that never answers: this device is out at once, all devices after the time limit', async () => {
+    const t = load((signal) => new Promise((_ok, no) => { signal.addEventListener('abort', () => no(new Error('late'))); }));
+    void t.signOut(false);
+    assert.deepEqual(t.calls, [POST + '{"everywhere":false}', 'local'], 'before the server has said anything');
+    t.calls.length = 0;
+    const all = t.signOut(true);
+    assert.deepEqual(t.calls, [POST + '{"everywhere":true}']);
+    await all;
+    assert.deepEqual(t.calls.slice(1), ['local', 'login:Signed out here. Other devices may still be signed in.']);
   });
 });

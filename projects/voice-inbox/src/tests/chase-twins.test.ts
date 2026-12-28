@@ -35,8 +35,8 @@ function fillerSource(path: string): string {
 }
 
 describe('WP-G8 chase twins', () => {
-  it('fixture has the 27 pinned rows', () => {
-    assert.equal(cases.length, 27);
+  it('fixture has the 37 pinned rows', () => {
+    assert.equal(cases.length, 37);
   });
 
   it('CT1: the voice-inbox copy agrees with every fixture row', () => {

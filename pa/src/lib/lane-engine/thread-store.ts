@@ -26,7 +26,9 @@ import { writeFileAtomic } from '../atomic-write.js';
 import { withBoundedQueue, _resetBoundedQueueForTest } from '../stall.js';
 import { logger } from '../log.js';
 import { batchHeader, oneTurnContract } from '../steer-compose.js';
-import type { TurnRoutingMeta } from '../routing-provenance.js';
+import { extractVoiceInboxTaskIds } from '../voice-inbox-entries.js';
+import { voiceInboxTerminalTaskIds } from '../voice-inbox-ledger.js';
+import type { HopReasonWord, TurnRoutingMeta } from '../routing-provenance.js';
 import type { DispatchBag, ExcludedHop } from '../model-router/dispatch-hops.js';
 import type { DispatchPhase } from '../../types.js';
 import type { ParkKind } from './park-reasons.js';
@@ -102,6 +104,19 @@ export const MAX_PENDING_ITEMS_PER_THREAD = 50;
 export const PENDING_ITEMS_PER_TURN = 5;
 /** Follow-ups v2: the most correction (redirect) items one turn takes. */
 export const REDIRECT_ITEMS_PER_TURN = 10;
+
+export interface PreviousStop {
+  worker: string;
+  reason: HopReasonWord;
+  outputLog?: string;
+  /** Output logs of the helpers before this one on the same unfinished turn,
+   *  oldest first: a second helper that did nothing must not hide the first. */
+  earlierLogs?: string[];
+  /** The requests that helper worked on. A record also serves the conversation's
+   *  later messages: this work is only theirs when one of these is still open
+   *  or is being retried. Absent = the record serves no request. */
+  taskIds?: string[];
+}
 
 /** Frozen record shape (AI-203 spec §4.3). */
 export interface ThreadRecord {
@@ -211,6 +226,9 @@ export interface ThreadRecord {
    *  mid-turn never loses it. Additive — old stores load fine; telegram
    *  records never carry it. */
   pendingItems?: PendingItem[];
+  /** The pendingInput strings the current turn took; they leave when the turn
+   *  settles, so a restart, a park or a redirect in between can ask them again. */
+  takenInput?: string[];
   /** Follow-ups v2: one entry per CLI session that has worked on this record,
    *  newest `last_run_at` first. A CLI has at most one entry (its newest
    *  session). Resume picks the dispatching CLI's OWN entry; the continuation
@@ -220,6 +238,10 @@ export interface ThreadRecord {
    *  tee, `<paHome>/logs/worker-tee/<contextId>.out`) — readable for every
    *  CLI. Additive. */
   outputLog?: string;
+  /** The helper whose run ended without an answer (AI-617). Cleared only when
+   *  the record finishes with an answer, so a later attempt lost with the
+   *  server still hands on the earlier one. */
+  lastStop?: PreviousStop;
   /** Try-again wave (2026-11-08): the hops (worker + model) that stopped before answering on this turn. A "Try again" answer to the exhausted ask re-dispatches on a hop NOT listed here; a further exhaustion appends, so the next Try again keeps stepping. `model` absent = the worker has no model knob, so the whole worker is excluded. Additive, old stores load fine. */
   excludedHops?: ExcludedHop[];
 }
@@ -597,7 +619,7 @@ export function _resetThreadStoreConfigForTest(): void {
 
 export async function createThread(
   key: string,
-  init: { title: string; goal: string; workdir: string; voiceTaskIds?: string[]; dependsOn?: string[]; worker?: string; model?: string; routing?: TurnRoutingMeta; dispatch?: DispatchBag; lane?: 'chat'; conversationId?: string; pwa?: PwaRecordFields; startQueued?: boolean; redispatchOf?: string },
+  init: { title: string; goal: string; workdir: string; voiceTaskIds?: string[]; dependsOn?: string[]; worker?: string; model?: string; routing?: TurnRoutingMeta; dispatch?: DispatchBag; lane?: 'chat'; conversationId?: string; pwa?: PwaRecordFields; startQueued?: boolean; redispatchOf?: string; pendingInput?: string[] },
 ): Promise<CreateThreadResult> {
   const title = init.title.trim();
   const goal = init.goal.trim();
@@ -657,7 +679,7 @@ export async function createThread(
       workdir: init.workdir,
       runSeq: 0,
       attempts: 0,
-      pendingInput: [],
+      pendingInput: [...(init.pendingInput ?? [])],
       ...(voiceTaskIds ? { voiceTaskIds } : {}),
       ...(deps ? { dependsOn: deps } : {}),
       ...(worker ? { worker } : {}),
@@ -772,6 +794,9 @@ export async function queueThreadInput(key: string, id: string, text: string): P
     const map = await load(key);
     const rec = map.get(id);
     if (!rec) return { ok: false, reason: `unknown thread ${id}` };
+    // The same task message delivered again while it still waits (a parked turn
+    // keeps it there for minutes) is one message, never two.
+    if (rec.pendingInput.includes(trimmed) && extractVoiceInboxTaskIds(trimmed).length > 0) return { ok: true };
     if (rec.pendingInput.length >= MAX_PENDING_INPUT_PER_THREAD) {
       return { ok: false, reason: `pending input is full (${MAX_PENDING_INPUT_PER_THREAD} max)` };
     }
@@ -889,10 +914,12 @@ export async function settleTakenItems(key: string, id: string, runSeq: number):
   return withKeyLock(key, async () => {
     const map = await load(key);
     const rec = map.get(id);
-    if (!rec || !rec.pendingItems || rec.pendingItems.length === 0) return [];
-    const dropped = rec.pendingItems.filter((i) => i.takenRunSeq !== undefined && i.takenRunSeq <= runSeq);
-    if (dropped.length === 0) return [];
-    rec.pendingItems = rec.pendingItems.filter((i) => !dropped.includes(i));
+    if (!rec) return [];
+    const owed = rec.runSeq === runSeq && rec.takenInput !== undefined;
+    if (owed) delete rec.takenInput;
+    const dropped = (rec.pendingItems ?? []).filter((i) => i.takenRunSeq !== undefined && i.takenRunSeq <= runSeq);
+    if (dropped.length > 0) rec.pendingItems = (rec.pendingItems ?? []).filter((i) => !dropped.includes(i));
+    if (!owed && dropped.length === 0) return [];
     await persist(key, map);
     return dropped.map((i) => i.id);
   });
@@ -1081,6 +1108,30 @@ export async function addExcludedHop(key: string, id: string, hop: ExcludedHop):
   });
 }
 
+/** What a record still owes a turn: the text the current one took, then what
+ *  arrived since. A copy delivered again while the turn held its text stays one
+ *  message (queueThreadInput could not see the held copy). */
+export function owedInput(rec: Pick<ThreadRecord, 'pendingInput' | 'takenInput'>): string[] {
+  const taken = rec.takenInput ?? [];
+  const held = (text: string): boolean => taken.includes(text) && extractVoiceInboxTaskIds(text).length > 0;
+  return [...taken, ...rec.pendingInput.filter((text) => !held(text))];
+}
+
+/** Put the taken text back in front; the pending-input cap never applies to it. */
+function returnTakenInput(rec: ThreadRecord): void {
+  rec.pendingInput = owedInput(rec);
+  delete rec.takenInput;
+}
+
+/** Every task the message names is over (a stop, or answered elsewhere): the
+ *  ledger truth of the executor's abandonment gate, per message. */
+function isFinishedMessage(key: string, id: string, text: string): boolean {
+  const ids = extractVoiceInboxTaskIds(text);
+  if (ids.length === 0 || voiceInboxTerminalTaskIds(ids).size !== ids.length) return false;
+  logger.info('topic-threads', 'waiting message dropped: every task it names is already over', { id, key, ids });
+  return true;
+}
+
 /**
  * ATOMIC take: read + clear one thread's pendingInput under the same per-key
  * lock queueThreadInput writes under, and return the cleared array (order
@@ -1091,18 +1142,44 @@ export async function addExcludedHop(key: string, id: string, hop: ExcludedHop):
  * could only narrow.
  */
 export async function takePendingInput(key: string, id: string): Promise<string[]> {
+  return (await takeAtStart(key, id, false)) ?? [];
+}
+
+/**
+ * The executor's first take: input and `running` in ONE write, so no stop is
+ * overwritten. Null = absent or cancelled. The taken strings stay on the record
+ * (`takenInput`) until the turn settles.
+ */
+export async function takeStartInput(key: string, id: string): Promise<string[] | null> {
+  return takeAtStart(key, id, true);
+}
+
+/** The start take both callers share. `run` = the executor is about to run
+ *  the record: refuse a stopped one, set `running` with the take. A message
+ *  whose tasks are all over is dropped: a stopped record keeps its input, and
+ *  the next follow-up wakes it, so a stopped message would run then. */
+async function takeAtStart(key: string, id: string, run: boolean): Promise<string[] | null> {
   return withKeyLock(key, async () => {
     const map = await load(key);
     const rec = map.get(id);
-    if (!rec || (rec.pendingInput.length === 0 && (rec.pendingItems ?? []).length === 0)) return [];
+    if (run && (!rec || rec.status === 'cancelled')) return null;
+    if (!rec) return [];
+    returnTakenInput(rec);
+    if (rec.pendingInput.length === 0 && (rec.pendingItems ?? []).length === 0) return [];
     // Follow-ups v2: the START take re-delivers items a dead run took.
     const before = JSON.stringify(rec.pendingItems ?? []);
-    const taken = mergeTaken(rec.pendingInput, takeItems(rec, rec.runSeq + 1, true));
+    const plain = rec.pendingInput.filter((text) => !isFinishedMessage(key, id, text));
+    const dropped = plain.length < rec.pendingInput.length;
+    const taken = mergeTaken(plain, takeItems(rec, rec.runSeq + 1, true));
+    rec.pendingInput = [];
     if (taken.length === 0) {
-      if (JSON.stringify(rec.pendingItems ?? []) !== before) await persist(key, map).catch(() => {});
+      if (dropped || JSON.stringify(rec.pendingItems ?? []) !== before) await persist(key, map).catch(() => {});
       return [];
     }
-    rec.pendingInput = [];
+    if (run) {
+      rec.status = 'running';
+      if (plain.length > 0) rec.takenInput = plain;
+    }
     rec.updatedAt = new Date().toISOString();
     try {
       await persist(key, map);
@@ -1220,13 +1297,15 @@ export async function updateThread(key: string, id: string, patch: Partial<Threa
  * the stop. False when the record is absent. Stamps updatedAt on a write
  * (updateThread's shape). It does not require `running`, unlike
  * settleOrphanedThread: a record demoteStale requeued mid-run keeps today's
- * outcome (the finished result lands).
+ * outcome (the finished result lands). `returnTaken` puts the turn's taken
+ * text back into pendingInput in the same write (a parking turn).
  */
 export async function updateThreadIfActive(
   key: string,
   id: string,
   expectedRunSeq: number,
   patch: Partial<ThreadRecord>,
+  returnTaken = false,
 ): Promise<boolean> {
   return withKeyLock(key, async () => {
     const map = await load(key);
@@ -1234,6 +1313,7 @@ export async function updateThreadIfActive(
     if (!rec) return false;
     if (rec.status === 'cancelled' || rec.runSeq !== expectedRunSeq) return false;
     Object.assign(rec, patch);
+    if (returnTaken) returnTakenInput(rec);
     rec.updatedAt = new Date().toISOString();
     await persist(key, map);
     return true;
@@ -1249,7 +1329,10 @@ export async function updateThreadIfActive(
  * Otherwise the queued input is taken AND the record is set `running` in ONE
  * write, and the taken array is returned (order preserved). [] when nothing
  * is queued (no write) or when the persist failed (the inputs stay durably
- * queued, takePendingInput's rule). Null when the record is absent.
+ * queued, takePendingInput's rule). Null when the record is absent. The plain
+ * strings taken stay in `takenInput`, as for takeStartInput. A message whose
+ * tasks are all over is dropped here too: the run may have used it already (an
+ * answer `pa auth wait` handed to the helper) and closed its task.
  */
 export async function takePendingInputIfActive(
   key: string,
@@ -1266,9 +1349,18 @@ export async function takePendingInputIfActive(
       rec.pendingItems = rec.pendingItems.filter((i) => i.takenRunSeq === undefined || i.takenRunSeq > expectedRunSeq);
     }
     const items = takeItems(rec, expectedRunSeq + 1, false);
-    if (rec.pendingInput.length === 0 && items === undefined) return [];
-    const taken = mergeTaken(rec.pendingInput, items);
+    const plain = rec.pendingInput.filter((text) => !isFinishedMessage(key, id, text));
+    if (plain.length === 0 && items === undefined) {
+      if (rec.pendingInput.length > 0) {
+        rec.pendingInput = [];
+        await persist(key, map).catch(() => {});
+      }
+      return [];
+    }
+    const taken = mergeTaken(plain, items);
     rec.pendingInput = [];
+    if (plain.length > 0) rec.takenInput = plain;
+    else delete rec.takenInput;
     rec.status = 'running';
     rec.updatedAt = new Date().toISOString();
     try {
@@ -1409,14 +1501,16 @@ export interface ThreadClaimOptions {
    *  separately. A throw reads as undefined (fail-open — a resolver fault
    *  must never change what claims). */
   conversationKeyFor?: (rec: ThreadRecord) => string | undefined;
-  /** WP2c F2 (2026-12-07): session workers with an ACTIVE bench, resolved by
-   *  the async caller (claimThreadStarts, lazy dynamic import of rate-limits —
-   *  no module-cycle edge) with the fail-open posture (a thrown check reads
-   *  as not-cooling). A grouped record whose captured session's worker is in
-   *  the set contributes NO child-resume pointer to the composed batch goal —
-   *  the successor goes through fresh-dispatch routing, which honors benches.
-   *  Absent/empty ⇒ byte-identical composition. */
-  coolingSessionWorkers?: ReadonlySet<string>;
+  /** Ids of records whose captured session is not to be offered for resume (its
+   *  worker is benched, or it never answered), resolved by the async caller.
+   *  A grouped record in the set contributes its task block without the
+   *  pointer. Absent/empty ⇒ byte-identical composition. */
+  noPointer?: ReadonlySet<string>;
+  /** Voice task ids that are over in the ledger, resolved by the async caller.
+   *  A record whose ids, or whose goal's ids, are all here runs alone, so its
+   *  words never join another run; the executor then cancels it, or its turn
+   *  asks the tasks that are still open. */
+  terminalTaskIds?: ReadonlySet<string>;
 }
 
 export interface ThreadClaimSelection {
@@ -1437,7 +1531,8 @@ export interface ThreadClaimSelection {
  * work running count reaches maxRunning (chat records are cap-exempt both
  * ways). Serial: a record whose conversation already has a running record
  * waits; a claimed conversation record takes every other startable record of
- * that conversation with it — goal = the batch recovery composition
+ * that conversation with it, except a record with waiting input or with only
+ * finished tasks (it runs alone) — goal = the batch recovery composition
  * (`composeBatchRecoveryGoal`: batchHeader(k) + one task block per queued
  * turn, each with its captured-session resume pointer where one exists, plus
  * the per-task progress/completion contract), voiceTaskIds united, the
@@ -1480,7 +1575,7 @@ export function selectThreadClaims(map: Map<string, ThreadRecord>, opts: ThreadC
     .filter((rec) => rec.status === 'queued'
       && resolveDependencyState(rec.dependsOn, (id) => map.get(id)) === 'satisfied'
       && !(rec.parkedUntil !== undefined && Date.parse(rec.parkedUntil) > opts.nowMs)
-      && (rec.lane !== 'chat' || rec.pendingInput.length > 0))
+      && (rec.lane !== 'chat' || owedInput(rec).length > 0))
     .sort((a, b) => a.n - b.n);
   const claimed: ThreadRecord[] = [];
   const folded: Array<{ id: string; into: string }> = [];
@@ -1491,10 +1586,19 @@ export function selectThreadClaims(map: Map<string, ThreadRecord>, opts: ThreadC
     const convKey = conversationKeyOf(rec);
     if (opts.serial && convKey !== undefined) {
       if (busy.has(convKey)) continue;
-      const group = startable.filter((r) => r !== rec && !taken.has(r.id) && conversationKeyOf(r) === convKey);
+      // A record with waiting input runs that input, never its goal, so a goal
+      // folded into it (or its own input, folded away) would reach no turn: such
+      // records go one after the other.
+      // Nor does a record whose tasks, or whose goal's tasks, are all over join or take in another.
+      const allOver = (ids: readonly string[]): boolean => ids.length > 0 && ids.every((t) => opts.terminalTaskIds?.has(t) === true);
+      const over = (r: ThreadRecord): boolean => allOver(r.voiceTaskIds ?? []) || allOver(extractVoiceInboxTaskIds(r.goal));
+      const alone = (r: ThreadRecord): boolean => owedInput(r).length > 0 || (r.pendingItems ?? []).length > 0 || over(r);
+      const group = alone(rec)
+        ? []
+        : startable.filter((r) => r !== rec && !taken.has(r.id) && !alone(r) && conversationKeyOf(r) === convKey);
       if (group.length > 0) {
         const all = [rec, ...group];
-        rec.goal = composeBatchRecoveryGoal(all, opts.coolingSessionWorkers !== undefined && opts.coolingSessionWorkers.size > 0 ? { coolingSessionWorkers: opts.coolingSessionWorkers } : undefined);
+        rec.goal = composeBatchRecoveryGoal(all, opts.noPointer !== undefined && opts.noPointer.size > 0 ? { noPointer: opts.noPointer } : undefined);
         rec.voiceTaskIds = [...new Set(all.flatMap((r) => r.voiceTaskIds ?? []))];
         if (rec.pwa !== undefined) {
           delete rec.pwa.decision;
@@ -1534,18 +1638,13 @@ export function selectThreadClaims(map: Map<string, ThreadRecord>, opts: ThreadC
  *  and parallel-subagent-vs-sequential by independence — the worker decides
  *  by reading the tasks. Pure; exported for the claim pins.
  *
- *  WP2c F2 (2026-12-07): `coolingSessionWorkers` — session workers with an
- *  ACTIVE bench (resolved fail-open by the async caller; this function stays
- *  pure and sync). A record whose captured session's worker is in the set
- *  contributes NO resume pointer: resuming would re-drive a benched CLI, and
- *  the fresh dispatch (which honors benches) must own the pick. The record's
- *  task block itself survives — the work is still queued, only the child-run
- *  pointer is withheld. Absent/empty ⇒ byte-identical to the pre-WP2c goal
- *  (pinned by lane-batch-recovery-cooling.test.ts BR-C2 beside S19). */
-export function composeBatchRecoveryGoal(all: readonly ThreadRecord[], opts?: { coolingSessionWorkers?: ReadonlySet<string> }): string {
-  const cooling = opts?.coolingSessionWorkers;
+ *  `noPointer` — ids of records whose session is not to be resumed (resolved by
+ *  the async caller; this function stays pure and sync). Their task block
+ *  survives, only the child-run pointer is withheld. Absent/empty ⇒
+ *  byte-identical (lane-batch-recovery-cooling BR-C2 beside S19). */
+export function composeBatchRecoveryGoal(all: readonly ThreadRecord[], opts?: { noPointer?: ReadonlySet<string> }): string {
   const blocks = all.map((r, i) => {
-    const pointer = r.session !== undefined && cooling?.has(r.session.worker) !== true
+    const pointer = r.session !== undefined && opts?.noPointer?.has(r.id) !== true
       ? `\n(Recovery: this task's earlier run was captured mid-work as CLI session ${r.session.session_id} (${r.session.worker}) — if its work was already underway, resume that run as a child session (${r.session.worker} --resume ${r.session.session_id} "...") instead of starting over.)`
       : '';
     const ids = (r.voiceTaskIds ?? []).join(', ');
@@ -1560,6 +1659,30 @@ export function composeBatchRecoveryGoal(all: readonly ThreadRecord[], opts?: { 
     ? `Run independent tasks as parallel subagents; run tasks that share state in order.\n\n${oneTurnContract(allIds)}`
     : 'Handle the queued task above and close it with `task_complete.py --task <id> --summary <its answer> --short <its verdict>` when its answer is final.';
   return `${batchHeader(all.length)}\n\n${blocks.join('\n\n')}\n\n${closing}`;
+}
+
+/** Which queued records' captured sessions must not be offered for resume.
+ *  Lazy imports: thread-store gains no module-cycle edge. A check that fails
+ *  keeps the pointer. */
+async function sessionsNotToResume(key: string, queued: readonly ThreadRecord[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (const r of queued) {
+    if (r.session === undefined) continue;
+    try {
+      const { isWorkerCoolingDown } = await import('../../rate-limits.js');
+      if (await isWorkerCoolingDown(r.session.worker)) { out.add(r.id); continue; }
+    } catch {
+      /* reads not-cooling */
+    }
+    try {
+      const { laneSessionHasAnswer } = await import('./session-resume.js');
+      if (!(await laneSessionHasAnswer(r.session, r.workdir))) out.add(r.id);
+    } catch {
+      /* reads answered */
+    }
+  }
+  if (out.size > 0) logger.info('topic-threads', 'batch recovery: session(s) not offered for resume', { key, records: [...out] });
+  return out;
 }
 
 /**
@@ -1592,46 +1715,18 @@ export async function claimThreadStarts(key: string, opts: { serial?: boolean; c
       }
       await persist(key, map);
     }
-    // WP2c F2 (2026-12-07): resolve the captured-session workers' bench state
-    // ONCE per claim, before composition. Lazy dynamic import — thread-store
-    // gains NO module-cycle edge (rate-limits never imports this file).
-    // Fail-open twice over: a failed import or a thrown per-worker check
-    // reads as not-cooling (byte-identical composition); a store fault INSIDE
-    // the seam reads as cooling, the seam's own fail-closed-per-worker
-    // posture — the same posture the fresh dispatch applies.
-    let coolingSessionWorkers: ReadonlySet<string> | undefined;
-    const sessionWorkers = new Set<string>();
-    for (const r of map.values()) {
-      if (r.session !== undefined) sessionWorkers.add(r.session.worker);
-    }
-    if (sessionWorkers.size > 0) {
-      const cooled = new Set<string>();
-      try {
-        const { isWorkerCoolingDown } = await import('../../rate-limits.js');
-        for (const w of sessionWorkers) {
-          try {
-            if (await isWorkerCoolingDown(w)) cooled.add(w);
-          } catch {
-            /* this worker reads not-cooling — byte-identical */
-          }
-        }
-      } catch {
-        /* rate-limits unavailable — every session reads not-cooling */
-      }
-      if (cooled.size > 0) {
-        coolingSessionWorkers = cooled;
-        logger.info('topic-threads', 'batch recovery: benched session worker(s) contribute no resume pointer (WP2c F2)', {
-          key,
-          workers: [...cooled],
-        });
-      }
-    }
+    const queued = [...map.values()].filter((r) => r.status === 'queued');
+    const noPointer = await sessionsNotToResume(key, queued);
+    const terminalTaskIds = opts.serial === true && queued.length > 1
+      ? voiceInboxTerminalTaskIds(queued.flatMap((r) => [...(r.voiceTaskIds ?? []), ...extractVoiceInboxTaskIds(r.goal)]))
+      : undefined;
     const sel = selectThreadClaims(map, {
       maxRunning: storeConfig.maxRunning,
       serial: opts.serial === true,
       nowMs: Date.now(),
       ...(opts.conversationKeyFor !== undefined ? { conversationKeyFor: opts.conversationKeyFor } : {}),
-      ...(coolingSessionWorkers !== undefined ? { coolingSessionWorkers } : {}),
+      ...(noPointer.size > 0 ? { noPointer } : {}),
+      ...(terminalTaskIds !== undefined ? { terminalTaskIds } : {}),
     });
     if (sel.claimed.length > 0 || sel.folded.length > 0) await persist(key, map);
     return sel.claimed;
@@ -1656,6 +1751,7 @@ export async function cancelRunningThreads(key: string): Promise<number> {
       if (rec.status !== 'running' && rec.status !== 'queued') continue;
       const wasRunning = rec.status === 'running';
       rec.status = 'cancelled';
+      delete rec.takenInput;
       rec.updatedAt = now;
       count++;
       if (!parsed || !wasRunning || !storeConfig.emitTopicEvents) continue;
@@ -1692,6 +1788,7 @@ export async function cancelOneThread(key: string, id: string): Promise<boolean>
     if (rec.status !== 'running' && rec.status !== 'queued') return false;
     const wasRunning = rec.status === 'running';
     rec.status = 'cancelled';
+    delete rec.takenInput;
     rec.updatedAt = new Date().toISOString();
     // AI-232: a /stop on a dependency must cascade its dependents right away —
     // otherwise they park until the 60s reconcile backstop, which is correct
