@@ -47,7 +47,7 @@ Quick hands is the part of live mode that writes those programs. This command sw
    node scripts/live-page.mjs --stay --headed --profile /tmp/live-page-chrome
    ```
 
-2. Open the test in that window, as the only tab, and go on until the page shows the launcher command.
+2. Open the test in that window, as the only tab. Share this tab when the page asks for it, and go on until it shows the launcher command.
 3. Save this as `agent.toml` beside the launcher, with the real path and port filled in:
 
    ```toml
