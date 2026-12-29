@@ -526,7 +526,8 @@ export function splitExtrasByPhase(paths) {
     const n = String(p).replace(/\\/g, '/');
     const base = basename(n);
     if (n.includes('/pa/scripts/tests/') || n.startsWith('pa/scripts/tests/')) add('py', base);
-    else if (n.includes('/pa/tests/') || n.startsWith('pa/tests/')) add('pa', base);
+    // dist/: the gate log names a red test by its compiled file
+    else if (/(^|\/)pa\/(dist\/)?tests\//.test(n)) add('pa', base);
     else if (n.includes('projects/voice-inbox/')) add('vi', base);
     else { add('pa', base); add('vi', base); if (base.endsWith('.py')) add('py', base); }
   }

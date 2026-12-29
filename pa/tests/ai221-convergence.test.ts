@@ -208,6 +208,9 @@ function cannedOsReads(alivePids: number[] = [], cmdlinePids: number[] = []) {
   return {
     areProcessesAliveFn: async (pids: number[]) =>
       new Map(pids.map((p) => [p, alivePids.includes(p)])),
+    // Process table: empty (no identity evidence), so the machine's real holder
+    // of a canned pid can never drop it as reused (override per test).
+    getProcessSnapshotFn: async () => new Map(),
     findProcessesByCommandLineFn: async (needle: string) =>
       cmdlinePids.map((pid) => ({ pid, cmdline: `python worker --dispatch ${needle}` })),
   };

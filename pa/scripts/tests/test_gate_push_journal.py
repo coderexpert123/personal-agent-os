@@ -839,6 +839,14 @@ class GatePushLaneTestCase(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(json.loads(out.stdout), {k: ['loose_check.py'] for k in ('pa', 'vi', 'py')})
 
+    def test_compiled_pa_test_names_stay_in_the_pa_phase(self):
+        code = (f'import {{ splitExtrasByPhase }} from {json.dumps(_GATE_SCRIPT.as_uri())};'
+                'process.stdout.write(JSON.stringify(splitExtrasByPhase(["/wt/pa/dist/tests/red.test.js"])));')
+        out = subprocess.run(['node', '--input-type=module', '-e', code], capture_output=True,
+                             text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), {'pa': ['red.test.js'], 'vi': [], 'py': []})
+
     def test_extra_tests_do_not_scope_a_full_gate(self):
         self._commit('scripts/tool.js', 'x\n')
         res = self._run_gate(extra_env={
