@@ -214,7 +214,8 @@ describe('flushUpkeep', () => {
     assert.equal(doc.nextAt, new Date(NOW + 30 * MIN).toISOString());
     assert.equal(doc.attempts, 0);
     assert.deepEqual(doc.full, stored().full);
-    assert.equal((await lstat(join(folder(), `${ID}.json`))).mode & 0o777, 0o600);
+    // Windows has no POSIX modes: every writable file reads as 0o666 there.
+    if (process.platform !== 'win32') assert.equal((await lstat(join(folder(), `${ID}.json`))).mode & 0o777, 0o600);
     assert.equal((await flush(NOW + 29 * MIN)).calls.length, 0);
     assert.equal((await errors()).length, 0);
     assert.equal((await flush(NOW + 30 * MIN)).calls.length, 1, 'no receipt: the same id goes again');

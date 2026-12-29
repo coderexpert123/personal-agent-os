@@ -22,6 +22,8 @@ def run_script(*args, **env_changes):
     """Run the real script with an explicit environment and a throwaway PA_HOME."""
     with tempfile.TemporaryDirectory() as home:
         env = {"PATH": os.environ["PATH"], "HOME": home, "PA_HOME": home}
+        # node aborts on Windows without the system root
+        env.update({k: os.environ[k] for k in ("SYSTEMROOT", "TEMP", "TMP") if k in os.environ})
         env.update(env_changes)
         return subprocess.run([sys.executable, str(SCRIPT), *args],
                               capture_output=True, text=True, timeout=60, env=env)

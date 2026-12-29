@@ -120,6 +120,7 @@ def real_machine_list(test, pa_home):
     return json.loads(proc.stdout)
 
 
+@unittest.skipUnless(os.name == "posix", "a macOS family account: needs POSIX users and permissions")
 class InAccountTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -658,6 +659,7 @@ class FirewallListTest(unittest.TestCase):
             family_member.firewall_add_uid("pass all\n", 604)
 
 
+@unittest.skipUnless(os.name == "posix", "the root part needs POSIX users (getuid, geteuid, pwd)")
 class RootParentTest(unittest.TestCase):
     """main() as root, with every system call it would make recorded instead."""
 
@@ -757,6 +759,7 @@ class RootParentTest(unittest.TestCase):
         self.assertEqual((code, calls, anchor), (1, [], ANCHOR))
 
 
+@unittest.skipUnless(sys.platform == "darwin", "macOS access lists and /private/var/empty")
 class LinkTest(unittest.TestCase):
     """link_item for real (real /bin/chmod), with this user as both accounts."""
 

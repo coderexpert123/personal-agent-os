@@ -725,7 +725,7 @@ describe('pwa continuation E2E (WP-3) — the whole wired path', () => {
       writeFileSync(path, JSON.stringify({ 't-1': stale }), 'utf8');
       store._clearThreadsForTest();
       await reviveAll(deps);
-      assert.equal(dispatches.length, 1, deps.logs.join('\n'));
+      await waitFor(() => dispatches.length === 1, 'the held message to be asked');
       assert.equal(times(turnOf(dispatches[0]), SECOND), 1, turnOf(dispatches[0]));
     });
 

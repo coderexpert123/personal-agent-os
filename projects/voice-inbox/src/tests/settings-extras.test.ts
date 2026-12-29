@@ -31,7 +31,9 @@ const fs = require('node:fs');
 const [stateFile, command, verb, arg] = process.argv.slice(2);
 const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : { on: {}, calls: [] };
 state.calls.push([command, verb, arg].filter((a) => a !== undefined));
-fs.writeFileSync(stateFile, JSON.stringify(state));
+// written whole, then renamed: the test reads this file while a call is running
+const save = () => { fs.writeFileSync(stateFile + '.' + process.pid, JSON.stringify(state)); fs.renameSync(stateFile + '.' + process.pid, stateFile); };
+save();
 const row = (id, title, on, google) => ({ id, title, about: 'About ' + id + '.', when: 'Every day',
   on: state.on[id] ?? on, needs_google: google, stray: 'must not pass' });
 if (command !== 'features') process.exit(2);
@@ -40,7 +42,7 @@ if (verb === 'list') {
     row('mail-summary', 'Mail summary', true, true), row('fasting-days', 'Fasting reminders', false, false)] }));
 } else if (verb === 'on' || verb === 'off') {
   state.on[arg] = verb === 'on';
-  fs.writeFileSync(stateFile, JSON.stringify(state));
+  save();
 } else process.exit(2);
 `;
 

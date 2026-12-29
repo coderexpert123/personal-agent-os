@@ -820,7 +820,9 @@ export async function killProcessTreeAndConfirm(rootPid: number, opts: Confirmed
   const grace = Math.min(graceMs, Math.max(1_000, graceMs + 1_000 - (signalledAt - start)));
   // taskkill /T walks the tree itself.
   for (const pid of isWin ? members.filter((m) => m === rootPid || tracked.includes(m)) : members) send(pid, 'SIGTERM');
-  const left = await waitGone(members, grace);
+  // Windows has no second signal, and taskkill can be slow on a loaded machine:
+  // the whole bound is one wait there.
+  const left = await waitGone(members, isWin ? grace + killWaitMs : grace);
   if (left.length === 0 || isWin) return describe(left, before);
 
   const killEnd = Date.now() + killWaitMs;
