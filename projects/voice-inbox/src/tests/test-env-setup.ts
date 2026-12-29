@@ -12,6 +12,9 @@ process.env.PA_HOME = suiteHome;
 // Inherited from a lane worker shell, this names a live log that task_telemetry.py touches on
 // every call (the lane's liveness signal). Direct runs use this preload without the runner's scrub.
 delete process.env.PA_LANE_HEARTBEAT_FILE;
+// A scheduled release gate runs with CLAUDE_CODE_OAUTH_TOKEN already set; tests must not inherit
+// a real sign-in token into spawned children.
+delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
 
 // Bind the process-wide SQLite driver exactly as the server host does (server.ts), so the vi ledger
 // and the pa modules the E2E suites load share ONE better-sqlite3 image: two copies in one process

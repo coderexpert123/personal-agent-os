@@ -615,7 +615,8 @@
 // v417: This app offers Android 2.1.78 (notes in releases.html): notes stay usable while live mode works, double tap zoom, Hey buddy hears better (app.js, sw.js).
 // v418: This app offers Android 2.1.79 (notes in releases.html): what is said after Hey buddy is heard from across the room (app.js, sw.js).
 // v419: the page no longer redraws while you control a live screen, so the keyboard stays open (vi-c3a3c7b73d7c) (live-pane.js, app.js, sw.js).
-const SHELL_CACHE = 'voice-inbox-shell-v419';
+// v420: This app offers Android 2.1.80 (notes in releases.html): after Hey buddy it stays on for a minute of quiet instead of 12 seconds, and does not close while you are speaking (app.js, sw.js).
+const SHELL_CACHE = 'voice-inbox-shell-v420';
 
 const SHELL_ASSETS = [
   './',

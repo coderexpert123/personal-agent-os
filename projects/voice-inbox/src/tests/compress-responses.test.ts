@@ -16,7 +16,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createServer as createNetServer, request as httpRequest, type IncomingHttpHeaders, type ServerResponse } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
@@ -484,29 +484,49 @@ describe('compress: real server E2E', () => {
 
   it('never compresses the APK, images, or small static text files', async () => {
     const downloadDir = join(PKG_ROOT, 'public', 'download');
-    const apkName = readdirSync(downloadDir)
-      .filter((name) => name.endsWith('.apk'))
-      .map((name) => ({ name, size: statSync(join(downloadDir, name)).size }))
-      .sort((a, b) => a.size - b.size)[0];
-    assert.ok(apkName, 'public/download carries at least one APK');
-    const apk = await rawGet(server.base, `/download/${apkName.name}`, { 'accept-encoding': 'gzip' });
-    assert.equal(apk.status, 200);
-    assert.equal(apk.headers['content-type'], 'application/vnd.android.package-archive');
-    assert.equal(apk.headers['content-encoding'], undefined);
-    assert.equal(apk.headers['vary'], undefined);
-    assert.equal(apk.headers['content-length'], String(apkName.size));
-    assert.equal(apk.body.length, apkName.size);
+    const createdDownloadDir = !existsSync(downloadDir);
+    let tempApk: string | undefined;
+    let apkFile: { name: string; size: number } | undefined;
+    if (existsSync(downloadDir)) {
+      apkFile = readdirSync(downloadDir)
+        .filter((name) => name.endsWith('.apk'))
+        .map((name) => ({ name, size: statSync(join(downloadDir, name)).size }))
+        .sort((a, b) => a.size - b.size)[0];
+    }
+    if (!apkFile) {
+      // public/download is git-ignored, so a clean checkout has no APK to read.
+      // Use a temporary compressible APK fixture and remove it afterwards.
+      mkdirSync(downloadDir, { recursive: true });
+      tempApk = `compress-test-${process.pid}.apk`;
+      const bytes = Buffer.alloc(GZIP_MIN_BYTES * 2, 0x41);
+      writeFileSync(join(downloadDir, tempApk), bytes);
+      apkFile = { name: tempApk, size: bytes.length };
+    }
+    try {
+      const apk = await rawGet(server.base, `/download/${apkFile.name}`, { 'accept-encoding': 'gzip' });
+      assert.equal(apk.status, 200);
+      assert.equal(apk.headers['content-type'], 'application/vnd.android.package-archive');
+      assert.equal(apk.headers['content-encoding'], undefined);
+      assert.equal(apk.headers['vary'], undefined);
+      assert.equal(apk.headers['content-length'], String(apkFile.size));
+      assert.equal(apk.body.length, apkFile.size);
 
-    const png = await rawGet(server.base, '/icons/icon-512.png', { 'accept-encoding': 'gzip' });
-    assert.equal(png.status, 200);
-    assert.equal(png.headers['content-type'], 'image/png');
-    assert.equal(png.headers['content-encoding'], undefined);
+      const png = await rawGet(server.base, '/icons/icon-512.png', { 'accept-encoding': 'gzip' });
+      assert.equal(png.status, 200);
+      assert.equal(png.headers['content-type'], 'image/png');
+      assert.equal(png.headers['content-encoding'], undefined);
 
-    const manifestName = 'manifest.webmanifest';
-    assert.ok(statSync(join(PKG_ROOT, 'public', manifestName)).size < GZIP_MIN_BYTES);
-    const manifest = await rawGet(server.base, `/${manifestName}`, { 'accept-encoding': 'gzip' });
-    assert.equal(manifest.status, 200);
-    assert.equal(manifest.headers['content-encoding'], undefined);
+      const manifestName = 'manifest.webmanifest';
+      assert.ok(statSync(join(PKG_ROOT, 'public', manifestName)).size < GZIP_MIN_BYTES);
+      const manifest = await rawGet(server.base, `/${manifestName}`, { 'accept-encoding': 'gzip' });
+      assert.equal(manifest.status, 200);
+      assert.equal(manifest.headers['content-encoding'], undefined);
+    } finally {
+      if (tempApk) {
+        rmSync(join(downloadDir, tempApk), { force: true });
+        if (createdDownloadDir) rmdirSync(downloadDir);
+      }
+    }
   });
 
   it('requests.log bytes_out records the compressed bytes actually sent', async () => {

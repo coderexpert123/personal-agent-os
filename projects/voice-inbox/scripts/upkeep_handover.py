@@ -21,10 +21,13 @@ import json
 import os
 import re
 import secrets
+import sys
 import unicodedata
 from datetime import datetime, timezone
+from pathlib import Path
 
-import machine_noise
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import machine_noise  # noqa: E402  (sibling module; also loaded by file path in tests)
 
 TITLE_MAX = 120
 TEXT_MAX = 800

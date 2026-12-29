@@ -130,6 +130,10 @@ class InAccountTest(unittest.TestCase):
         self.pa.mkdir(parents=True)
         self.fake = root / "fake_pa.py"
         self.fake.write_text(FAKE_PA)
+        # Stands in for google-api-python-client; the release interpreter has no Google extras.
+        self.modules = root / "modules"
+        (self.modules / "googleapiclient").mkdir(parents=True)
+        (self.modules / "googleapiclient" / "__init__.py").write_text("")
         self.root = root
         self.link = link_for(root)
 
@@ -144,8 +148,9 @@ class InAccountTest(unittest.TestCase):
 
     def run_script(self, mode, phone="android", extra_env=None, only=False):
         env = {k: v for k, v in os.environ.items() if k != "CONTACTS_FILE"}
+        pythonpath = os.pathsep.join(p for p in (str(self.modules), env.get("PYTHONPATH")) if p)
         env.update(HOME=str(self.home), FAMILY_MEMBER_PA_CMD=f'"{sys.executable}" "{self.fake}"',
-                   FAMILY_FEATURES_TEST="1", **(extra_env or {}))
+                   FAMILY_FEATURES_TEST="1", PYTHONPATH=pythonpath, **(extra_env or {}))
         rest = ["--only", "upkeep"] if only else [
             "--operator-name", "Vikram", "--operator-number", NUMBER, "--operator-alias", "Anna",
             "--phone", phone, "--email", "asha@example.com"]

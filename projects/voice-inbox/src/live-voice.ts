@@ -142,12 +142,19 @@ export function warmVoice(deps: VoiceDeps = defaultVoiceDeps('')): void {
   void deps.key().catch(() => undefined).then((key) => {
     warmStarting = false;
     if (!key || Date.now() >= warmUntil) return;
-    nudge(key);
-    warmTimer = setInterval(() => {
-      if (Date.now() >= warmUntil) coolVoice();
-      else nudge(key);
-    }, limits.nudgeMs);
-    warmTimer.unref();
+    const start = (): void => {
+      if (warmTimer || Date.now() >= warmUntil) return;
+      // A nudge from an earlier warm may still be on the wire; wait for it
+      // rather than dropping this warm's first nudge until the next interval.
+      if (nudging) { void nudging.then(start); return; }
+      nudge(key);
+      warmTimer = setInterval(() => {
+        if (Date.now() >= warmUntil) coolVoice();
+        else nudge(key);
+      }, limits.nudgeMs);
+      warmTimer.unref();
+    };
+    start();
   });
 }
 

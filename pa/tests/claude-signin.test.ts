@@ -43,8 +43,19 @@ describe('claude sign-in', () => {
 describe('a claude run that failed on its sign-in', () => {
   let dir: string;
   const old = process.env.PA_HOME;
-  before(async () => { dir = await mkdtemp(join(tmpdir(), 'pa-signin-')); process.env.PA_HOME = dir; });
-  after(async () => { _setRecoverDepsForTest(null); if (old === undefined) delete process.env.PA_HOME; else process.env.PA_HOME = old; await rm(dir, { recursive: true, force: true }); });
+  let oldToken: string | undefined;
+  before(async () => {
+    oldToken = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    dir = await mkdtemp(join(tmpdir(), 'pa-signin-'));
+    process.env.PA_HOME = dir;
+  });
+  after(async () => {
+    _setRecoverDepsForTest(null);
+    if (old === undefined) delete process.env.PA_HOME; else process.env.PA_HOME = old;
+    if (oldToken === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN; else process.env.CLAUDE_CODE_OAUTH_TOKEN = oldToken;
+    await rm(dir, { recursive: true, force: true });
+  });
   let cards = 0;
   beforeEach(async () => {
     clearRateLimitCache();
@@ -55,7 +66,7 @@ describe('a claude run that failed on its sign-in', () => {
     const claude = join(dir, 'claude.cjs');
     await writeFile(claude, `if(process.env.CLAUDE_CODE_OAUTH_TOKEN==='year'){console.log('from claude');process.exit(0)}console.error(${JSON.stringify(CODE_MODE)});process.exit(1)`);
     const next = join(dir, 'w2.cjs');
-    await writeFile(next, "console.log('from w2 '+(process.env.CLAUDE_CODE_OAUTH_TOKEN||'clean'))");
+    await writeFile(next, "console.log('from w2 '+(process.env.CLAUDE_CODE_OAUTH_TOKEN?'has-token':'clean'))");
     await createTempSecrets(dir, '');
     await createTempConfig(dir, [
       { name: 'claude', command: 'node', args: [claude], check: 'echo ok', priority: 1, rate_limit_patterns: [] },

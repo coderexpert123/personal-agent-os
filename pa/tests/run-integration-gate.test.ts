@@ -191,7 +191,7 @@ describe('run integration gate', () => {
     await createTempConfig(tempDir, [
       { name: 'w1', command: 'node', args: [echoScript, '{prompt}'], check: 'echo ok', priority: 1 },
     ]);
-    await createTempSkill(tempDir, 'main-skill', '---\ninject_triggers: true\n---\nmain prompt');
+    await createTempSkill(tempDir, 'main-skill', '---\ninject_triggers: true\nmay_trigger: [demo]\n---\nmain prompt');
 
     await runCommand('main-skill');
 

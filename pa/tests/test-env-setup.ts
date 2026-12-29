@@ -23,6 +23,10 @@ process.env.PA_NOTIFY_DISABLED = '1';
 delete process.env.AGY_TEE_OUT;
 // Same for the lane heartbeat path: it names a live log whose mtime a lane reads as liveness.
 delete process.env.PA_LANE_HEARTBEAT_FILE;
+// A scheduled release gate runs with CLAUDE_CODE_OAUTH_TOKEN already set. An inherited token
+// leaks into spawned test workers (and could be printed by a fixture); tests that exercise the
+// token set it themselves or write it to <PA_HOME>/claude-oauth-token.
+delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
 
 // Phase-1 awareness publication (2026-09-25, WP-A): once executeWorker opens
 // a dispatch edit-audit window on every dispatch, an un-flagged pa test that

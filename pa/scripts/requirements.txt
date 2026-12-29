@@ -4,7 +4,9 @@
 # These are the only non-stdlib imports across all test_*.py files:
 # - test_backup_secrets.py needs cryptography
 # - test_finish_google_telegram_reauth.py needs google-auth-oauthlib
+# - test_family_member.py and test_start_google_reauth_shared_callback.py need PyYAML
 #
 # Run: pip install -r pa/scripts/requirements.txt
 cryptography>=42.0.0
 google-auth-oauthlib>=1.0.0
+PyYAML>=6.0
