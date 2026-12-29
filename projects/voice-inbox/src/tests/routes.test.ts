@@ -2516,6 +2516,135 @@ describe('cancel + reroute', () => {
     }
   });
 
+  it('cancel stop_requested:true with worker_resource + worker_dispatch_id + no routed_to; pwa lane', async () => {
+    const fx = makeFixture();
+    try {
+      const auth = seedSession(fx, 424242, -1001234567890, 'Op');
+      const created = await fx.handle(
+        makeReq(fx, 'POST', '/api/v1/tasks', { auth, json: { text: 'pwa cancel me' } })
+      );
+      const taskId = (created.body as { task_id: string }).task_id;
+      // Move straight to running WITHOUT a 'routed' transition; routed_to stays NULL
+      transitionTask(fx.db, 't-424242', taskId, 'running', {
+        eventKind: 'task.progress',
+        eventPayload: { step: 'starting' },
+      });
+      fx.db
+        .prepare('UPDATE tasks SET routed_to = NULL, worker_resource = ?, worker_dispatch_id = ? WHERE task_id = ?')
+        .run('pwa-0_78-th98', 'a1b2c3d4e5f6', taskId);
+
+      const res = await fx.handle(makeReq(fx, 'POST', `/api/v1/tasks/${taskId}/cancel`, { auth }));
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body, { ok: true, state: 'cancelled', stop_requested: true });
+
+      // Chat 0 entries land in the sibling pwa queue, not deps.routeQueuePath.
+      const lines = readFileSync(fx.deps.routeQueuePath.replace('route-queue.jsonl', 'route-queue-pwa.jsonl'), 'utf8')
+        .split('\n')
+        .filter((l) => l.length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const last = lines[lines.length - 1];
+      assert.deepEqual(Object.keys(last), [
+        'q_id', 'ts', 'task_id', 'tenant_id', 'chat_id', 'thread_id', 'text', 'ref_id', 'kind',
+        'worker_resource', 'worker_dispatch_id',
+      ]);
+      assert.equal(last.kind, 'cancel');
+      assert.equal(last.worker_resource, 'pwa-0_78-th98');
+      assert.equal(last.worker_dispatch_id, 'a1b2c3d4e5f6');
+      assert.equal(last.task_id, taskId);
+      // pwa-0_78-th98 matches the regex → chat_id=0, thread_id=78
+      assert.equal(last.chat_id, 0);
+      assert.equal(last.thread_id, 78);
+      assert.ok((last.text as string).includes(`[Voice inbox task ${taskId} cancelled by the operator]`));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('conversation cancel stop_requested:true with worker_resource + worker_dispatch_id + no routed_to; pwa lane', async () => {
+    const fx = makeFixture();
+    try {
+      const auth = seedSession(fx, 424242, -1001234567890, 'Op');
+      const created = await fx.handle(
+        makeReq(fx, 'POST', '/api/v1/tasks', { auth, json: { text: 'pwa conversation cancel me' } })
+      );
+      const taskId = (created.body as { task_id: string }).task_id;
+      // Move straight to running WITHOUT a 'routed' transition; routed_to stays NULL
+      transitionTask(fx.db, 't-424242', taskId, 'running', {
+        eventKind: 'task.progress',
+        eventPayload: { step: 'starting' },
+      });
+      fx.db
+        .prepare('UPDATE tasks SET routed_to = NULL, worker_resource = ?, worker_dispatch_id = ? WHERE task_id = ?')
+        .run('pwa-0_78-th98', 'a1b2c3d4e5f6', taskId);
+
+      // Get the conversation ID from the task
+      const taskRow = fx.db.prepare('SELECT conversation_id FROM tasks WHERE task_id = ?').get(taskId) as {
+        conversation_id: string;
+      };
+      const res = await fx.handle(makeReq(fx, 'POST', `/api/v1/conversations/${taskRow.conversation_id}/cancel`, { auth }));
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body, { ok: true, tasks: [{ task_id: taskId, outcome: 'cancelled', stop_requested: true }] });
+
+      // Chat 0 entries land in the sibling pwa queue, not deps.routeQueuePath.
+      const lines = readFileSync(fx.deps.routeQueuePath.replace('route-queue.jsonl', 'route-queue-pwa.jsonl'), 'utf8')
+        .split('\n')
+        .filter((l) => l.length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const last = lines[lines.length - 1];
+      assert.deepEqual(Object.keys(last), [
+        'q_id', 'ts', 'task_id', 'tenant_id', 'chat_id', 'thread_id', 'text', 'ref_id', 'kind',
+        'worker_resource', 'worker_dispatch_id',
+      ]);
+      assert.equal(last.kind, 'cancel');
+      assert.equal(last.worker_resource, 'pwa-0_78-th98');
+      assert.equal(last.worker_dispatch_id, 'a1b2c3d4e5f6');
+      assert.equal(last.task_id, taskId);
+      // pwa-0_78-th98 matches the regex → chat_id=0, thread_id=78
+      assert.equal(last.chat_id, 0);
+      assert.equal(last.thread_id, 78);
+      assert.ok((last.text as string).includes(`[Voice inbox task ${taskId} cancelled by the operator]`));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('conversation cancel with no routed_to and no worker_dispatch_id sends no cancel line', async () => {
+    const fx = makeFixture();
+    try {
+      const auth = seedSession(fx, 424242, -1001234567890, 'Op');
+      const created = await fx.handle(
+        makeReq(fx, 'POST', '/api/v1/tasks', { auth, json: { text: 'pwa orphan guard' } })
+      );
+      const taskId = (created.body as { task_id: string }).task_id;
+      transitionTask(fx.db, 't-424242', taskId, 'running', {
+        eventKind: 'task.progress',
+        eventPayload: { step: 'starting' },
+      });
+      fx.db
+        .prepare('UPDATE tasks SET routed_to = NULL, worker_resource = ?, worker_dispatch_id = NULL WHERE task_id = ?')
+        .run('pwa-0_78-th98', taskId);
+
+      const { conversation_id } = fx.db.prepare('SELECT conversation_id FROM tasks WHERE task_id = ?').get(taskId) as {
+        conversation_id: string;
+      };
+      const res = await fx.handle(makeReq(fx, 'POST', `/api/v1/conversations/${conversation_id}/cancel`, { auth }));
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body, { ok: true, tasks: [{ task_id: taskId, outcome: 'cancelled', stop_requested: false }] });
+
+      for (const path of [fx.deps.routeQueuePath, fx.deps.routeQueuePath.replace('route-queue.jsonl', 'route-queue-pwa.jsonl')]) {
+        let text = '';
+        try {
+          text = readFileSync(path, 'utf8');
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+        }
+        assert.ok(!text.includes('"kind":"cancel"'), path);
+      }
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   it('cancel with a worker_resource but NO worker_dispatch_id omits the key (10-key order)', async () => {
     const fx = makeFixture();
     try {

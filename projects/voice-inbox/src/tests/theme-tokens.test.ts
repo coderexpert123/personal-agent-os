@@ -54,6 +54,7 @@ const COLOUR_TOKENS = [
   '--accent-glow', '--accent-mark', '--danger', '--danger-ink', '--accent-work', '--accent-work-ink', '--accent-work-tint', '--raised-scrim', '--select', '--select-glow', '--select-tint', '--select-edge',
   '--scrim', '--scrim-alpha',
   '--shadow-strong',
+  '--cursor-edge',
 ];
 
 // ------------------------------------------------------------ CSS parsing --

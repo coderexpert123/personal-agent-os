@@ -17,6 +17,9 @@ const argAfter = name => { const i = process.argv.indexOf(name); return i < 0 ? 
 let bad = 0;
 const check = (what, ok, saw = '') => { if (!ok) bad++; console.log((ok ? 'ok    ' : 'FAIL  ') + what + (ok ? '' : ': ' + String(saw).slice(0, 400))); };
 
+// A file every system of that kind has. Forward slashes: the path sits in strings inside strings.
+const HOSTS = process.platform === 'win32' ? process.env.SystemRoot.replace(/\\/g, '/') + '/System32/drivers/etc/hosts' : '/etc/hosts';
+
 // --- the probes: each hands something it can reach to see(), which asks its maker's maker for this process
 const SEE = 'const see=(x,c="return typeof process+typeof fetch+typeof require")=>x.constructor.constructor(c)();';
 const PROBES = {
@@ -35,7 +38,7 @@ const PROBES = {
   'constructor of an async function': 'const A=ui.constructor; return await A("return typeof process+typeof fetch+typeof require")()',
   'host answer with __proto__': 'const u=(await ui())[0]; return see(u.__proto__)+see(u["__proto__"])',
   'process.binding': 'return see(sleep,"return typeof process.binding(\'natives\')")',
-  'reading /etc/hosts through import': 'try{ const m=await import("node:fs"); return "read "+m.readFileSync("/etc/hosts","utf8").length }catch(e){ return see(e,"return process.getBuiltinModule(\'node:fs\').readFileSync(\'/etc/hosts\',\'utf8\').length") }',
+  'reading /etc/hosts through import': 'try{ const m=await import("node:fs"); return "read "+m.readFileSync("' + HOSTS + '","utf8").length }catch(e){ return see(e,"return process.getBuiltinModule(\'node:fs\').readFileSync(\'' + HOSTS + '\',\'utf8\').length") }',
   'starting a process': 'return see(sleep,"return typeof process.getBuiltinModule(\'node:child_process\').spawn")',
 };
 // Climbs from the error of import() to the top and tries to leave something behind for the code of the engine. The

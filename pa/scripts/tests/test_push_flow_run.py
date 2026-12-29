@@ -501,14 +501,19 @@ class FlowCase(unittest.TestCase):
                     try:
                         out.append(json.loads(f.read_text(encoding='utf-8')))
                         break
-                    except ValueError:
+                    except (ValueError, FileNotFoundError, PermissionError):
+                        # Half read, or being replaced: on Windows the journal can be
+                        # briefly absent or refused while the heartbeat rewrites it.
                         time.sleep(0.1)
-                    except FileNotFoundError:
-                        break  # replaced or removed between glob and read
         return out
 
     def journal(self):
         js = self.journals()
+        for _ in range(10):
+            if js:
+                break
+            time.sleep(0.1)  # seen once on Windows: no journal for a moment during a run
+            js = self.journals()
         self.assertEqual(len(js), 1, f'expected exactly one journal, got {len(js)}')
         return js[0]
 

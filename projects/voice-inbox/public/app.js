@@ -269,7 +269,8 @@ const INPUT_KINDS = ['secret', 'text', 'choice', 'oauth', 'file', 'confirm', 'fo
 // v429: a to-do's date sits on the same row as its words, shortened, and the words get the width.
 // v430: undated to-dos can be dragged into your own order or sent to the end as lower priority.
 // v431: the to-do list shows its top three; View all opens the rest.
-const SHELL_VERSION = 'v431';
+// v432: the screen cursor's light outline is one colour token in the two theme blocks (sw.js, styles.css).
+const SHELL_VERSION = 'v432';
 
 /** WP-5 recap pagination: folded earlier turns render in pages of this size. */
 const RECAP_PAGE = 10;

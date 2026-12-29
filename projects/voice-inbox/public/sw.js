@@ -627,7 +627,8 @@
 // v429: a to-do's date sits on the same row as its words.
 // v430: undated to-dos can be reordered.
 // v431: the to-do list shows its top three.
-const SHELL_CACHE = 'voice-inbox-shell-v431';
+// v432: the screen cursor's light outline is one colour token in the two theme blocks (app.js, sw.js, styles.css).
+const SHELL_CACHE = 'voice-inbox-shell-v432';
 
 const SHELL_ASSETS = [
   './',

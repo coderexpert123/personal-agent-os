@@ -34,7 +34,8 @@
 import './test-env-setup.js'; // one better-sqlite3 image for the ledger legs
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -311,7 +312,9 @@ describe('pwa continuation E2E (WP-3) — the whole wired path', () => {
     holdGates.clear();
     if (PRIOR_PA_HOME === undefined) delete process.env.PA_HOME;
     else process.env.PA_HOME = PRIOR_PA_HOME;
-    rmSync(DIR, { recursive: true, force: true });
+    // Something the run started can still use the ledger a moment longer (likely a script): a late file
+    // (ENOTEMPTY) or an open one (EBUSY on Windows). The async rm starts the removal over; rmSync does not.
+    await rm(DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 
   it('a follow-up resumes the finished turn, a racing follow-up appends, a live dispatch still spawns', async () => {
@@ -719,6 +722,9 @@ describe('pwa continuation E2E (WP-3) — the whole wired path', () => {
       await secondHolds(deps);
       const held = JSON.parse(JSON.stringify(await store.getThread(KEY, 't-1'))) as ThreadRecord;
       await park();
+      // park() does not wait for the finished run's last activity touches; one that
+      // lands after the write below would stamp the record fresh again.
+      await store.listThreads(KEY); // queues behind them on the key's lock
       // What the dead server left: a running record nobody has touched for longer than the stale limit.
       const path = join(DIR, 'lane-threads', `${KEY}.json`);
       const stale = { ...held, pwa: { ...held.pwa, steer: 'queue' }, updatedAt: new Date(Date.now() - 40 * 60_000).toISOString() };

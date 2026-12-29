@@ -3018,12 +3018,23 @@ export function createRouter(deps: RouteDeps): Router {
     return json({ ok: true, task_id: minted.taskId, state: 'transcribing', retry_of: task.task_id });
   }
 
+  /** The queue target for a cancel/purge verb. A message that joined a running
+   *  turn has no routed_to, only the pwa lane's worker_resource, so fall back
+   *  to parsing that — otherwise Stop never reaches the worker. Without a
+   *  dispatch id nothing can be killed, so the fallback does not apply. */
+  function topicKeyFromTask(task: TaskRow): { chatId: number; threadId: number } | null {
+    if (task.routed_to) return splitTopicKey(task.routed_to) ?? null;
+    if (!(task.worker_dispatch_id ?? '').trim()) return null;
+    const m = (task.worker_resource ?? '').trim().match(/^pwa-(-?\d+)_(\d+)(?:\.t-\d+)?-th\d+$/);
+    return (m && splitTopicKey(`${m[1]}_${m[2]}`)) || null;
+  }
+
   /** The `kind:"cancel"` verb entry for a task with worker identity — shared
    *  by POST /tasks/:id/cancel and the v14 thread cancel. Returns whether a
    *  stop was requested; a failed or impossible append is false, never a throw
    *  (the ledger flip has already landed). */
   async function appendCancelEntry(tenantId: string, task: TaskRow): Promise<boolean> {
-    const target = task.routed_to ? splitTopicKey(task.routed_to) : null;
+    const target = topicKeyFromTask(task);
     const resource = (task.worker_resource ?? '').trim();
     const dispatchId = (task.worker_dispatch_id ?? '').trim();
     if (resource === '' || !target) return false;
@@ -3049,7 +3060,7 @@ export function createRouter(deps: RouteDeps): Router {
    *  task's queued records, never kills. A Telegram-routed task needs none:
    *  the bot drain drops a terminal task's held line. Never throws. */
   async function appendPurgeEntry(tenantId: string, task: TaskRow): Promise<boolean> {
-    const target = task.routed_to ? splitTopicKey(task.routed_to) : null;
+    const target = topicKeyFromTask(task);
     if (!target || target.chatId !== 0) return false;
     try {
       await appendRouteEntry(deps.routeQueuePath, {

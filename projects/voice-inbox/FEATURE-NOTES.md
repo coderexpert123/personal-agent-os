@@ -799,7 +799,8 @@ Roles follow the pair model shared by Material 3, Radix and Primer. `--ground`,
 schemes because a bright gold needs dark text. `--accent-ink` is gold used as text,
 stroke, border, ring or small indicator, with `--on-accent-ink` for a glyph on it. The
 `--accent-tint*` ladder holds translucent containers, and `--scrim` plus
-`--scrim-alpha` hold the modal wash. Choose by property: a rule painting `color`,
+`--scrim-alpha` hold the modal wash. `--cursor-edge` is the screen cursor's outline, light in
+both schemes so it reads on any streamed picture. Choose by property: a rule painting `color`,
 `border`, `outline`, `stroke` or an indicator uses `--accent-ink`; a text-bearing
 fill uses `--accent`.
 

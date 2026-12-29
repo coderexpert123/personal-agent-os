@@ -47,6 +47,7 @@
   --scrim:              oklch(0.18 0.012 250);
   --scrim-alpha:        0.72;
   --shadow-strong:      color-mix(in oklch, var(--scrim) 18%, transparent);
+  --cursor-edge:        oklch(0.95 0.008 250); /* light in both schemes */
   --pad:    24px;
   --live-s: 1; /* live-pane view scale; live-pane.js overrides it inline per mark layer */
   /* Non-colour scale tokens (UI redesign phase 1, WP1): type steps and the
@@ -93,6 +94,7 @@
     --scrim:              oklch(0.22 0.015 250);
     --scrim-alpha:        0.4;
     --shadow-strong:      color-mix(in oklch, var(--scrim) 18%, transparent);
+    --cursor-edge:        oklch(0.99 0.002 250);
     color-scheme: light;
   }
 }
@@ -971,10 +973,9 @@ a.cmp-act[target="_blank"]::after { content: "\2197"; font-size: 0.9em; line-hei
 }
 .live-cursor svg {
   display: block; width: 100%; height: 100%; overflow: visible;
-  fill: var(--accent); stroke: var(--ink); stroke-width: 1.5; stroke-linejoin: round;
+  fill: var(--accent); stroke: var(--cursor-edge); stroke-width: 1.5; stroke-linejoin: round;
   filter: drop-shadow(0 0 calc(1px / var(--live-s)) var(--scrim));
 }
-@media (prefers-color-scheme: light) { .live-cursor svg { stroke: var(--ground); } }
 @keyframes live-mark {
   from { opacity: 1; transform: translate(-50%, -50%) scale(0.5); }
   to { opacity: 0; transform: translate(-50%, -50%) scale(1.15); }

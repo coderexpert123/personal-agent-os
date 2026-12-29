@@ -1680,6 +1680,8 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     send(conv, 'only the refunds path', 'redirect');
     await settle();
     await waitFor(() => world.runs.length === 2 && world.runs[1].worker === 'claude', 'claude to take over');
+    // Who is running reaches the record through the engine's write chain, after the run has started.
+    await waitFor(async () => (await store.listThreads(KEY)).some((r) => r.status === 'running' && r.runState?.worker === 'claude'), 'the record to name claude');
     brainSays('status', 'ask');
     const f = send(conv, 'status?');
     await settle();
