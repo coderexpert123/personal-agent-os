@@ -642,6 +642,64 @@ describe('a computer with several screens', () => {
   });
 });
 
+// --- which kind of computer ------------------------------------------------------
+
+describe('a computer bridge names its system', () => {
+  async function setup(now?: () => number) {
+    const fx = makeFixture({ now });
+    const { tenantId, bearer } = seedSession(fx, 1001, 'A');
+    const task = makeTask(fx, tenantId);
+    const base = `/api/v1/live/${task.task_id}`;
+    const post = (header?: string) => {
+      const req = makeReq('POST', `${base}/frame`, { auth: ingestAuth, body: fakeJpeg(8, 4), contentType: 'image/jpeg' });
+      if (header !== undefined) req.headers['x-live-computer'] = header;
+      return fx.handle(req);
+    };
+    const status = async () =>
+      (await fx.handle(makeReq('GET', base, { auth: bearer }))).body as Record<string, unknown>;
+    return { fx, post, status };
+  }
+
+  it('the status carries each of the four computer values, and the next frame without the header drops it', async () => {
+    const { fx, post, status } = await setup();
+    try {
+      for (const kind of ['mac', 'other', 'chrome-mac', 'chrome-other']) {
+        await post(kind);
+        assert.equal((await status())['computer'], kind);
+      }
+      await post();
+      assert.equal('computer' in (await status()), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a bad value is treated as absent', async () => {
+    const { fx, post, status } = await setup();
+    try {
+      for (const bad of ['', 'Mac', 'windows', 'mac;other', 'chrome', 'chrome-windows']) {
+        await post(bad);
+        assert.equal('computer' in (await status()), false, bad);
+      }
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a stale frame answers no computer', async () => {
+    let nowMs = 1_000_000;
+    const { fx, post, status } = await setup(() => nowMs);
+    try {
+      await post('mac');
+      assert.equal((await status())['computer'], 'mac');
+      nowMs += 60_000;
+      assert.equal('computer' in (await status()), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
 // --- DELETE /api/v1/live/:taskId --------------------------------------------------
 
 describe('DELETE /api/v1/live/:taskId', () => {

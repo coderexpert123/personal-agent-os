@@ -29,8 +29,8 @@
  * Seed fallback: pa/dist/src/lib/model-router/profiles-shipped.js via require(),
  * wrapped in try/catch (missing dist => seed absent => unranked catalog order).
  *
- * Output on stdout (bash `eval`-safe, both lists identical, matching today's
- * near-identical lines):
+ * Output on stdout (bash `eval`-safe; BUILDERS is VERIFIERS plus the BUILD_ONLY
+ * tokens parsed from chains.sh, NVIDIA's free trial models, operator 2026-12-29):
  *   [# role-floor excluded <token> fit=<f> < floor 0.35  ...]  (comment lines,
  *     present only when the role capability floor excluded candidates)
  *   [# measured demoted <token> ok=<0.xx> n=<n>  ...]          (comment lines,
@@ -73,7 +73,16 @@ const MANUAL_VALUE_RE = /^[A-Za-z0-9._/:-]*( [A-Za-z0-9._/:-]*)*$/;
  * file has no such line (fail-open — the lane's `${MANUAL_ONLY:-}` default).
  */
 export function parseManualOnly(source) {
-  const m = /^\s*MANUAL_ONLY="([^"]*)"/m.exec(source || '');
+  return parseTokenLine(source, 'MANUAL_ONLY');
+}
+
+/** The build-only set (`BUILD_ONLY="..."` in chains.sh), same one-source rule. */
+export function parseBuildOnly(source) {
+  return parseTokenLine(source, 'BUILD_ONLY');
+}
+
+function parseTokenLine(source, name) {
+  const m = new RegExp(`^\\s*${name}="([^"]*)"`, 'm').exec(source || '');
   return m ? m[1] : '';
 }
 
@@ -237,22 +246,18 @@ function strengthsOf(cli, id, seed) {
  * guard (refusal); callers treat any throw as "fall back to the floor".
  *
  * @returns {{verifiers: string, builders: string, header: string}} the two
- *   identical token lists plus the `#`-comment block (may be empty) naming
+ *   token lists (builders also carries the build-only tokens) plus the `#`-comment block (may be empty) naming
  *   each role-floor exclusion with its fit.
  */
-export function generateChains({ catalog, prefs = {}, capabilities = null, seed = null, measured = null, manualOnly = '' }) {
+export function generateChains({ catalog, prefs = {}, capabilities = null, seed = null, measured = null, manualOnly = '', buildOnly = '' }) {
   if (!catalog || catalog.version !== 1 || !catalog.workers || typeof catalog.workers !== 'object') {
     throw new Error('catalog unreadable or wrong shape');
   }
-  const tokens = [];
-  const seen = new Set();
-  const push = (token) => {
-    if (seen.has(token)) return; // dedupe, first wins
+  const guard = (token) => {
     if (!TOKEN_RE.test(token)) {
       throw new Error(`token failed charset guard: ${JSON.stringify(token)}`);
     }
-    seen.add(token);
-    tokens.push(token);
+    return token;
   };
 
   const ranked = []; // { token, position, order }
@@ -283,70 +288,55 @@ export function generateChains({ catalog, prefs = {}, capabilities = null, seed 
     }
   }
   ranked.sort((a, b) => a.position - b.position || a.order - b.order);
-  for (const r of ranked) push(r.token);
-  for (const t of unranked) push(t);
+
+  // Build-only tokens (chains.sh BUILD_ONLY): not catalogue workers, so prefs are the only filter.
+  const buildTokens = buildOnly
+    .split(' ')
+    .filter(Boolean)
+    .map(guard)
+    .filter((token) => {
+      const i = token.indexOf(':');
+      const cli = token.slice(0, i);
+      return i > 0 && cliEnabled(cli, prefs) && modelEnabled(cli, token.slice(i + 1), prefs);
+    });
 
   // Measured-performance reordering (lane-learning wave, 2026-11-13): the
   // profile store's measured layer moves PROVEN-BAD tokens to the non-kg tail
   // and PROVEN-GOOD unranked tokens to just after the ranked block. Ranked
   // tokens never move up; a ranked token that measures bad still demotes.
-  // Applied BEFORE the kg block, non-kg tokens only (at this point `tokens`
-  // holds exactly the non-kg pool). Fail-open: absent/null/malformed cells
-  // leave the order byte-identical to the pure ranked/unranked derivation.
-  const measuredMoves = [];
-  if (measured && typeof measured === 'object') {
-    const splitToken = (token) => {
-      const i = token.indexOf(':');
-      return i === -1 ? null : [token.slice(0, i), token.slice(i + 1)];
-    };
+  // Applied BEFORE the kg block, non-kg tokens only. Fail-open: absent/null/
+  // malformed cells leave the pure ranked/unranked order.
+  const arrange = (unrankedTokens) => {
     const demoted = [];
     const promoted = [];
     const rankedStayed = [];
     const unrankedStayed = [];
-    for (const r of ranked) {
-      const p = splitToken(r.token);
-      const s = p ? measuredFor(measured, p[0], p[1]) : null;
-      if (s && s.n >= MEASURED_MIN_N && s.successRate < MEASURED_DEMOTE_OK) {
-        demoted.push({ token: r.token, s });
-      } else {
-        rankedStayed.push(r.token);
-      }
-    }
-    for (const t of unranked) {
-      const p = splitToken(t);
-      const s = p ? measuredFor(measured, p[0], p[1]) : null;
-      if (s && s.n >= MEASURED_MIN_N && s.successRate < MEASURED_DEMOTE_OK) {
-        demoted.push({ token: t, s });
-      } else if (s && s.n >= MEASURED_MIN_N && s.successRate >= MEASURED_PROMOTE_OK) {
-        promoted.push({ token: t, s });
-      } else {
-        unrankedStayed.push(t);
-      }
-    }
-    if (demoted.length > 0 || promoted.length > 0) {
-      const next = [
+    const place = (token, isRanked) => {
+      const i = token.indexOf(':');
+      const s = i === -1 ? null : measuredFor(measured, token.slice(0, i), token.slice(i + 1));
+      const proven = s && s.n >= MEASURED_MIN_N;
+      if (proven && s.successRate < MEASURED_DEMOTE_OK) demoted.push({ token, s });
+      else if (isRanked) rankedStayed.push(token);
+      else if (proven && s.successRate >= MEASURED_PROMOTE_OK) promoted.push({ token, s });
+      else unrankedStayed.push(token);
+    };
+    for (const r of ranked) place(guard(r.token), true);
+    for (const t of unrankedTokens) place(guard(t), false);
+    const note = (word) => (m) =>
+      `# measured ${word} ${m.token} ok=${m.s.successRate.toFixed(2)} n=${m.s.n}`;
+    return {
+      tokens: [
         ...rankedStayed,
         ...promoted.map((m) => m.token),
         ...unrankedStayed,
         ...demoted.map((m) => m.token),
-      ];
-      tokens.length = 0;
-      for (const t of next) tokens.push(t);
-      // Header tokens reach stdout as comments too, so the same charset guard
-      // applies (the tokens themselves were already validated by `push`).
-      for (const m of [...demoted, ...promoted]) {
-        if (!TOKEN_RE.test(m.token)) {
-          throw new Error(`token failed charset guard: ${JSON.stringify(m.token)}`);
-        }
-      }
-      for (const m of demoted) {
-        measuredMoves.push(`# measured demoted ${m.token} ok=${m.s.successRate.toFixed(2)} n=${m.s.n}`);
-      }
-      for (const m of promoted) {
-        measuredMoves.push(`# measured promoted ${m.token} ok=${m.s.successRate.toFixed(2)} n=${m.s.n}`);
-      }
-    }
-  }
+      ],
+      moves: [...demoted.map(note('demoted')), ...promoted.map(note('promoted'))],
+    };
+  };
+  const base = arrange(unranked);
+  const build = arrange([...unranked, ...buildTokens]);
+  const kg = [];
 
   // kg tokens LAST (today's position): label = live[0] of the prefs-allowed
   // pool. The free-suffix heuristic does NOT apply — the lane passes no `-m`
@@ -359,10 +349,10 @@ export function generateChains({ catalog, prefs = {}, capabilities = null, seed 
     const pool = live
       .filter((id) => modelEnabled(cli, id, prefs))
       .filter((id) => floorEligible(cli, id));
-    if (pool.length > 0) push(`${cli}:${pool[0]}`);
+    if (pool.length > 0) kg.push(guard(`${cli}:${pool[0]}`));
   }
 
-  if (tokens.length === 0) {
+  if (base.tokens.length + kg.length === 0) {
     // A valid-but-empty derivation would make every brief escalate instantly;
     // refuse so the lane falls back to the frozen floor instead.
     throw new Error('derived chain is empty');
@@ -390,12 +380,12 @@ export function generateChains({ catalog, prefs = {}, capabilities = null, seed 
       }
       return `# role-floor excluded ${e.token} fit=${Number(e.fit).toFixed(2)} < floor ${ROLE_FLOOR}`;
     })
-    .concat(measuredMoves)
+    .concat(build.moves)
     .join('\n');
-  const joined = tokens.join(' ');
+  const joined = (list) => [...new Set([...list, ...kg])].join(' '); // dedupe, first wins
   return {
-    verifiers: `VERIFIERS="${joined}"`,
-    builders: `BUILDERS="${joined}"`,
+    verifiers: `VERIFIERS="${joined(base.tokens)}"`,
+    builders: `BUILDERS="${joined(build.tokens)}"`,
     header,
     manualOnly,
   };
@@ -431,6 +421,7 @@ function main() {
       seed,
       measured: profiles?.measured?.byWorkerModel ?? null,
       manualOnly: parseManualOnly(chainsSource),
+      buildOnly: parseBuildOnly(chainsSource),
     });
   } catch {
     process.exitCode = 1;

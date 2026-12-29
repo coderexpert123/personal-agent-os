@@ -8,7 +8,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
-  DOWN_ERROR_RE, downMsFor, formatWarmInput, liveProviderReady, markLiveProviderDown, parseWarmLine,
+  DOWN_ERROR_RE, downMsFor, formatWarmInput, liveProviderReady, markLiveProviderDown, parseWarmLine, UseMeter,
   type LiveProviderId, type WarmCommand, type WarmDialect, type WarmStreamEvent,
 } from './live-warm.js';
 
@@ -106,7 +106,7 @@ export interface MasterProvider {
 export type MasterCommand = () => Promise<(WarmCommand & { name?: string }) | undefined>;
 
 /** One conversation: a model's process that takes message after message. */
-class Conversation {
+export class Conversation {
   readonly at = Date.now();
   sent = 0;
   over = false;
@@ -129,6 +129,7 @@ class Conversation {
   ) {
     this.provider = provider;
     this.name = name;
+    const meter = new UseMeter(name);
     let rest = '';
     child.stdout?.on('data', (part: Buffer) => {
       rest += part.toString('utf8');
@@ -136,6 +137,7 @@ class Conversation {
         const line = rest.slice(0, at);
         rest = rest.slice(at + 1);
         try {
+          meter.line(line, this.dialect);
           const ev = parseWarmLine(line, this.dialect);
           if (ev?.kind === 'result') this.answer?.(ev);
           else if (ev?.kind === 'delta') this.writes?.(ev.text ?? '');
@@ -145,11 +147,12 @@ class Conversation {
     const end = (): void => { this.over = true; this.answer?.(null); };
     child.on('error', end);
     child.on('exit', end);
+    child.on('close', () => meter.end());
     child.stdin?.on('error', end);
   }
 
   /** One message, its answer; null when none came in time. The conversation is no use after a missed answer. */
-  say(text: string, limit: { quiet: number; most: number }, onText?: (text: string) => void): Promise<string | null> {
+  say(text: string, limit: { quiet: number; most: number }, onText?: (text: string) => void, picture?: string): Promise<string | null> {
     if (this.over) return Promise.resolve(null);
     return new Promise((resolve) => {
       let done = false;
@@ -179,7 +182,10 @@ class Conversation {
         finish(line !== null && line.isError !== true && typeof line.text === 'string' && line.text.trim() !== '' ? line.text.trim() : null);
       };
       this.sent += text.length;
-      this.child.stdin?.write(formatWarmInput(text, this.dialect));
+      // The agy stream takes text only.
+      const content = picture === undefined || this.dialect === 'agy' ? text
+        : [{ type: 'image', source: { type: 'base64', media_type: picture.startsWith('iVBOR') ? 'image/png' : 'image/jpeg', data: picture } }, { type: 'text', text }];
+      this.child.stdin?.write(formatWarmInput(content, this.dialect));
     });
   }
 

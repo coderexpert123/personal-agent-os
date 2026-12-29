@@ -1339,6 +1339,7 @@ export async function prepareLaneDispatch(
   // CLI that has no history. Absent resume (or absent session seams on the
   // surface) this block is skipped and the build above is today's, byte for byte.
   let resumeSession: LaneResume['session'] | undefined;
+  let freshPrompt: string | undefined;
   // Follow-ups v2: each CLI resumes its OWN thread — the valid lineage
   // sessions, one per worker, newest first; a failover hop attaches the
   // session of its own CLI (or a resume-compatible sibling's), never another's.
@@ -1459,8 +1460,41 @@ export async function prepareLaneDispatch(
       }
       return out;
     };
+    // A fresh session on this conversation: the turn-1 answer as the honest
+    // floor, the rules, and the new message.
+    const freshTurnPrompt = (sessionsSection: string): string => {
+      const prior = (resume.lastResult ?? '').slice(0, LANE_RESULT_EXCERPT_CHARS);
+      return buildPwaPrompt({
+        key: job.key,
+        laneName,
+        laneDescription,
+        brainExcerpt,
+        ...(sessionsSection !== '' ? { sessionsSection } : {}),
+        ...(namedSessionsSection !== '' ? { namedSessionsSection } : {}),
+        ...(contextSection !== '' ? { earlierConversationsSection: contextSection } : {}),
+        ...(job.conversation_id !== undefined ? { conversationId: job.conversation_id } : {}),
+        text: `## Goal
+${job.text}
+
+## Prior result
+${prior !== '' ? prior : '(none)'}
+
+## New message
+${resume.drainedText}`,
+        // Leak-fence code recheck (2026-11-23): this is a FRESH build like the
+        // one above, so a member lane carries the member rules variant here
+        // too — the operator rules' recall bullet points a member worker at
+        // the operator's memory and profile.
+        rules: memberLane ? (deps.pa.PWA_WORKER_RULES_MEMBER ?? '') : deps.pa.PWA_WORKER_RULES,
+        ...(standingRulesSection !== '' ? { standingRulesSection } : {}),
+        now: deps.nowFn?.(),
+      });
+    };
     if (headOwn !== undefined) {
       resumeSession = headOwn;
+      // For a retry that drops the session (safety refusal): no session list or
+      // digest, so the refused history is not read back in.
+      freshPrompt = freshTurnPrompt('');
       const ownEntry = uniqueEntries.find((e) => e.session_id === headOwn.session_id);
       const ownLast = ownEntry?.last_run_at ?? ownEntry?.started_at ?? headOwn.started_at;
       // The sessions that ran after this CLI's own last turn.
@@ -1479,35 +1513,9 @@ export async function prepareLaneDispatch(
       });
     } else {
       // Fork: the head CLI has no thread of its own here — today's fresh
-      // dispatch carrying the turn-1 answer as the honest floor, plus the
-      // conversation's session list (D5: every session, where to read it).
-      const prior = (resume.lastResult ?? '').slice(0, LANE_RESULT_EXCERPT_CHARS);
-      const sessionsSection = buildSessionsSection(listed) + buildSessionDigestSection(digestOf(uniqueEntries, undefined), 'all');
-      prompt = buildPwaPrompt({
-        key: job.key,
-        laneName,
-        laneDescription,
-        brainExcerpt,
-        ...(sessionsSection !== '' ? { sessionsSection } : {}),
-        ...(namedSessionsSection !== '' ? { namedSessionsSection } : {}),
-        ...(contextSection !== '' ? { earlierConversationsSection: contextSection } : {}),
-        ...(job.conversation_id !== undefined ? { conversationId: job.conversation_id } : {}),
-        text: `## Goal
-${job.text}
-
-## Prior result
-${prior !== '' ? prior : '(none)'}
-
-## New message
-${resume.drainedText}`,
-        // Leak-fence code recheck (2026-11-23): the fork arm is a FRESH
-        // build like the one above, so a member lane carries the member rules
-        // variant here too — the operator rules' recall bullet points a
-        // member worker at the operator's memory and profile.
-        rules: memberLane ? (deps.pa.PWA_WORKER_RULES_MEMBER ?? '') : deps.pa.PWA_WORKER_RULES,
-        ...(standingRulesSection !== '' ? { standingRulesSection } : {}),
-        now: deps.nowFn?.(),
-      });
+      // dispatch, plus the conversation's session list (D5: every session,
+      // where to read it).
+      prompt = freshTurnPrompt(buildSessionsSection(listed) + buildSessionDigestSection(digestOf(uniqueEntries, undefined), 'all'));
     }
   }
   // The running model's own setting (operator, 2026-12-18): the step-up rule
@@ -1521,7 +1529,10 @@ ${resume.drainedText}`,
     const headEffort = head?.effort ?? pickApplied?.effort ?? tunables.effort;
     try {
       const section = deps.pa.runSettingSection(headModel, headEffort);
-      if (section !== '') prompt = `${prompt}\n\n${section}`;
+      if (section !== '') {
+        prompt = `${prompt}\n\n${section}`;
+        if (freshPrompt !== undefined) freshPrompt = `${freshPrompt}\n\n${section}`;
+      }
     } catch { /* fail-open: the prompt stays as built */ }
   }
   if (carriedAsks.ids.length > 0 && deps.markAsksPassed !== undefined) {
@@ -1774,6 +1785,7 @@ ${resume.drainedText}`,
       // A restart of this server does not stop the worker: the next one picks
       // it up (restart-adoption.ts; pa lib/durable-run.ts).
       outliveHost: true,
+      ...(freshPrompt !== undefined ? { freshPrompt } : {}),
     };
     return { prompt, options };
   }

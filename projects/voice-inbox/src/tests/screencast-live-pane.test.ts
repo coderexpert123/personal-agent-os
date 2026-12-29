@@ -249,8 +249,10 @@ function makeDocument(): MockDocument {
 interface Harness {
   app: any;
   doc: MockDocument;
+  nav: Record<string, unknown>;
   win: { fire: (type: string) => void };
   calls: Array<{ url: string; opts: { method?: string; headers?: Record<string, string>; body?: string } }>;
+  /** The commands that left, in order; those of a batch one by one. */
   bodies: () => Array<Record<string, unknown>>;
   arm: (opts?: { fullscreenApi?: boolean; dims?: { w: number; h: number } | null }) => {
     img: MockElement;
@@ -261,11 +263,14 @@ interface Harness {
   };
 }
 
-function loadApp(opts: { dragPostMs?: number } = {}): Harness {
-  let paneSrc = readFileSync(join(PKG_ROOT, 'public', 'live-pane.js'), 'utf8');
-  if (opts.dragPostMs !== undefined) {
-    const shortened = paneSrc.replace(/const LIVE_DRAG_POST_MS = \d+;/, `const LIVE_DRAG_POST_MS = ${opts.dragPostMs};`);
-    assert.notEqual(shortened, paneSrc, 'the drag POST limit was not found to shorten');
+function loadApp(opts: { postMs?: number } = {}): Harness {
+  // LIVE_PANE_JS points at another copy, as APP_JS does below: public/ is served
+  // to phones straight from the tree, so a change is tried out elsewhere first.
+  const paneJsEnv = process.env.LIVE_PANE_JS;
+  let paneSrc = readFileSync(paneJsEnv ? resolve(PKG_ROOT, paneJsEnv) : join(PKG_ROOT, 'public', 'live-pane.js'), 'utf8');
+  if (opts.postMs !== undefined) {
+    const shortened = paneSrc.replace(/const LIVE_POST_MS = \d+;/, `const LIVE_POST_MS = ${opts.postMs};`);
+    assert.notEqual(shortened, paneSrc, 'the POST limit was not found to shorten');
     paneSrc = shortened;
   }
   // APP_JS (inline-links.test.ts convention) points the loader at a different
@@ -304,7 +309,7 @@ function loadApp(opts: { dragPostMs?: number } = {}): Harness {
       ' onLiveTouchStart, onLiveTouchMove, onLiveTouchEnd, onLiveTouchCancel,' +
       ' onLiveMouseDown, onLiveMouseMove, onLiveMouseUp, onLiveWheel,' +
       ' onLiveDblClick, onLiveTypeInput, onLiveKeyDown, sendLiveKey,' +
-      ' sendLiveScroll, insertedDelta, mountLivePane, deactivateLive,' +
+      ' sendLiveScroll, mountLivePane, deactivateLive,' +
       ' syncLiveSpinner, onLiveImgLoad, LIVE_STALL_MS,' +
       ' liveStatusTick, liveFrameTick,' +
       ' LIVE_KEYS, LIVE_TAP_MAX_PX, LIVE_TAP_MAX_MS, LIVE_LONGPRESS_MS,' +
@@ -356,11 +361,12 @@ function loadApp(opts: { dragPostMs?: number } = {}): Harness {
       for (const fn of [...(winListeners[t] || [])]) fn();
     },
   };
+  const nav = {}; // a test puts a clipboard on it
   const app = factory(
     doc,
     win,
     localStorageMock,
-    {}, // navigator
+    nav,
     {}, // history
     {}, // location
     fetchMock,
@@ -373,9 +379,13 @@ function loadApp(opts: { dragPostMs?: number } = {}): Harness {
   return {
     app,
     doc,
+    nav,
     win,
     calls,
-    bodies: () => calls.map((c) => JSON.parse(String(c.opts.body))),
+    bodies: () => calls.flatMap((c) => {
+      const body = JSON.parse(String(c.opts.body));
+      return body.type === 'batch' ? body.cmds : [body];
+    }),
     arm: (opts = {}) => {
       // v3 arms the pane for real: the slot element the conversation render
       // would have created is registered, and mountLivePane builds the pane —
@@ -523,7 +533,7 @@ describe('fullscreen gating — no input POST while not fullscreen', () => {
     app.onLiveDblClick(ev({ clientX: 100, clientY: 50 }));
     app.onLiveKeyDown(ev({ key: 'Enter', code: 'Enter', target: app.liveInput.typeInput }));
     app.onLiveTypeInput();
-    app.sendLiveScroll(100, 50, 0, 40);
+    app.sendLiveScroll({ x: 200, y: 100 }, 0, 40);
     app.postInput({ type: 'tap', x: 1, y: 1 }); // the funnel itself, bypassing gestures
     assert.equal(calls.length, 0, 'no input POST may leave the client outside fullscreen');
   });
@@ -645,8 +655,8 @@ describe('gesture → command mapping', () => {
     assert.equal(calls.length, 1);
     assert.deepEqual(bodies()[0], {
       type: 'scroll',
-      x: 200, // toPagePoint(100, 60)
-      y: 120,
+      x: 200, // toPagePoint(100, 100): the gesture's start
+      y: 200,
       deltaX: 0,
       deltaY: 80, // 40 displayed px × 2 page scale
     });
@@ -684,7 +694,7 @@ describe('gesture → command mapping', () => {
     // End — should send dragend
     app.onLiveTouchEnd(ev({ touches: [], changedTouches: [pt(140, 120)] }));
     await sleep(app.LIVE_DRAG_FLUSH_MS + 40); // queued coalesced move, then dragend
-    assert.equal(calls.length, 4);
+    assert.equal(bodies().length, 4);
     assert.equal(bodies()[2].type, 'dragmove');
     assert.equal(bodies()[3].type, 'dragend');
     assert.deepEqual(bodies()[3], { type: 'dragend', x: 280, y: 240 });
@@ -744,7 +754,7 @@ describe('gesture → command mapping', () => {
     app.onLiveMouseMove(ev({ clientX: 140, clientY: 120, buttons: 1 }));
     app.onLiveMouseUp(ev({ clientX: 140, clientY: 120, buttons: 0 }));
     await sleep(0);
-    assert.equal(calls.length, 4, 'coalesced move + dragend ride the serializer');
+    assert.equal(bodies().length, 4, 'coalesced move + dragend ride the lane');
     assert.equal(bodies()[3].type, 'dragend');
     assert.deepEqual(bodies()[3], { type: 'dragend', x: 280, y: 240 });
     assert.equal(app.liveInput.mouse, null, 'mouseup leaves no gesture state');
@@ -821,15 +831,18 @@ describe('gesture → command mapping', () => {
     const { img } = arm();
     app.enterLiveFullscreen(TASK);
     app.onLiveTouchStart(ev({ touches: [pt(100, 100), pt(200, 100)] })); // dist0 100, mid (150,100)
-    app.onLiveTouchMove(ev({ touches: [pt(100, 100), pt(300, 100)] })); // dist 200, mid (200,100)
+    app.onLiveTouchMove(ev({ touches: [pt(100, 100), pt(200, 100)] }));
+    app.onLiveTouchMove(ev({ touches: [pt(90, 100), pt(210, 100)] })); // decides: a zoom, from dist 120, mid (150,100)
+    assert.equal(app.liveView.s, 1, 'nothing jumps at the decision');
+    app.onLiveTouchMove(ev({ touches: [pt(100, 100), pt(340, 100)] })); // dist 240, mid (220,100)
     assert.equal(calls.length, 0, 'pinch is a view gesture — no remote pinch command');
     // s' = s0 * dist/dist0 = 2; anchored on the current midpoint:
-    // tx' = f.x - (fPrev.x - tx) * s'/s = 200 - 150*2 = -100
+    // tx' = f.x - (fPrev.x - tx) * s'/s = 220 - 150*2 = -80
     assert.equal(app.liveView.s, 2);
-    assert.equal(app.liveView.tx, -100);
+    assert.equal(app.liveView.tx, -80);
     assert.equal(app.liveView.ty, -100);
-    assert.match(img.style.transform, /translate3d\(-100px,-100px,0\) scale\(2\)/);
-    app.onLiveTouchEnd(ev({ touches: [pt(100, 100)], changedTouches: [pt(300, 100)] }));
+    assert.match(img.style.transform, /translate3d\(-80px,-100px,0\) scale\(2\)/);
+    app.onLiveTouchEnd(ev({ touches: [pt(100, 100)], changedTouches: [pt(340, 100)] }));
     assert.equal(calls.length, 0);
     app.exitLiveFullscreen();
   });
@@ -845,13 +858,14 @@ describe('gesture → command mapping', () => {
     app.exitLiveFullscreen();
   });
 
-  it('typing in the field sends only the inserted delta as {type:type}', () => {
+  it('typing in the field sends only the inserted delta as {type:type}', async () => {
     const { app, calls, bodies, arm: _arm } = armedFullscreen();
     void _arm;
     app.liveInput.typeInput.value = 'he';
     app.onLiveTypeInput();
     app.liveInput.typeInput.value = 'hello';
     app.onLiveTypeInput();
+    await sleep(0);
     assert.deepEqual(bodies(), [
       { type: 'type', text: 'he' },
       { type: 'type', text: 'llo' },
@@ -902,32 +916,25 @@ describe('drag send-path (wp-fix-lp)', () => {
     return h;
   }
 
-  it('defect 1: at the in-flight cap a dragend is posted anyway, a tap is still dropped', async () => {
+  it('defect 1: nothing discrete is dropped behind slow posts, a dragend and a tap least of all', async () => {
     const { app, calls, bodies } = armedFullscreen();
     const d = deferredFetch(app, calls);
-    for (let i = 0; i < 8; i++) app.postInput({ type: 'key', key: 'x', code: 'x', modifiers: [] });
-    assert.equal(calls.length, 8, 'eight slow POSTs fill the cap');
-    assert.equal(app.liveInput.inFlight, 8);
-    // The exemption is narrow: a non-drag command at the cap still drops.
-    assert.equal(app.postInput({ type: 'tap', x: 1, y: 1 }), false);
-    assert.equal(calls.length, 8, 'tap at the cap is dropped');
-    // dragend is never dropped — it bypasses the cap and leaves immediately.
-    assert.equal(app.postInput({ type: 'dragend', x: 5, y: 6 }), true);
-    assert.equal(calls.length, 9, 'dragend posts past the cap');
-    assert.deepEqual(bodies()[8], { type: 'dragend', x: 5, y: 6 });
-    // dragstart is equally exempt — but it serializes behind the in-flight
-    // dragend rather than racing it.
-    assert.equal(app.postInput({ type: 'dragstart', x: 1, y: 2 }), true);
-    assert.equal(calls.length, 9, 'dragstart waits behind the in-flight dragend');
-    d.releaseAt(8); // settle the dragend
+    for (let i = 0; i < 9; i++) app.postInput({ type: 'key', key: 'x', code: 'x', modifiers: [] });
+    app.postInput({ type: 'tap', x: 1, y: 1 });
+    app.postInput({ type: 'dragend', x: 5, y: 6 });
+    app.postInput({ type: 'dragstart', x: 1, y: 2 });
+    app.postInput({ type: 'dragmove', x: 3, y: 4 });
+    assert.equal(calls.length, 1, 'one POST at a time');
+    d.releaseAt(0);
     await sleep(0);
-    assert.equal(calls.length, 10, 'dragstart posts once the lane is free');
-    assert.equal(bodies()[9].type, 'dragstart');
-    // dragmove at the cap still coalesces into pendingDrag (unchanged).
-    app.postInput({ type: 'dragmove', x: 3, y: 4, deltaX: 1, deltaY: 1 });
-    assert.ok(app.liveInput.pendingDrag, 'a capped dragmove still merges');
+    assert.equal(calls.length, 2);
+    assert.equal(bodies().at(-1)?.type, 'dragend', 'nothing shares a POST behind a release');
+    d.releaseAt(1);
+    await sleep(0);
     d.releaseAll();
     await sleep(0);
+    assert.deepEqual(bodies().map((b) => b.type),
+      [...Array(9).fill('key'), 'tap', 'dragend', 'dragstart', 'dragmove']);
     app.exitLiveFullscreen();
   });
 
@@ -996,9 +1003,9 @@ describe('drag send-path (wp-fix-lp)', () => {
     assert.equal(calls.length, 2);
     assert.equal(bodies()[1].type, 'dragmove');
     assert.equal(bodies()[1].x, 280, 'latest wins: the coalesced newest point, not move-1');
-    d.releaseAll(); // that move settles -> dragend leaves last, in order
+    assert.equal(bodies().length, 3, 'the dragend leaves in the same POST, last');
+    d.releaseAll();
     await sleep(0);
-    assert.equal(calls.length, 3);
     const types = bodies().map((b) => b.type);
     assert.deepEqual(types, ['dragstart', 'dragmove', 'dragend']);
     assert.deepEqual(bodies()[2], { type: 'dragend', x: 280, y: 240 });
@@ -1071,7 +1078,7 @@ describe('abandoned drag (AI-506/507/508)', () => {
   });
 
   it('a POST that never settles is given up, and the next drag is sent', async () => {
-    const h = loadApp({ dragPostMs: 60 });
+    const h = loadApp({ postMs: 60 });
     h.arm();
     let hung = false;
     h.app.stubFetch((url: string, opts: any) => {
@@ -1525,10 +1532,14 @@ describe('loading indicator', () => {
 
 // --- a computer with several screens ------------------------------------------------
 
+/** What the live view shows; none: a browser tab of an older bridge. */
+type Kind = 'mac' | 'other' | 'chrome-mac' | 'chrome-other';
+
 /** The server as the pane sees it: the status, the frame pull and the input post. */
 function screens(h: Harness) {
   const server = {
     displays: { count: 2, current: 1 } as { count: number; current: number } | null,
+    computer: null as Kind | null,
     frameTs: '111',
     failPost: false,
     frameUrls: [] as string[],
@@ -1549,7 +1560,7 @@ function screens(h: Harness) {
     }
     const body = opts.method === 'POST'
       ? { ok: true, seq: 1 }
-      : { ok: true, live: true, width: 800, height: 400, ...(server.displays ? { displays: server.displays } : {}) };
+      : { ok: true, live: true, width: 800, height: 400, ...(server.displays ? { displays: server.displays } : {}), ...(server.computer ? { computer: server.computer } : {}) };
     return Promise.resolve({ status: 200, ok: true, json: () => Promise.resolve(body) });
   });
   const pane = h.arm();
@@ -1772,7 +1783,8 @@ describe('the page holds still during take-over', () => {
     assert.equal(p.app.liveInput.typeInput, p.field);
     assert.equal(p.field.focused, true);
     p.type('abc');
-    assert.deepEqual(p.typed(), ['a', 'b', 'c']);
+    await sleep(10);
+    assert.equal(p.typed().join(''), 'abc');
     p.app.exitLiveFullscreen();
     await sleep(10);
   });
@@ -1809,7 +1821,1564 @@ describe('the page holds still during take-over', () => {
     const fresh = p.app.liveInput.typeInput as MockElement;
     assert.notEqual(fresh, p.field);
     p.type('a', fresh);
-    assert.deepEqual(p.typed(), ['a', 'a']);
+    await sleep(10);
+    assert.equal(p.typed().join(''), 'aa');
     p.app.exitLiveFullscreen();
+  });
+});
+
+// --- a computer's whole trackpad and keyboard from the phone (vi-9de186bd1afc) --------
+
+describe('a computer from the phone', () => {
+  /** A live pane whose status names what it shows, in take-over unless told otherwise. */
+  async function computer(kind: Kind | null = 'mac', takeOver = true) {
+    const h = loadApp();
+    const s = screens(h);
+    s.server.displays = null;
+    s.server.computer = kind;
+    await s.tick();
+    if (takeOver) h.app.enterLiveFullscreen(TASK);
+    const { app } = h;
+    type P = ReturnType<typeof pt>;
+    const down = (...touches: P[]) => s.img.dispatch('touchstart', ev({ touches }));
+    const move = (...touches: P[]) => s.img.dispatch('touchmove', ev({ touches }));
+    const up = (left: P[] = [], at?: P) => s.img.dispatch('touchend', ev({ touches: left, changedTouches: at ? [at] : [] }));
+    const tap = (x: number, y: number) => { down(pt(x, y)); up([], pt(x, y)); };
+    /** Two fingers apart around (150,100): the view ends at the given scale. */
+    const zoom = (scale: number) => {
+      const half = 40 * scale / app.liveView.s;
+      down(pt(120, 100), pt(180, 100));
+      move(pt(110, 100), pt(190, 100)); // decides, distance 80
+      move(pt(150 - half, 100), pt(150 + half, 100));
+      up([pt(100, 100)]);
+      assert.equal(app.liveView.s, scale);
+    };
+    const view = () => ({ s: app.liveView.s, tx: app.liveView.tx, ty: app.liveView.ty });
+    const all = (el: MockElement): MockElement[] =>
+      (el.children as MockElement[]).filter((c) => c.tagName).flatMap((c) => [c, ...all(c)]);
+    const button = (label: string) => {
+      const b = all(s.pane).find((c) => c.tagName === 'BUTTON' &&
+        ((c.children[0] as { textContent?: string })?.textContent === label || c.attrs['aria-label'] === label));
+      assert.ok(b, 'a button ' + label);
+      return b;
+    };
+    const press = (label: string) => button(label).dispatch('click', ev());
+    const type = (value: string) => { s.typeInput.value = value; s.typeInput.dispatch('input', {}); };
+    const keyRow = () => s.pane.querySelector('.live-keys') as MockElement & { hidden: boolean };
+    const settle = () => sleep(app.LIVE_DBLTAP_MS + 60);
+    return { ...h, ...s, down, move, up, tap, zoom, view, button, press, type, keyRow, settle };
+  }
+
+  it('two fingers up scroll the screen from their start midpoint, zoomed or not, and never in watch-only', async () => {
+    const c = await computer();
+    const swipe = async (at: { x: number; y: number }, scale: number) => {
+      c.calls.length = 0;
+      const before = c.view();
+      c.down(pt(100, 120), pt(200, 120));
+      c.move(pt(100, 90), pt(200, 90));
+      c.move(pt(100, 80), pt(200, 80));
+      c.up([pt(100, 80)]);
+      await sleep(2 * c.app.LIVE_SCROLL_FLUSH_MS + 40);
+      assert.deepEqual(c.bodies(), [
+        { type: 'scroll', ...at, deltaX: 0, deltaY: 30 * scale },
+        { type: 'scroll', ...at, deltaX: 0, deltaY: 10 * scale },
+      ]);
+      assert.deepEqual(c.view(), before);
+    };
+    await swipe({ x: 300, y: 240 }, 2);
+    c.zoom(2); // tx -150, ty -100
+    await swipe({ x: 300, y: 220 }, 1);
+    c.app.exitLiveFullscreen();
+
+    const w = await computer('mac', false);
+    w.down(pt(100, 120), pt(200, 120));
+    w.move(pt(100, 90), pt(200, 90));
+    w.up([pt(100, 90)]);
+    assert.equal(w.calls.length, 0);
+  });
+
+  it('two fingers apart zoom without a post, and a decided gesture never becomes the other one', async () => {
+    const c = await computer();
+    c.down(pt(100, 100), pt(200, 100));
+    c.move(pt(80, 100), pt(220, 100)); // zoom
+    c.move(pt(80, 40), pt(220, 40)); // now only drifting
+    c.up([pt(80, 40)]);
+    assert.equal(c.calls.length, 0);
+    c.zoom(2);
+    assert.equal(c.calls.length, 0);
+    const before = c.view();
+    c.down(pt(100, 100), pt(200, 100));
+    c.move(pt(100, 80), pt(200, 80)); // scroll
+    c.move(pt(20, 80), pt(280, 80)); // now apart
+    c.up([pt(20, 80)]);
+    assert.deepEqual(c.view(), before);
+    assert.equal(c.bodies()[0].type, 'scroll');
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a two-finger tap is a right click on a computer and nothing in a browser tab', async () => {
+    const c = await computer();
+    c.down(pt(100, 50), pt(200, 70));
+    c.up([pt(100, 50)]);
+    c.up();
+    assert.deepEqual(c.bodies(), [{ type: 'rightclick', x: 300, y: 120 }]);
+    assert.equal(c.viewport.querySelector('.live-mark-long')!.style.left, '150px');
+    c.app.exitLiveFullscreen();
+
+    const t = await computer(null);
+    t.down(pt(100, 50), pt(200, 70));
+    t.up([pt(100, 50)]);
+    t.up();
+    await t.settle();
+    assert.equal(t.calls.length, 0);
+    t.app.exitLiveFullscreen();
+  });
+
+  it('zoomed: hold then move drags on the screen, a quick move pans the picture', async () => {
+    const c = await computer();
+    c.zoom(2); // tx -150, ty -100
+    c.down(pt(100, 100));
+    await sleep(c.app.LIVE_DRAG_ARM_MS + 50);
+    c.move(pt(120, 110));
+    await sleep(0); // the press left, so the queued move does too
+    c.up([], pt(120, 110));
+    await sleep(c.app.LIVE_DRAG_FLUSH_MS + 40);
+    assert.deepEqual(c.bodies().map((b) => [b.type, b.x, b.y]),
+      [['dragstart', 250, 200], ['dragmove', 270, 210], ['dragend', 270, 210]]);
+    assert.equal(c.app.liveView.tx, -150);
+    c.calls.length = 0;
+    c.down(pt(100, 100));
+    c.move(pt(120, 110));
+    c.up([], pt(120, 110));
+    await c.settle();
+    assert.equal(c.calls.length, 0);
+    assert.deepEqual(c.view(), { s: 2, tx: -130, ty: -90 });
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a double tap is one doubletap at the first point on a computer, and a local zoom in a browser tab', async () => {
+    const c = await computer();
+    c.tap(100, 50);
+    c.tap(110, 55);
+    c.img.dispatch('dblclick', ev(pt(110, 55)));
+    await c.settle();
+    assert.deepEqual(c.bodies(), [{ type: 'doubletap', x: 200, y: 100 }]);
+    assert.equal(c.app.liveView.s, 1);
+    c.app.exitLiveFullscreen();
+
+    const t = await computer(null);
+    t.tap(100, 50);
+    t.tap(110, 55);
+    await t.settle();
+    assert.equal(t.calls.length, 0);
+    assert.equal(t.app.liveView.s, t.app.LIVE_DBLTAP_ZOOM);
+    t.app.exitLiveFullscreen();
+  });
+
+  it('a one-finger scroll stays on the point it started at', async () => {
+    const c = await computer(null);
+    c.down(pt(100, 150));
+    c.move(pt(100, 120));
+    c.move(pt(110, 60));
+    await sleep(c.app.LIVE_SCROLL_FLUSH_MS + 30);
+    c.move(pt(110, 40));
+    await sleep(c.app.LIVE_SCROLL_FLUSH_MS + 30);
+    c.up([], pt(110, 40));
+    assert.deepEqual(c.bodies().map((b) => [b.type, b.x, b.y, b.deltaY]),
+      [['scroll', 200, 300, 60], ['scroll', 200, 300, 120], ['scroll', 200, 300, 40]]);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('trackpad: one finger moves the arrow and everything acts at the arrow', async () => {
+    const c = await computer();
+    const posts = () => c.bodies().map((b) => [b.type, b.x, b.y]);
+    const arrow = () => c.viewport.querySelector('.live-cursor') as (MockElement & { hidden: boolean }) | null;
+    c.press('Trackpad');
+    assert.equal(c.button('Trackpad').attrs['aria-pressed'], 'true');
+    assert.equal(arrow()!.style.left, '200px', 'starts in the middle');
+    c.down(pt(300, 150));
+    c.move(pt(320, 160)); // 20,10 on the glass x 2 x 1.5
+    assert.deepEqual(posts(), [['move', 460, 230]]);
+    c.move(pt(322, 160));
+    c.move(pt(330, 160));
+    c.up([], pt(330, 160));
+    await sleep(80);
+    assert.deepEqual(posts(), [['move', 460, 230], ['move', 490, 230]], 'the last point always arrives');
+    assert.equal(Math.round(parseFloat(arrow()!.style.left)), 245);
+
+    c.calls.length = 0;
+    c.tap(10, 10);
+    await c.settle();
+    c.tap(10, 10);
+    c.tap(20, 20);
+    c.down(pt(20, 20), pt(80, 20));
+    c.up([pt(20, 20)]);
+    c.down(pt(20, 90), pt(80, 90));
+    c.move(pt(20, 60), pt(80, 60));
+    c.up([pt(20, 60)]);
+    await sleep(0);
+    assert.deepEqual(posts(), ['tap', 'doubletap', 'rightclick', 'scroll'].map((t) => [t, 490, 230]));
+
+    c.calls.length = 0;
+    c.down(pt(20, 20));
+    await sleep(c.app.LIVE_DRAG_ARM_MS + 50);
+    c.move(pt(40, 20));
+    await sleep(0);
+    c.up([], pt(40, 20));
+    await sleep(c.app.LIVE_DRAG_FLUSH_MS + 40);
+    assert.deepEqual(posts(), [['dragstart', 490, 230], ['dragmove', 550, 230], ['dragend', 550, 230]]);
+
+    c.zoom(2); // tx -150: the arrow is now on the right edge
+    c.down(pt(100, 100));
+    c.move(pt(120, 100)); // 20 x 1 x 1.5
+    c.up([], pt(120, 100));
+    assert.equal(c.app.liveView.tx, -220, 'the arrow at 580 sits 40 px inside the edge');
+    c.app.exitLiveFullscreen();
+    assert.equal(c.button('Trackpad').attrs['aria-pressed'], 'false');
+    assert.equal(arrow()?.hidden ?? true, true);
+  });
+
+  it('keys: a modifier stays on for one key, letter or tap, and the shortcuts fit the computer', async () => {
+    const c = await computer();
+    c.press('Cmd');
+    assert.equal(c.button('Cmd').attrs['aria-pressed'], 'true');
+    c.type('c');
+    c.type('cde');
+    assert.equal(c.button('Cmd').attrs['aria-pressed'], 'false');
+    c.press('Shift');
+    c.tap(100, 50);
+    await c.settle();
+    c.tap(100, 50);
+    await c.settle();
+    c.press('Copy');
+    c.press('Cmd');
+    c.press('Shift');
+    c.press('Copy');
+    c.press('Left arrow');
+    await sleep(0);
+    assert.deepEqual(c.bodies(), [
+      { type: 'key', key: 'c', modifiers: ['Meta'] },
+      { type: 'type', text: 'de' },
+      { type: 'tap', x: 200, y: 100, modifiers: ['Shift'] },
+      { type: 'tap', x: 200, y: 100 },
+      { type: 'key', key: 'c', modifiers: ['Meta'] },
+      { type: 'key', key: 'c', modifiers: ['Meta', 'Shift'] },
+      { type: 'key', key: 'ArrowLeft', modifiers: [] },
+    ]);
+    c.app.exitLiveFullscreen();
+
+    const o = await computer('other');
+    o.press('Copy');
+    o.press('Search');
+    o.press('Switch app');
+    await sleep(0);
+    assert.deepEqual(o.bodies(), [
+      { type: 'key', key: 'c', modifiers: ['Control'] },
+      { type: 'key', key: 'Meta', modifiers: [] },
+      { type: 'key', key: 'Tab', modifiers: ['Alt'] },
+    ]);
+    o.app.exitLiveFullscreen();
+
+    const t = await computer(null);
+    assert.equal(t.keyRow().hidden, true);
+    t.app.exitLiveFullscreen();
+  });
+
+  it('the phone keyboard keeps the magnification and shows the last point; closing it brings the scale back', async () => {
+    const c = await computer();
+    const height = (px: number) => {
+      c.viewport.clientHeight = px;
+      c.img.offsetHeight = px;
+      c.win.fire('resize');
+    };
+    c.zoom(2); // one css pixel per picture point
+    c.tap(100, 100); // picture point 250,200
+    height(100); // the picture is painted 200x100 now
+    assert.equal(c.app.liveView.s, 4);
+    assert.deepEqual(c.app.toPagePoint(200, 50), { x: 250, y: 200 });
+    height(200);
+    assert.equal(c.app.liveView.s, 2);
+    c.zoom(4);
+    height(100);
+    assert.equal(c.app.liveView.s, 6, 'would need 8');
+    height(200);
+    assert.equal(c.app.liveView.s, 4);
+    c.app.exitLiveFullscreen();
+  });
+
+  /** A phone whose keyboard shrinks only the visual viewport: the window stays 780 high. */
+  async function phone() {
+    const c = await computer('mac', false);
+    const vv = { offsetTop: 0, height: 780, scale: 1 };
+    Object.assign(c.win, { innerHeight: 780, visualViewport: vv });
+    const inset: Record<string, string> = {};
+    const style = c.pane.style as unknown as { setProperty: (k: string, v: string) => void };
+    style.setProperty = (k, v) => { inset[k] = v; };
+    c.app.enterLiveFullscreen(TASK);
+    // The mock's visualViewport has no events of its own; both resizes run the same handler.
+    const height = (px: number) => { vv.height = px; c.win.fire('resize'); };
+    return { ...c, vv, inset, style, height };
+  }
+
+  it('a keyboard that covers the window without resizing it insets the pane, until it closes or take-over ends', async () => {
+    const c = await phone();
+    c.height(480);
+    assert.equal(c.inset['--live-inset-bottom'], '300px');
+    c.height(780);
+    assert.equal(c.inset['--live-inset-bottom'], '0px');
+    c.vv.offsetTop = 40;
+    c.height(480);
+    assert.deepEqual(c.inset, { '--live-inset-top': '40px', '--live-inset-bottom': '260px' });
+    c.app.exitLiveFullscreen();
+    assert.deepEqual(c.inset, { '--live-inset-top': '0px', '--live-inset-bottom': '0px' });
+  });
+
+  it('a page the browser itself has magnified gets no keyboard inset', async () => {
+    const c = await phone();
+    c.height(480);
+    assert.equal(c.inset['--live-inset-bottom'], '300px');
+    c.vv.scale = 2;
+    c.height(390);
+    assert.equal(c.inset['--live-inset-bottom'], '0px');
+    c.app.exitLiveFullscreen();
+  });
+
+  it('the keyboard inset keeps the magnification, as a window resize does', async () => {
+    const c = await phone();
+    c.style.setProperty = (k, v) => {
+      if (k !== '--live-inset-bottom') return;
+      c.viewport.clientHeight = c.img.offsetHeight = 200 - parseInt(v, 10); // the padding takes it from the picture
+    };
+    c.zoom(2); // one css pixel per picture point
+    c.tap(100, 100); // picture point 250,200
+    c.height(680);
+    assert.equal(c.app.liveView.s, 4);
+    assert.deepEqual(c.app.toPagePoint(200, 50), { x: 250, y: 200 });
+    c.height(780);
+    assert.equal(c.app.liveView.s, 2);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a computer with one screen gets the class and the row of keys', async () => {
+    const c = await computer('other', false);
+    assert.ok(c.pane.classes.has('live-computer'));
+    assert.equal(c.keyRow().hidden, false);
+    assert.equal(c.row().hidden, true, 'no screen buttons');
+    c.server.computer = null;
+    await c.tick();
+    assert.equal(c.pane.classes.has('live-computer'), false);
+    assert.equal(c.keyRow().hidden, true);
+  });
+
+  it('holding and lifting right-clicks a whole computer and stays a held press in a Chrome tab; the mouse right button right-clicks both', async () => {
+    for (const kind of ['mac', 'chrome-other'] as const) {
+      const c = await computer(kind);
+      c.down(pt(100, 50));
+      await sleep(c.app.LIVE_LONGPRESS_MS + 60);
+      c.up([], pt(100, 50));
+      const [held] = c.bodies();
+      if (kind === 'mac') assert.deepEqual(held, { type: 'rightclick', x: 200, y: 100 });
+      else {
+        assert.equal(held.type, 'longpress');
+        assert.ok((held.durationMs as number) >= c.app.LIVE_LONGPRESS_MS);
+      }
+      c.calls.length = 0;
+      c.img.dispatch('mousedown', ev({ ...pt(100, 50), button: 2 }));
+      c.img.dispatch('mouseup', ev({ ...pt(100, 50), button: 2 }));
+      await c.settle();
+      assert.deepEqual(c.bodies(), [{ type: 'rightclick', x: 200, y: 100 }]);
+      c.app.exitLiveFullscreen();
+    }
+  });
+
+  it('a Chrome tab gets the gestures and keys, keeps its page buttons, and offers no key that never reaches a tab', async () => {
+    const c = await computer('chrome-mac');
+    assert.ok(c.pane.classes.has('live-computer') && c.pane.classes.has('live-tab'));
+    c.press('Back');
+    c.urlInput.value = 'https://example.com/';
+    c.pane.dispatch('keydown', ev({ key: 'Enter', target: c.urlInput }));
+    c.down(pt(100, 50), pt(200, 70));
+    c.up([pt(100, 50)]);
+    c.up();
+    c.tap(100, 50);
+    c.tap(100, 50);
+    for (const label of ['Cut', 'Redo', 'Save']) c.press(label);
+    await sleep(0);
+    assert.deepEqual(c.bodies(), [
+      { type: 'back' },
+      { type: 'navigate', url: 'https://example.com/' },
+      { type: 'rightclick', x: 300, y: 120 },
+      { type: 'doubletap', x: 200, y: 100 },
+      { type: 'key', key: 'x', modifiers: ['Meta'] },
+      { type: 'key', key: 'z', modifiers: ['Meta', 'Shift'] },
+      { type: 'key', key: 's', modifiers: ['Meta'] },
+    ]);
+    const labels = (k: typeof c) => k.keyRow().children.map((b) => ((b as MockElement).children[0] as { textContent: string }).textContent);
+    for (const gone of ['Search', 'Switch app', 'Find']) assert.ok(!labels(c).includes(gone), gone);
+    assert.ok(labels(c).includes('Cmd'));
+    assert.equal(c.pane.querySelector('.live-help')!.children.length > 0, true);
+    c.press('Trackpad');
+    assert.equal(c.button('Trackpad').attrs['aria-pressed'], 'true');
+    c.app.exitLiveFullscreen();
+
+    const o = await computer('chrome-other');
+    assert.ok(labels(o).includes('Ctrl'));
+    o.press('Redo');
+    assert.deepEqual(o.bodies(), [{ type: 'key', key: 'y', modifiers: ['Control'] }]);
+    o.app.exitLiveFullscreen();
+
+    const m = await computer('mac');
+    assert.equal(m.pane.classes.has('live-tab'), false);
+    m.press('Find');
+    assert.deepEqual(m.bodies(), [{ type: 'key', key: 'f', modifiers: ['Meta'] }]);
+    m.app.exitLiveFullscreen();
+  });
+
+  it('several modifiers make one combination, then all go off, and the closed keyboard stays closed', async () => {
+    const c = await computer('chrome-mac');
+    c.press('Cmd');
+    c.press('Shift');
+    assert.equal(c.typeInput.focused, false);
+    c.type('4');
+    assert.deepEqual(c.bodies(), [{ type: 'key', key: '4', modifiers: ['Meta', 'Shift'] }]);
+    assert.equal(c.button('Cmd').attrs['aria-pressed'], 'false');
+    assert.equal(c.button('Shift').attrs['aria-pressed'], 'false');
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a modifier tapped twice stays on for every key and click until tapped again, the screen changes or take-over ends', async () => {
+    const c = await computer();
+    const shift = c.button('Shift');
+    const shows = () => [shift.attrs['aria-pressed'], shift.attrs['aria-label'], !(shift.children[1] as { hidden: boolean }).hidden];
+    c.press('Shift');
+    assert.deepEqual(shows(), ['true', 'Shift', false]);
+    c.press('Shift');
+    assert.deepEqual(shows(), ['true', 'Shift, stays on', true]);
+    c.press('Cmd'); // only for the first arrow
+    for (let i = 0; i < 3; i++) c.press('Right arrow');
+    c.type('ab');
+    c.tap(100, 50);
+    await c.settle();
+    const held = c.bodies().map((b) => [b.type, b.key, [...(b.modifiers as string[])].sort()]);
+    assert.deepEqual(held, [
+      ['key', 'ArrowRight', ['Meta', 'Shift']],
+      ['key', 'ArrowRight', ['Shift']], ['key', 'ArrowRight', ['Shift']],
+      ['key', 'a', ['Shift']], ['key', 'b', ['Shift']],
+      ['tap', undefined, ['Shift']],
+    ]);
+    c.press('Shift');
+    assert.deepEqual(shows(), ['false', 'Shift', false]);
+
+    c.server.displays = { count: 2, current: 1 };
+    await c.tick();
+    c.press('Shift');
+    c.press('Shift');
+    c.press('Screen 2');
+    assert.deepEqual(shows(), ['false', 'Shift', false]);
+    c.press('Shift');
+    c.press('Shift');
+    c.app.exitLiveFullscreen();
+    assert.deepEqual(shows(), ['false', 'Shift', false]);
+  });
+
+  it('Enter and Backspace of a phone keyboard take the modifiers, also when Backspace arrives only as a shorter field', async () => {
+    const c = await computer();
+    c.press('Cmd');
+    c.pane.dispatch('keydown', ev({ key: 'Enter', code: '', target: c.typeInput }));
+    c.type('ab');
+    c.press('Option');
+    c.pane.dispatch('keydown', ev({ key: 'Unidentified', target: c.typeInput }));
+    c.typeInput.value = 'a';
+    c.typeInput.dispatch('input', { inputType: 'insertCompositionText' });
+    await sleep(0);
+    assert.deepEqual(c.bodies(), [
+      { type: 'key', key: 'Enter', code: 'Enter', modifiers: ['Meta'] },
+      { type: 'type', text: 'ab' },
+      { type: 'key', key: 'Backspace', modifiers: ['Alt'] },
+    ]);
+    c.app.exitLiveFullscreen();
+  });
+
+  describe('the phone clipboard box', () => {
+    type Box = MockElement & { hidden: boolean };
+    async function box(kind: Kind = 'mac', clipboard?: unknown) {
+      const c = await computer(kind);
+      if (clipboard) c.nav.clipboard = clipboard;
+      c.press('Phone clipboard');
+      const panel = c.pane.querySelector('.live-clip') as Box;
+      const area = c.pane.querySelector('.live-clip-text') as MockElement;
+      const note = () => {
+        const n = c.pane.querySelector('.live-clip-note') as MockElement & { textContent: string; hidden: boolean };
+        return n.hidden ? '' : n.textContent;
+      };
+      const key = (k: string, target: MockElement = area) => {
+        let prevented = false;
+        c.pane.dispatch('keydown', { key: k, target, preventDefault: () => { prevented = true; } });
+        return prevented;
+      };
+      return { ...c, panel, area, note, key };
+    }
+
+    it('sends the text, closes, keeps nothing and leaves the modifiers on, even with every other post still under way', async () => {
+      const c = await box('chrome-other');
+      assert.equal(c.panel.hidden, false);
+      assert.equal(c.area.focused, true);
+      c.press('Cancel');
+      assert.equal(c.panel.hidden, true);
+      c.press('Phone clipboard');
+      c.press('Ctrl');
+      for (let i = 0; i < c.app.LIVE_INPUT_INFLIGHT_MAX; i++) c.app.liveInput.loose.add({ at: 0 });
+      c.area.value = 'one\ntwo';
+      c.press('Paste in the page');
+      assert.equal(c.panel.hidden, false, 'open until the post is accepted');
+      c.press('Paste in the page'); // an impatient second press
+      await sleep(0);
+      assert.deepEqual(c.bodies(), [{ type: 'clipboard', text: 'one\ntwo' }]);
+      assert.equal(c.panel.hidden, true);
+      assert.equal(c.area.value, '');
+      assert.equal(c.button('Ctrl').attrs['aria-pressed'], 'true');
+      c.app.liveInput.loose.clear();
+      c.app.exitLiveFullscreen();
+    });
+
+    it('an answer that never came may hide a paste that did: no plain invitation to send again', async () => {
+      const c = await lab('mac', { postMs: 40 });
+      const note = c.pane.querySelector('.live-clip-note') as MockElement & { textContent: string };
+      const area = c.pane.querySelector('.live-clip-text') as MockElement;
+      for (const [answer, want] of [
+        ['hang', 'It may not have arrived. Check the laptop before sending again.'],
+        ['lost', 'The text did not arrive. It is still here, so you can try again.'],
+      ] as Array<[Answer, string]>) {
+        c.net.answer = () => answer;
+        c.press('Phone clipboard');
+        area.value = 'hello';
+        c.press('Paste on the laptop');
+        await c.quiet(60);
+        assert.equal(note.textContent, want);
+        assert.equal(area.value, 'hello');
+        c.press('Cancel');
+      }
+      c.app.exitLiveFullscreen();
+    });
+
+    it('keeps the text after a refused post, and refuses an empty or too long one before sending', async () => {
+      const c = await box();
+      c.press('Paste on the laptop');
+      assert.notEqual(c.note(), '');
+      c.area.value = 'x'.repeat(100_001);
+      c.press('Paste on the laptop');
+      assert.match(c.note(), /100,000/);
+      assert.equal(c.calls.length, 0);
+      c.server.failPost = true;
+      c.area.value = 'hello';
+      c.press('Paste on the laptop');
+      await sleep(0);
+      assert.equal(c.calls.length, 1);
+      assert.equal(c.panel.hidden, false);
+      assert.equal(c.area.value, 'hello');
+      assert.match(c.note(), /still here/);
+      c.server.failPost = false;
+      c.press('Paste on the laptop');
+      await sleep(0);
+      assert.equal(c.panel.hidden, true);
+      c.app.exitLiveFullscreen();
+    });
+
+    it('its keys never reach the remote; Escape closes only the box; picture taps work and leave the focus there', async () => {
+      const c = await box();
+      c.app.liveInput.kbd = true;
+      for (const k of ['Enter', 'Backspace', 'ArrowLeft', 'v']) assert.equal(c.key(k), false, k + ' stays the text area\'s own');
+      c.typeInput.focused = false;
+      c.tap(100, 50);
+      await c.settle();
+      assert.deepEqual(c.bodies(), [{ type: 'tap', x: 200, y: 100 }]);
+      assert.equal(c.typeInput.focused, false);
+      assert.equal(c.key('Escape'), true);
+      assert.equal(c.panel.hidden, true);
+      assert.equal(c.app.liveInput.on, true);
+      c.press('Phone clipboard');
+      assert.equal(c.key('Escape', c.button('Cancel')), true);
+      assert.equal(c.panel.hidden, true);
+      assert.equal(c.calls.length, 1);
+      assert.equal(c.typeInput.focused, true, 'typing goes on with the keyboard');
+      c.app.exitLiveFullscreen();
+    });
+
+    it('fills itself from the phone clipboard only while still empty; a refusal or a silent browser changes nothing', async () => {
+      let give!: (text: string) => void;
+      const slow = { readText: () => new Promise<string>((r) => { give = r; }) };
+      const c = await box('mac', slow);
+      give('copied');
+      await sleep(0);
+      assert.equal(c.area.value, 'copied');
+      c.press('Cancel');
+      c.press('Phone clipboard');
+      c.area.value = 'typed';
+      give('copied');
+      await sleep(0);
+      assert.equal(c.area.value, 'typed');
+      c.press('Cancel');
+      c.press('Phone clipboard');
+      const late = give;
+      c.press('Cancel');
+      late('copied');
+      await sleep(0);
+      assert.equal(c.area.value, '', 'nothing is kept in a closed box');
+      c.app.exitLiveFullscreen();
+
+      for (const readText of [() => Promise.reject(new Error('no')), () => { throw new Error('no'); }, () => new Promise(() => {})]) {
+        const b = await box('mac', { readText });
+        await sleep(0);
+        assert.deepEqual([b.panel.hidden, b.area.value, b.note()], [false, '', '']);
+        b.app.exitLiveFullscreen();
+      }
+    });
+
+    it('closes with take-over and with a screen change', async () => {
+      const c = await box();
+      c.area.value = 'secret';
+      c.app.exitLiveFullscreen();
+      assert.deepEqual([c.panel.hidden, c.area.value], [true, '']);
+      c.app.enterLiveFullscreen(TASK);
+      c.server.displays = { count: 2, current: 1 };
+      await c.tick();
+      c.press('Phone clipboard');
+      c.press('Screen 2');
+      assert.equal(c.panel.hidden, true);
+      c.app.exitLiveFullscreen();
+    });
+  });
+});
+
+// --- order, corrections and finger counting (2026-12-28) -------------------------------
+//
+// The real handlers run against a stand-in server that answers late, refuses,
+// loses a POST or never answers.
+
+type Answer = number | 'lost' | 'hang' | undefined;
+type Cmd = Record<string, any>;
+
+async function lab(kind: Kind | null = 'mac', opts: { postMs?: number; takeOver?: boolean } = {}) {
+  const h = loadApp(opts);
+  const s = screens(h);
+  s.server.displays = null;
+  s.server.computer = kind;
+  await s.tick();
+  if (opts.takeOver !== false) h.app.enterLiveFullscreen(TASK);
+  const { app } = h;
+  const net = { delay: 0, answer: (_body: Cmd): Answer => 200, under: 0, most: 0, posts: [] as Array<{ body: Cmd; sent: number; settled: number; taken: boolean }> };
+  app.stubFetch((url: string, o: any) => {
+    if (o.method !== 'POST') return Promise.resolve({ status: 404, ok: false, json: () => Promise.resolve({}) });
+    h.calls.push({ url, opts: o });
+    const body = JSON.parse(o.body) as Cmd;
+    const answer = net.answer(body);
+    const post = { body, sent: performance.now(), settled: 0, taken: (answer ?? 200) === 200 };
+    net.posts.push(post);
+    const loose = ['scroll', 'move'].includes(body.type);
+    if (!loose) net.most = Math.max(net.most, ++net.under);
+    const done = () => { post.settled = performance.now(); if (!loose) net.under--; };
+    return new Promise((res, rej) => {
+      if (answer === 'hang') { o.signal.addEventListener('abort', () => { done(); rej(new Error('timed out')); }); return; }
+      setTimeout(() => {
+        done();
+        if (answer === 'lost') { rej(new Error('network')); return; }
+        res({ status: answer ?? 200, ok: (answer ?? 200) < 400, headers: { get: () => null }, json: () => Promise.resolve({ ok: (answer ?? 200) < 400 }) });
+      }, net.delay);
+    });
+  });
+  type P = { clientX: number; clientY: number };
+  const touch = (type: string, fingers: P[], extra: Record<string, unknown> = {}) =>
+    s.img.dispatch(type, ev({ touches: fingers, targetTouches: fingers, ...extra }));
+  const down = (...f: P[]) => touch('touchstart', f);
+  const move = (...f: P[]) => touch('touchmove', f);
+  const up = (left: P[] = [], at?: P) => touch('touchend', left, { changedTouches: at ? [at] : [] });
+  const tap = (x: number, y: number) => { down(pt(x, y)); up([], pt(x, y)); };
+  const all = (el: MockElement): MockElement[] =>
+    (el.children as MockElement[]).filter((c) => c.tagName).flatMap((c) => [c, ...all(c)]);
+  const button = (label: string) => {
+    const b = all(s.pane).find((c) => c.tagName === 'BUTTON' &&
+      ((c.children[0] as { textContent?: string })?.textContent === label || c.attrs['aria-label'] === label));
+    assert.ok(b, 'a button ' + label);
+    return b;
+  };
+  const press = (label: string) => button(label).dispatch('click', ev());
+  const key = (k: string) => app.postInput({ type: 'key', key: k, modifiers: [] });
+  const field = (value: string, e: Cmd = {}) => { s.typeInput.value = value; s.typeInput.dispatch('input', e); };
+  const types = () => h.bodies().map((b) => b.type);
+  const notice = () => s.pane.querySelector('.live-refused') as MockElement & { hidden: boolean };
+  /** What a text field on the computer holds after the commands the server took. */
+  const remote = () => {
+    const seg = new Intl.Segmenter();
+    // As measured in Chrome: an emoji goes whole, a letter with marks loses one code point.
+    const units = (s: string) => Array.from(seg.segment(s), (x) => x.segment)
+      .flatMap((x) => (/\p{M}/u.test(x) && /^\p{L}/u.test(x) ? [...x] : [x]));
+    let text = '';
+    for (const c of net.posts.filter((p) => p.taken).flatMap((p) => (p.body.cmds ?? [p.body]) as Cmd[])) {
+      if (c.type === 'type') text += c.text;
+      else if (c.type === 'key' && c.key === 'Backspace' && !(c.modifiers as string[]).length) {
+        text = units(text).slice(0, -1).join('');
+      }
+    }
+    return text;
+  };
+  const drag = async () => { // press, hold, move, lift
+    down(pt(100, 100));
+    await sleep(app.LIVE_DRAG_ARM_MS + 50);
+    move(pt(130, 110));
+    up([], pt(130, 110));
+  };
+  const quiet = async (ms = 30) => {
+    for (let same = 0, n = -1; same < 2;) {
+      await sleep(ms);
+      same = h.calls.length === n && !net.under ? same + 1 : 0;
+      n = h.calls.length;
+    }
+  };
+  return { ...h, ...s, net, touch, down, move, up, tap, button, press, key, field, types, notice, remote, drag, quiet };
+}
+
+describe('one ordered lane', () => {
+  it('30 keys, a tap and a drag arrive whole and in order over slow answers, one POST at a time', async () => {
+    const c = await lab();
+    c.net.delay = 25;
+    const want: string[] = [];
+    for (let i = 0; i < 30; i++) {
+      c.key('k' + i);
+      want.push('k' + i);
+      if (i % 5 === 0) await sleep(8);
+    }
+    c.tap(100, 50);
+    c.key('after');
+    await c.drag();
+    c.key('last');
+    await c.quiet(60);
+    assert.deepEqual(c.bodies().map((b) => b.key ?? b.type),
+      [...want, 'tap', 'after', 'dragstart', 'dragmove', 'dragend', 'last']);
+    assert.equal(c.net.most, 1, 'never two under way');
+    assert.ok(c.net.posts.length < 15, 'what waits leaves together');
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a POST carries at most 32 commands, joins neighbouring text up to 4096 characters, and clipboard text goes alone', async () => {
+    const c = await lab();
+    c.net.delay = 15;
+    c.key('first');
+    for (let i = 0; i < 40; i++) c.key('x');
+    await c.quiet(40);
+    assert.deepEqual(c.net.posts.map((p) => p.body.cmds?.length ?? 1), [1, 32, 8]);
+
+    c.net.posts.length = 0;
+    c.key('first');
+    const settled: boolean[] = [];
+    c.app.postInput({ type: 'type', text: 'ab' });
+    c.app.postInput({ type: 'type', text: 'cd' });
+    c.app.postInput({ type: 'clipboard', text: 'clip' }, (ok: boolean) => settled.push(ok));
+    c.app.postInput({ type: 'type', text: 'x'.repeat(4095) + '😀' + 'y' });
+    await c.quiet(40);
+    const [, text, clip, ...rest] = c.net.posts.map((p) => p.body);
+    assert.deepEqual(text, { type: 'type', text: 'abcd' });
+    assert.deepEqual(clip, { type: 'clipboard', text: 'clip' });
+    const tail = rest.flatMap((b) => b.cmds ?? [b]) as Cmd[];
+    assert.deepEqual(tail.map((b) => b.text.length), [4095, 3], 'an emoji is never cut in two');
+    assert.deepEqual(settled, [true]);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a key waits until the scrolls sent before it have settled, and takes the merged rest with it', async () => {
+    const c = await lab();
+    c.net.delay = 120;
+    const wheel = (deltaY: number) => c.app.onLiveWheel(ev({ clientX: 100, clientY: 100, deltaX: 0, deltaY, deltaMode: 0 }));
+    wheel(10);
+    wheel(5); // waits for the timer
+    c.key('a');
+    assert.equal(c.net.posts.length, 1);
+    await c.quiet(140);
+    const [scroll, batch] = c.net.posts;
+    assert.deepEqual(batch.body.cmds.map((b: Cmd) => [b.type, b.deltaY ?? b.key]), [['scroll', 10], ['key', 'a']]);
+    assert.ok(batch.sent >= scroll.settled);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('scrolls go in parallel, wait while the lane is busy, and none of their travel is lost', async () => {
+    const c = await lab();
+    c.net.delay = 150;
+    const wheel = (deltaY: number) => c.app.onLiveWheel(ev({ clientX: 100, clientY: 100, deltaX: 0, deltaY, deltaMode: 0 }));
+    for (let i = 0; i < 4; i++) { wheel(1); await sleep(60); }
+    const open = c.net.posts.filter((p) => !p.settled).length;
+    assert.ok(open >= 2, 'several under way: ' + open);
+    await c.quiet(170);
+    c.net.posts.length = 0;
+    c.calls.length = 0;
+    c.key('a');
+    for (let i = 0; i < 4; i++) { wheel(1); await sleep(10); }
+    assert.equal(c.net.posts.length, 1, 'only the key');
+    await c.quiet(170);
+    assert.deepEqual(c.types(), ['key', 'scroll']);
+    assert.equal(c.bodies()[1].deltaY, 8);
+    assert.ok(c.net.posts[1].sent >= c.net.posts[0].settled);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a scroll that never settles holds the lane for one second only', async () => {
+    const c = await lab();
+    c.net.answer = (b) => (b.type === 'scroll' ? 'hang' : 200);
+    c.app.onLiveWheel(ev({ clientX: 100, clientY: 100, deltaX: 0, deltaY: 5, deltaMode: 0 }));
+    c.key('a');
+    await sleep(900);
+    assert.equal(c.net.posts.length, 1);
+    await sleep(250);
+    c.key('b');
+    await sleep(20);
+    assert.deepEqual(c.bodies().map((b) => b.key ?? b.type), ['scroll', 'a', 'b']);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a POST that never settles is given up and the rest goes on', async () => {
+    const c = await lab('mac', { postMs: 60 });
+    c.net.answer = (b) => (b.key === 'a' ? 'hang' : 200);
+    c.key('a');
+    c.key('b');
+    c.key('c');
+    await c.quiet(80);
+    assert.deepEqual(c.bodies().map((b) => b.key), ['a', 'b', 'c']);
+    c.app.exitLiveFullscreen();
+  });
+
+  for (const failure of ['lost', 503, 413, 429] as const) {
+    it('a dragend answered by ' + failure + ' is sent again before anything later, alone, 3 times at most', async () => {
+      const c = await lab();
+      c.net.delay = 10;
+      let fails = 2;
+      const hasEnd = (b: Cmd) => (b.cmds ?? [b]).some((x: Cmd) => x.type === 'dragend');
+      c.net.answer = (b) => (hasEnd(b) && fails-- > 0 ? failure : 200);
+      await c.drag();
+      c.key('later');
+      await sleep(1200);
+      const sent = c.net.posts.map((p) => (p.body.cmds ?? [p.body]).map((b: Cmd) => b.key ?? b.type).join('+'));
+      assert.deepEqual(sent, ['dragstart', 'dragmove+dragend', 'dragend', 'dragend', 'later']);
+      assert.equal(c.notice().hidden, true, 'it arrived in the end');
+
+      c.net.posts.length = 0;
+      fails = 99;
+      await c.drag();
+      c.key('later');
+      await sleep(2200);
+      assert.equal(c.net.posts.filter((p) => hasEnd(p.body)).length, 4);
+      assert.equal(c.net.posts.at(-1)!.body.key, 'later');
+      assert.equal(c.notice().hidden, false);
+      c.app.exitLiveFullscreen();
+    });
+  }
+
+  it('a dragend refused for good is not repeated', async () => {
+    for (const refusal of [400, 404]) {
+      const c = await lab();
+      c.net.answer = (b) => (b.type === 'dragend' ? refusal : 200);
+      c.app.postInput({ type: 'dragend', x: 1, y: 1 });
+      await sleep(400);
+      assert.deepEqual(c.types(), ['dragend']);
+      c.app.exitLiveFullscreen();
+    }
+  });
+
+  it('scrolls at two points stay two, in order, over a busy lane and a free one; at one point they still merge', async () => {
+    const c = await lab();
+    c.net.delay = 80;
+    const wheel = (clientX: number, deltaY: number) => c.app.onLiveWheel(ev({ clientX, clientY: 100, deltaX: 0, deltaY, deltaMode: 0 }));
+    const scrolls = () => c.bodies().filter((b) => b.type === 'scroll').map((b) => [b.x, b.deltaY]);
+    c.key('a');
+    wheel(20, 1); wheel(20, 2); wheel(280, 3); wheel(280, 4); wheel(20, 5);
+    await c.quiet(100);
+    assert.deepEqual(scrolls(), [[40, 6], [560, 14], [40, 10]]);
+    c.calls.length = 0;
+    wheel(20, 1); // leaves at once
+    wheel(20, 2); wheel(280, 3); wheel(280, 4);
+    c.key('b');
+    await c.quiet(100);
+    assert.deepEqual(scrolls(), [[40, 2], [40, 4], [560, 14]]);
+    assert.equal(c.bodies().at(-1)!.key, 'b');
+    c.app.exitLiveFullscreen();
+  });
+
+  it('what was done before leaving take-over still arrives, in order, and nothing after it', async () => {
+    const c = await lab();
+    c.net.delay = 30;
+    c.key('a');
+    c.app.onLiveWheel(ev({ clientX: 100, clientY: 100, deltaX: 0, deltaY: 5, deltaMode: 0 }));
+    c.key('b');
+    c.tap(100, 50); // still waiting for a second tap
+    c.app.exitLiveFullscreen();
+    c.key('c');
+    await c.quiet(50);
+    assert.deepEqual(c.bodies().map((b) => b.key ?? b.type), ['a', 'scroll', 'b', 'tap']);
+  });
+
+  it('a click on the old screen arrives before the choice of another one', async () => {
+    const c = await lab();
+    c.net.delay = 30;
+    c.server.displays = { count: 2, current: 1 };
+    c.app.liveWatch.displays.set(TASK, { count: 2, current: 1 });
+    c.app.mountLivePane(TASK);
+    c.key('a');
+    c.app.postInput({ type: 'rightclick', x: 1, y: 1 });
+    c.press('Screen 2');
+    await c.quiet(50);
+    assert.deepEqual(c.types(), ['key', 'rightclick', 'display']);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('says once per 5 seconds, inside the pane, that a discrete command was refused', async () => {
+    const c = await lab();
+    assert.equal(c.notice().hidden, true);
+    c.net.answer = () => 413;
+    c.app.onLiveWheel(ev({ clientX: 100, clientY: 100, deltaX: 0, deltaY: 5, deltaMode: 0 }));
+    c.app.postInput({ type: 'dragmove', x: 1, y: 1 });
+    c.app.postInput({ type: 'clipboard', text: 'x' }, () => {}); // has its own message
+    await c.quiet(70);
+    assert.equal(c.notice().hidden, true);
+    c.app.postInput({ type: 'rightclick', x: 1, y: 1 });
+    await c.quiet();
+    assert.equal(c.notice().hidden, false);
+    const box = c.notice().children[0] as MockElement;
+    assert.equal((box as unknown as { textContent: string }).textContent, 'That did not reach the computer.');
+    c.notice().hidden = true;
+    c.key('a');
+    await c.quiet();
+    assert.equal(c.notice().hidden, true, 'not again so soon');
+    c.app.liveInput.refusedAt -= 5_001;
+    c.key('a');
+    await c.quiet();
+    assert.equal(c.notice().hidden, false);
+    c.app.exitLiveFullscreen();
+  });
+});
+
+describe('an older server', () => {
+  const old = (known: (b: Cmd) => boolean) => (b: Cmd): Answer => (known(b) ? 200 : 400);
+
+  it('that refuses a batch gets the commands one by one, once and in order, and no further batch', async () => {
+    const c = await lab();
+    c.net.delay = 5;
+    c.net.answer = old((b) => b.type !== 'batch');
+    for (const k of ['a', 'b', 'c']) c.key(k);
+    await c.quiet();
+    for (const k of ['d', 'e', 'f']) c.key(k);
+    await c.quiet();
+    assert.equal(c.net.posts.filter((p) => p.body.type === 'batch').length, 1);
+    assert.deepEqual(c.net.posts.filter((p) => p.body.type !== 'batch').map((p) => p.body.key), ['a', 'b', 'c', 'd', 'e', 'f']);
+    assert.equal(c.notice().hidden, true);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('that refuses only one bad command of a batch keeps getting batches', async () => {
+    const c = await lab();
+    c.net.delay = 5;
+    const bad = (b: Cmd) => b.key === 'bad' || (b.cmds ?? []).some(bad);
+    c.net.answer = old((b) => !bad(b));
+    for (const k of ['a', 'bad', 'c']) c.key(k);
+    await c.quiet();
+    for (const k of ['d', 'e', 'f']) c.key(k);
+    await c.quiet();
+    assert.deepEqual(c.net.posts.at(-1)!.body.cmds.map((b: Cmd) => b.key), ['e', 'f']);
+    assert.equal(c.notice().hidden, false);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('that refuses a right click gets a long press for a whole computer, and nothing more for a tab', async () => {
+    for (const kind of ['mac', 'chrome-mac'] as const) {
+      const c = await lab(kind);
+      c.net.answer = old((b) => b.type !== 'rightclick');
+      c.press('Shift');
+      c.down(pt(100, 50), pt(200, 70));
+      c.up([pt(100, 50)]);
+      c.up();
+      await c.quiet();
+      const long = { type: 'longpress', x: 300, y: 120, modifiers: ['Shift'], durationMs: c.app.LIVE_LONGPRESS_MS };
+      assert.deepEqual(c.bodies().slice(1), kind === 'mac' ? [long] : []);
+      assert.equal(c.notice().hidden, kind === 'mac');
+      c.app.exitLiveFullscreen();
+    }
+  });
+});
+
+describe('the remote text follows the phone keyboard', () => {
+  const family = '👨‍👩‍👧';
+  const table: Array<[string, string[]]> = [
+    ['autocorrect at a space', ['helllo', 'hello ']],
+    ['swapped letters', ['teh', 'the ']],
+    ['an apostrophe put in', ['dont', "don't "]],
+    ['an earlier word fixed', ['helllo world', 'hello world']],
+    ['a family emoji deleted', ['hi ' + family, 'hi ']],
+    ['one family member less', ['hi ' + family, 'hi 👨‍👩']],
+    ['a word of 13 letters deleted at once', ['say extraordinary', 'say ']],
+    ['swiped words', ['quarter', 'quarter past', 'quarter part ']],
+    ['an accent added to the last letter', ['cafe', 'cafe\u0301']],
+    ['everything replaced', ['one', 'two']],
+  ];
+  for (const [name, steps] of table) {
+    it(name, async () => {
+      const c = await lab();
+      for (const step of steps) {
+        c.field(step);
+        await c.quiet(5);
+        assert.equal(c.remote(), step);
+      }
+      c.app.exitLiveFullscreen();
+    });
+  }
+
+  it('Hindi and Kannada: one Backspace takes one mark, and a corrected mark leaves its letter', async () => {
+    const c = await lab();
+    for (const step of ['का', 'क', 'कि', 'कि ನಮಸ್ಕಾರ', 'कि ನಮಸ್ಕಾ', 'कि ನಮಸ್ಕ', 'कि ನಮಸ್ತೆ ', '']) {
+      c.field(step);
+      await c.quiet(5);
+      assert.equal(c.remote(), step);
+    }
+    c.calls.length = 0;
+    c.field('का');
+    c.field('क');
+    await c.quiet(5);
+    assert.deepEqual(c.bodies(), [{ type: 'type', text: 'का' }, { type: 'key', key: 'Backspace', modifiers: [] }]);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('text that is only added to is sent as just the addition', async () => {
+    const c = await lab();
+    c.field('ab');
+    await c.quiet(5);
+    c.field('abc d');
+    await c.quiet(5);
+    assert.deepEqual(c.bodies(), [{ type: 'type', text: 'ab' }, { type: 'type', text: 'c d' }]);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a named Backspace deletes once, in the field or in an empty one, and both stay equal', async () => {
+    const c = await lab();
+    const back = () => {
+      let kept = true;
+      c.pane.dispatch('keydown', { key: 'Backspace', target: c.typeInput, preventDefault: () => { kept = false; } });
+      if (kept) c.field(c.typeInput.value.slice(0, -1), { inputType: 'deleteContentBackward' }); // as the browser does
+      return kept;
+    };
+    c.field('helo');
+    assert.equal(back(), true);
+    await c.quiet(5);
+    assert.equal(c.remote(), 'hel');
+    c.field('hello');
+    await c.quiet(5);
+    assert.equal(c.remote(), 'hello');
+    c.field('');
+    await c.quiet(5);
+    c.calls.length = 0;
+    assert.equal(back(), false, 'an empty field cannot get shorter');
+    await c.quiet(5);
+    assert.deepEqual(c.bodies().map((b) => b.key), ['Backspace']);
+    let stopped = false;
+    c.typeInput.dispatch('beforeinput', { inputType: 'deleteContentBackward', preventDefault: () => { stopped = true; } });
+    await c.quiet(5);
+    assert.equal(stopped, true);
+    assert.deepEqual(c.bodies().map((b) => b.key), ['Backspace', 'Backspace'], 'an unnamed one too');
+    c.app.exitLiveFullscreen();
+  });
+
+  it('after a tap, Enter or a key of the row a correction cannot reach the text before it', async () => {
+    const acts: Array<(c: Awaited<ReturnType<typeof lab>>) => void> = [
+      (c) => c.tap(100, 50),
+      (c) => c.pane.dispatch('keydown', ev({ key: 'Enter', target: c.typeInput })),
+      (c) => c.press('Left arrow'),
+    ];
+    for (const act of acts) {
+      const c = await lab();
+      const backs = () => c.bodies().filter((b) => b.key === 'Backspace').length;
+      c.field('hel');
+      act(c);
+      // A phone keyboard goes on with the word it holds, so the field keeps it.
+      assert.equal(c.typeInput.value, 'hel');
+      c.field('hell');
+      await c.quiet(5);
+      assert.deepEqual(c.bodies().map((b) => b.type === 'type' ? b.text : b.type), ['hel', c.bodies()[1].type, 'l']);
+      assert.equal(backs(), 0);
+      c.field('hel');
+      c.field('he'); // now before the point: still one Backspace each
+      await c.quiet(5);
+      assert.equal(backs(), 2);
+      c.field('Ha '); // corrected before the point: only the space is new
+      await c.quiet(5);
+      assert.equal(backs(), 2);
+      assert.deepEqual(c.bodies().at(-1), { type: 'type', text: ' ' });
+      c.app.exitLiveFullscreen();
+    }
+  });
+
+  for (const [was, more, now, there] of [
+    // typed, typed after Tab, what the keyboard makes of it, what stands after the Tab then
+    ['teh', '', 'the ', ' '], ['dont', '', "don't ", ' '], ['helllo', '', 'hello ', ' '], ['cafes', '', 'cafe ', ' '],
+    ['alot', '', 'a lot ', ' '], ['helllo world', '', 'hello world', ''], ['helllo', '', 'hello', ''],
+    ['one', '', 'two', ''], ['teh ', '', 'the ', ''], ['teh', ' x', 'the x', ' x'], ['hel', 'l', "he'll ", 'l '],
+    ['hel', 'lp', 'hello ', 'lo '], ['ab 😀', '', 'ac 😃', ''],
+  ]) {
+    it('a word begun before Tab: ' + JSON.stringify(was + '|' + more) + ' to ' + JSON.stringify(now), async () => {
+      const c = await lab();
+      c.field(was);
+      c.press('Tab');
+      if (more) c.field(was + more);
+      c.field(now);
+      await c.quiet(5);
+      assert.equal(c.remote(), was + there);
+      c.app.exitLiveFullscreen();
+    });
+  }
+
+  it('a word begun in place of the one still composed at Enter is new text; one Backspace there is a Backspace', async () => {
+    const compose = (c: Awaited<ReturnType<typeof lab>>, value: string, data: string) =>
+      c.field(value, { inputType: 'insertCompositionText', data });
+    for (const next of ['teh', 'world']) {
+      const c = await lab();
+      compose(c, 'a teh', 'teh');
+      c.pane.dispatch('keydown', ev({ key: 'Enter', target: c.typeInput }));
+      for (let i = 1; i <= next.length; i++) compose(c, 'a ' + next.slice(0, i), next.slice(0, i));
+      c.field('a the ');
+      await c.quiet(5);
+      assert.equal(c.remote(), 'a tehthe ', next); // remote() knows no line breaks
+      c.app.exitLiveFullscreen();
+    }
+    const c = await lab();
+    compose(c, 'te', 'te');
+    c.pane.dispatch('keydown', ev({ key: 'Enter', target: c.typeInput }));
+    compose(c, 't', 't');
+    await c.quiet(5);
+    assert.equal(c.bodies().at(-1)!.key, 'Backspace');
+    c.app.exitLiveFullscreen();
+  });
+
+  describe('text the computer never got', () => {
+    /** "Hello " arrived; the next POSTs get `answer` until `c.net.answer` changes. */
+    const hello = async (answer: Answer, delay = 0) => {
+      const c = await lab();
+      c.field('Hello ');
+      await c.quiet(5);
+      c.net.delay = delay;
+      c.net.answer = () => answer;
+      return c;
+    };
+    for (const answer of [503, 413, 'lost'] as const) {
+      it('answered ' + answer + ': neither a correction nor the own Backspaces delete what stands before it', async () => {
+        const c = await hello(answer);
+        c.field('Hello teh');
+        await c.quiet(5);
+        c.net.answer = () => 200;
+        c.field('Hello the ');
+        await c.quiet(5);
+        assert.equal(c.remote(), 'Hello  ');
+        for (const f of ['Hello the', 'Hello th', 'Hello t', 'Hello ']) c.field(f);
+        await c.quiet(5);
+        assert.equal(c.remote(), 'Hello ');
+        c.field('Hello');
+        await c.quiet(5);
+        assert.equal(c.remote(), 'Hello', 'before the lost text a Backspace is sent');
+        c.app.exitLiveFullscreen();
+      });
+    }
+
+    it('the refusal comes after the correction, the Backspaces or more text were made', async () => {
+      const edits: Array<[string[], string]> = [
+        [['Hello the '], 'Hello he '], // t is lost, its two Backspaces stay here
+        [['Hello te', 'Hello t', 'Hello '], 'Hello '],
+        [['Hello teh now', 'Hello teh n'], 'Hello  n'],
+        [['Hello teh now', 'Hello '], 'Hello '],
+        [['Hello the ', 'Hello '], 'Hello '],
+      ];
+      for (const [steps, want] of edits) {
+        const c = await hello(503, 60);
+        c.field('Hello teh');
+        c.net.answer = () => 200; // the POST under way is refused, the ones behind it are not
+        for (const step of steps) c.field(step);
+        await c.quiet(80);
+        assert.equal(c.remote(), want, steps.join(' > '));
+        c.app.exitLiveFullscreen();
+      }
+    });
+
+    it('stays known when a word before it is corrected later', async () => {
+      const c = await lab();
+      c.field('helllo ');
+      await c.quiet(5);
+      c.net.answer = () => 503;
+      c.field('helllo wrld');
+      await c.quiet(5);
+      c.net.answer = () => 200;
+      c.field('hello wrld');
+      for (const f of ['hello wrl', 'hello wr', 'hello w', 'hello ']) c.field(f);
+      await c.quiet(5);
+      assert.equal(c.remote(), 'helllo ');
+      c.app.exitLiveFullscreen();
+    });
+
+    it('a batch the server does not know: the refused text of it takes its Backspace along', async () => {
+      const c = await lab();
+      c.net.delay = 20;
+      c.net.answer = (b) => (b.type === 'batch' || b.text === 'x' ? 400 : 200);
+      c.field('Hello ');
+      c.field('Hello x');
+      c.field('Hello ');
+      await c.quiet(40);
+      assert.equal(c.remote(), 'Hello ');
+      c.app.exitLiveFullscreen();
+    });
+
+    it('a Backspace after a tap that arrived is meant for the text there; after a lost one it is not', async () => {
+      for (const [arrives, together] of [[true, false], [true, true], [false, false]]) {
+        const c = await hello(503);
+        c.field('Hello ok');
+        await c.quiet(5);
+        const backs = () => c.net.posts.filter((p) => p.taken).flatMap((p) => p.body.cmds ?? [p.body]).filter((b) => b.key === 'Backspace').length;
+        if (arrives) c.net.answer = () => 200;
+        if (together) { c.net.delay = 30; c.key('first'); } // the tap and the Backspace share a POST
+        c.tap(100, 50);
+        if (!together) await sleep(c.app.LIVE_DBLTAP_MS + 60);
+        c.net.answer = () => 200;
+        c.field('Hello o');
+        await c.quiet(40);
+        assert.equal(backs(), arrives ? 1 : 0, arrives + ' ' + together);
+        c.app.exitLiveFullscreen();
+      }
+    });
+  });
+
+  it('a long text is let go only between words and never while a word is composed', async () => {
+    const c = await lab();
+    const long = 'word '.repeat(110);
+    c.typeInput.dispatch('compositionstart', {});
+    c.field(long);
+    c.press('Tab');
+    assert.equal(c.typeInput.value, long, 'composing');
+    c.typeInput.dispatch('compositionend', {});
+    assert.equal(c.typeInput.value, '');
+    c.field(long + 'x');
+    c.typeInput.dispatch('compositionstart', {});
+    c.typeInput.dispatch('compositionend', {});
+    assert.equal(c.typeInput.value, long + 'x', 'in a word');
+    c.field(long + 'x ');
+    assert.equal(c.typeInput.value, '');
+    await c.quiet(5);
+    assert.equal(c.bodies().filter((b) => b.key === 'Backspace').length, 0);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a long text does not make the field grow for ever', async () => {
+    const c = await lab();
+    let sent = '';
+    for (let i = 0; i < 200; i++) {
+      c.field(c.typeInput.value + 'word ');
+      sent += 'word ';
+    }
+    await c.quiet(5);
+    assert.equal(c.remote(), sent);
+    assert.ok(c.typeInput.value.length <= 505, String(c.typeInput.value.length));
+    c.app.exitLiveFullscreen();
+  });
+
+  it('modifiers: the first added letter, or all while they stay; a correction deletes without them, the own Backspace with them', async () => {
+    const c = await lab();
+    c.field('teh');
+    c.press('Shift');
+    c.field('the ');
+    await c.quiet(5);
+    assert.deepEqual(c.bodies().slice(1), [
+      { type: 'key', key: 'Backspace', modifiers: [] }, { type: 'key', key: 'Backspace', modifiers: [] },
+      { type: 'key', key: 'h', modifiers: ['Shift'] }, { type: 'type', text: 'e ' },
+    ]);
+    c.calls.length = 0;
+    c.press('Shift');
+    c.press('Shift'); // stays on
+    c.field('the ab');
+    c.field('the a');
+    await c.quiet(5);
+    assert.deepEqual(c.bodies(), [
+      { type: 'key', key: 'a', modifiers: ['Shift'] }, { type: 'key', key: 'b', modifiers: ['Shift'] },
+      { type: 'key', key: 'Backspace', modifiers: ['Shift'] },
+    ]);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a letter that went out as a combination is not deleted by a later correction', async () => {
+    const c = await lab();
+    c.press('Cmd');
+    c.field('v'); // pasted there; no v to delete
+    c.field('vteh');
+    c.field('Vthe ');
+    await c.quiet(5);
+    assert.deepEqual(c.bodies()[0], { type: 'key', key: 'v', modifiers: ['Meta'] });
+    assert.equal(c.remote(), 'the ');
+    c.app.exitLiveFullscreen();
+  });
+});
+
+describe('which fingers and taps belong together', () => {
+  it('two quick taps far apart are two taps, on a computer and where a pair zooms', async () => {
+    for (const kind of ['mac', null] as const) {
+      const c = await lab(kind);
+      c.tap(60, 40);
+      await sleep(70);
+      c.tap(300, 160);
+      assert.deepEqual(c.bodies(), [{ type: 'tap', x: 120, y: 80 }], 'the first leaves at once');
+      await sleep(c.app.LIVE_DBLTAP_MS + 60);
+      assert.deepEqual(c.bodies(), [{ type: 'tap', x: 120, y: 80 }, { type: 'tap', x: 600, y: 320 }]);
+      assert.equal(c.app.liveView.s, 1);
+      c.calls.length = 0;
+      c.tap(100, 50);
+      c.tap(120, 72); // 29.7 px away
+      await sleep(c.app.LIVE_DBLTAP_MS + 60);
+      assert.deepEqual(c.types(), kind ? ['doubletap'] : []);
+      c.app.exitLiveFullscreen();
+    }
+  });
+
+  it('a thumb on the keys or beside the picture changes nothing for a tap, a scroll or a two-finger tap', async () => {
+    const c = await lab();
+    const thumb = pt(10, 700);
+    /** The event of a phone with the thumb down elsewhere. */
+    const on = (type: string, f: ReturnType<typeof pt>[], at?: ReturnType<typeof pt>) =>
+      c.img.dispatch(type, ev({ touches: [thumb, ...f], targetTouches: f, changedTouches: at ? [at] : f }));
+    on('touchstart', [pt(100, 50)]);
+    on('touchend', [], pt(100, 50));
+    await sleep(c.app.LIVE_DBLTAP_MS + 60);
+    assert.deepEqual(c.bodies(), [{ type: 'tap', x: 200, y: 100 }]);
+    c.calls.length = 0;
+    on('touchstart', [pt(100, 150)]);
+    on('touchmove', [pt(100, 120)]);
+    on('touchend', [], pt(100, 120));
+    await sleep(80);
+    assert.deepEqual(c.types(), ['scroll']);
+    c.calls.length = 0;
+    on('touchstart', [pt(100, 50)]);
+    on('touchstart', [pt(100, 50), pt(200, 70)]);
+    on('touchend', [pt(100, 50)]);
+    on('touchend', []);
+    await c.quiet();
+    assert.deepEqual(c.bodies(), [{ type: 'rightclick', x: 300, y: 120 }]);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a finger still down on a replaced picture does not end or bend the gesture on the new one', async () => {
+    const c = await lab();
+    const gone = {};
+    c.down(pt(100, 150));
+    c.touch('touchmove', [pt(300, 20)], { target: gone });
+    c.touch('touchend', [], { target: gone });
+    c.touch('touchcancel', [], { target: gone });
+    c.up([], pt(100, 150));
+    await sleep(c.app.LIVE_DBLTAP_MS + 60);
+    assert.deepEqual(c.bodies(), [{ type: 'tap', x: 200, y: 300 }]);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a right click needs the second finger within 150 ms, both still, and the distance kept; a third finger voids it', async () => {
+    const c = await lab();
+    const pair = async (gap: number, moves: Array<ReturnType<typeof pt>[]> = [], first = pt(100, 100)) => {
+      c.calls.length = 0;
+      c.down(pt(100, 100));
+      if (first.clientX !== 100) c.move(first);
+      if (gap) await sleep(gap);
+      c.down(first, pt(200, 100));
+      for (const m of moves) c.move(...m);
+      c.up([first]);
+      c.up();
+      await sleep(c.app.LIVE_DBLTAP_MS + 60);
+      return c.types();
+    };
+    assert.deepEqual(await pair(60), ['rightclick']);
+    assert.deepEqual(await pair(60, [[pt(103, 102), pt(205, 101)]]), ['rightclick'], 'small tremble');
+    assert.deepEqual(await pair(190), [], 'a resting finger and a tap beside it');
+    assert.deepEqual(await pair(20, [], pt(109, 100)), [], 'the first had moved');
+    assert.deepEqual(await pair(20, [[pt(100, 100), pt(200, 109)], [pt(100, 100), pt(200, 100)]]), [], 'one moved and came back');
+    assert.deepEqual(await pair(20, [[pt(96, 100), pt(204, 100)], [pt(100, 100), pt(200, 100)]]), [], 'the distance changed');
+    c.calls.length = 0;
+    c.down(pt(100, 100), pt(200, 100));
+    c.down(pt(100, 100), pt(200, 100), pt(150, 150));
+    c.up([pt(100, 100), pt(200, 100)]);
+    c.up([pt(100, 100)]);
+    c.up();
+    await sleep(c.app.LIVE_DBLTAP_MS + 60);
+    assert.deepEqual(c.types(), [], 'a third finger');
+    c.down(pt(100, 100), pt(200, 100));
+    c.down(pt(100, 100), pt(200, 100), pt(150, 150));
+    c.up();
+    await sleep(c.app.LIVE_DBLTAP_MS + 60);
+    assert.deepEqual(c.types(), [], 'all three lifted at once');
+    c.app.exitLiveFullscreen();
+  });
+});
+
+describe('a waiting tap', () => {
+  it('still leaves when the pane is rebuilt', async () => {
+    const c = await lab();
+    c.tap(100, 50);
+    // The app has put an empty slot on the page; the old pane has no size any more.
+    const old = c.app.liveWatch.viewport as MockElement;
+    Object.assign(old, { isConnected: false, clientWidth: 0, clientHeight: 0 });
+    c.doc.byId.get('live-slot-' + TASK)!.children.length = 0;
+    c.app.mountLivePane(TASK);
+    assert.notEqual(c.app.liveWatch.viewport, old);
+    await c.quiet();
+    assert.deepEqual(c.bodies(), [{ type: 'tap', x: 200, y: 100 }]);
+    c.app.exitLiveFullscreen();
+  });
+
+  it('has the modifiers of the moment the finger lifted', async () => {
+    const c = await lab();
+    c.press('Shift');
+    c.tap(100, 50);
+    assert.equal(c.button('Shift').attrs['aria-pressed'], 'false', 'taken at once');
+    c.press('Cmd'); // for the next key
+    await sleep(c.app.LIVE_DBLTAP_MS + 60);
+    assert.deepEqual(c.bodies(), [{ type: 'tap', x: 200, y: 100, modifiers: ['Shift'] }]);
+    assert.equal(c.button('Cmd').attrs['aria-pressed'], 'true');
+    c.app.exitLiveFullscreen();
+  });
+
+  it('leaves before a key, text, right click, drag or scroll that follows it', async () => {
+    const c = await lab();
+    const after: Array<[string, () => void | Promise<void>]> = [
+      ['key', () => c.press('Copy')],
+      ['type', () => c.field('x')],
+      ['rightclick', () => { c.img.dispatch('mousedown', ev({ ...pt(100, 50), button: 2 })); }],
+      ['scroll', () => { c.down(pt(100, 150)); c.move(pt(100, 100)); c.up(); }],
+      ['scroll', async () => { // two fingers, 90 ms later
+        await sleep(90);
+        c.down(pt(100, 150), pt(200, 150));
+        c.move(pt(100, 120), pt(200, 120));
+        c.up([pt(100, 120)]);
+        c.up();
+      }],
+      ['dragstart', () => {
+        c.img.dispatch('mousedown', ev(pt(100, 50)));
+        c.img.dispatch('mousemove', ev({ ...pt(150, 80), buttons: 1 }));
+        c.img.dispatch('mouseup', ev(pt(150, 80)));
+      }],
+    ];
+    for (const [type, act] of after) {
+      c.calls.length = 0;
+      c.tap(100, 50);
+      await act();
+      await sleep(c.app.LIVE_DBLTAP_MS + 60);
+      assert.deepEqual(c.types().slice(0, 2), ['tap', type]);
+      assert.equal(c.types().filter((t) => t === 'tap').length, 1);
+    }
+    c.app.exitLiveFullscreen();
+  });
+
+  it('is cancelled by a pinch or a two-finger tap, which gives its modifier back', async () => {
+    const c = await lab();
+    c.press('Shift');
+    c.tap(100, 50);
+    c.down(pt(100, 100), pt(200, 100));
+    c.move(pt(60, 100), pt(240, 100));
+    c.up([pt(60, 100)]);
+    c.up();
+    await sleep(c.app.LIVE_DBLTAP_MS + 60);
+    assert.deepEqual(c.types(), []);
+    assert.equal(c.button('Shift').attrs['aria-pressed'], 'true');
+    c.tap(100, 50);
+    c.down(pt(100, 50), pt(200, 70));
+    c.up([pt(100, 50)]);
+    c.up();
+    await sleep(c.app.LIVE_DBLTAP_MS + 60);
+    assert.deepEqual(c.bodies(), [{ type: 'rightclick', x: 300, y: 120, modifiers: ['Shift'] }]);
+    c.app.exitLiveFullscreen();
+  });
+});
+
+describe('two fingers: scroll or zoom', () => {
+  /** Drives both fingers event by event; `path(i)` gives them after i steps. */
+  async function run(path: (i: number) => [ReturnType<typeof pt>, ReturnType<typeof pt>], steps: number) {
+    const c = await lab();
+    c.down(...path(0));
+    let decidedAt: number | null = null;
+    for (let i = 1; i <= steps; i++) {
+      c.move(...path(i));
+      if (c.app.liveInput.pinch.mode && decidedAt === null) decidedAt = i;
+    }
+    const mode = c.app.liveInput.pinch.mode;
+    c.up([path(steps)[0]]);
+    c.up();
+    c.app.exitLiveFullscreen();
+    return { mode, decidedAt };
+  }
+  const lag = (i: number, by: number) => Math.max(0, i - by);
+
+  it('stacked fingers of which one lags 15 to 25 px scroll, whichever leads', async () => {
+    for (const by of [15, 17, 21, 25]) {
+      for (const lead of [0, 1]) {
+        const r = await run((i) => {
+          const a = 4 * i;
+          const b = lag(4 * i, by);
+          return [pt(150, 180 - (lead ? b : a)), pt(152, 120 - (lead ? a : b))];
+        }, 20);
+        assert.equal(r.mode, 'scroll', `lag ${by}, leader ${lead}`);
+      }
+    }
+    // the lag stays 15 while the pair also drifts sideways
+    const r = await run((i) => [pt(150 - i, 180 - 4 * i), pt(152 + i, 120 - lag(4 * i, 15))], 20);
+    assert.equal(r.mode, 'scroll');
+  });
+
+  it('a real pinch zooms from its first 20 to 30 px, also with one finger still', async () => {
+    const both = await run((i) => [pt(150 - i, 100), pt(200 + i, 100)], 15);
+    assert.equal(both.mode, 'zoom');
+    assert.ok(both.decidedAt! * 2 <= 20, 'after ' + both.decidedAt! * 2 + ' px');
+    const one = await run((i) => [pt(100, 100), pt(160 + 2 * i, 100)], 20);
+    assert.equal(one.mode, 'zoom');
+    assert.ok(one.decidedAt! * 2 <= 30, 'after ' + one.decidedAt! * 2 + ' px');
+    const shut = await run((i) => [pt(100 + 2 * i, 100), pt(300 - 2 * i, 104)], 20);
+    assert.equal(shut.mode, 'zoom');
+  });
+});
+
+describe('guards nobody tested', () => {
+  it('modifiers do not survive a switch to another task', async () => {
+    const c = await lab();
+    c.press('Shift');
+    c.press('Shift');
+    c.press('Cmd');
+    assert.equal(c.app.liveInput.sticky.size, 2);
+    c.doc.byId.set('live-slot-vi-other', c.doc.createElement('div'));
+    c.app.mountLivePane('vi-other');
+    assert.equal(c.app.liveInput.sticky.size, 0);
+  });
+
+  it('a press on the pane buttons never takes the focus from the type field', async () => {
+    const c = await lab();
+    const blocked = (el: MockElement) => {
+      let n = 0;
+      el.dispatch('mousedown', { preventDefault: () => { n++; } });
+      return n > 0;
+    };
+    for (const cls of ['.live-pad', '.live-help-btn', '.live-keys', '.live-displays']) {
+      assert.equal(blocked(c.pane.querySelector(cls)!), true, cls);
+    }
+    c.app.exitLiveFullscreen();
+  });
+
+  it('a layout change voids a two-finger tap, a held press and a waiting pair', async () => {
+    const c = await lab();
+    const turn = () => { c.viewport.clientHeight += 50; }; // no resize event has come yet
+    c.down(pt(100, 50), pt(200, 70));
+    turn();
+    c.up([pt(100, 50)]);
+    c.up();
+    c.down(pt(100, 50));
+    await sleep(c.app.LIVE_LONGPRESS_MS + 40);
+    turn();
+    c.up([], pt(100, 50));
+    c.tap(100, 50);
+    turn();
+    c.down(pt(150, 100), pt(250, 100));
+    c.move(pt(150, 60), pt(250, 60));
+    c.up([pt(150, 60)]);
+    c.up();
+    await sleep(c.app.LIVE_DBLTAP_MS + 60);
+    assert.deepEqual(c.types(), ['scroll'], 'the tap before the change is void');
+    c.app.exitLiveFullscreen();
   });
 });

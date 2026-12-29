@@ -41,9 +41,10 @@ pressed item now looks chosen; a hand-back says what was really seen.
 
 What leaves the machine: the goal, the step, the app's package name and the
 text on screen, in every app the phone script may use (the operator's decision,
-2026-12-17), and as a second try that half-size picture. Never: a screen with a
-password field, a supplied value (only its name and description), or a picture
-of a screen that shows a supplied value.
+2026-12-17), and as a second try that half-size picture. Never: what a password
+field holds, a screen with one (unless the caller may read such a screen), a
+supplied value (only its name and description), or a picture of a screen that
+shows a supplied value or has a password field.
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ import os
 import re
 import secrets as token
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
 
@@ -77,6 +79,46 @@ FINAL = re.compile(
     r"\b(send|pay|buy|purchase|order|checkout|subscribe|delete|erase|remove|uninstall|reset|format|"
     r"book|reserve|confirm|submit|post|publish|share|transfer|accept|agree|allow|authori[sz]e|approve|grant|"
     r"sign out|log out|call|install|clear|block|force stop|disable)\b", re.I)
+# The longer list of quick hands, whose programs press by themselves. Ordinary steps keep the list above.
+FINAL_HANDS = re.compile(
+    FINAL.pattern[:-len(r")\b")] + r"|transmit|execute|sell|withdraw|donate|bid|check[ -]?out|payment|deposit|top[ -]?up|renew)\b", re.I)
+# The server's heavyLabel (src/live-words.ts) also has spend, invest, trade and the rupee sign. FINAL_HANDS leaves them
+# out: as tab names and price labels they would make presses ask in vain.
+
+# Characters nobody sees, and Cyrillic and Greek letters that look like a Latin one: the rule of plainLabel in src/live-words.ts.
+UNSEEN = re.compile("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0]")
+LOOKS = {pair[0]: pair[1] for pair in (
+    "аa еe оo рp сc уy хx іi јj ѕs ԁd һh ԛq ԝw ӏl АA ВB ЕE КK МM НH ОO РP СC ТT УY ХX ІI ЈJ ЅS "
+    "οo αa νv ρp υu ιi κk τt χx εe ΑA ΒB ΕE ΖZ ΗH ΙI ΚK ΜM ΝN ΟO ΡP ΤT ΥY ΧX ıi ɑa ɡg").split()}
+
+
+def plain(name: str) -> str:
+    """A name as a person reads it."""
+    def latin(found) -> str:
+        word = found.group()
+        if not any(c in LOOKS for c in word) or not all(c in LOOKS or unicodedata.name(c, "").startswith("LATIN") for c in word):
+            return word
+        return "".join(LOOKS.get(c, c) for c in word)
+    text = UNSEEN.sub("", unicodedata.normalize("NFKC", name))
+    return " ".join(re.sub(r"[^\W\d_]+", latin, text).split())
+
+
+def apart(name: str) -> str:
+    """A name as a word list reads it besides: "_" parts words, so does a letter beside a digit, and a capital after a
+    small letter. For testing only."""
+    text = re.sub(r"(?<=[^\W\d_])(?=\d)|(?<=\d)(?=[^\W\d_])", " ", name.replace("_", " "))
+    return "".join(" " + c if i and c.isupper() and text[i - 1].islower() else c for i, c in enumerate(text))
+
+
+def final_step(text: str) -> bool:
+    """For an ordinary step: does the name, as written or as a person reads it, say that the press may be final?"""
+    return bool(FINAL.search(text) or FINAL.search(plain(text)))
+
+
+def final_word(text: str) -> bool:
+    """The same for quick hands: the longer list, and the words of a joined name taken apart. Any reading of the name
+    counts: cleaning alone can join words and hide one."""
+    return any(FINAL_HANDS.search(form) or FINAL_HANDS.search(apart(form)) for form in (text, plain(text)))
 
 MAX_STEPS = 12
 # No cap on moves (operator, 18 Dec 2026): about three minutes alone, then a check-in
@@ -175,12 +217,36 @@ GROUPS = re.compile(r"(Layout|ViewGroup|^View|^Group|ScrollView|Pager\d*)$")
 MAX_TREE = 12000
 
 
-def read_screen(xml: str) -> tuple[list[dict], str, set[str]]:
+# "Delete Message — delete-msg_851f1e4d97b09": some pages end a control's spoken name with its technical id.
+TACKED_ON = re.compile(r"^(.*?\S)\s+[\u2014\u2013]\s+([a-z0-9]+(?:[-_][a-z0-9]+)+)\s*$", re.S)
+# Words that widen what a press does are part of the name, unless the label says them itself.
+WIDER = {"all", "every", "everything", "everyone", "account", "forever"}
+
+
+def without_id(name: str) -> str:
+    """The name without such an ending; anything that may mean something stays."""
+    found = TACKED_ON.match(name)
+    if not found:
+        return name
+    label, token = found.groups()
+    said, pieces = set(re.findall(r"[a-z0-9]+", label.lower())), re.split(r"[-_]", token)
+    technical = "_" in token or any(len(p) >= 6 and re.search(r"\d", p) or p in said for p in pieces)
+    # An ending that says something final the label does not stays: it may be the only place that says so.
+    hidden = {w.lower() for w in FINAL_HANDS.findall(apart(plain(" ".join(pieces))))} - {w.lower() for w in FINAL_HANDS.findall(plain(label))}
+    technical = technical and not hidden
+    return label if technical and not any(p in WIDER and p not in said for p in pieces) else name
+
+
+def read_screen(xml: str, most: int = MAX_ELEMENTS, whole: bool = False) -> tuple[list[dict], str, set[str]]:
     """What can be used, the screen as a nested outline, and the apps it belongs to.
 
     The outline keeps things grouped as the app laid them out, and Jev works
     out which label belongs to which box. No rule here tries to: matching by
     position picked wrong boxes where labels sit below (16 Dec 2026).
+
+    With `whole`, what cannot be pressed now is listed too, marked `disabled`, and each item carries what it
+    said as it stands: `said` = [text, content-desc, hint]. `raw` is its name as the screen has it, neither cut
+    nor shortened, and `up` the id of the nearest listed item around it.
     """
     try:
         root = ET.fromstring(xml.strip())
@@ -192,15 +258,26 @@ def read_screen(xml: str) -> tuple[list[dict], str, set[str]]:
     def is_field(node) -> bool:
         return node.get("editable") == "true" or (node.get("class") or "").endswith("EditText")
 
-    def own(node) -> str:
+    def words_of(node) -> list[str]:
+        """text, content-desc and hint. What can be used says its label without a tacked-on id; a value stays as it is."""
+        words = [node.get("text") or "", node.get("content-desc") or "", node.get("hint") or ""]
+        if node.get("clickable") != "true" and node.get("checkable") != "true" and not is_field(node):
+            return words
+        # A field's text, and the content-desc of a list or slider, are what it holds.
+        value = 0 if is_field(node) else 1 if (node.get("class") or "").endswith(("Spinner", "SeekBar")) else None
+        return [one if at == value else without_id(one) for at, one in enumerate(words)]
+
+    def own(node, raw: bool = False) -> str:
         if node.get("password") == "true":
             return "(password field)"
-        said = [node.get("text") or "", node.get("content-desc") or ""]
-        if not said[0] and node.get("hint") and node.get("hint") not in said:
-            said.append(node.get("hint"))
-        return " / ".join(dict.fromkeys(" ".join(s.split()) for s in said if s.strip()))[:200]
+        text, about, hint = [node.get(k) or "" for k in ("text", "content-desc", "hint")] if raw else words_of(node)
+        said = [text, about]
+        if not text and hint and hint not in said:
+            said.append(hint)
+        joined = " / ".join(dict.fromkeys(" ".join(s.split()) for s in said if s.strip()))
+        return joined if raw else joined[:200]
 
-    def first_words(node) -> str:
+    def first_words(node, raw: bool = False) -> str:
         """The row's own name: the first thing it says, never its preview line.
 
         A button inside the row (a contact's photo) has its own name, so it only
@@ -209,20 +286,21 @@ def read_screen(xml: str) -> tuple[list[dict], str, set[str]]:
         def plain(at):
             for child in at:
                 if child.get("clickable") != "true" and child.get("checkable") != "true":
-                    yield own(child)
+                    yield own(child, raw)
                     yield from plain(child)
-        return next((w for w in plain(node) if w), "") or next((own(n) for n in node.iter("node") if own(n)), "")
+        return next((w for w in plain(node) if w), "") or next((own(n, raw) for n in node.iter("node") if own(n)), "")
 
     def same_button(node) -> bool:
         """A clickable wrapper that holds one clickable thing and nothing else is that thing."""
         inner = [n for n in node.iter("node") if n is not node and (own(n) or n.get("clickable") == "true")]
         return not own(node) and len(inner) == 1 and inner[0].get("clickable") == "true"
 
-    def outline(node) -> list:
+    def outline(node, up: str = "") -> list:
         """[line, children] entries for a node; plain wrappers dissolve into their contents."""
         if BANNER_TEXT in (node.get("text") or ""):
             return []
         line, text, flip = "", own(node), None
+        secret = node.get("password") == "true"
         if node.tag == "node":
             if node.get("package") and node.get("package") != "com.android.systemui":
                 apps.add(node.get("package"))
@@ -232,18 +310,26 @@ def read_screen(xml: str) -> tuple[list[dict], str, set[str]]:
             box = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.get("bounds") or "")
             x1, y1, x2, y2 = (int(v) for v in box.groups()) if box else (0, 0, 0, 0)
             usable = (node.get("clickable") == "true" or node.get("checkable") == "true" or field) \
-                and node.get("enabled") != "false" and not same_button(node) and x2 > x1 and y2 > y1 and len(elements) < MAX_ELEMENTS
+                and (whole or node.get("enabled") != "false") and not same_button(node) and x2 > x1 and y2 > y1 and len(elements) < most
             line = role
             if usable:
                 flips = [n for n in node.iter("node") if n.get("checkable") == "true"]
                 flip = flips[0] if len(flips) == 1 else None
-                item = {"id": f"e{len(elements) + 1}", "name": text or first_words(node), "role": role,
+                item = {"id": f"e{len(elements) + 1}", "name": text or without_id(first_words(node)), "role": role,
                         "x": (x1 + x2) // 2, "y": (y1 + y2) // 2, "box": (x1, y1, x2, y2), "field": field}
                 if field:
                     item.update(focused=node.get("focused") == "true", password=node.get("password") == "true",
-                                holds=node.get("text") or "")
+                                holds="" if secret else node.get("text") or "")
                 if flip is not None:
                     item["on"] = flip.get("checked") == "true"
+                if whole:
+                    said = words_of(node)
+                    item["said"] = ["" if secret else said[0], *said[1:]]
+                    item["raw"] = own(node, True) or first_words(node, True)
+                    if up:
+                        item["up"] = up
+                    if node.get("enabled") == "false":
+                        item["disabled"] = True
                 elements.append(item)
                 line += f" [{item['id']}]"
             line += f' "{text}"' if text else ""
@@ -258,7 +344,9 @@ def read_screen(xml: str) -> tuple[list[dict], str, set[str]]:
             keep = usable or bool(text) or node.get("checkable") == "true"
         else:
             keep = False
-        inner = [entry for child in node for entry in outline(child)]
+        if line and usable:
+            up = item["id"]
+        inner = [] if secret else [entry for child in node for entry in outline(child, up)]
         if keep:
             return [[line, inner]]
         return inner if len(inner) < 2 or node.tag != "node" else [["Group", inner]]
@@ -548,7 +636,7 @@ def box_for(item: dict, elements: list[dict]) -> dict | None:
 
 
 def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, progress: dict, notes: dict,
-              snap=None, plain: frozenset = frozenset(), summariser=None) -> dict:
+              snap=None, plain: frozenset = frozenset(), summariser=None, passwords: bool = False) -> dict:
     """look() and act(kind, item, text) return (screen xml or None, app in front).
 
     For a drag the item carries "to", the element it is dropped onto.
@@ -556,6 +644,8 @@ def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, p
     never waited for, and latest(), the newest {"text", "actions"} it has, or None.
 
     snap(), when given, returns a small PNG of the screen as it is now (longest side 800), or None.
+    With passwords, a screen with a password field is read and worked on, never pictured; what the field
+    holds still never leaves, and act() refuses to type into it.
     plain names values that may leave as they are (a search word): hiding one hid
     every result that carries it, "Battery" for "battery" (18 Dec 2026).
     progress is kept up to date in place, so a step that stops the whole run
@@ -616,10 +706,11 @@ def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, p
             if screen is None:
                 return back("handed_back", "this screen can only be read as a picture", step=step)
             elements, outline, apps = read_screen(screen)
-            if any(item.get("password") for item in elements):
+            boxed = any(item.get("password") for item in elements)
+            if boxed and not passwords:
                 return back("handed_back", "a password field is on screen", step=step)
             # A picture cannot hide a supplied value the way the text does.
-            showable = snap is not None and not any(v.lower() in screen.lower() for v in secrets)
+            showable = snap is not None and not boxed and not any(v.lower() in screen.lower() for v in secrets)
             if '"' not in outline:
                 if not elements or picture is not None or pictured or not showable:
                     return back("handed_back", "the screen has no text to read; look at a picture", step=step)
@@ -730,7 +821,7 @@ def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, p
                                 candidates=near)
             # A tap that only opens or selects is free; a final one is the assistant's to make.
             final = float(answers["irreversible"]["noul"]) >= 0.5
-            if kind != "type" and item is not None and uses and (FINAL.search(item["name"]) or final):
+            if kind != "type" and item is not None and uses and (final_step(item["name"]) or final):
                 return back("needs_you", "this press may be final; press it yourself only if the yes covers it",
                             step=step, button=describe(item), x=item["x"], y=item["y"])
             # Slide to pay, swipe to delete: a swipe can be final too.
@@ -748,7 +839,7 @@ def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, p
                 to = next((i for i in elements if i["id"] == drop["drop"]["choice"]), None)
                 if to is None or to is item:
                     return back("handed_back", "not sure where to drop it", step=step, candidates=near)
-                if FINAL.search(to["name"]):
+                if final_step(to["name"]):
                     return back("needs_you", "this drop may be final; make it yourself only if the yes covers it",
                                 step=step, button=describe(to), x=to["x"], y=to["y"])
             if kind == "enter" and (apps | {app}) & CHAT_APPS:

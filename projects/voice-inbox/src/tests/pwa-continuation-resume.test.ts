@@ -229,6 +229,42 @@ describe('pwa continuation on the inbox lane (BUGWAVE-CONTINUATION replay)', () 
     });
   }
 
+  for (const resumed of [true, false]) {
+    it(resumed
+      ? 'a resumed turn carries a freshPrompt with the rules and no session to read back'
+      : 'a turn with no session attached carries no freshPrompt', async () => {
+      await seedIncumbent();
+      ledger();
+      if (!resumed) rmSync(sessionResume.claudeSessionPath(SESSION.session_id, WORKDIR()));
+      const seen: Array<{ prompt: string; options: Record<string, unknown> }> = [];
+      const deps = makeDeps({}, makeSurface({
+        PWA_WORKER_RULES: 'OPERATOR-RULES-MARKER',
+        runSettingSection: () => 'RUN-SETTING-MARKER',
+        runWithFailover: async (prompt: string, options: Record<string, unknown>) => {
+          seen.push({ prompt, options });
+          return { result: { success: true, output: 'ok', exitCode: 0 }, worker: 'claude' };
+        },
+      }));
+      await enqueueRouteRecord(entry(VI_FOLLOW, 'Do it on my behalf.', carryFor(['claude'])), deps);
+      await engine._waitForThreadExecutionsForTest();
+      assert.ok(seen.length >= 1, deps.logs.join('\n'));
+      const { prompt, options } = seen[0];
+      const fresh = options.freshPrompt as string | undefined;
+      if (!resumed) {
+        assert.equal(fresh, undefined);
+        return;
+      }
+      assert.ok(prompt.includes('You are continuing a conversation lane'), prompt);
+      assert.ok(typeof fresh === 'string', 'freshPrompt is set');
+      for (const want of ['OPERATOR-RULES-MARKER', 'RUN-SETTING-MARKER', 'What platforms can I trade the 44 ABC on?', 'You can trade them on ...', '## New message\nDo it on my behalf.']) {
+        assert.ok(fresh.includes(want), `missing ${want}: ${fresh}`);
+      }
+      for (const unwanted of ['You are continuing a conversation lane', "CLI sessions", '## Conversation sessions', SESSION.session_id]) {
+        assert.ok(!fresh.includes(unwanted), `must not carry ${unwanted}: ${fresh}`);
+      }
+    });
+  }
+
   it('IR2: on the spawn path the minted inbox-lane record still carries NO conversationId (a18e6cc preserved)', async () => {
     // No incumbent in the store -> the decider declines (no-incumbent-in-lane)
     // even though the ledger vouches for the conversation.

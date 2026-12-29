@@ -615,8 +615,19 @@
 // v417: This app offers Android 2.1.78 (notes in releases.html): notes stay usable while live mode works, double tap zoom, Hey buddy hears better (app.js, sw.js).
 // v418: This app offers Android 2.1.79 (notes in releases.html): what is said after Hey buddy is heard from across the room (app.js, sw.js).
 // v419: the page no longer redraws while you control a live screen, so the keyboard stays open (vi-c3a3c7b73d7c) (live-pane.js, app.js, sw.js).
-// v420: This app offers Android 2.1.80 (notes in releases.html): after Hey buddy it stays on for a minute of quiet instead of 12 seconds, and does not close while you are speaking (app.js, sw.js).
-const SHELL_CACHE = 'voice-inbox-shell-v420';
+// v420: This app offers Android 2.1.80 (notes in releases.html): after Hey buddy it stays on for a minute (app.js, sw.js).
+// v421: a computer's screen can be scrolled, dragged, double-clicked and right-clicked from the phone at any zoom, with a trackpad mode and a row of laptop keys (vi-9de186bd1afc) (live-pane.js, styles.css, app.js, sw.js).
+// v422: the laptop controls also work in a Chrome tab, modifiers combine and can stay on, and the phone's clipboard can be sent (vi-9de186bd1afc) (live-pane.js, styles.css, app.js, sw.js).
+// v423: from the phone, taps, keys, text and drags reach the computer in the order they were made, corrections by the phone keyboard are followed, and a finger beside the picture no longer changes a tap (vi-9de186bd1afc) (live-pane.js, app.js, sw.js).
+// v424: reopening a conversation no longer shows its whole history expanded: turns older than the ones first loaded fold by when you last viewed it (app.js, sw.js).
+// v425: from the phone, text the computer never got no longer makes a later correction or Backspace delete what stands before it, a word goes on after Tab or a tap, and a refused drag release is sent again (vi-9de186bd1afc) (live-pane.js, app.js, sw.js).
+// v426: a live screen shows also when several messages are answered together (vi-3970bbe90752) (live-pane.js, app.js, sw.js).
+// v427: a to-do can have a date: the list sorts by it, and it can be set or cleared in the app (app.js, styles.css, sw.js).
+// v428: the control that removes a to-do's date reads Clear.
+// v429: a to-do's date sits on the same row as its words.
+// v430: undated to-dos can be reordered.
+// v431: the to-do list shows its top three.
+const SHELL_CACHE = 'voice-inbox-shell-v431';
 
 const SHELL_ASSETS = [
   './',

@@ -30,6 +30,9 @@ final class LiveCaption {
   static final String WINDOW_TITLE = "PaLiveCaption";
   private static final float SEE_THROUGH = 0.8f;
   private static final int LINES = 3;
+  /** A question that waits for a yes is shown whole: so many lines, in smaller type where that is not enough. */
+  private static final int ASKED_LINES = 8;
+  private static final float SIZE = 14, SMALLEST = 8;
 
   final DictationAccessibilityService host;
   private final FrameLayout box;
@@ -37,6 +40,8 @@ final class LiveCaption {
   private final TextView outline;
   private final TextView letters;
   private String shown = "";
+  private boolean whole;
+  private float size = SIZE;
   private final WindowManager.LayoutParams params;
   private final float density;
   /** The one that is up, for the floating notes, which must not lie over its words. */
@@ -120,7 +125,7 @@ final class LiveCaption {
       Layout words = letters.getLayout();
       if (deck == null || words == null || shown.isEmpty()) return;
       float left = words.getWidth(), right = 0;
-      int lines = Math.min(words.getLineCount(), LINES);
+      int lines = Math.min(words.getLineCount(), letters.getMaxLines());
       for (int i = 0; i < lines; i++) {
         left = Math.min(left, words.getLineLeft(i));
         right = Math.max(right, words.getLineRight(i));
@@ -140,7 +145,7 @@ final class LiveCaption {
   private static TextView line(Context host, int color) {
     TextView view = new TextView(host);
     view.setTextColor(color);
-    view.setTextSize(14);
+    view.setTextSize(SIZE);
     view.setTypeface(null, android.graphics.Typeface.BOLD);
     view.setGravity(Gravity.CENTER_HORIZONTAL);
     view.setMaxLines(LINES);
@@ -148,15 +153,41 @@ final class LiveCaption {
     return view;
   }
 
-  /** "" lets the words fade. */
-  void show(String text) {
-    if (text.equals(shown)) return;
+  private void sized(float sp, int lines) {
+    size = sp;
+    for (TextView view : new TextView[]{outline, letters}) {
+      view.setTextSize(sp);
+      view.setMaxLines(lines);
+    }
+  }
+
+  /** Once laid out: smaller type while a whole question does not fit. */
+  private void fit() {
+    Layout words = letters.getLayout();
+    if (!whole || words == null || size <= SMALLEST) return;
+    int last = Math.min(words.getLineCount(), ASKED_LINES) - 1;
+    if (words.getLineCount() <= ASKED_LINES && (last < 0 || words.getEllipsisCount(last) == 0)) return;
+    sized(size - 1, ASKED_LINES);
+    box.post(new Runnable() {
+      @Override
+      public void run() {
+        fit();
+        box.invalidate();
+      }
+    });
+  }
+
+  /** "" lets the words fade. asked: these are a question that waits for a yes. */
+  void show(String text, boolean asked) {
+    if (text.equals(shown) && (asked == whole || text.isEmpty())) return;
     shown = text;
     box.animate().cancel();
     if (text.isEmpty()) {
       box.animate().alpha(0f).setDuration(250);
       return;
     }
+    whole = asked;
+    sized(SIZE, asked ? ASKED_LINES : LINES);
     outline.setText(text);
     letters.setText(text);
     box.invalidate();
@@ -164,6 +195,7 @@ final class LiveCaption {
     box.post(new Runnable() {
       @Override
       public void run() {
+        fit();
         box.invalidate();
       }
     });

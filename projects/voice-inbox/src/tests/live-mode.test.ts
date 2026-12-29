@@ -4,7 +4,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, statSync, utimesSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, statSync, utimesSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1513,6 +1513,56 @@ describe('live voice control: the real world behind it', () => {
     }
   });
 
+  it('writes the rules of a model process into the folder of its own when one is named', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'live-rules-'));
+    const had = { home: process.env.PA_HOME, path: process.env.PATH, zhipu: process.env.ZHIPU_API_KEY, rules: process.env.PA_LIVE_RULES_DIR };
+    try {
+      process.env.PA_HOME = home;
+      const bin = join(home, 'bin');
+      mkdirSync(bin, { recursive: true });
+      mkdirSync(join(home, 'live-mode'), { recursive: true });
+      writeFileSync(join(bin, process.platform === 'win32' ? 'claude.exe' : 'claude'), '');
+      writeFileSync(join(bin, process.platform === 'win32' ? 'agy.exe' : 'agy'), '');
+      writeFileSync(zclaudeSwitch(), '');
+      process.env.PATH = bin;
+      process.env.ZHIPU_API_KEY = 'z-secret';
+      const own = join(home, 'own-rules'), shared = join(home, 'quick-ask');
+      const rulesOf = async (provider: 'plan' | 'zclaude') => {
+        const made = await liveProviderCommand(provider, 'RULES_TEST', 'live-master.md');
+        assert.ok(made);
+        const file = made.args[made.args.indexOf('--system-prompt-file') + 1];
+        assert.ok(existsSync(file));
+        return { file, cwd: made.cwd };
+      };
+      // Antigravity reads its rules from an agent file under the folder it starts in.
+      const agyFolder = async (): Promise<string> => {
+        const made = await liveProviderCommand('agy', 'RULES_TEST', 'live-master.md');
+        assert.ok(made?.cwd);
+        assert.ok(existsSync(join(made.cwd, '.agents', 'agents', 'live-master.md')));
+        return made.cwd;
+      };
+      process.env.PA_LIVE_RULES_DIR = own;
+      for (const provider of ['plan', 'zclaude'] as const) {
+        assert.deepEqual(await rulesOf(provider), { file: join(own, 'live-master.md'), cwd: own }, provider);
+      }
+      assert.equal(await agyFolder(), join(own, 'live-agy'));
+      assert.equal(existsSync(shared), false, 'the shared folder is not touched');
+      for (const value of [undefined, 'relative-folder']) {
+        if (value === undefined) delete process.env.PA_LIVE_RULES_DIR; else process.env.PA_LIVE_RULES_DIR = value;
+        for (const provider of ['plan', 'zclaude'] as const) {
+          assert.deepEqual(await rulesOf(provider), { file: join(shared, 'live-master.md'), cwd: shared }, provider);
+        }
+        assert.equal(await agyFolder(), join(shared, 'live-agy'));
+      }
+    } finally {
+      if (had.home === undefined) delete process.env.PA_HOME; else process.env.PA_HOME = had.home;
+      process.env.PATH = had.path ?? '';
+      if (had.zhipu === undefined) delete process.env.ZHIPU_API_KEY; else process.env.ZHIPU_API_KEY = had.zhipu;
+      if (had.rules === undefined) delete process.env.PA_LIVE_RULES_DIR; else process.env.PA_LIVE_RULES_DIR = had.rules;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('builds provider commands: credit bare, plan plain, zclaude pictures on, agy text-only fenced', async () => {
     const home = mkdtempSync(join(tmpdir(), 'live-cmds-'));
     const had = {
@@ -1990,6 +2040,7 @@ describe('live voice control: full access, off until they switch it on', () => {
     const enter = (frontApp: string, line: string) => step({ key: 'enter', x: undefined, y: undefined, why: 'pressing Enter here may send', frontApp, job: { ...NO_JOB, steps: [line] } });
     const run = await enter('Gmail', 'Press Enter on the keyboard to run the search');
     assert.deepEqual([run.route, run.press?.key], ['press', 'enter'], 'his mail search never ran');
+    assert.equal((await enter('Gmail', 'Type "invoice" into "Search in mail" and press Enter')).route, 'press', 'the box of a mail search is called so');
     assert.notEqual((await enter('WhatsApp', 'Press Enter to search')).route, 'press');
     assert.equal((await enter('Gmail', 'Press Enter to send it')).route, 'ask');
   });

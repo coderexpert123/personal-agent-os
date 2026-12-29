@@ -25,6 +25,7 @@ const genMod = createRequire(__filename)(GENERATOR) as {
     manualOnly: string;
   };
   parseManualOnly: (source: string) => string;
+  parseBuildOnly: (source: string) => string;
   loadSeedModels: () => Record<string, unknown> | null;
   roleFloorEligible: (strengths: Record<string, number> | undefined, role: string) => boolean;
   measuredFor: (
@@ -481,6 +482,54 @@ describe('gen-chains measured layer (lane-learning wave, 2026-11-13)', () => {
       );
     } finally {
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('gen-chains build-only tokens (NVIDIA trial models, operator 2026-12-29)', () => {
+  const A = 'nvpi:nvidia/a-1';
+  const B = 'nvpi:qwen/b-2';
+  const gen = (over: Record<string, unknown> = {}) =>
+    genMod.generateChains({ catalog: CATALOG, prefs: {}, capabilities: null, seed: SEED, buildOnly: `${A} ${B}`, ...over });
+  const list = (line: string) => line.split('"')[1].split(' ');
+  const plain = genMod.generateChains({ catalog: CATALOG, prefs: {}, capabilities: null, seed: SEED });
+
+  it('builders carry them after the unranked pool and before kg; verifiers never do', () => {
+    const out = gen();
+    assert.equal(out.verifiers, plain.verifiers);
+    const b = list(out.builders);
+    assert.deepEqual(b.slice(b.indexOf('kilo:kilo/kilo-extra:free')), [
+      'kilo:kilo/kilo-extra:free', A, B, 'kgzclaude:glm-5.3-flash', 'kgqclaude:qwen3.8-27b',
+    ]);
+  });
+
+  it('operator prefs switch off the whole CLI or one model', () => {
+    assert.equal(gen({ prefs: { cli: { nvpi: false } } }).builders, plain.builders);
+    const one = list(gen({ prefs: { model: { 'nvpi/nvidia/a-1': false } } }).builders);
+    assert.ok(!one.includes(A) && one.includes(B));
+  });
+
+  it('measured results move them, still for builders only', () => {
+    const out = gen({ measured: { 'nvpi|nvidia/a-1': { n: 20, successRate: 0.1 }, 'nvpi|qwen/b-2': { n: 20, successRate: 0.95 } } });
+    assert.equal(out.verifiers, plain.verifiers);
+    const b = list(out.builders);
+    assert.ok(b.indexOf(B) < b.indexOf('opencode:opencode/extra-free'), 'proven good moves up');
+    assert.equal(b.indexOf(A), b.indexOf('kgzclaude:glm-5.3-flash') - 1, 'proven bad goes to the non-kg tail');
+  });
+
+  it('they never rescue an empty chain, and a hostile token refuses the run', () => {
+    assert.throws(() => gen({ catalog: catFixture({}) }), /derived chain is empty/);
+    assert.throws(() => gen({ buildOnly: 'nvpi:$(evil)' }), /charset guard/);
+  });
+
+  it('chains.sh is the one source, and the floor keeps them out of VERIFIERS', () => {
+    const set = genMod.parseBuildOnly(readFileSync(CHAINS_SH, 'utf8'));
+    assert.match(set, /^nvpi:\S+( nvpi:\S+)*$/);
+    const floor = (name: string) =>
+      execFileSync('bash', ['-c', `. "$1"; printf '%s' "$${name}"`, 'floor', CHAINS_SH], { encoding: 'utf8' });
+    for (const token of set.split(' ')) {
+      assert.ok(floor('BUILDERS').split(' ').includes(token));
+      assert.ok(!floor('VERIFIERS').split(' ').includes(token));
     }
   });
 });

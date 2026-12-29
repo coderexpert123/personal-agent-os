@@ -27,6 +27,12 @@ export interface TodoItem {
   updatedAt: string;
   /** v33: longer detail, shown when the to-do is opened; null = none. */
   note: string | null;
+  /** v37: calendar day YYYY-MM-DD or null. */
+  dueDate: string | null;
+  /** v38: the operator's own sort key for an undated row; null = created order. */
+  position: number | null;
+  /** v38: an undated row kept at the end of the open list. */
+  lowPriority: boolean;
   /** v33: the conversation a tap opens; null = an ordinary to-do. */
   conversationId: string | null;
   /** That conversation's current title, shown small under the to-do. */
@@ -49,12 +55,15 @@ interface TodoRow {
   done: number;
   created_at: string;
   updated_at: string;
+  due_date: string | null;
+  position: number | null;
+  low_priority: number;
   note: string | null;
   conversation_id: string | null;
   conversation_title: string | null;
 }
 
-const TODO_COLUMNS = `id, text, done, created_at, updated_at, note, conversation_id,
+const TODO_COLUMNS = `id, text, done, created_at, updated_at, due_date, position, low_priority, note, conversation_id,
   (SELECT m.title FROM conversation_meta m WHERE m.conversation_id = todos.conversation_id AND m.tenant_id = todos.tenant_id) AS conversation_title`;
 
 function toTodoItem(row: TodoRow): TodoItem {
@@ -65,6 +74,9 @@ function toTodoItem(row: TodoRow): TodoItem {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     note: row.note ?? null,
+    dueDate: row.due_date ?? null,
+    position: row.position ?? null,
+    lowPriority: Boolean(row.low_priority),
     conversationId: row.conversation_id ?? null,
     conversationTitle: row.conversation_title ?? null,
   };
@@ -79,6 +91,18 @@ function validateTodoNote(raw: unknown): string | null {
     throw new TodoError(400, `note must be at most ${TODO_NOTE_MAX} characters`);
   }
   return trimmed || null;
+}
+
+/** A real calendar day as YYYY-MM-DD; null and "" mean no date. The one check
+ *  for create and update (twin: scripts/todos.py _parse_due_date). */
+function validateDueDate(raw: unknown): string | null {
+  if (raw === null || raw === '') return null;
+  if (typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw) && !raw.startsWith('0000')) {
+    const day = new Date(`${raw}T00:00:00Z`);
+    // 2027-02-30 either fails to parse or rolls over into March.
+    if (!Number.isNaN(day.getTime()) && day.toISOString().startsWith(raw)) return raw;
+  }
+  throw new TodoError(400, 'due_date must be a real calendar day as YYYY-MM-DD, or null');
 }
 
 function validateTodoText(raw: unknown): string {
@@ -179,16 +203,18 @@ export function linkedTodoPromptNote(db: Database.Database, tenantId: string, co
  * Creates one to-do item for `tenantId` and enforces the per-tenant cap.
  * With `conversationId` the to-do links to that conversation; one OPEN linked
  * to-do per conversation, so making another re-words and re-dates the first.
+ * A replacement that says nothing about the date keeps the old one.
  */
 export function createTodo(
   db: Database.Database,
   tenantId: string,
   text: unknown,
-  extra: { note?: unknown; conversationId?: unknown } = {},
+  extra: { note?: unknown; conversationId?: unknown; dueDate?: unknown } = {},
 ): TodoItem {
   const validText = validateTodoText(text);
   const note = validateTodoNote(extra.note);
   const conversationId = extra.conversationId ?? null;
+  const dueDate = extra.dueDate === undefined ? undefined : validateDueDate(extra.dueDate);
   if (conversationId !== null) {
     if (typeof conversationId !== 'string' || !conversationId) {
       throw new TodoError(400, 'conversation_id must be a string');
@@ -202,12 +228,28 @@ export function createTodo(
   const id = `td-${randomBytes(6).toString('hex')}`;
   const now = new Date().toISOString();
   const tx = db.transaction(() => {
+    let due = dueDate ?? null;
+    let kept: { position: number | null; low_priority: number } | undefined;
     if (conversationId !== null) {
+      // A replacement stays where the operator put the old one.
+      kept = db
+        .prepare('SELECT position, low_priority FROM todos WHERE tenant_id = ? AND conversation_id = ? AND done = 0 ORDER BY created_at DESC LIMIT 1')
+        .get(tenantId, conversationId) as typeof kept;
+      if (dueDate === undefined) {
+        const old = db
+          .prepare('SELECT due_date FROM todos WHERE tenant_id = ? AND conversation_id = ? AND done = 0 ORDER BY created_at DESC LIMIT 1')
+          .get(tenantId, conversationId) as { due_date: string | null } | undefined;
+        due = old?.due_date ?? null;
+      }
       db.prepare('DELETE FROM todos WHERE tenant_id = ? AND conversation_id = ? AND done = 0').run(tenantId, conversationId);
     }
     db.prepare(
-      'INSERT INTO todos (id, tenant_id, text, done, created_at, updated_at, note, conversation_id) VALUES (?, ?, ?, 0, ?, ?, ?, ?)',
-    ).run(id, tenantId, validText, now, now, note, conversationId);
+      'INSERT INTO todos (id, tenant_id, text, done, created_at, updated_at, due_date, note, conversation_id) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)',
+    ).run(id, tenantId, validText, now, now, due, note, conversationId);
+    if (kept) {
+      db.prepare('UPDATE todos SET position = ?, low_priority = ? WHERE tenant_id = ? AND id = ?')
+        .run(kept.position, kept.low_priority, tenantId, id);
+    }
     db.prepare(
       'DELETE FROM todos WHERE tenant_id = ? AND id NOT IN (SELECT id FROM todos WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?)',
     ).run(tenantId, tenantId, TODO_MAX);
@@ -216,12 +258,12 @@ export function createTodo(
   return getTodo(db, tenantId, id) as TodoItem;
 }
 
-/** Updates `done`, `text` and/or `note` on a tenant-owned to-do; throws 404 if missing. */
+/** Updates `done`, `text`, `due_date` and/or `note` on a tenant-owned to-do; throws 404 if missing. */
 export function setTodo(
   db: Database.Database,
   tenantId: string,
   id: string,
-  patch: { done?: unknown; text?: unknown; note?: unknown },
+  patch: { done?: unknown; text?: unknown; due_date?: unknown; note?: unknown; position?: unknown; low_priority?: unknown },
 ): TodoItem {
   const sets: string[] = [];
   const params: unknown[] = [];
@@ -237,6 +279,22 @@ export function setTodo(
     const validText = validateTodoText(patch.text);
     sets.push('text = ?');
     params.push(validText);
+  }
+  if (patch.due_date !== undefined) {
+    sets.push('due_date = ?');
+    params.push(validateDueDate(patch.due_date));
+  }
+  if (patch.position !== undefined) {
+    if (patch.position !== null && !Number.isFinite(patch.position)) {
+      throw new TodoError(400, 'position must be a number or null');
+    }
+    sets.push('position = ?');
+    params.push(patch.position);
+  }
+  if (patch.low_priority !== undefined) {
+    if (typeof patch.low_priority !== 'boolean') throw new TodoError(400, 'low_priority must be a boolean');
+    sets.push('low_priority = ?');
+    params.push(patch.low_priority ? 1 : 0);
   }
   if (patch.note !== undefined) {
     const note = validateTodoNote(patch.note);

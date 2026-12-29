@@ -2380,7 +2380,9 @@ export function createRouter(deps: RouteDeps): Router {
       if (rest.length === 1) {
         if (method === 'GET') {
           // short_max doubles as the client's cue that this server links to-dos.
-          return json({ ok: true, todos: listTodos(deps.db, tenant.tenant_id), short_max: TODO_SHORT_MAX });
+          // has_due_dates tells the client whether date controls are supported.
+          const todos = listTodos(deps.db, tenant.tenant_id);
+          return json({ ok: true, todos, short_max: TODO_SHORT_MAX, has_due_dates: true, has_todo_order: true });
         }
         if (method === 'POST') {
           const body = asObject(req.body);
@@ -2389,6 +2391,7 @@ export function createRouter(deps: RouteDeps): Router {
             const todo = createTodo(deps.db, tenant.tenant_id, body['text'], {
               note: body['note'],
               conversationId: body['conversation_id'],
+              dueDate: body['due_date'],
             });
             return json({ ok: true, todo });
           } catch (e) {
@@ -2413,7 +2416,10 @@ export function createRouter(deps: RouteDeps): Router {
             const todo = setTodo(deps.db, tenant.tenant_id, todoId, {
               ...(Object.prototype.hasOwnProperty.call(body, 'done') ? { done: body['done'] } : {}),
               ...(Object.prototype.hasOwnProperty.call(body, 'text') ? { text: body['text'] } : {}),
+              ...(Object.prototype.hasOwnProperty.call(body, 'due_date') ? { due_date: body['due_date'] } : {}),
               ...(Object.prototype.hasOwnProperty.call(body, 'note') ? { note: body['note'] } : {}),
+              ...(Object.prototype.hasOwnProperty.call(body, 'position') ? { position: body['position'] } : {}),
+              ...(Object.prototype.hasOwnProperty.call(body, 'low_priority') ? { low_priority: body['low_priority'] } : {}),
             });
             if (body['done'] === true && todo.conversationId) {
               settleNextActionForTodo(deps.db, tenant.tenant_id, todo.conversationId, todo.createdAt, (deps.now ?? (() => new Date()))());

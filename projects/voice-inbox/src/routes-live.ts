@@ -24,19 +24,23 @@ import {
   type ApiResponse,
   type RouteDeps,
 } from './routes.js';
-import type {
-  ScreencastInputCommand,
-  ScreencastInputType,
+import {
+  CLIPBOARD_MAX_TEXT,
+  type ScreencastInputCommand,
+  type ScreencastInputType,
 } from './screencast-input-store.js';
+import type { ScreencastComputer } from './screencast-store.js';
 
 // --- live screencast (AI-246) ----------------------------------------------
 
 /** AI-246 v2: the accepted input command `type`s (the spec's injection
  *  table — one JSON object per POST). */
 const INPUT_TYPES: ReadonlySet<string> = new Set([
+  'move',
   'tap',
   'doubletap',
   'longpress',
+  'rightclick',
   'scroll',
   'dragstart',
   'dragmove',
@@ -48,6 +52,7 @@ const INPUT_TYPES: ReadonlySet<string> = new Set([
   'back',
   'forward',
   'reload',
+  'clipboard',
   'display',
 ]);
 /** Coordinate bound when the live frame's real page dims are unknown
@@ -58,6 +63,14 @@ const INPUT_COORD_MAX = 4096;
 const INPUT_POLL_WAIT_MS = 25_000;
 /** Schemes a `navigate` command may carry (spec: http/https/data). */
 const INPUT_NAVIGATE_SCHEMES: ReadonlySet<string> = new Set(['http:', 'https:', 'data:']);
+
+/** A held scroll sends many commands a second; one work-log line per task per
+ *  this window is enough. */
+const SCROLL_LOG_EVERY_MS = 10_000;
+/** Most commands one `batch` post may carry. */
+const INPUT_BATCH_MAX = 32;
+/** task id → when its last scroll was logged. */
+const scrollLoggedAt = new Map<string, number>();
 
 /** AI-246: cross-tenant task existence for the screencast ingest/clear paths
  * ONLY — the shared ingest token (not a tenant session) is those routes'
@@ -113,6 +126,15 @@ function parseDisplays(header: string | undefined): { count: number; current: nu
   return current <= count ? { count, current } : null;
 }
 
+/** A bridge's `x-live-computer` header, so the PWA knows which keys and clicks
+ *  to offer: a whole computer, or a Chrome tab on one. Anything else reads as
+ *  absent. */
+function parseComputer(header: string | undefined): ScreencastComputer | null {
+  return header === 'mac' || header === 'other' || header === 'chrome-mac' || header === 'chrome-other'
+    ? header
+    : null;
+}
+
 // Same body as routes.ts's private asObject — duplicated here rather than
 // widening routes.ts's export surface (the WP pins exactly four exports).
 function asObject(body: Buffer): Record<string, unknown> | null {
@@ -156,7 +178,8 @@ function liveFrameIngest(req: ApiRequest, taskId: string, deps: RouteDeps): ApiR
   if (!ingestTokenOk(req, deps)) return { status: 401, body: UNAUTHORIZED };
   if (!taskExistsAnyTenant(deps.db, taskId)) return errorBody(404, 'not found');
   const displays = parseDisplays(headerOf(req.headers, 'x-live-displays'));
-  if (!store.putFrame(taskId, req.body, { ...jpegDimensions(req.body), displays })) {
+  const computer = parseComputer(headerOf(req.headers, 'x-live-computer'));
+  if (!store.putFrame(taskId, req.body, { ...jpegDimensions(req.body), displays, computer })) {
     return errorBody(
       413,
       `frame exceeds screencast_max_frame_bytes (${deps.config.screencastMaxFrameBytes ?? CONFIG_DEFAULTS.screencastMaxFrameBytes})`
@@ -195,6 +218,7 @@ function liveStatus(taskId: string, deps: RouteDeps): ApiResponse {
     width: meta.width,
     height: meta.height,
     ...(meta.displays ? { displays: meta.displays } : {}),
+    ...(meta.computer ? { computer: meta.computer } : {}),
     ...(operatorInputAt !== null ? { operator_input_at: operatorInputAt } : {}),
   });
 }
@@ -260,12 +284,30 @@ function validateInputCommand(
     }
     return { x, y };
   };
+  // Held keys ride on a key press and on a click (Cmd-click and the like).
+  const withModifiers = (
+    cmd: ScreencastInputCommand
+  ): { ok: true; cmd: ScreencastInputCommand } | { ok: false; error: string } => {
+    const modifiers = body['modifiers'];
+    if (modifiers !== undefined) {
+      if (
+        !Array.isArray(modifiers) ||
+        modifiers.length > 8 ||
+        modifiers.some((m) => typeof m !== 'string' || m.length < 1 || m.length > 32)
+      ) {
+        return { ok: false, error: 'modifiers must be an array of up to 8 strings of 1..32 chars' };
+      }
+      cmd.modifiers = modifiers as string[];
+    }
+    return { ok: true, cmd };
+  };
   switch (t) {
     case 'tap':
-    case 'doubletap': {
+    case 'doubletap':
+    case 'rightclick': {
       const c = coords();
       if ('error' in c) return { ok: false, error: c.error };
-      return { ok: true, cmd: { type: t, x: c.x, y: c.y } };
+      return withModifiers({ type: t, x: c.x, y: c.y });
     }
     case 'longpress': {
       const c = coords();
@@ -274,8 +316,9 @@ function validateInputCommand(
       if (typeof d !== 'number' || !Number.isInteger(d) || d < 1 || d > 60_000) {
         return { ok: false, error: 'durationMs must be an integer 1..60000' };
       }
-      return { ok: true, cmd: { type: t, x: c.x, y: c.y, durationMs: d } };
+      return withModifiers({ type: t, x: c.x, y: c.y, durationMs: d });
     }
+    case 'move':
     case 'dragstart':
     case 'dragmove':
     case 'dragend': {
@@ -312,6 +355,13 @@ function validateInputCommand(
       }
       return { ok: true, cmd: { type: t, text } };
     }
+    case 'clipboard': {
+      const text = body['text'];
+      if (typeof text !== 'string' || text.length < 1 || text.length > CLIPBOARD_MAX_TEXT) {
+        return { ok: false, error: `text must be a string of 1..${CLIPBOARD_MAX_TEXT} chars` };
+      }
+      return { ok: true, cmd: { type: t, text } };
+    }
     case 'key': {
       const key = body['key'];
       if (typeof key !== 'string' || key.length < 1 || key.length > 64) {
@@ -325,18 +375,7 @@ function validateInputCommand(
         }
         cmd.code = code;
       }
-      const modifiers = body['modifiers'];
-      if (modifiers !== undefined) {
-        if (
-          !Array.isArray(modifiers) ||
-          modifiers.length > 8 ||
-          modifiers.some((m) => typeof m !== 'string' || m.length < 1 || m.length > 32)
-        ) {
-          return { ok: false, error: 'modifiers must be an array of up to 8 strings of 1..32 chars' };
-        }
-        cmd.modifiers = modifiers as string[];
-      }
-      return { ok: true, cmd };
+      return withModifiers(cmd);
     }
     case 'navigate': {
       const url = body['url'];
@@ -434,17 +473,32 @@ function liveInputEnqueue(req: ApiRequest, taskId: string, deps: RouteDeps): Api
   if (!getTask(deps.db, tenant.tenant_id, taskId)) return errorBody(404, 'not found');
   const body = asObject(req.body);
   if (!body) return errorBody(400, 'invalid json');
-  const validated = validateInputCommand(body, inputCoordBounds(taskId, deps), deps);
-  if (!validated.ok) return errorBody(400, validated.error);
-  if (tenant.role !== 'operator' && validated.cmd.type === 'navigate' && !memberNavigateAllowed(validated.cmd.url ?? '')) {
-    return errorBody(400, 'navigate target not allowed');
+  // A batch is several commands in one post, in order: all of them or none.
+  const isBatch = body['type'] === 'batch';
+  const raw: unknown = isBatch ? body['cmds'] : [body];
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > INPUT_BATCH_MAX) {
+    return errorBody(400, `cmds must be an array of 1..${INPUT_BATCH_MAX} commands`);
   }
-  const result = store.enqueue(taskId, validated.cmd);
+  const bounds = inputCoordBounds(taskId, deps);
+  const cmds: ScreencastInputCommand[] = [];
+  for (const one of raw as unknown[]) {
+    if (one === null || typeof one !== 'object' || Array.isArray(one)) return errorBody(400, 'invalid command');
+    const validated = validateInputCommand(one as Record<string, unknown>, bounds, deps);
+    if (!validated.ok) return errorBody(400, validated.error);
+    const { cmd } = validated;
+    if (isBatch && cmd.type === 'clipboard') return errorBody(400, 'clipboard cannot be part of a batch');
+    if (tenant.role !== 'operator' && cmd.type === 'navigate' && !memberNavigateAllowed(cmd.url ?? '')) {
+      return errorBody(400, 'navigate target not allowed');
+    }
+    cmds.push(cmd);
+  }
+  const result = isBatch ? store.enqueueBatch(taskId, cmds) : store.enqueue(taskId, cmds[0]!);
   if (result === 'invalid') return errorBody(400, 'invalid command');
+  if (result === 'full') return errorBody(413, 'input queue is full');
   if (result === 'rate-limited') {
     // The spec's "413 overflow": the per-task per-second input budget
-    // overflowed. (Queue-full can never fire — a full queue drops its
-    // oldest entry and still accepts.)
+    // overflowed. (For a single command queue-full can never fire — a full
+    // queue drops its oldest entry and still accepts.)
     return errorBody(
       413,
       `input rate limit exceeded (screencast_input_rate_per_sec ${deps.config.screencastInputRatePerSec ?? CONFIG_DEFAULTS.screencastInputRatePerSec})`
@@ -456,17 +510,27 @@ function liveInputEnqueue(req: ApiRequest, taskId: string, deps: RouteDeps): Api
   // progress-step count. A failed write degrades to a warn — the accepted
   // input is already queued and must not be dropped for logging.
   // A display choice only changes what is watched: it is not logged.
-  if (validated.cmd.type !== 'display') {
+  // Each event also makes every open app reload its page, so the streams are
+  // held back: pointer moves and drag moves are never logged, and scroll at
+  // most once per SCROLL_LOG_EVERY_MS per task. A batch writes one line: its
+  // first logged command and the characters of all of them.
+  const at = (deps.now?.() ?? new Date()).getTime();
+  const lastScroll = scrollLoggedAt.get(taskId);
+  const scrollHeld = lastScroll !== undefined && at - lastScroll < SCROLL_LOG_EVERY_MS;
+  const logged = cmds.filter(({ type }) =>
+    type !== 'display' && type !== 'move' && type !== 'dragmove' && !(type === 'scroll' && scrollHeld));
+  const li = logged[0];
+  if (li !== undefined) {
     try {
-      const li = validated.cmd;
-      const chars =
-        li.type === 'type' ? (li.text ?? '').length :
-        li.type === 'navigate' ? (li.url ?? '').length :
-        li.type === 'key' ? (li.key ?? '').length : 0;
+      const chars = logged.reduce((sum, c) => sum + (
+        c.type === 'type' || c.type === 'clipboard' ? (c.text ?? '').length :
+        c.type === 'navigate' ? (c.url ?? '').length :
+        c.type === 'key' ? (c.key ?? '').length : 0), 0);
       appendEvent(deps.db, tenant.tenant_id, taskId, 'task.progress', {
         summary: `Operator live input: ${li.type} (${chars} chars)`,
         payload: { live_input: { type: li.type, chars } },
       });
+      if (li.type === 'scroll') scrollLoggedAt.set(taskId, at);
     } catch (e) {
       console.warn('live-input work-log write failed:', e);
     }

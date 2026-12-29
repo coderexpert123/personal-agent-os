@@ -60,6 +60,8 @@
  *  conversation_meta.deleted_at (migrateAddV34DeletedAt).
  *  Schema v35 (asks in the next prompt, 2026-12-17) repeats it too:
  *  conversation_asks.passed_task_id (migrateAddV35AskPassed).
+ *  Schema v37 (to-do dates): todos.due_date (migrateAddV37TodoDueDate).
+ *  Schema v38 (to-do order): todos.position and todos.low_priority (migrateAddV38TodoOrder).
  *  Schema v32 (conversation forks + title rename, 2026-12-07; built on Windows as v30) repeats v3's additive-column pattern: conversation_meta.forked_from and conversation_meta.recap_refresh_at (migrateAddV32ForkColumns).
  *
  * Two invariants this module owns:
@@ -108,7 +110,7 @@ import { FOLLOWUP_TERMINAL_STATES } from './followups.js';
 import { isFeedbackShapedText } from './bridge-writer.js';
 import { followLinkedTodo, openTodoTimes, type LinkedTodoChange } from './todos.js';
 
-export const LEDGER_SCHEMA_VERSION = 36;
+export const LEDGER_SCHEMA_VERSION = 38;
 
 // --- Device metadata validation patterns (schema v19, 2026-09-30) ------------
 // Live in ONE place: routes.ts imports them for its validate-and-degrade path
@@ -329,7 +331,10 @@ CREATE TABLE IF NOT EXISTS todos (
   created_at  TEXT NOT NULL,                -- v27: ISO-8601 Z, server-stamped
   updated_at  TEXT NOT NULL,                -- v27: ISO-8601 Z, server-stamped
   note        TEXT,                         -- v33: longer detail, <=2000 chars; NULL = none
-  conversation_id TEXT                      -- v33: the conversation a tap opens; NULL = none (never set together with note)
+  conversation_id TEXT,                     -- v33: the conversation a tap opens; NULL = none (never set together with note)
+  due_date    TEXT,                         -- v37: calendar day YYYY-MM-DD; NULL = none
+  position    REAL,                         -- v38: the operator's own place for an undated row; NULL = by created_at
+  low_priority INTEGER NOT NULL DEFAULT 0   -- v38: 1 = an undated row kept at the end of the open list
 );
 CREATE INDEX IF NOT EXISTS todos_tenant ON todos(tenant_id, created_at);
 CREATE TABLE IF NOT EXISTS conversation_notes (
@@ -1229,6 +1234,27 @@ function migrateAddV33TodoLinks(db: Database.Database): void {
 }
 
 /**
+ * v36 → v37 (to-do dates, 2026-12-29): one additive, nullable column,
+ * `todos.due_date`. Runs after migrateAddV33TodoLinks so a migrated table's
+ * tail matches a fresh one's.
+ */
+function migrateAddV37TodoDueDate(db: Database.Database): void {
+  const columns = new Set(
+    (db.pragma('table_info(todos)') as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!columns.has('due_date')) db.exec('ALTER TABLE todos ADD COLUMN due_date TEXT');
+}
+
+/** v37 → v38 (to-do order, 2026-12-29): two additive columns at the tail. */
+function migrateAddV38TodoOrder(db: Database.Database): void {
+  const columns = new Set(
+    (db.pragma('table_info(todos)') as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!columns.has('position')) db.exec('ALTER TABLE todos ADD COLUMN position REAL');
+  if (!columns.has('low_priority')) db.exec('ALTER TABLE todos ADD COLUMN low_priority INTEGER NOT NULL DEFAULT 0');
+}
+
+/**
  * v24 → v25 (SSO login, 2026-11-14): three additive columns on `tenants` —
  * nullable `google_sub` (the bound Google account's subject id, backstopped
  * by the partial UNIQUE index `tenants_google_sub`), nullable `google_email`,
@@ -1483,6 +1509,8 @@ export function openLedger(dbPath: string): Database.Database {
   migrateAddV33TodoLinks(db);
   migrateAddV34DeletedAt(db);
   migrateAddV35AskPassed(db);
+  migrateAddV37TodoDueDate(db);
+  migrateAddV38TodoOrder(db);
   migrateV9InputChecks(db);
   migrateAddV30LastHeartbeat(db);
   migrateAddV31ModelSource(db);

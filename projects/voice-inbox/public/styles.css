@@ -830,6 +830,10 @@ a.cmp-act[target="_blank"]::after { content: "\2197"; font-size: 0.9em; line-hei
 .live-pane:fullscreen,
 .live-pane.live-fullscreen {
   margin-left: 0; gap: 0; width: 100%; height: 100%;
+  /* What the phone keyboard covers (syncLiveKeyboardInset). Padding, since the
+     browser's own fullscreen rule forces height: 100% !important. */
+  box-sizing: border-box;
+  padding-top: var(--live-inset-top, 0px); padding-bottom: var(--live-inset-bottom, 0px);
   background: var(--ground);
 }
 .live-pane.live-fullscreen {
@@ -866,11 +870,67 @@ a.cmp-act[target="_blank"]::after { content: "\2197"; font-size: 0.9em; line-hei
   white-space: nowrap;
 }
 .live-exit { margin-left: auto; }
-.live-kbd[aria-pressed="true"], .live-displays [aria-pressed="true"] { background: var(--accent-tint); color: var(--accent-ink); border-color: var(--accent-ink); font-weight: 600; }
+.live-kbd[aria-pressed="true"], .live-pad[aria-pressed="true"], .live-help-btn[aria-expanded="true"],
+.live-keys [aria-pressed="true"], .live-displays [aria-pressed="true"] { background: var(--accent-tint); color: var(--accent-ink); border-color: var(--accent-ink); font-weight: 600; }
 .live-displays { display: flex; flex-wrap: wrap; gap: 8px; }
 .live-pane:fullscreen .live-displays,
 .live-pane.live-fullscreen .live-displays { padding: 0 12px 8px; flex: none; }
-.live-computer .live-page-only { display: none; }
+/* A whole computer has no page to go back in; a Chrome tab keeps its buttons. */
+.live-computer:not(.live-tab) .live-page-only { display: none; }
+/* A computer or a Chrome tab in take-over: the picture needs the height, so
+   the head goes, and the toolbar and the screen buttons share one wrapping bar
+   (two lines on a phone held upright, one held sideways). Everywhere else the
+   wrapper is not there for the layout. */
+.live-controls { display: contents; }
+.live-pane:fullscreen.live-computer .live-pane-head,
+.live-pane.live-fullscreen.live-computer .live-pane-head { display: none; }
+.live-pane:fullscreen.live-computer .live-controls,
+.live-pane.live-fullscreen.live-computer .live-controls {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 8px 12px; flex: none;
+}
+.live-pane:fullscreen.live-computer .live-toolbar,
+.live-pane.live-fullscreen.live-computer .live-toolbar { flex: 1 0 auto; max-width: 100%; padding: 0; }
+.live-pane:fullscreen.live-computer .live-displays,
+.live-pane.live-fullscreen.live-computer .live-displays { padding: 0; }
+.live-computer .live-nav, .live-computer .live-exit { padding: 0 10px; }
+/* The laptop's keys under the picture: one line that scrolls sideways. */
+.live-keys { display: none; }
+.live-pane:fullscreen.live-computer .live-keys,
+.live-pane.live-fullscreen.live-computer .live-keys {
+  display: flex; gap: 8px; padding: 8px 12px; flex: none;
+  overflow-x: auto; overscroll-behavior-x: contain; touch-action: pan-x;
+}
+.live-keys .live-nav { flex: none; min-width: 40px; }
+.live-lock { margin-left: 4px; }
+.live-lock svg { vertical-align: -1px; }
+/* The phone clipboard box sits over the keys, above the phone keyboard; the
+   bar with the way out and the top of the picture stay free. */
+.live-clip {
+  position: absolute; z-index: 5; left: 8px; right: 8px; bottom: calc(var(--live-inset-bottom, 0px) + 8px);
+  box-sizing: border-box; max-width: 480px; overflow-y: auto;
+  max-height: calc(100% - var(--live-inset-top, 0px) - var(--live-inset-bottom, 0px) - 16px);
+  display: flex; flex-direction: column; gap: 8px; padding: 12px;
+  background: var(--raised); border: 1px solid var(--ring); border-radius: var(--r-md);
+  color: var(--ink); font-size: var(--text-sm);
+}
+.live-clip[hidden] { display: none; }
+.live-clip-label { display: flex; flex-direction: column; gap: 4px; flex: 0 1 auto; min-height: 0; }
+.live-clip-text {
+  box-sizing: border-box; width: 100%; min-height: 40px; padding: 8px 12px; resize: none;
+  background: var(--ground); color: var(--ink);
+  border: 1px solid var(--ring); border-radius: var(--r-md);
+  font: inherit; font-size: 16px; /* smaller, and an iPhone magnifies the page on focus */
+}
+.live-clip-note:empty { margin-top: -8px; }
+.live-clip-row { display: flex; gap: 8px; flex: none; }
+.live-help {
+  position: absolute; top: 8px; left: 8px; right: 8px; z-index: 4;
+  max-width: 480px; max-height: calc(100% - 16px); overflow-y: auto;
+  margin: 0; padding: 12px 16px 12px 32px;
+  background: var(--raised); border: 1px solid var(--ring); border-radius: var(--r-md);
+  color: var(--ink); font-size: var(--text-sm); cursor: pointer;
+}
 .live-url {
   flex: 1 1 120px; min-width: 0; min-height: 40px; padding: 0 12px;
   background: var(--ground); color: var(--ink);
@@ -884,7 +944,7 @@ a.cmp-act[target="_blank"]::after { content: "\2197"; font-size: 0.9em; line-hei
 .live-pane:fullscreen .live-type,
 .live-pane.live-fullscreen .live-type {
   display: block;
-  position: absolute; left: 0; bottom: 0;
+  position: absolute; left: 0; bottom: var(--live-inset-bottom, 0px); /* in sight, so the browser need not pan to it */
   width: 4px; height: 4px; padding: 0; border: 0; opacity: 0.01;
 }
 @keyframes live-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
@@ -903,6 +963,18 @@ a.cmp-act[target="_blank"]::after { content: "\2197"; font-size: 0.9em; line-hei
   box-shadow: 0 0 0 calc(1.5px / var(--live-s)) var(--ink);
 }
 .live-mark-long { background: var(--accent-mark); }
+/* Trackpad mode: the arrow, its tip on the picture point, ~22px on screen at
+   any zoom. A light outline inside a dark edge reads on any picture. */
+.live-cursor {
+  position: absolute; pointer-events: none;
+  width: calc(22px / var(--live-s)); height: calc(22px / var(--live-s));
+}
+.live-cursor svg {
+  display: block; width: 100%; height: 100%; overflow: visible;
+  fill: var(--accent); stroke: var(--ink); stroke-width: 1.5; stroke-linejoin: round;
+  filter: drop-shadow(0 0 calc(1px / var(--live-s)) var(--scrim));
+}
+@media (prefers-color-scheme: light) { .live-cursor svg { stroke: var(--ground); } }
 @keyframes live-mark {
   from { opacity: 1; transform: translate(-50%, -50%) scale(0.5); }
   to { opacity: 0; transform: translate(-50%, -50%) scale(1.15); }
@@ -2936,7 +3008,7 @@ button.system-row:active { background-color: var(--raised-hover); }
   background: var(--raised);
   border: 1px solid var(--hairline);
   border-radius: var(--r-md);
-  padding: 4px 12px 10px;
+  padding: 4px 8px 10px;
 }
 /* Header: the title, a quiet count, and the section's actions pushed right. */
 .todo-header {
@@ -2975,7 +3047,7 @@ button.system-row:active { background-color: var(--raised-hover); }
   display: flex; flex-direction: column; gap: 0;
 }
 .todo-item {
-  display: flex; align-items: center; gap: 10px;
+  display: flex; align-items: center; gap: 4px;
   min-height: 44px; padding: 4px 0;
 }
 .todo-item + .todo-item { border-top: 1px solid var(--hairline); }
@@ -2983,7 +3055,7 @@ button.system-row:active { background-color: var(--raised-hover); }
    only once the item is done (grid keeps the glyph on the circle's centre). */
 .todo-toggle {
   flex: none; display: grid; place-items: center;
-  width: 32px; height: 32px; padding: 0;
+  width: 28px; height: 32px; padding: 0;
   background: none; border: 0; border-radius: var(--r-full);
   cursor: pointer;
 }
@@ -3012,13 +3084,13 @@ button.system-row:active { background-color: var(--raised-hover); }
   display: block; font-size: 12px; line-height: 1.4; color: var(--faint);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.todo-mark { flex: none; display: inline-flex; margin: 0 -8px 0 -6px; color: var(--faint); }
+.todo-mark { flex: none; display: inline-flex; margin: 0 -2px; color: var(--faint); }
 .todo-sheet-text.field { min-height: 0; resize: none; }
 .todo-sheet-hint { margin: 0; width: 100%; font-size: 13px; line-height: 1.4; color: var(--faint); }
 .todo-item.todo-done .todo-text { text-decoration: line-through; color: var(--faint); }
 .todo-delete {
   flex: none; display: inline-flex; align-items: center; justify-content: center;
-  width: 32px; height: 32px; padding: 0;
+  width: 26px; height: 32px; padding: 0;
   background: none; border: 0; border-radius: var(--r-full);
   color: var(--faint); cursor: pointer;
 }
@@ -3082,6 +3154,41 @@ button.system-row:active { background-color: var(--raised-hover); }
 .todo-field:has(.mic-btn-rec) .wizard-rec-status::before {
   content: ''; flex: none; width: 8px; height: 8px; border-radius: var(--r-full); background: var(--accent);
 }
+
+/* A to-do's date: a tap target with the phone's picker laid over it, short and
+   on the to-do's own row so the words keep the width. */
+.todo-date {
+  position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 36px; border-radius: var(--r-full); color: var(--faint); cursor: pointer;
+}
+.todo-date.has-words { width: auto; padding: 0 2px; color: var(--dim); }
+.todo-date.picked { width: 44px; height: 44px; color: var(--accent-ink); }
+.todo-date:focus-within { outline: 2px solid var(--accent-ink); outline-offset: 1px; }
+.todo-date-input {
+  position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0;
+  border: 0; opacity: 0; cursor: pointer; font-size: 16px;
+}
+.todo-date-words { font-size: 12px; line-height: 1.4; white-space: nowrap; }
+.todo-item.overdue .todo-date-words { color: var(--accent-ink); font-weight: 600; }
+.todo-date-clear {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  min-width: 44px; height: 36px; padding: 0 6px; background: none; border: 0; border-radius: var(--r-full);
+  color: var(--faint); cursor: pointer; font: inherit; font-size: 12px;
+}
+.todo-date-clear:hover { color: var(--ink); }
+.todo-date-clear:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 1px; }
+.todo-move {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 36px; padding: 0; background: none; border: 0; border-radius: var(--r-full);
+  color: var(--faint); cursor: grab; touch-action: none;
+}
+.todo-move:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 1px; }
+.todo-item.todo-dragging { position: relative; z-index: 1; background: var(--raised-hover); }
+.todo-item.todo-low .todo-text { color: var(--dim); }
+.todo-add-date { display: flex; align-items: center; justify-content: flex-end; gap: 4px; color: var(--dim); }
+.todo-sheet-date-row { display: flex; align-items: center; gap: 8px; width: 100%; }
+.todo-sheet-date-row .todo-sheet-hint { width: auto; }
+.todo-sheet-date.field { flex: 1; min-width: 0; width: auto; }
 
 /* Sign-in sheet Google button (WP-02, telegram elimination) — sits beside
    the code entry. Placed BEFORE the .chip-flash rule — theme-icons T4c pins

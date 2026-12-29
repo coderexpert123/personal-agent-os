@@ -79,7 +79,10 @@ $sources = @(
   # 2026-12-28: the server voice - the queue and when the phone's own voice speaks
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveVoiceStream.java'),
   # 2026-12-28: "Work, ..." - which dictations are cleaned by another profile
-  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\DictationCallout.java')
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\DictationCallout.java'),
+  # 2026-12-29: quick hands - the wall every press of a program passes, no Android types
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\HandsRules.java'),
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\HandsChannel.java')
 )
 $sources += @(Get-ChildItem -Recurse -Filter *.java (Join-Path $root 'test\java') | ForEach-Object FullName)
 
@@ -145,7 +148,9 @@ $testClasses = @(
   # 2026-12-28: the server voice
   'LiveVoiceTest',
   # 2026-12-28: the dictation call-out
-  'DictationCalloutTest'
+  'DictationCalloutTest',
+  # 2026-12-29: quick hands, the wall
+  'HandsRulesTest'
 )
 # GatewayContractPinTest reads <vi package>/relay/gateway-protocol.js (the WP-04
 # codec) through this property; the other suites ignore it.

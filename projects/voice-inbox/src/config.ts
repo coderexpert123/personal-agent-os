@@ -194,7 +194,7 @@ export interface VoiceInboxConfig {
   /** AI-246 v2: `navigate`-command url cap, chars (default 2048; 1..65536). */
   screencastInputMaxUrl?: number;
   /** AI-246 v2: max POSTed commands per task inside a sliding 1 s window
-   * (default 20; 1..1000); over-budget POSTs answer 413. */
+   * (default 60; 1..1000); over-budget POSTs answer 413. */
   screencastInputRatePerSec?: number;
   /** WP-8 (2026-09-22): an awaiting-decision signal (pending input request,
    * parked awaiting_input member, stored next_action) older than this many
@@ -291,7 +291,7 @@ export const CONFIG_DEFAULTS: Required<
   screencastInputMaxQueue: 64,
   screencastInputMaxText: 4096,
   screencastInputMaxUrl: 2048,
-  screencastInputRatePerSec: 20,
+  screencastInputRatePerSec: 60,
   needsYouStaleMs: 24 * 60 * 60 * 1000,
   followupsUndoSeconds: 10,
   followupsDecideSeconds: 30,

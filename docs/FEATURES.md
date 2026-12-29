@@ -29,6 +29,10 @@ A plain list of what Personal Agent OS does today, with a link to the guide for 
 - **Do the same on a Mac,** with less to set up. There is no Windows or Linux version. → [On a Mac](LIVE-MODE.md#9-on-a-mac)
 - **Dictate into most other Android apps** with a floating microphone button. It comes with the Android app and stays out of password boxes. → [Build the app](LIVE-MODE.md#6-build-and-install-the-app)
 
+## Fast work on a web page
+
+- **Hand it one timed task on a web page.** Live mode reads the page and writes short programs that watch it and react in a fraction of a second. It asks before a press that sends, pays, books or deletes. → [Page command](../projects/voice-inbox/scripts/live-page/README.md)
+
 ## Passwords and login codes
 
 - **Keep logins in an encrypted store** on your computer, and see six-digit login codes in the app. It takes a short setup. → [Saved passwords and login codes](PASSWORDS.md)

@@ -25,8 +25,8 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRouter, type ApiRequest, type RouteDeps } from '../routes.js';
-import type { VoiceInboxConfig } from '../config.js';
-import { createTask, openLedger, upsertTenant, type TaskRow } from '../ledger.js';
+import { CONFIG_DEFAULTS, type VoiceInboxConfig } from '../config.js';
+import { createTask, listEvents, openLedger, upsertTenant, type TaskRow } from '../ledger.js';
 import { createSession } from '../identity.js';
 import { createScreencastStore, type ScreencastStore } from '../screencast-store.js';
 import {
@@ -86,14 +86,14 @@ function makeFixture(opts: FixtureOptions = {}): Fixture {
     screencastInputMaxQueue: opts.maxQueue ?? 64,
     screencastInputMaxText: opts.maxText ?? 4096,
     screencastInputMaxUrl: opts.maxUrl ?? 2048,
-    screencastInputRatePerSec: opts.ratePerSec ?? 20,
+    screencastInputRatePerSec: opts.ratePerSec ?? CONFIG_DEFAULTS.screencastInputRatePerSec,
   };
   const frameStore = createScreencastStore({ ttlMs: 30_000, maxBytes: 512 * 1024 });
   const inputStore = createScreencastInputStore({
     maxQueuePerTask: opts.maxQueue ?? 64,
     maxTextLen: opts.maxText ?? 4096,
     maxUrlLen: opts.maxUrl ?? 2048,
-    rateLimitPerSec: opts.ratePerSec ?? 20,
+    rateLimitPerSec: opts.ratePerSec ?? CONFIG_DEFAULTS.screencastInputRatePerSec,
     now: opts.now,
   });
   const deps: RouteDeps = {
@@ -1090,6 +1090,321 @@ describe('fullscreen gating (SPEC gate 4)', () => {
       );
       assert.equal(res.status, 200);
       assert.deepEqual(res.body, { ok: true, seq: 1 });
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+// --- pointer move, modified clicks, and what reaches the work log ---------------
+
+describe('computer input', () => {
+  function setup(opts: FixtureOptions = {}) {
+    const fx = makeFixture(opts);
+    const { tenantId, bearer } = seedSession(fx, 1001, 'A');
+    const task = makeTask(fx, tenantId);
+    const post = (cmd: Record<string, unknown>) =>
+      fx.handle(
+        makeReq('POST', `/api/v1/live/${task.task_id}/input`, {
+          auth: bearer,
+          body: jsonBody(cmd),
+          contentType: 'application/json',
+        })
+      );
+    const queued = () =>
+      (fx.inputStore?.drainSince(task.task_id, 0).cmds ?? []) as unknown as Array<Record<string, unknown>>;
+    const logged = (type: string) =>
+      listEvents(fx.db, tenantId, task.task_id).filter((e) =>
+        e.summary?.startsWith(`Operator live input: ${type} `)
+      ).length;
+    const events = () => listEvents(fx.db, tenantId, task.task_id);
+    return { fx, post, queued, logged, events };
+  }
+
+  it('move is accepted and queued with x and y only; out of range is refused', async () => {
+    const { fx, post, queued } = setup();
+    try {
+      assert.equal((await post({ type: 'move', x: 10, y: 20, durationMs: 5 })).status, 200);
+      assert.deepEqual(queued(), [{ seq: 1, type: 'move', x: 10, y: 20 }]);
+      const out = await post({ type: 'move', x: 4097, y: 1 });
+      assert.equal(out.status, 400);
+      assert.match((out.body as { error: string }).error, /x and y must be numbers/);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  const clicks: Array<Record<string, unknown>> = [
+    { type: 'tap', x: 1, y: 2 },
+    { type: 'doubletap', x: 3, y: 4 },
+    { type: 'longpress', x: 5, y: 6, durationMs: 800 },
+  ];
+
+  it('modifiers on tap, doubletap and longpress reach the queue', async () => {
+    const { fx, post, queued } = setup();
+    try {
+      for (const c of clicks) assert.equal((await post({ ...c, modifiers: ['Meta', 'Shift'] })).status, 200);
+      assert.deepEqual(queued(), clicks.map((c, i) => ({ seq: i + 1, ...c, modifiers: ['Meta', 'Shift'] })));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a bad modifiers list on a click is refused', async () => {
+    const { fx, post, queued } = setup();
+    try {
+      for (const c of clicks) {
+        for (const bad of ['Meta', [''], [1], ['x'.repeat(33)], Array(9).fill('Alt')]) {
+          const res = await post({ ...c, modifiers: bad });
+          assert.equal(res.status, 400, `${String(c['type'])} ${JSON.stringify(bad)}`);
+          assert.deepEqual(res.body, {
+            ok: false,
+            error: 'modifiers must be an array of up to 8 strings of 1..32 chars',
+          });
+        }
+      }
+      assert.deepEqual(queued(), []);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a click without modifiers has no such field', async () => {
+    const { fx, post, queued } = setup();
+    try {
+      for (const c of clicks) await post(c);
+      assert.deepEqual(queued(), clicks.map((c, i) => ({ seq: i + 1, ...c })));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('5 moves write no ledger event', async () => {
+    const { fx, post, logged } = setup();
+    try {
+      for (let i = 0; i < 5; i++) assert.equal((await post({ type: 'move', x: i, y: i })).status, 200);
+      assert.equal(logged('move'), 0);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('5 dragmoves write no ledger event', async () => {
+    const { fx, post, logged } = setup();
+    try {
+      for (let i = 0; i < 5; i++) assert.equal((await post({ type: 'dragmove', x: i, y: i })).status, 200);
+      assert.equal(logged('dragmove'), 0);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('scroll is logged at most once per 10 s, whatever else is logged in between', async () => {
+    const { fx, post, logged } = setup();
+    try {
+      const start = Date.now();
+      let nowMs = start;
+      fx.deps.now = () => new Date(nowMs);
+      const scroll = () => post({ type: 'scroll', x: 1, y: 1, deltaX: 0, deltaY: 40 });
+      for (let i = 0; i < 5; i++) assert.equal((await scroll()).status, 200);
+      assert.equal(logged('scroll'), 1);
+      await post({ type: 'tap', x: 1, y: 1 });
+      nowMs = start + 9_999;
+      await scroll();
+      assert.equal(logged('scroll'), 1);
+      nowMs = start + 10_000;
+      await scroll();
+      assert.equal(logged('scroll'), 2);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a tap writes one ledger event', async () => {
+    const { fx, post, logged } = setup();
+    try {
+      await post({ type: 'tap', x: 1, y: 1 });
+      assert.equal(logged('tap'), 1);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('the default budget accepts 60 in a second and refuses the 61st', async () => {
+    const { fx, post } = setup({ now: () => 1_000_000 });
+    try {
+      for (let i = 1; i <= 60; i++) assert.equal((await post({ type: 'tap', x: 1, y: 1 })).status, 200, `post ${i}`);
+      assert.equal((await post({ type: 'tap', x: 1, y: 1 })).status, 413);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('rightclick is queued like a tap, with its modifiers', async () => {
+    const { fx, post, queued, logged } = setup();
+    try {
+      assert.equal((await post({ type: 'rightclick', x: 7, y: 8, durationMs: 5 })).status, 200);
+      assert.equal((await post({ type: 'rightclick', x: 7, y: 8, modifiers: ['Control'] })).status, 200);
+      assert.deepEqual(queued(), [
+        { seq: 1, type: 'rightclick', x: 7, y: 8 },
+        { seq: 2, type: 'rightclick', x: 7, y: 8, modifiers: ['Control'] },
+      ]);
+      assert.equal((await post({ type: 'rightclick', x: 4097, y: 1 })).status, 400);
+      assert.equal(logged('rightclick'), 2);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('clipboard takes 1..100000 chars, beyond the typed-text limit, and logs only the length', async () => {
+    const { fx, post, queued, events } = setup();
+    try {
+      const text = 'क'.repeat(100_000); // 3 bytes each
+      assert.equal((await post({ type: 'clipboard', text, x: 1 })).status, 200);
+      assert.deepEqual(queued(), [{ seq: 1, type: 'clipboard', text }]);
+      for (const bad of ['', 'x'.repeat(100_001), 5, undefined]) {
+        const res = await post({ type: 'clipboard', text: bad });
+        assert.equal(res.status, 400);
+        assert.deepEqual(res.body, { ok: false, error: 'text must be a string of 1..100000 chars' });
+      }
+      assert.deepEqual(queued(), []);
+      // the typed-text limit is unchanged
+      assert.equal((await post({ type: 'type', text: 'x'.repeat(4097) })).status, 400);
+      const written = events().filter((e) => e.summary?.startsWith('Operator live input: clipboard '));
+      assert.deepEqual(written.map((e) => e.summary), ['Operator live input: clipboard (100000 chars)']);
+      assert.ok(!JSON.stringify(events()).includes('क'));
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+// --- several commands in one post -------------------------------------------------
+
+describe('a batch of input commands', () => {
+  function setup(opts: FixtureOptions = {}, operator = true) {
+    const fx = makeFixture(opts);
+    const { tenantId, bearer } = seedSession(fx, 1001, 'A');
+    if (!operator) fx.db.prepare("UPDATE tenants SET role = 'member' WHERE tenant_id = ?").run(tenantId);
+    const task = makeTask(fx, tenantId);
+    const post = (cmd: Record<string, unknown>) =>
+      fx.handle(
+        makeReq('POST', `/api/v1/live/${task.task_id}/input`, {
+          auth: bearer,
+          body: jsonBody(cmd),
+          contentType: 'application/json',
+        })
+      );
+    const batch = (...cmds: unknown[]) => post({ type: 'batch', cmds });
+    const queued = () =>
+      (fx.inputStore?.drainSince(task.task_id, 0).cmds ?? []) as unknown as Array<Record<string, unknown>>;
+    const logged = () =>
+      listEvents(fx.db, tenantId, task.task_id)
+        .map((e) => e.summary ?? '')
+        .filter((s) => s.startsWith('Operator live input'));
+    return { fx, task, post, batch, queued, logged };
+  }
+
+  it('is queued in order and reaches the bridge as single commands', async () => {
+    const { fx, task, batch } = setup();
+    try {
+      const cmds = [
+        { type: 'tap', x: 1, y: 2, modifiers: ['Meta'] },
+        { type: 'type', text: 'hello' },
+        { type: 'key', key: 'Enter' },
+      ];
+      const res = await batch(...cmds);
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body, { ok: true, seq: 3 });
+      const drained = await fx.handle(
+        makeReq('GET', `/api/v1/live/${task.task_id}/input?since=0&wait_ms=0`, { auth: ingestAuth })
+      );
+      assert.deepEqual(drained.body, { ok: true, cmds: cmds.map((c, i) => ({ seq: i + 1, ...c })), maxSeq: 3 });
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('is refused whole when one command is bad, nested, a clipboard, or the count is not 1..32', async () => {
+    const { fx, post, batch, queued, logged } = setup();
+    try {
+      const bads: unknown[] = [
+        { type: 'tap', x: 5000, y: 1 },
+        { type: 'nope' },
+        { type: 'batch', cmds: [tap] },
+        { type: 'clipboard', text: 'x' },
+        null,
+        'tap',
+        [tap],
+      ];
+      for (const bad of bads) assert.equal((await batch(tap, bad)).status, 400, JSON.stringify(bad));
+      assert.equal((await batch()).status, 400);
+      assert.equal((await batch(...Array(33).fill(tap))).status, 400);
+      assert.equal((await post({ type: 'batch' })).status, 400);
+      assert.deepEqual(queued(), []);
+      assert.deepEqual(logged(), []);
+      assert.equal((await batch(...Array(32).fill(tap))).status, 200);
+      assert.equal(queued().length, 32);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a member cannot carry a forbidden address in', async () => {
+    const { fx, batch, queued } = setup({}, false);
+    try {
+      const res = await batch(tap, { type: 'navigate', url: 'http://127.0.0.1:9222/' });
+      assert.equal(res.status, 400);
+      assert.deepEqual(res.body, { ok: false, error: 'navigate target not allowed' });
+      assert.deepEqual(queued(), []);
+      assert.equal((await batch(tap, { type: 'navigate', url: 'https://example.com/' })).status, 200);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('counts once for the budget', async () => {
+    const { fx, batch } = setup({ now: () => 1_000_000, ratePerSec: 3, maxQueue: 256 });
+    try {
+      for (let i = 0; i < 3; i++) assert.equal((await batch(tap, tap, tap)).status, 200, `batch ${i}`);
+      assert.equal((await batch(tap, tap)).status, 413);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('is refused whole when the queue has no room for all of it, and what waits stays', async () => {
+    const { fx, post, batch, queued, logged } = setup({ maxQueue: 4 });
+    try {
+      for (let i = 0; i < 3; i++) await post({ type: 'key', key: String(i) });
+      const before = logged().length;
+      assert.equal((await batch(tap, tap)).status, 413);
+      assert.equal(logged().length, before);
+      assert.equal((await batch(tap)).status, 200);
+      assert.deepEqual(queued().map((c) => c['key'] ?? c['type']), ['0', '1', '2', 'tap']);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('writes one work-log line: the first logged command and all the characters', async () => {
+    const { fx, batch, logged } = setup();
+    try {
+      let nowMs = Date.now();
+      fx.deps.now = () => new Date(nowMs);
+      const move = { type: 'move', x: 1, y: 1 };
+      const scroll = { type: 'scroll', x: 1, y: 1, deltaX: 0, deltaY: 9 };
+      await batch(move, { type: 'dragmove', x: 1, y: 1 });
+      assert.deepEqual(logged(), []);
+      await batch(move, { type: 'type', text: 'secret' }, { type: 'key', key: 'Enter' }, tap);
+      assert.deepEqual(logged(), ['Operator live input: type (11 chars)']);
+      await batch(scroll, scroll);
+      assert.deepEqual(logged().slice(1), ['Operator live input: scroll (0 chars)']);
+      nowMs += 5_000;
+      await batch(scroll, move);
+      assert.equal(logged().length, 2, 'scroll was logged less than 10 s ago');
+      await batch(scroll, tap);
+      assert.deepEqual(logged().slice(2), ['Operator live input: tap (0 chars)']);
     } finally {
       fx.cleanup();
     }

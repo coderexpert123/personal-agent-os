@@ -281,6 +281,25 @@ describe('lane engine executor (phase D)', () => {
     assert.equal(rec?.attempts, 1);
   });
 
+  it('X4b: a safety refusal closes with its error verbatim and is not retried', async () => {
+    const created = await createThread(TG_KEY, { title: 't-one', goal: 'goal one', workdir: home });
+    assert.ok(created.ok, `createThread t-1 failed: ${created.ok ? '' : created.reason}`);
+    if (!created.ok) return;
+    const t1 = created.thread;
+    const calls: string[] = [];
+    const error = 'The model declined this conversation under its safety rules. Choose another model, or Auto.';
+    await executeLaneThread({
+      key: TG_KEY,
+      thread: t1,
+      adapter: fakeAdapter(calls, {}),
+      dispatch: async () => ({ worker: 'wa', result: { success: false, output: '', error, exitCode: 1, safetyRefused: true } }),
+    });
+    assert.deepEqual(calls, ['onStart', 'prepare:fresh', 'onFailed']);
+    const rec = await getThread(TG_KEY, t1.id);
+    assert.equal(rec?.status, 'failed');
+    assert.equal(rec?.lastError, error);
+  });
+
   it('X5: two failures fail the record; the wake fires a queued record only when one exists', async () => {
     const created = await createThread(TG_KEY, { title: 't-one', goal: 'goal one', workdir: home });
     assert.ok(created.ok, `createThread t-1 failed: ${created.ok ? '' : created.reason}`);

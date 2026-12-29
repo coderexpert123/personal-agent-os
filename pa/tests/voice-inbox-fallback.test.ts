@@ -346,7 +346,10 @@ CREATE TABLE IF NOT EXISTS todos (
   created_at  TEXT NOT NULL,                -- v27: ISO-8601 Z, server-stamped
   updated_at  TEXT NOT NULL,                -- v27: ISO-8601 Z, server-stamped
   note        TEXT,                         -- v33: longer detail, <=2000 chars; NULL = none
-  conversation_id TEXT                      -- v33: the conversation a tap opens; NULL = none (never set together with note)
+  conversation_id TEXT,                     -- v33: the conversation a tap opens; NULL = none (never set together with note)
+  due_date    TEXT,                         -- v37: calendar day YYYY-MM-DD; NULL = none
+  position    REAL,                         -- v38: the operator's own place for an undated row; NULL = by created_at
+  low_priority INTEGER NOT NULL DEFAULT 0   -- v38: 1 = an undated row kept at the end of the open list
 );
 CREATE INDEX IF NOT EXISTS todos_tenant ON todos(tenant_id, created_at);
 CREATE TABLE IF NOT EXISTS conversation_notes (

@@ -36,7 +36,10 @@ CREATE TABLE IF NOT EXISTS todos (
   created_at  TEXT NOT NULL,
   updated_at  TEXT NOT NULL,
   note        TEXT,
-  conversation_id TEXT
+  conversation_id TEXT,
+  due_date    TEXT,
+  position    REAL,
+  low_priority INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS todos_tenant ON todos(tenant_id, created_at);
 CREATE TABLE IF NOT EXISTS tasks (
@@ -237,3 +240,77 @@ def test_constants_twin_with_ts_store() -> None:
         py_v = re.search(rf"^{name}\s*=\s*(\d+)", py_src, re.M)
         ts_v = re.search(rf"^export const {name}\s*=\s*(\d+);", ts_src, re.M)
         assert py_v and ts_v and py_v.group(1) == ts_v.group(1), name
+
+
+def _added_id(proc: subprocess.CompletedProcess[str]) -> str:
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.split()[1]
+
+
+def _days(db_path: Path) -> dict[str, str | None]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return dict(conn.execute("SELECT text, due_date FROM todos").fetchall())
+    finally:
+        conn.close()
+
+
+def test_add_date_list_and_set(tmp_path: Path) -> None:
+    db = seed_ledger(tmp_path)
+    rent = _added_id(run_cli(tmp_path, "add", "--text", "Pay rent", "--date", "2027-03-01"))
+    _added_id(run_cli(tmp_path, "add", "--text", "Buy milk"))
+    assert run_cli(tmp_path, "list").stdout.splitlines()[0] == f"{rent}  [todo]  Pay rent  due:2027-03-01"
+
+    assert run_cli(tmp_path, "set", "--id", rent, "--date", "2027-03-02").returncode == 0
+    assert _days(db)["Pay rent"] == "2027-03-02"
+    both = run_cli(tmp_path, "set", "--text", "Pay rent", "--date", "2027-03-03", "--new-text", "Pay the rent")
+    assert both.returncode == 0, both.stderr
+    assert _days(db)["Pay the rent"] == "2027-03-03"
+    assert run_cli(tmp_path, "set", "--id", rent, "--clear-date").returncode == 0
+    assert _days(db) == {"Pay the rent": None, "Buy milk": None}
+
+
+@pytest.mark.parametrize("bad", ["2027-02-30", "20270301", "2027-3-1", "tomorrow", "2027-03-01T00:00:00"])
+def test_bad_date_is_refused_and_nothing_is_written(tmp_path: Path, bad: str) -> None:
+    db = seed_ledger(tmp_path)
+    tid = _added_id(run_cli(tmp_path, "add", "--text", "Pay rent", "--date", "2027-03-01"))
+    for args in (("add", "--text", "Other", "--date", bad), ("set", "--id", tid, "--date", bad, "--new-text", "Changed")):
+        proc = run_cli(tmp_path, *args)
+        assert proc.returncode == 2 and "Traceback" not in proc.stderr, proc.stderr
+    assert _days(db) == {"Pay rent": "2027-03-01"}
+
+
+def test_set_needs_a_change_and_not_two_date_flags(tmp_path: Path) -> None:
+    seed_ledger(tmp_path)
+    tid = _added_id(run_cli(tmp_path, "add", "--text", "Pay rent"))
+    assert run_cli(tmp_path, "set", "--id", tid).returncode == 2
+    assert run_cli(tmp_path, "set", "--id", tid, "--date", "2027-01-01", "--clear-date").returncode == 2
+    assert run_cli(tmp_path, "set", "--id", tid, "--new-text", "x" * 51).returncode == 2
+
+
+def test_replacing_a_conversation_todo_keeps_its_date(tmp_path: Path) -> None:
+    db = seed_ledger(tmp_path)
+    conn = sqlite3.connect(db)
+    conn.execute("INSERT INTO tasks VALUES ('vi-1', 't-111', 'vi-1', 'done', '2026-12-01T00:00:00.000Z')")
+    conn.commit()
+    conn.close()
+    link = ("--conversation", "vi-1")
+    _added_id(run_cli(tmp_path, "add", "--text", "First", *link, "--date", "2027-03-01"))
+    _added_id(run_cli(tmp_path, "add", "--text", "Second", *link))
+    assert _days(db) == {"Second": "2027-03-01"}
+    _added_id(run_cli(tmp_path, "add", "--text", "Third", *link, "--date", "2027-04-01"))
+    assert _days(db) == {"Third": "2027-04-01"}
+
+
+def test_before_the_server_migrates_only_dates_are_refused(tmp_path: Path) -> None:
+    db = seed_ledger(tmp_path)
+    conn = sqlite3.connect(db)
+    conn.execute("ALTER TABLE todos DROP COLUMN due_date")
+    conn.commit()
+    conn.close()
+    tid = _added_id(run_cli(tmp_path, "add", "--text", "Buy milk"))
+    assert run_cli(tmp_path, "list").stdout.strip() == f"{tid}  [todo]  Buy milk"
+    for args in (("add", "--text", "Pay rent", "--date", "2027-03-01"), ("set", "--id", tid, "--clear-date")):
+        proc = run_cli(tmp_path, *args)
+        assert proc.returncode == 2 and "dates are not available yet" in proc.stderr
+        assert "Traceback" not in proc.stderr

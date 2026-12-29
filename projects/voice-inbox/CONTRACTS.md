@@ -2249,6 +2249,14 @@ throttles by dropping, and POSTs each frame to the ingest route. Stop = kill the
 process: on SIGINT/SIGTERM it sends `Page.stopScreencast` and best-effort
 `DELETE`s the live entry before exiting.
 
+**Operator input, computers and tabs (29 Dec 2026).** Frame posts of a bridge may
+carry `x-live-computer`: `mac` / `other` (a whole computer) or `chrome-mac` /
+`chrome-other` (a Chrome tab); the status answers it as `computer`. Added
+commands: `move` {x,y}; `rightclick` {x,y,modifiers?}; `clipboard` {text, up to
+100000}; `batch` {cmds: 1..32}, all or none, one hit on the budget (now 60/s).
+`tap`, `doubletap`, `longpress` and `rightclick` take `modifiers` like `key`.
+`move` and `dragmove` write no work-log event, `scroll` one per 10 s.
+
 **Operator input (v2) is fullscreen-gated.** The PWA captures input only while
 the live pane is fullscreen (Fullscreen API, with a CSS `position:fixed`
 fallback where the API is unavailable or denied) — outside fullscreen the pane
@@ -2543,14 +2551,14 @@ stdout: `voice-inbox: gateway descriptor published (<instance_id>)` or
 `no-enrol-token | invalid-descriptor:<code> | http-<status> | network`.
 `startDescriptorPublish` never throws.
 
-## To-dos (v27; note and conversation link v33)
+## To-dos (v27; note and conversation link v33; due_date v37)
 
 Tenant-scoped personal to-do list stored in the ledger `todos` table (`id` =
 `'td-<12 hex>'`, `tenant_id`, `text` trimmed `1..500`, `done` integer `0|1`,
-ISO-8601 Z `created_at` / `updated_at`), capped per tenant at `TODO_MAX = 200`
-(oldest rows evicted on insert) with `TODO_TEXT_MAX = 500` — twin constants in
-`src/todos.ts` and `scripts/todos.py` (`TODO_MAX = 200` also in
-`public/todos-import.js`).
+ISO-8601 Z `created_at` / `updated_at`, `due_date` YYYY-MM-DD or NULL), capped
+per tenant at `TODO_MAX = 200` (oldest rows evicted on insert) with
+`TODO_TEXT_MAX = 500` — twin constants in `src/todos.ts` and
+`scripts/todos.py` (`TODO_MAX = 200` also in `public/todos-import.js`).
 
 v33 (2026-12-16) adds two nullable columns, never both set on one row: `note`
 (trimmed, up to `TODO_NOTE_MAX = 2000`) and `conversation_id` (an existing
@@ -2558,6 +2566,11 @@ conversation of the same tenant). `TODO_SHORT_MAX = 50` is what fits two lines
 of a phone row: required for every `scripts/todos.py add`, guidance in
 the app (the row shows two lines, then dots). One OPEN linked to-do per
 conversation: making another replaces it.
+
+v37 adds the `due_date` column: a plain calendar day in `YYYY-MM-DD` format,
+or NULL to clear it. Invalid values (including `2027-02-30`) are rejected with
+HTTP 400. `null` or `""` clears the date. Making a conversation's to-do again keeps the old date when none is given. The API uses request field
+`"due_date"` and response field `"dueDate"` (string or null).
 
 While a linked to-do is open, its conversation reads `waiting` instead of
 `needs_you` as long as every ask in it is older than the to-do. A newer
@@ -2589,17 +2602,19 @@ and mutate only their own rows; foreign/unknown ids answer `404`):
 
 | Method + path | Body | Success | Errors |
 |---|---|---|---|
-| `GET /api/v1/todos` | — | `{"ok":true,"todos":[…],"short_max":50}` (oldest first) | — |
-| `POST /api/v1/todos` | `{"text":"…"}`, optional `note` or `conversation_id` | `{"ok":true,"todo":{…}}` | `400` empty after trim / `>500` / non-string / both extras; `404` unknown conversation |
+| `GET /api/v1/todos` | — | `{"ok":true,"todos":[…],"short_max":50,"has_due_dates":true}` (oldest first) | — |
+| `POST /api/v1/todos` | `{"text":"…"}`, optional `note`, `conversation_id`, `due_date` | `{"ok":true,"todo":{…}}` | `400` empty after trim / `>500` / non-string / both extras / invalid date format / calendar day invalid; `404` unknown conversation |
 | `POST /api/v1/todos/clear-done` | — | `{"ok":true,"removed":N}` | — |
-| `PATCH /api/v1/todos/:id` | any of `{"done":bool}`, `{"text":"…"}`, `{"note":"…"\|null}` | `{"ok":true,"todo":{…}}` | `400` invalid; `404` unknown/foreign id |
+| `PATCH /api/v1/todos/:id` | any of `{"done":bool}`, `{"text":"…"}`, `{"due_date":"…"\|null}`, `{"note":"…"\|null}` | `{"ok":true,"todo":{…}}` | `400` invalid; `404` unknown/foreign id |
+
+v38 (to-do order): PATCH also takes `position` (number or null) and `low_priority` (boolean); items carry `position`, `lowPriority`; GET adds `has_todo_order: true`.
 | `DELETE /api/v1/todos/:id` | — | `{"ok":true}` | `404` unknown/foreign id |
 
 Wrong method on a `/api/v1/todos*` path answers `405 {"ok":false,"error":"method not allowed"}`; deeper unknown subpaths answer `404`.
-Response item shape: `{ id, text, done: boolean, createdAt, updatedAt, note, conversationId, conversationTitle }`; `conversationTitle` is the linked conversation's current title, shown small under the to-do (null when it has none).
+Response item shape: `{ id, text, done: boolean, createdAt, updatedAt, dueDate, note, conversationId, conversationTitle }`; `conversationTitle` is the linked conversation's current title, shown small under the to-do (null when it has none).
 Writes bump SQLite `data_version`, triggering the server's existing WS `changed` nudge for cross-device sync without extra events or ref-ids.
 
-Assistant-side CLI: `scripts/todos.py` resolves the operator-role tenant (`PA_VOICE_INBOX_TENANT` → `PA_OPERATOR_USER_ID` → single `role = 'operator'` row, never a member; missing ledger prints `ledger missing: start the server first` exit 2) with subcommands `add --text [--note | --conversation]` (text over 50 characters is refused), `list`, `done (--id|--text)`, `reopen (--id|--text)`, `delete (--id|--text)`, `clear-done`.
+Assistant-side CLI: `scripts/todos.py` resolves the operator-role tenant (`PA_VOICE_INBOX_TENANT` → `PA_OPERATOR_USER_ID` → single `role = 'operator'` row, never a member; missing ledger prints `ledger missing: start the server first` exit 2) with subcommands `add --text [--date YYYY-MM-DD] [--note | --conversation]` (text over 50 characters is refused, --date writes the date into the database but NOT into the to-do text), `list` (shows `due:YYYY-MM-DD` when set), `done (--id|--text)`, `reopen (--id|--text)`, `delete (--id|--text)`, `clear-done`, `set (--id|--text) [--date YYYY-MM-DD | --clear-date] [--new-text ...]`.
 
 ## Conversation notes and Ask side thread (schema v28, 2026-11-30)
 

@@ -139,6 +139,12 @@ function stubNode(tag: string, attrs: Record<string, unknown> | null, ...kids: u
   };
 }
 
+/** The to-do date helpers the card is built with, from the same app.js. */
+function dateHelpers(): string {
+  return ['todoLocalDay', 'isTodoDay', 'todoPlace', 'orderTodos', 'todoMoveHandle', 'todoDateLabel', 'todoDateControl', 'todoDateClear']
+    .map((n) => sliceShortFn(JS_SRC, n)).join('\n');
+}
+
 /** Collect every stub node under `node`, depth-first, `node` included. */
 function stubWalk(node: unknown, out: StubNode[] = []): StubNode[] {
   if (!node || typeof node !== 'object') return out;
@@ -158,8 +164,9 @@ function stubOfClass(tree: unknown, cls: string): StubNode {
 
 /** The REAL todoSignature, over a to-do state of its own. */
 function stubTodoSignature(items: Array<{ id: string; text: string; done: boolean }>) {
-  return new Function('todoState', 'todoCollapsedPref', 'todoShowAll', `return (${sliceFn(JS_SRC, 'todoSignature')});`)(
-    { loaded: true, items }, () => false, false,
+  return new Function('todoState', 'todoCollapsedPref', 'todoShowAll', 'todoDraftDate',
+    `${dateHelpers()}\nreturn (${sliceFn(JS_SRC, 'todoSignature')});`)(
+    { loaded: true, items }, () => false, false, '',
   ) as () => string;
 }
 
@@ -200,14 +207,14 @@ function sandboxTodoSection(opts: {
     'h', 'todoState', 'todoCollapsedPref', 'todoSetCollapsedPref', 'todoShowAll', 'TODO_VISIBLE_ROWS',
     'TODO_TEXT_MAX', 'todoChevronIcon', 'todoPlusIcon', 'checkIcon', 'crossIcon', 'toggleTodo', 'deleteTodo',
     'clearCompletedTodos', 'renderTodoStripIntoDom', 'todoRefocus', 'addTodo', 'document', 'stepRecorderControls', 'confirm',
-    'todoDraft', 'todoRenderedSig', 'todoSignature',
+    'todoDraft', 'todoRenderedSig', 'todoSignature', 'todoDraftDate',
   ];
   const values = [
     stubNode, { items: opts.items }, () => false, noop, false, 5, 500, () => null, () => null, () => null,
     () => null, noop, noop, noop, noop, noop, (text: string) => { added.push(text); }, document, stepRecorderControls, () => true,
-    '', null, stubTodoSignature(opts.items),
+    '', null, stubTodoSignature(opts.items), '',
   ];
-  const render = new Function(...names, `return (${sliceFn(JS_SRC, 'renderTodoSection')});`)(...values) as () => unknown;
+  const render = new Function(...names, `${dateHelpers()}\nreturn (${sliceFn(JS_SRC, 'renderTodoSection')});`)(...values) as () => unknown;
   /** The transcript handler this render handed the recorder (undefined when it asked for none). */
   const onTranscript = () => recorderCalls[0]?.[2] as ((text: string) => void) | undefined;
   return { render, recorderCalls, added, liveInput, liveSubmit, onTranscript };
@@ -230,14 +237,14 @@ function sandboxTodoRefresh(items: Array<{ id: string; text: string; done: boole
   const names = [
     'h', 'todoState', 'todoCollapsedPref', 'todoSetCollapsedPref', 'todoShowAll', 'TODO_VISIBLE_ROWS',
     'TODO_TEXT_MAX', 'todoChevronIcon', 'todoPlusIcon', 'checkIcon', 'crossIcon', 'toggleTodo', 'deleteTodo',
-    'clearCompletedTodos', 'todoRefocus', 'addTodo', 'document', 'stepRecorderControls', 'confirm', 'todoDraft', 'todoRenderedSig', 'state',
+    'clearCompletedTodos', 'todoRefocus', 'addTodo', 'document', 'stepRecorderControls', 'confirm', 'todoDraft', 'todoRenderedSig', 'state', 'todoDraftDate',
   ];
   const values = [
     stubNode, { loaded: true, items }, () => view.collapsed, noop, false, 5, 500, () => null, () => null, () => null,
-    () => null, noop, noop, noop, noop, noop, page, null, () => true, '', null, { capture: null },
+    () => null, noop, noop, noop, noop, noop, page, null, () => true, '', null, { capture: null }, '',
   ];
   const api = new Function(...names,
-    `${sliceFn(JS_SRC, 'todoSignature')}\n${sliceFn(JS_SRC, 'renderTodoSection')}\n${sliceFn(JS_SRC, 'renderTodoStripIntoDom')}\n`
+    `${dateHelpers()}\n${sliceFn(JS_SRC, 'todoSignature')}\n${sliceFn(JS_SRC, 'renderTodoSection')}\n${sliceFn(JS_SRC, 'renderTodoStripIntoDom')}\n`
     + 'return { renderTodoSection, renderTodoStripIntoDom, showAll(v) { todoShowAll = v; }, capture(v) { state.capture = v; } };')(...values) as {
       renderTodoSection: () => unknown;
       renderTodoStripIntoDom: () => void;
@@ -304,17 +311,17 @@ function sandboxTodoAdd(
     'h', 'todoState', 'todoCollapsedPref', 'todoSetCollapsedPref', 'todoShowAll', 'TODO_VISIBLE_ROWS',
     'TODO_TEXT_MAX', 'TODO_MAX', 'todoChevronIcon', 'todoPlusIcon', 'checkIcon', 'crossIcon', 'toggleTodo', 'deleteTodo',
     'clearCompletedTodos', 'todoRefocus', 'document', 'stepRecorderControls', 'confirm', 'todoDraft', 'todoRenderedSig', 'state',
-    'getToken', 'api', 'showNotice',
+    'getToken', 'api', 'showNotice', 'todoDraftDate',
   ];
   const values = [
-    stubNode, { loaded: true, items }, () => false, noop, Boolean(start.showAll), 5, 500, 200, () => null, () => null, () => null,
+    stubNode, { loaded: true, items }, () => false, noop, Boolean(start.showAll), 3, 500, 200, () => null, () => null, () => null,
     () => null, noop, noop, noop, noop, page, null, () => true, start.draft || '', null, { capture: null },
-    () => session.token, api, (text: string) => { notices.push(text); },
+    () => session.token, api, (text: string) => { notices.push(text); }, '',
   ];
   if (values.length !== names.length) throw new Error(`sandboxTodoAdd: ${names.length} names but ${values.length} values`);
   type Card = { showAll: boolean; draft: string; items: TodoItem[] };
   const sb = new Function(...names,
-    `${sliceFn(JS_SRC, 'todoSignature')}\n${sliceFn(JS_SRC, 'renderTodoSection')}\n${sliceFn(JS_SRC, 'renderTodoStripIntoDom')}\n`
+    `${dateHelpers()}\n${sliceFn(JS_SRC, 'todoSignature')}\n${sliceFn(JS_SRC, 'renderTodoSection')}\n${sliceFn(JS_SRC, 'renderTodoStripIntoDom')}\n`
     + `${sliceShortFn(JS_SRC, 'addTodo')}\n${sliceShortFn(JS_SRC, 'todoBringIntoView')}\n`
     + 'return { renderTodoSection, renderTodoStripIntoDom, addTodo, setDraft(v) { todoDraft = v; },'
     + '  refresh(list) { todoState.items = list; todoState.loaded = true; renderTodoStripIntoDom(); },'
@@ -420,9 +427,9 @@ describe('A1 - to-do checklist card (public/styles.css, app.js, sw.js)', () => {
     }
   });
 
-  it('T2: .todo-item is an in-flow row (flex, centred, 10px gap, 44px, 4px 0 padding)', () => {
+  it('T2: .todo-item is an in-flow row (flex, centred, 4px gap, 44px, 4px 0 padding)', () => {
     const b = ruleBlock(CSS_SRC, '.todo-item');
-    for (const need of ['display: flex', 'align-items: center', 'gap: 10px', 'min-height: 44px', 'padding: 4px 0']) {
+    for (const need of ['display: flex', 'align-items: center', 'gap: 4px', 'min-height: 44px', 'padding: 4px 0']) {
       assert.ok(b.includes(need), `.todo-item must contain "${need}"`);
     }
     for (const banned of ['position: absolute', 'position: relative', 'flex: 0 0', 'min-height: 36px', 'align-items: flex-start']) {
@@ -497,9 +504,9 @@ describe('A1 - to-do checklist card (public/styles.css, app.js, sw.js)', () => {
     assert.equal(fetched, 2);
   });
 
-  it('T4: .todo-toggle is a 32px hit area around a 20px 2px ring, in flow', () => {
+  it('T4: .todo-toggle is a 28x32px hit area around a 20px 2px ring, in flow', () => {
     const b = ruleBlock(CSS_SRC, '.todo-toggle');
-    assert.ok(b.includes('width: 32px; height: 32px'), 'toggle hit area is 32px square');
+    assert.ok(b.includes('width: 28px; height: 32px'), 'toggle hit area is 28x32px');
     assert.ok(b.includes('display: grid'), 'toggle centres its glyph on the ring');
     assert.ok(b.includes('place-items: center'), 'toggle centres its glyph on the ring');
     for (const banned of ['position: absolute', 'top: -']) {
@@ -531,11 +538,11 @@ describe('A1 - to-do checklist card (public/styles.css, app.js, sw.js)', () => {
     }
   });
 
-  it('T6: .todo-section is one card — pad margin, r-md radius, 4px 12px 10px padding', () => {
+  it('T6: .todo-section is one card — pad margin, r-md radius, 4px 8px 10px padding', () => {
     const b = ruleBlock(CSS_SRC, '.todo-section');
     for (const need of [
       'margin: 0 var(--pad) 12px',
-      'padding: 4px 12px 10px',
+      'padding: 4px 8px 10px',
       'background: var(--raised)',
       'border: 1px solid var(--hairline)',
       'border-radius: var(--r-md)',
@@ -647,9 +654,9 @@ describe('A1 - to-do checklist card (public/styles.css, app.js, sw.js)', () => {
     assert.ok(sep.includes('border-top: 1px solid var(--hairline)'), 'each row after the first opens with a hairline');
   });
 
-  it('T14: .todo-delete is a quiet 32px in-flow hit area', () => {
+  it('T14: .todo-delete is a quiet 26x32px in-flow hit area', () => {
     const b = ruleBlock(CSS_SRC, '.todo-delete');
-    for (const need of ['display: inline-flex', 'width: 32px; height: 32px', 'background: none', 'color: var(--faint)']) {
+    for (const need of ['display: inline-flex', 'width: 26px; height: 32px', 'background: none', 'color: var(--faint)']) {
       assert.ok(b.includes(need), `.todo-delete must contain "${need}"`);
     }
     for (const banned of ['position: absolute', 'top: -', 'right: 10px']) {
@@ -673,17 +680,17 @@ describe('A1 - to-do checklist card (public/styles.css, app.js, sw.js)', () => {
     }
   });
 
-  it('T16: the renderer orders open before done, folds past five, and keeps its own collapse key', () => {
+  it('T16: the renderer orders open before done, folds past three, and keeps its own collapse key', () => {
     const fn = sliceFn(JS_SRC, 'renderTodoSection');
-    assert.ok(fn.includes('openItems.concat(doneItems)'), 'open items render before the done ones');
+    assert.ok(fn.includes('orderTodos(todos, today)'), 'the one ordering function lays the list out (todo-dates.test.ts runs it)');
     assert.ok(fn.includes('TODO_VISIBLE_ROWS'), 'the fold caps the list at a named row count');
     assert.ok(fn.includes('ordered.length > TODO_VISIBLE_ROWS'), 'the fold row appears only past the cap');
-    assert.ok(fn.includes("'Show all ' + ordered.length"), 'the fold row names the full count');
+    assert.ok(fn.includes("'View all ' + ordered.length"), 'the fold row names the full count');
     assert.ok(fn.includes("'Show less'"), 'the fold row can be undone');
     assert.ok(fn.includes("'Nothing to do. Add one below.'"), 'the empty state says where to add one');
     assert.ok(fn.includes("'aria-expanded'"), 'the collapse toggle reports its state');
     assert.ok(fn.includes("'Collapse to-dos'") && fn.includes("'Expand to-dos'"), 'the collapse toggle is named both ways');
-    assert.ok(JS_SRC.includes("const TODO_VISIBLE_ROWS = 5;"), 'five rows show before the fold');
+    assert.ok(JS_SRC.includes("const TODO_VISIBLE_ROWS = 3;"), 'three rows show before the fold');
     assert.ok(JS_SRC.includes("const LS_TODO_COLLAPSED = 'vi.todos.collapsed';"),
       'the collapse preference has a key of its own');
     const setter = sliceFn(JS_SRC, 'todoSetCollapsedPref');
@@ -921,57 +928,25 @@ describe('A1 - to-do checklist card (public/styles.css, app.js, sw.js)', () => {
     assert.equal(removed, 2, 'the session tokens are removed as before');
     assert.deepEqual(sb.now(), { draft: '', sig: null }, 'and the unsent text and the card memory go with them');
   });
-  it('T22: a to-do added where the fold would hide it unfolds the list, and its row is brought into view', async () => {
+  it('T22: adding never opens the folded list: a hidden new to-do is announced instead', async () => {
     const open = (n: number): TodoItem[] => Array.from({ length: n }, (_, i) => ({ id: `td-${i + 1}`, text: `Open to-do ${i + 1}`, done: false }));
-    const saved: string[] = [];
-    const save = async (text: string) => { saved.push(text); return { ok: true, todo: { id: 'td-server', text, done: false } }; };
-    // Six open to-dos: five show, the sixth waits behind "Show all 6".
+    const save = async (text: string) => ({ ok: true, todo: { id: 'td-server', text, done: false } });
     const long = sandboxTodoAdd(open(6), save);
     long.mount(long.renderTodoSection() as StubNode);
-    assert.equal(cardRows(long.card()).length, 5, 'a long list shows five rows');
-    assert.equal(cardFoldLabel(long.card()), 'Show all 6', 'and names the rest behind the fold');
+    assert.equal(cardRows(long.card()).length, 3, 'a long list shows the top three');
+    assert.equal(cardFoldLabel(long.card()), 'View all 6');
     assert.equal(long.addTodo('Call the bank'), true);
-    assert.equal(long.now().showAll, true, 'a to-do that would land behind the fold unfolds the list');
-    assert.equal(cardRows(long.card()).length, 7, 'so the card on the page shows all seven');
-    assert.equal(cardFoldLabel(long.card()), 'Show less', 'and the fold row offers to fold again');
-    const newRow = cardRows(long.card())[6];
-    assert.equal(rowText(newRow), 'Call the bank', 'the new to-do is the last open row');
-    assert.match(String(newRow.attrs['data-todo-id']), /^temp-/, 'there before the server answers');
-    assert.equal(long.scrolled.length, 1, 'the new row is scrolled into view, once');
-    assert.equal(long.scrolled[0], `.todo-section .todo-item[data-todo-id="${newRow.attrs['data-todo-id']}"]`, 'and it is that row');
-    await settle();
-    assert.deepEqual(saved, ['Call the bank'], 'the to-do is saved once');
-    assert.doesNotMatch(String(cardRows(long.card())[6].attrs['data-todo-id']), /^temp-/, 'and the row now carries the server id');
-    assert.equal(long.now().showAll, true, 'the list stays unfolded');
-    // A to-do that shows anyway leaves the fold alone.
-    const short = sandboxTodoAdd(open(3), save);
+    assert.equal(long.now().showAll, false, 'only a tap on View all opens the rest');
+    assert.equal(cardRows(long.card()).length, 3);
+    assert.equal(cardFoldLabel(long.card()), 'View all 7');
+    assert.deepEqual(long.notices, ['To-do added. Tap View all to see it.']);
+    const short = sandboxTodoAdd(open(2), save);
     short.mount(short.renderTodoSection() as StubNode);
     short.addTodo('Buy stamps');
-    assert.equal(short.now().showAll, false, 'four to-dos do not unfold anything');
-    assert.equal(cardFoldLabel(short.card()), null, 'and still have no fold row');
-    assert.equal(short.scrolled.length, 1, 'but the new row is still brought into view');
-    // Done to-dos sit below the open ones: with four open, the new one is the fifth open row and shows.
-    const mixed = sandboxTodoAdd([...open(4), { id: 'td-d1', text: 'Done yesterday', done: true }, { id: 'td-d2', text: 'Done on Monday', done: true }], save);
-    mixed.mount(mixed.renderTodoSection() as StubNode);
-    assert.equal(cardFoldLabel(mixed.card()), 'Show all 6', 'six to-dos fold');
-    mixed.addTodo('Pick up the parcel');
-    assert.equal(mixed.now().showAll, false, 'the fifth open row shows without unfolding');
-    assert.equal(rowText(cardRows(mixed.card())[4]), 'Pick up the parcel');
-    // With five open, the new one would be the sixth row: the list unfolds.
-    const edge = sandboxTodoAdd([...open(5), { id: 'td-d1', text: 'Done yesterday', done: true }], save);
-    edge.mount(edge.renderTodoSection() as StubNode);
-    edge.addTodo('Water the plants');
-    assert.equal(edge.now().showAll, true, 'a sixth open row unfolds the list');
-    assert.equal(rowText(cardRows(edge.card())[5]), 'Water the plants');
-    // A to-do that is not an add changes nothing.
-    const none = sandboxTodoAdd(open(6), save);
-    none.mount(none.renderTodoSection() as StubNode);
-    assert.equal(none.addTodo('   '), false, 'blank is not a to-do');
-    assert.equal(none.addTodo('x'.repeat(501)), false, 'nor one over the text limit');
-    assert.equal(none.now().showAll, false, 'so nothing unfolds');
-    assert.equal(none.replaced.length, 0, 'and the card is left alone');
+    assert.equal(cardRows(short.card()).length, 3, 'a third row simply shows');
+    assert.equal(cardFoldLabel(short.card()), null);
+    assert.deepEqual(short.notices, []);
     await settle();
-    assert.equal(saved.length, 4, 'nothing was saved for a refused to-do');
   });
 
   it('T23: a to-do that cannot be saved returns its words to the box — never across an ended session', async () => {

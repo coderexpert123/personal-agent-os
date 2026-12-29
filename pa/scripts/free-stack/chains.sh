@@ -45,10 +45,16 @@ KILO_DISCOVER="kilo:kilo/kilo-auto/free kilo:kilo/openrouter/free"
 # gen-chains.mjs emits for the floor; hence the whole chain is deduped INSIDE the quotes
 # rather than via an unquoted RHS command substitution. (The old ASSIGN_RE reason — the
 # retired weekly rewrite job — is history.)
+# BUILD-ONLY set (operator 2026-12-29, "make NVIDIA's models a background build model candidate"):
+# NVIDIA's free trial models through `nvpi`. Build briefs only, never verify briefs, never a conversation:
+# their terms bar personal data, so they stay out of model-catalog.json, which feeds conversation routing.
+# This line is the ONE source; gen-chains.mjs parses it. GLM, Kimi and MiniMax timed out on 28 Dec 2026.
+# Qwen (nvpi:qwen/qwen4-35b-a3b) was right but unfinished after 57 min on a job Nemotron did in 7: pick it by a Runner: line only.
+BUILD_ONLY="nvpi:nvidia/nemotron-3.5-super-vl-120b-a12b"
 # Dedupe keeping first occurrence: the hand-ranked head wins, the refreshed catalog tail fills in as failover depth.
 _chain_dedupe() { printf '%s\n' "$@" | awk '!seen[$0]++' | tr '\n' ' '; }
 VERIFIERS="$(_chain_dedupe opencode:opencode/deepseek-v4.1-flash-free opencode:opencode/mimo-v2.6-flash-free    kilo:kilo/nvidia/nemotron-3-ultra-550b-a55b:free opencode:opencode/nemotron-3.5-lightning-free kilo:kilo/nvidia/nemotron-3.5-lightning:free   opencode:opencode/nemotron-3.5-super-vl-free kilo:kilo/nvidia/nemotron-3.5-super-vl:free  opencode:opencode/flint-v1.1-free    kilo:kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free kgzclaude:glm-5.3-flash kgqclaude:qwen3.8-27b $OPENCODE_FREE $KILO $KILO_DISCOVER)"
-BUILDERS="$(_chain_dedupe opencode:opencode/deepseek-v4.1-flash-free opencode:opencode/mimo-v2.6-flash-free    kilo:kilo/nvidia/nemotron-3-ultra-550b-a55b:free opencode:opencode/nemotron-3.5-lightning-free kilo:kilo/nvidia/nemotron-3.5-lightning:free   opencode:opencode/nemotron-3.5-super-vl-free kilo:kilo/nvidia/nemotron-3.5-super-vl:free  opencode:opencode/flint-v1.1-free    kilo:kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free kgzclaude:glm-5.3-flash kgqclaude:qwen3.8-27b $OPENCODE_FREE $KILO $KILO_DISCOVER)"
+BUILDERS="$(_chain_dedupe opencode:opencode/deepseek-v4.1-flash-free opencode:opencode/mimo-v2.6-flash-free    kilo:kilo/nvidia/nemotron-3-ultra-550b-a55b:free opencode:opencode/nemotron-3.5-lightning-free kilo:kilo/nvidia/nemotron-3.5-lightning:free   opencode:opencode/nemotron-3.5-super-vl-free kilo:kilo/nvidia/nemotron-3.5-super-vl:free  opencode:opencode/flint-v1.1-free    kilo:kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free $BUILD_ONLY kgzclaude:glm-5.3-flash kgqclaude:qwen3.8-27b $OPENCODE_FREE $KILO $KILO_DISCOVER)"
 # MANUAL-ONLY set (operator directive 2026-11-25, see the note above):
 # space-separated cli:model tokens a brief `Runner:` line or the LANE_PICK env may pick
 # but automatic selection NEVER runs. A bare cli name here matches ANY model of that cli.

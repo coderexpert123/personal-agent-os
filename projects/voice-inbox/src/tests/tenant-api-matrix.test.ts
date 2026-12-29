@@ -748,6 +748,7 @@ describe('member disposition matrix (WP-11 §3.5)', () => {
       const opTaskId = (created.body as { task_id: string }).task_id;
       fx.deps.screencastInputStore = {
         enqueue: () => { throw new Error('input store reached by a member request'); },
+        enqueueBatch: () => { throw new Error('input store reached by a member request'); },
         drainSince: () => { throw new Error('input store reached by a member request'); },
         drainSinceWait: async () => { throw new Error('input store reached by a member request'); },
         lastInputAt: () => { throw new Error('input store reached by a member request'); },

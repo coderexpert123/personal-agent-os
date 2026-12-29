@@ -18,7 +18,7 @@ import re
 import secrets
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import NoReturn
 
 # Byte-twins of src/todos.ts (pinned by tests/test_todos_script.py).
@@ -135,6 +135,44 @@ def _validate_text(raw: str) -> str:
     return trimmed
 
 
+def _has_due_date(conn: sqlite3.Connection) -> bool:
+    """False until the server has updated the database (schema v37)."""
+    return any(row["name"] == "due_date" for row in conn.execute("PRAGMA table_info(todos)"))
+
+
+def _has_order(conn: sqlite3.Connection) -> bool:
+    """False until the server has updated the database (schema v38)."""
+    return any(row["name"] == "low_priority" for row in conn.execute("PRAGMA table_info(todos)"))
+
+
+def _require_due_date(conn: sqlite3.Connection) -> None:
+    if not _has_due_date(conn):
+        fail("to-do dates are not available yet: restart the voice-inbox server so it updates its database")
+
+
+def _parse_due_date(raw: str) -> str | None:
+    """A real calendar day as YYYY-MM-DD; "" means no date (twin: src/todos.ts validateDueDate)."""
+    if raw == "":
+        return None
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw):
+        try:
+            date.fromisoformat(raw)
+            return raw
+        except ValueError:
+            pass
+    fail(f"date must be a real calendar day as YYYY-MM-DD, got {raw!r}")
+
+
+def _validate_short_text(raw: str) -> str:
+    valid = _validate_text(raw)
+    if len(valid) > TODO_SHORT_MAX:
+        fail(
+            f"text is {len(valid)} characters; keep it to {TODO_SHORT_MAX} so it fits two lines on a phone. "
+            "Put the detail in --note, link the conversation with --conversation, or split it into separate to-dos"
+        )
+    return valid
+
+
 def _resolve_target_id(conn: sqlite3.Connection, tenant_id: str, todo_id: str | None, text: str | None) -> str:
     if todo_id is not None:
         row = conn.execute(
@@ -155,14 +193,10 @@ def _resolve_target_id(conn: sqlite3.Connection, tenant_id: str, todo_id: str | 
 
 
 def cmd_add(
-    conn: sqlite3.Connection, tenant_id: str, text: str, note: str | None = None, conversation: str | None = None
+    conn: sqlite3.Connection, tenant_id: str, text: str, note: str | None = None, conversation: str | None = None,
+    day: str | None = None,
 ) -> None:
-    valid = _validate_text(text)
-    if len(valid) > TODO_SHORT_MAX:
-        fail(
-            f"text is {len(valid)} characters; keep it to {TODO_SHORT_MAX} so it fits two lines on a phone. "
-            "Put the detail in --note, link the conversation with --conversation, or split it into separate to-dos"
-        )
+    valid = _validate_short_text(text)
     note = (note or "").strip() or None
     if note and len(note) > TODO_NOTE_MAX:
         fail(f"note must be at most {TODO_NOTE_MAX} characters")
@@ -172,10 +206,29 @@ def cmd_add(
         "SELECT 1 FROM tasks WHERE tenant_id = ? AND conversation_id = ? LIMIT 1", (tenant_id, conversation)
     ).fetchone() is None:
         fail(f"conversation not found: {conversation}")
+    due = None
+    if day is not None:
+        _require_due_date(conn)
+        due = _parse_due_date(day)
+    has_due = _has_due_date(conn)
     todo_id = mint_todo_id()
     now = now_iso()
     with conn:
+        kept = None
         if conversation:  # one open linked to-do per conversation
+            if _has_order(conn):  # the replacement stays where the operator put the old one
+                kept = conn.execute(
+                    "SELECT position, low_priority FROM todos WHERE tenant_id = ? AND conversation_id = ? AND done = 0 "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (tenant_id, conversation),
+                ).fetchone()
+            if has_due and day is None:  # no date given: the replacement keeps the old one
+                old = conn.execute(
+                    "SELECT due_date FROM todos WHERE tenant_id = ? AND conversation_id = ? AND done = 0 "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (tenant_id, conversation),
+                ).fetchone()
+                due = old["due_date"] if old else None
             conn.execute(
                 "DELETE FROM todos WHERE tenant_id = ? AND conversation_id = ? AND done = 0", (tenant_id, conversation)
             )
@@ -184,6 +237,13 @@ def cmd_add(
             "VALUES (?, ?, ?, 0, ?, ?, ?, ?)",
             (todo_id, tenant_id, valid, now, now, note, conversation),
         )
+        if due is not None:
+            conn.execute("UPDATE todos SET due_date = ? WHERE tenant_id = ? AND id = ?", (due, tenant_id, todo_id))
+        if kept is not None:
+            conn.execute(
+                "UPDATE todos SET position = ?, low_priority = ? WHERE tenant_id = ? AND id = ?",
+                (kept["position"], kept["low_priority"], tenant_id, todo_id),
+            )
         conn.execute(
             "DELETE FROM todos WHERE tenant_id = ? AND id NOT IN ("
             "SELECT id FROM todos WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?)",
@@ -193,13 +253,19 @@ def cmd_add(
 
 
 def cmd_list(conn: sqlite3.Connection, tenant_id: str) -> None:
+    # Without the column (server not updated yet) the list still works, undated.
+    due = "due_date" if _has_due_date(conn) else "NULL AS due_date"
+    low = "low_priority" if _has_order(conn) else "0 AS low_priority"
     rows = conn.execute(
-        "SELECT id, text, done FROM todos WHERE tenant_id = ? ORDER BY created_at ASC, rowid ASC",
+        f"SELECT id, text, done, {due}, {low} FROM todos WHERE tenant_id = ? ORDER BY created_at ASC, rowid ASC",
         (tenant_id,),
     ).fetchall()
     for row in rows:
         status = "done" if row["done"] else "todo"
-        print(f"{row['id']}  [{status}]  {row['text']}")
+        suffix = f"  due:{row['due_date']}" if row["due_date"] else ""
+        if row["low_priority"]:
+            suffix += "  low-priority"
+        print(f"{row['id']}  [{status}]  {row['text']}{suffix}")
 
 
 def _settle_next_action(conn: sqlite3.Connection, tenant_id: str, tid: str, now: str) -> None:
@@ -261,12 +327,39 @@ def cmd_clear_done(conn: sqlite3.Connection, tenant_id: str) -> None:
     print(f"removed {cur.rowcount}")
 
 
+def cmd_set(
+    conn: sqlite3.Connection, tenant_id: str, todo_id: str | None, text: str | None,
+    day: str | None, clear_date: bool, new_text: str | None, low: bool | None = None,
+) -> None:
+    """Change one to-do's date, words and/or priority."""
+    changes: dict[str, str | int | None] = {}
+    if low is not None:
+        if not _has_order(conn):
+            fail("to-do priority is not available yet: restart the voice-inbox server so it updates its database")
+        changes["low_priority"] = int(low)
+        changes["position"] = None
+    if day is not None or clear_date:
+        _require_due_date(conn)
+        changes["due_date"] = None if clear_date else _parse_due_date(day or "")
+    if new_text is not None:
+        changes["text"] = _validate_short_text(new_text)
+    if not changes:
+        fail("nothing to change: give --date, --clear-date, --new-text, --low or --normal")
+    tid = _resolve_target_id(conn, tenant_id, todo_id, text)
+    changes["updated_at"] = now_iso()
+    columns = ", ".join(f"{name} = ?" for name in changes)
+    with conn:
+        conn.execute(f"UPDATE todos SET {columns} WHERE tenant_id = ? AND id = ?", (*changes.values(), tenant_id, tid))
+    print(f"updated {tid}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Manage voice-inbox operator to-dos.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_add = sub.add_parser("add", help="Add a to-do item")
     p_add.add_argument("--text", required=True, help=f"The to-do itself, at most {TODO_SHORT_MAX} characters (two lines on a phone)")
+    p_add.add_argument("--date", help="Calendar day for the to-do, YYYY-MM-DD (give every to-do that belongs to a day its date here, never write the date into the text)")
     p_add.add_argument("--note", help="Longer detail, shown when the to-do is opened")
     p_add.add_argument("--conversation", help="Conversation id to open on tap (instead of --note)")
 
@@ -283,6 +376,19 @@ def build_parser() -> argparse.ArgumentParser:
         grp.add_argument("--text", help="Exact to-do text")
 
     sub.add_parser("clear-done", help="Delete all completed operator to-dos")
+
+    p_set = sub.add_parser("set", help="Change a to-do's date or words")
+    grp = p_set.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--id", help="To-do id (td-...)")
+    grp.add_argument("--text", help="Exact current to-do text")
+    dates = p_set.add_mutually_exclusive_group()
+    dates.add_argument("--date", help="Calendar day YYYY-MM-DD (give every to-do that belongs to a day its date here, never write the date into the text)")
+    dates.add_argument("--clear-date", action="store_true", help="Remove the to-do's date")
+    p_set.add_argument("--new-text", help=f"New words, at most {TODO_SHORT_MAX} characters")
+    priority = p_set.add_mutually_exclusive_group()
+    priority.add_argument("--low", dest="low", action="store_true", default=None, help="Lower priority: keep this undated to-do at the end")
+    priority.add_argument("--normal", dest="low", action="store_false", help="Back to normal priority")
+
     return parser
 
 
@@ -293,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         tenant_id = resolve_operator_tenant(conn)
         if args.cmd == "add":
-            cmd_add(conn, tenant_id, args.text, args.note, args.conversation)
+            cmd_add(conn, tenant_id, args.text, args.note, args.conversation, args.date)
         elif args.cmd == "list":
             cmd_list(conn, tenant_id)
         elif args.cmd == "done":
@@ -304,6 +410,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd_delete(conn, tenant_id, args.id, args.text)
         elif args.cmd == "clear-done":
             cmd_clear_done(conn, tenant_id)
+        elif args.cmd == "set":
+            cmd_set(conn, tenant_id, args.id, args.text, args.date, args.clear_date, args.new_text, args.low)
     finally:
         conn.close()
     return 0

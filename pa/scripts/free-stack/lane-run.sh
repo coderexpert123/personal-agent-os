@@ -2,6 +2,20 @@
 # runs with early stops, and reading a brief's final verdict. Sourced, never executed.
 # The verdict readers call ratelimited() and declared_report() of the sourcing runner.
 
+# Helpers get no saved password (operator 2026-12-29): a lane started from a conversation inherits the
+# assistant's whole secrets.env, and `pa hop` passes its environment on. Same name rule as worker-exec's
+# CREDENTIAL_NAME_RE. Kept: the two keys the Claude wrappers log in and search with (without them zclaude
+# loads all of secrets.env itself), and limits such as CLAUDE_CODE_MAX_OUTPUT_TOKENS.
+LANE_CREDENTIAL_RE='KEY|TOKEN|SECRET|PASS|CREDENTIAL|PRIVATE'
+lane_drop_credentials() {
+  local n
+  for n in $(compgen -e | grep -iE "$LANE_CREDENTIAL_RE"); do
+    case "$n" in ZHIPU_API_KEY|TAVILY_API_KEY|*_TOKENS) ;; *) unset "$n" 2>/dev/null;; esac
+  done
+  return 0
+}
+lane_drop_credentials
+
 pid_alive() { # $1 = pid; /proc where it exists (Git Bash MSYS pids), else kill -0 (macOS has no /proc)
   [ -n "${1:-}" ] || return 1
   if [ -d /proc/self ]; then [ -d "/proc/$1" ]; else kill -0 "$1" 2>/dev/null; fi
@@ -19,9 +33,8 @@ lane_net_bytes() { # "<pid> <bytes received>" per TCP socket; nothing where neit
   if command -v ss >/dev/null 2>&1; then
     ss -tinp 2>/dev/null | awk '/^[^ \t]/ {pid=0; if (match($0, /pid=[0-9]+/)) pid=substr($0, RSTART+4, RLENGTH-4); print pid, 0; next}
       match($0, /bytes_received:[0-9]+/) {print pid, substr($0, RSTART+15, RLENGTH-15)}'
-  else # macOS: the header names two-word address columns, so data columns sit two to the left
-    netstat -anvb -p tcp 2>/dev/null | awk '/process:pid/ {for (i=1;i<=NF;i++) if ($i=="rxbytes") c=i-2; next}
-      c && /^tcp/ {pid=0; for (i=c;i<=NF;i++) if ($i ~ /:[0-9]+$/) {pid=$i; sub(/.*:/, "", pid); break}; print pid, $c}'
+  else # macOS: nettop rows are "<name>.<pid>,<bytes>,". Not netstat: `netstat -p tcp` listed no rows at all on 2026-12-29
+    nettop -P -L 1 -x -n -J bytes_in 2>/dev/null | awk -F, 'NR>1 && NF>2 {pid=$(NF-2); sub(/.*\./, "", pid); print pid, $(NF-1)}'
   fi
 }
 lane_signs() { # $1 = pid; "<pids> <CPU seconds> <bytes received>" of it and everything below it; '' where this system cannot say

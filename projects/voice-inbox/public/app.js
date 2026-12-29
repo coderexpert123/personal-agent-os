@@ -257,8 +257,20 @@ const INPUT_KINDS = ['secret', 'text', 'choice', 'oauth', 'file', 'confirm', 'fo
 // v417: This app offers Android 2.1.78 (notes in releases.html): notes stay usable while live mode works, double tap zoom, Hey buddy hears better (app.js, sw.js).
 // v418: This app offers Android 2.1.79 (notes in releases.html): what is said after Hey buddy is heard from across the room (app.js, sw.js).
 // v419: the page no longer redraws while you control a live screen, so the keyboard stays open (vi-c3a3c7b73d7c) (live-pane.js, app.js, sw.js).
-// v420: This app offers Android 2.1.80 (notes in releases.html): after Hey buddy it stays on for a minute of quiet instead of 12 seconds, and does not close while you are speaking (app.js, sw.js).
-const SHELL_VERSION = 'v420';
+// v420: This app offers Android 2.1.80 (notes in releases.html): after Hey buddy it stays on for a minute (app.js, sw.js).
+// v421: a computer's screen can be scrolled, dragged, double-clicked and right-clicked from the phone at any zoom, with a trackpad mode and a row of laptop keys (vi-9de186bd1afc) (live-pane.js, styles.css, app.js, sw.js).
+// v422: the laptop controls also work in a Chrome tab, modifiers combine and can stay on, and the phone's clipboard can be sent (vi-9de186bd1afc) (live-pane.js, styles.css, app.js, sw.js).
+// v423: from the phone, taps, keys, text and drags reach the computer in the order they were made, corrections by the phone keyboard are followed, and a finger beside the picture no longer changes a tap (vi-9de186bd1afc) (live-pane.js, app.js, sw.js).
+// v424: reopening a conversation no longer shows its whole history expanded: turns older than the ones first loaded fold by when you last viewed it (app.js, sw.js).
+// v425: from the phone, text the computer never got no longer makes a later correction or Backspace delete what stands before it, a word goes on after Tab or a tap, and a refused drag release is sent again (vi-9de186bd1afc) (live-pane.js, app.js, sw.js).
+// v426: a live screen shows also when several messages are answered together (vi-3970bbe90752) (live-pane.js, app.js, sw.js).
+// v427: a to-do can have a date: the list sorts by it, and it can be set or cleared in the app (app.js, styles.css, sw.js).
+// v428: the control that removes a to-do's date reads Clear, so it is not mistaken for delete.
+// v429: a to-do's date sits on the same row as its words, shortened, and the words get the width.
+// v430: undated to-dos can be dragged into your own order or sent to the end as lower priority.
+// v431: the to-do list shows its top three; View all opens the rest.
+const SHELL_VERSION = 'v431';
+
 /** WP-5 recap pagination: folded earlier turns render in pages of this size. */
 const RECAP_PAGE = 10;
 
@@ -1275,6 +1287,7 @@ function clearSession() {
   // session and a switch of account all pass here, and the text typed under
   // the last account must never reach the next one.
   if (typeof todoDraft === 'string') todoDraft = '';
+  if (typeof todoDraftDate === 'string') todoDraftDate = '';
   if (typeof todoRenderedSig !== 'undefined') todoRenderedSig = null;
 }
 
@@ -1286,23 +1299,26 @@ const TODO_TEXT_MAX = 500;
 const TODO_MAX = 200;
 /** `shortMax` is what fits two lines of a phone row, as the server says it; 0
  *  until a server that can link to-dos to conversations has answered. */
-const todoState = { loaded: false, items: [], shortMax: 0 };
+const todoState = { loaded: false, items: [], shortMax: 0, dueDates: false, ordering: false };
 let todoMigrationPromise = null;
 /** What the operator has in the add field and has not added yet — typed or
  *  dictated. The card is rebuilt whenever the list changes, and the field with
  *  it, so the text lives here and every rebuild puts it back. */
 let todoDraft = '';
+/** The day picked in the add row for the next to-do (YYYY-MM-DD, '' = none). */
+let todoDraftDate = '';
 /** What the card on the page was built from, as todoSignature() text (null
  *  until one is built). */
 let todoRenderedSig = null;
+let todoDragging = false;
 
 /** Everything the card's markup depends on: the rows, whether the list has
  *  loaded, the two view states (collapsed, show-all), and whether the main
  *  recorder is busy (the add row's record button exists only when it is not). */
 function todoSignature() {
-  const rows = (Array.isArray(todoState.items) ? todoState.items : []).map((t) => [t.id, t.text, t.done, t.note || '', t.conversationId || '', t.conversationTitle || '']);
+  const rows = (Array.isArray(todoState.items) ? todoState.items : []).map((t) => [t.id, t.text, t.done, t.dueDate || '', t.position ?? '', !!t.lowPriority, t.note || '', t.conversationId || '', t.conversationTitle || '']);
   const mainRecorderBusy = typeof state !== 'undefined' && !!state.capture;
-  return JSON.stringify([rows, todoState.loaded, todoCollapsedPref(), todoShowAll, mainRecorderBusy]);
+  return JSON.stringify([rows, todoState.loaded, todoCollapsedPref(), todoShowAll, todoLocalDay(), todoState.dueDates, todoState.ordering, todoDraftDate, mainRecorderBusy]);
 }
 
 function renderTodoStripIntoDom() {
@@ -1312,7 +1328,9 @@ function renderTodoStripIntoDom() {
   // Every inbox event asks the app to refresh. A refresh that brings the app
   // no change must not touch the card: the text being typed or dictated, the
   // keyboard focus and a recording in flight all live in its nodes.
-  if (todoRenderedSig === todoSignature()) return;
+  // A row rebuilt under the finger never gets its release: only a drag whose
+  // row is still on the page holds the card back.
+  if ((typeof todoDragging !== 'undefined' && todoDragging && todoDragging.isConnected !== false) || todoRenderedSig === todoSignature()) return;
   for (const sec of sections) {
     if (sec && typeof sec.replaceWith === 'function') sec.replaceWith(renderTodoSection());
   }
@@ -1324,6 +1342,9 @@ async function fetchTodos() {
     if (res && res.ok && Array.isArray(res.todos)) {
       todoState.items = res.todos;
       todoState.shortMax = Number(res.short_max) || 0;
+      todoState.ordering = res.has_todo_order === true;
+      // An older server says nothing about dates: offer no date controls then.
+      todoState.dueDates = res.has_due_dates === true || res.todos.some((t) => t && Object.prototype.hasOwnProperty.call(t, 'dueDate'));
       todoState.loaded = true;
       renderTodoStripIntoDom();
       return true;
@@ -1332,22 +1353,25 @@ async function fetchTodos() {
   return false;
 }
 
-function addTodo(text) {
+function addTodo(text, dueDate) {
   const trimmed = String(text || '').trim();
   if (!trimmed || trimmed.length > TODO_TEXT_MAX) return false;
   const tokenBefore = getToken();
   const tempId = 'temp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
   const now = new Date().toISOString();
-  // A new to-do joins the end of the open items. Behind the fold it would be
-  // out of sight, as if the add had failed: unfold the list when it lands there.
-  if (!todoShowAll && todoState.items.filter((t) => !t.done).length + 1 > TODO_VISIBLE_ROWS) todoShowAll = true;
-  todoState.items = todoState.items.concat([{ id: tempId, text: trimmed, done: false, createdAt: now, updatedAt: now }]).slice(-TODO_MAX);
+  const due = todoState.dueDates && isTodoDay(dueDate) ? dueDate : null;
+  const row = { id: tempId, text: trimmed, done: false, createdAt: now, updatedAt: now, dueDate: due };
+  const next = todoState.items.concat([row]).slice(-TODO_MAX);
+  // Only a tap on "View all" opens the rest. A new row that lands behind the
+  // fold is announced instead, so the add does not look failed.
+  if (!todoShowAll && orderTodos(next, todoLocalDay()).indexOf(row) >= TODO_VISIBLE_ROWS) showNotice('To-do added. Tap View all to see it.');
+  todoState.items = next;
   renderTodoStripIntoDom();
   todoBringIntoView(tempId);
   api('/todos', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: trimmed }),
+    body: JSON.stringify(due ? { text: trimmed, due_date: due } : { text: trimmed }),
   }).then((res) => {
     if (!res || !res.ok || !res.todo) throw new Error('bad response');
     const idx = todoState.items.findIndex((t) => t.id === tempId);
@@ -1368,6 +1392,7 @@ function addTodo(text) {
     // the account that typed it and must never reach the next one.
     if (tokenBefore && getToken() === tokenBefore && !String(todoDraft).trim()) {
       todoDraft = trimmed;
+      if (due) todoDraftDate = due;
       // A refresh may have rebuilt the card while the save was in flight, so
       // the list reads as unchanged: make sure the card is built with the words.
       todoRenderedSig = null;
@@ -1425,7 +1450,9 @@ function updateTodo(id, patch) {
     todoState.items = todoState.items.map((t) => (t.id === id ? todo : t));
     renderTodoStripIntoDom();
   };
-  put({ ...before, ...patch });
+  // The request says due_date, a row says dueDate.
+  const { due_date: due, low_priority: low, ...local } = patch;
+  put({ ...before, ...local, ...(due === undefined ? {} : { dueDate: due }), ...(low === undefined ? {} : { lowPriority: low }) });
   api('/todos/' + encodeURIComponent(id), {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
@@ -2074,6 +2101,7 @@ function placeOpenState(id) {
     an: list(state.expandedAnswers), or: list(state.expandedOriginals), ga: list(state.glanceAutoOpened),
     rc: state.expandedRecaps.has(id), rp: state.recapPaging.get(id) || null,
     ff: state.foldOpen && state.foldOpen.ids ? state.foldOpen.ids : null, fv: state.foldOpenViewedAt || null,
+    fw: (state.foldOpen && state.foldOpen.from) || null,
   };
   const st = notesPanelEl ? notesSheetState : null;
   if (st && String(st.convId) === String(id)) {
@@ -2101,7 +2129,7 @@ function listPlaceApplyOpen(id) {
   if (o.rc === true) state.expandedRecaps.add(id);
   if (o.rp && (o.rp.mode === 'head' || o.rp.mode === 'tail') && o.rp.shown > 0) state.recapPaging.set(id, { mode: o.rp.mode, shown: o.rp.shown });
   if (Array.isArray(o.ff)) {
-    state.foldOpen = { ids: o.ff.filter((x) => typeof x === 'string') };
+    state.foldOpen = { ids: o.ff.filter((x) => typeof x === 'string'), from: typeof o.fw === 'string' ? o.fw : null };
     state.foldOpenViewedAt = typeof o.fv === 'string' ? o.fv : null;
   }
 }
@@ -6682,7 +6710,7 @@ function doSignOut() {
   // Todos are server-side and tenant-scoped: drop the cache so the next
   // account's first poll refetches its own list. typeof-guarded so source-pin
   // sandboxes that slice this function without todoState stay green.
-  if (typeof todoState === 'object' && todoState) { todoState.loaded = false; todoState.items = []; }
+  if (typeof todoState === 'object' && todoState) { todoState.loaded = false; todoState.items = []; todoState.dueDates = false; todoState.ordering = false; }
   if (typeof todoMigrationPromise !== 'undefined') todoMigrationPromise = null;
   showLogin('Signed out.');
 }
@@ -7753,8 +7781,8 @@ function readyBulkBar(rows) {
     }, 'Select'));
 }
 
-/** Rows shown before a long list folds behind "Show all N". */
-const TODO_VISIBLE_ROWS = 5;
+/** Rows shown before a long list folds behind "View all N". */
+const TODO_VISIBLE_ROWS = 3;
 /** The fold's own state: memory only, so it survives re-renders, not reloads. */
 let todoShowAll = false;
 /** The section's collapsed state is a UI preference under its own key — never
@@ -7787,19 +7815,191 @@ function todoRefocus(selector) {
   if (next && typeof next.focus === 'function') next.focus({ preventScroll: true });
 }
 
+/** The phone's own calendar day as YYYY-MM-DD. Never toISOString: that is the
+ *  UTC day, which in India is still yesterday before 05:30. */
+function todoLocalDay(now) {
+  const d = now || new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+function isTodoDay(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+/** The list's order: open to-dos dated before today (oldest day first), then
+ *  today's and undated ones as they came, then later days (nearest first),
+ *  then the done ones as they came. */
+function todoPlace(t) {
+  return typeof t.position === 'number' ? t.position : (Date.parse(t.createdAt) || 0);
+}
+
+/** The position that puts row `id` at index `to` of its block (the rows it
+ *  can be ordered among, in the order shown). */
+function todoPositionAt(block, id, to) {
+  const rest = block.filter((t) => t.id !== id);
+  const at = Math.max(0, Math.min(to, rest.length));
+  const before = rest[at - 1];
+  const after = rest[at];
+  if (before && after) return (todoPlace(before) + todoPlace(after)) / 2;
+  if (before) return todoPlace(before) + 1000;
+  return after ? todoPlace(after) - 1000 : null;
+}
+
+/** The open rows a to-do is ordered among: the low-priority ones, or the top
+ *  group (undated and today's). */
+function todoBlock(todo) {
+  const today = todoLocalDay();
+  return orderTodos(todoState.items, today).filter((t) => !t.done && (todo.lowPriority
+    ? !!t.lowPriority && !isTodoDay(t.dueDate)
+    : (isTodoDay(t.dueDate) ? t.dueDate === today : !t.lowPriority)));
+}
+
+function moveTodoTo(todo, to) {
+  const block = todoBlock(todo);
+  if (block.findIndex((t) => t.id === todo.id) === to) return;
+  const position = todoPositionAt(block, todo.id, to);
+  if (position !== null) updateTodo(todo.id, { position });
+}
+
+/** The choices behind an undated row's handle. */
+function openTodoMoveSheet(todo) {
+  if (sheetEl) closeSheet();
+  sheetTrigger = document.activeElement;
+  const at = todoBlock(todo).findIndex((t) => t.id === todo.id);
+  const row = (label, run) => h('button', { class: 'menu-row', type: 'button', onclick: () => { closeSheet(); run(); } },
+    h('span', {}, label));
+  scrimEl = h('div', { class: 'scrim' });
+  scrimEl.addEventListener('click', closeSheet);
+  sheetEl = h('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Move to-do', tabindex: '-1' },
+    h('div', { class: 'pill-row' }, h('span', { class: 'pill' }, 'Move to-do')),
+    h('p', { class: 'todo-sheet-hint' }, todo.text),
+    row('Move to top', () => moveTodoTo(todo, 0)),
+    row('Move up', () => moveTodoTo(todo, at - 1)),
+    row('Move down', () => moveTodoTo(todo, at + 1)),
+    todo.lowPriority
+      ? row('Normal priority', () => updateTodo(todo.id, { low_priority: false, position: null }))
+      : row('Lower priority (send to end)', () => updateTodo(todo.id, { low_priority: true, position: Date.now() })));
+  document.body.append(scrimEl, sheetEl);
+  armSheetKeyboard();
+  sheetEl.focus();
+}
+
+/** An undated row's handle: drag it to place the row, tap it for the choices.
+ *  The card is not redrawn while a drag is on (todoDragging). */
+function todoMoveHandle(todo) {
+  let drag = null;
+  let dragged = false; // the last press moved the row, so its click is not a tap
+  const rowsOf = (li) => {
+    const ids = todoBlock(todo).map((t) => t.id);
+    return Array.from(li.parentNode.children).filter((el) => ids.includes(el.getAttribute('data-todo-id')));
+  };
+  const finish = () => {
+    const d = drag;
+    drag = null;
+    todoDragging = false;
+    if (d) { d.li.style.transform = ''; d.li.classList.remove('todo-dragging'); }
+    return d;
+  };
+  return h('button', {
+    class: 'todo-move', type: 'button', 'aria-label': 'Move this to-do', title: 'Drag to reorder',
+    onpointerdown: (e) => {
+      drag = { li: e.currentTarget.closest('li'), y: e.clientY, moved: false };
+      dragged = false;
+      todoDragging = drag.li;
+      e.currentTarget.setPointerCapture(e.pointerId);
+    },
+    onpointermove: (e) => {
+      if (!drag) return;
+      const dy = e.clientY - drag.y;
+      if (!drag.moved && Math.abs(dy) < 6) return;
+      drag.moved = true;
+      drag.li.classList.add('todo-dragging');
+      drag.li.style.transform = 'translateY(' + dy + 'px)';
+    },
+    onpointerup: (e) => {
+      if (!drag) return;
+      const others = rowsOf(drag.li).filter((el) => el !== drag.li);
+      const to = others.filter((el) => { const r = el.getBoundingClientRect(); return r.top + r.height / 2 < e.clientY; }).length;
+      const d = finish();
+      // A tap is left to the click event: a sheet opened here would sit under
+      // the finger's own click on a phone, and its scrim would close it.
+      if (!d.moved) return;
+      dragged = true;
+      moveTodoTo(todo, to);
+      renderTodoStripIntoDom();
+    },
+    onpointercancel: () => { finish(); renderTodoStripIntoDom(); },
+    // A tap or a keyboard press; a drag (handled above) is neither.
+    onclick: (e) => {
+      e.stopPropagation();
+      if (dragged && e.detail) return;
+      openTodoMoveSheet(todo);
+      renderTodoStripIntoDom(); // anything that arrived while the finger was down
+    },
+  }, strokeIcon(16, 'currentColor', ['M5 9h14', 'M5 15h14']));
+}
+
+function orderTodos(items, today) {
+  const day = (t) => (isTodoDay(t.dueDate) ? t.dueDate : '');
+  const byDay = (a, b) => day(a).localeCompare(day(b));
+  const byPlace = (a, b) => todoPlace(a) - todoPlace(b);
+  const low = (t) => !day(t) && !!t.lowPriority;
+  const open = items.filter((t) => !t.done);
+  return [
+    ...open.filter((t) => day(t) && day(t) < today).sort(byDay),
+    ...open.filter((t) => !low(t) && (!day(t) || day(t) === today)).sort(byPlace),
+    ...open.filter((t) => day(t) > today).sort(byDay),
+    ...open.filter(low).sort(byPlace),
+    ...items.filter((t) => t.done),
+  ];
+}
+
+/** 'Today' or '30 Dec', short so it sits on the to-do's own row; the year only
+ *  for a day more than about six months away; '' for no date. */
+function todoDateLabel(dueDate, today) {
+  if (!isTodoDay(dueDate)) return '';
+  if (dueDate === today) return 'Today';
+  const [y, m, d] = dueDate.split('-').map(Number);
+  const month = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][m - 1];
+  const far = Math.abs(Date.parse(dueDate) - Date.parse(today)) > 183 * 86400000;
+  return d + ' ' + month + (far ? ' ' + y : '');
+}
+
+/** A tap target with the phone's own date picker over it: the words of the
+ *  date when there are some, else a calendar. */
+function todoDateControl(value, words, name, onPick) {
+  const input = h('input', { class: 'todo-date-input', type: 'date', 'aria-label': name });
+  input.value = value || '';
+  // A phone opens the picker on tap by itself; a desktop browser has to be asked.
+  input.addEventListener('click', () => { try { input.showPicker(); } catch { /* already open, or unsupported */ } });
+  input.addEventListener('change', () => onPick(input.value));
+  return h('label', { class: 'todo-date' + (words ? ' has-words' : ''), title: name },
+    words ? h('span', { class: 'todo-date-words' }, words)
+      : strokeIcon(18, 'currentColor', ['M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z', 'M16 3v4', 'M8 3v4', 'M3 11h18']),
+    input);
+}
+
+/** The x beside a picked date. */
+function todoDateClear(onClear) {
+  return h('button', {
+    class: 'todo-date-clear', type: 'button', 'aria-label': 'Clear date', title: 'Clear date', onclick: onClear,
+  }, 'Clear');
+}
+
 /**
  * To-do section renderer — tenant-scoped server-backed list shown at the
  * top of the inbox. Allows adding, completing, and removing items.
  *
  * One quiet card in the Notes panel's idiom (vi-1eda1eb2e7b2): a header row
  * with the count and a collapse toggle, then a vertical checklist — open
- * items first, done ones below — and the compose row under it.
+ * items in date order (orderTodos), done ones below — and the compose row.
  */
 function renderTodoSection() {
   const todos = todoState.items;
+  const today = todoLocalDay();
+  const ordered = orderTodos(todos, today);
   const openItems = todos.filter((t) => !t.done);
   const doneItems = todos.filter((t) => t.done);
-  const ordered = openItems.concat(doneItems);
   const activeCount = openItems.length;
   const doneCount = doneItems.length;
   const collapsed = todoCollapsedPref();
@@ -7838,7 +8038,7 @@ function renderTodoSection() {
   container.append(header);
   if (collapsed) { todoRenderedSig = todoSignature(); return container; }
 
-  // The checklist: open items in their existing order, then the done ones.
+  // The checklist: open items by date, then the done ones.
   const list = h('ul', { class: 'todo-list', role: 'list' });
   if (ordered.length === 0) {
     list.append(h('li', { class: 'todo-empty' }, 'Nothing to do. Add one below.'));
@@ -7846,7 +8046,15 @@ function renderTodoSection() {
   const folded = !todoShowAll && ordered.length > TODO_VISIBLE_ROWS;
   const visible = folded ? ordered.slice(0, TODO_VISIBLE_ROWS) : ordered;
   for (const todo of visible) {
-    const li = h('li', { class: 'todo-item' + (todo.done ? ' todo-done' : ''), 'data-todo-id': todo.id },
+    // The row has its own date control: a to-do made from a conversation opens
+    // that conversation on tap, so its date cannot wait for the sheet.
+    const words = todoDateLabel(todo.dueDate, today);
+    const overdue = !!words && !todo.done && todo.dueDate < today;
+    const datable = todoState.dueDates && !String(todo.id).startsWith('temp-');
+    const dateControl = datable
+      ? todoDateControl(todo.dueDate, words, overdue ? 'Overdue, change date' : (words ? 'Change date' : 'Set a date'), (value) => updateTodo(todo.id, { due_date: value || null }))
+      : (words ? h('span', { class: 'todo-date-words' }, words) : null);
+    const li = h('li', { class: 'todo-item' + (todo.done ? ' todo-done' : '') + (words ? ' has-due' : '') + (overdue ? ' overdue' : '') + (todo.lowPriority && !words && !todo.done ? ' todo-low' : ''), 'data-todo-id': todo.id },
       h('button', {
         class: 'todo-toggle', type: 'button', role: 'checkbox',
         'aria-checked': todo.done ? 'true' : 'false',
@@ -7868,6 +8076,9 @@ function renderTodoSection() {
       todo.conversationId
         ? h('span', { class: 'todo-mark', role: 'img', 'aria-label': 'Opens its conversation' }, strokeIcon(16, 'currentColor', ['M9 6l6 6-6 6']))
         : (todo.note ? h('span', { class: 'todo-mark', role: 'img', 'aria-label': 'Has a note' }, notesIcon(16, 'currentColor')) : null),
+      // The date sits on the to-do's own row; the phone's picker changes or clears it.
+      dateControl,
+      todoState.ordering && !todo.done && !todo.dueDate && !String(todo.id).startsWith('temp-') ? todoMoveHandle(todo) : null,
       h('button', {
         class: 'todo-delete', type: 'button',
         'aria-label': 'Delete this to-do', title: 'Delete',
@@ -7884,7 +8095,7 @@ function renderTodoSection() {
       h('button', {
         class: 'todo-more-btn', type: 'button',
         onclick: () => { todoShowAll = !todoShowAll; renderTodoStripIntoDom(); todoRefocus('.todo-more-btn'); },
-      }, todoShowAll ? 'Show less' : 'Show all ' + ordered.length)));
+      }, todoShowAll ? 'Show less' : 'View all ' + ordered.length)));
   }
 
   // Add row: the Notes compose idiom — a pill field with optional mic button + round accent button.
@@ -7898,6 +8109,13 @@ function renderTodoSection() {
     class: 'todo-submit', type: 'button', 'aria-label': 'Add to-do', disabled: !todoDraft.trim(),
   }, todoPlusIcon(24, 'currentColor'));
 
+  // Adding takes the picked day with it, and the next to-do starts undated.
+  const addPicked = (value) => {
+    const day = todoDraftDate;
+    todoDraftDate = '';
+    addTodo(value, day);
+  };
+
   // Mic: dictate a to-do with the same recorder the Notes add field uses. With
   // the box empty the dictated to-do goes straight onto the list; with text
   // already typed, the take completes that text in the box for review.
@@ -7908,8 +8126,8 @@ function renderTodoSection() {
     // may be detached: read the field that is in the page now.
     const live = typeof document !== 'undefined' && document.querySelector
       ? document.querySelector('.todo-section .todo-input') : null;
-    if (!live) { addTodo(said.slice(0, TODO_TEXT_MAX)); return; } // section folded away: keep the take
-    if (!live.value.trim()) { todoDraft = ''; addTodo(said.slice(0, TODO_TEXT_MAX)); return; } // empty box: no check needed
+    if (!live) { addPicked(said.slice(0, TODO_TEXT_MAX)); return; } // section folded away: keep the take
+    if (!live.value.trim()) { todoDraft = ''; addPicked(said.slice(0, TODO_TEXT_MAX)); return; } // empty box: no check needed
     live.value = (live.value.trim() + ' ' + said).slice(0, TODO_TEXT_MAX);
     todoDraft = live.value;
     const liveSubmit = document.querySelector('.todo-section .todo-submit');
@@ -7923,7 +8141,7 @@ function renderTodoSection() {
     const value = input.value.trim();
     if (!value) return;
     todoDraft = '';
-    addTodo(value);
+    addPicked(value);
     input.value = '';
     submit.disabled = true;
   };
@@ -7932,9 +8150,21 @@ function renderTodoSection() {
   submit.addEventListener('click', add);
   // div.todo-field holds the input + (when rec exists) rec.btn + rec.status.
   const fieldDiv = h('div', { class: 'todo-field' + (rec ? ' has-rec' : '') }, input, rec ? rec.btn : null, rec ? rec.status : null);
-  const addRow = h('div', { class: 'todo-add' }, fieldDiv, submit);
+  const pickDay = (value) => {
+    todoDraftDate = value;
+    renderTodoStripIntoDom();
+  };
+  const addDate = todoState.dueDates
+    ? todoDateControl(todoDraftDate, '', 'Date for the new to-do', pickDay) : null;
+  if (addDate && todoDraftDate) addDate.className += ' picked';
+  const addRow = h('div', { class: 'todo-add' }, fieldDiv, addDate, submit);
 
   container.append(list, addRow);
+  if (todoState.dueDates && todoDraftDate) {
+    container.append(h('div', { class: 'todo-add-date' },
+      h('span', { class: 'todo-date-words' }, 'For ' + todoDateLabel(todoDraftDate, today)),
+      todoDateClear(() => pickDay(''))));
+  }
   todoRenderedSig = todoSignature();
   return container;
 }
@@ -7973,6 +8203,15 @@ function openTodoSheet(todo, link) {
     class: 'field', rows: '4', maxlength: '2000', placeholder: 'Add a note', 'aria-label': 'Note',
   });
   if (note) note.value = todo.note || '';
+  // Making a to-do again for a conversation replaces the open one: start from its date.
+  const held = link ? (todoState.items.find((t) => !t.done && t.conversationId === link.conversation_id) || {}).dueDate : todo.dueDate;
+  const date = todoState.dueDates
+    ? h('input', { class: 'field todo-sheet-date', type: 'date', 'aria-label': 'Date' }) : null;
+  if (date) date.value = held || '';
+  const dateRow = date ? h('div', { class: 'todo-sheet-date-row' },
+    h('span', { class: 'todo-sheet-hint' }, 'Date'),
+    date,
+    h('button', { class: 'act act-quiet', type: 'button', onclick: () => { date.value = ''; } }, 'Clear date')) : null;
   const cancel = h('button', {
     class: 'act act-quiet icon-btn', type: 'button', 'aria-label': 'Cancel', title: 'Cancel', onclick: closeSheet,
   }, crossIcon(18, 'currentColor'));
@@ -7983,8 +8222,10 @@ function openTodoSheet(todo, link) {
       const value = text.value.trim().replace(/\s+/g, ' ');
       if (!value) { showNotice('The to-do cannot be empty.'); text.focus(); return; }
       closeSheet();
-      if (link) saveLinkedTodo(link, value);
-      else updateTodo(todo.id, { text: value, note: note.value.trim() || null });
+      // Left out = the server keeps the date it has; null = clear it.
+      const due = date && (date.value || held) ? date.value || null : undefined;
+      if (link) saveLinkedTodo(link, value, due);
+      else updateTodo(todo.id, { text: value, note: note.value.trim() || null, ...(date ? { due_date: date.value || null } : {}) });
     },
   }, link ? 'Add to-do' : 'Save');
   const label = link ? 'Make it a to-do' : 'To-do';
@@ -7992,7 +8233,7 @@ function openTodoSheet(todo, link) {
   scrimEl.addEventListener('click', closeSheet);
   sheetEl = h('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': label, tabindex: '-1' },
     h('div', { class: 'pill-row' }, h('span', { class: 'pill' }, label)),
-    text, hint, note,
+    text, hint, note, dateRow,
     h('div', { class: 'act-row' }, save, cancel));
   document.body.append(scrimEl, sheetEl);
   armSheetKeyboard();
@@ -8035,12 +8276,12 @@ function todoMenuRow(conv) {
   }, checkIcon(18, 'currentColor'), h('span', {}, 'Make it a to-do'));
 }
 
-async function saveLinkedTodo(conv, text) {
+async function saveLinkedTodo(conv, text, dueDate) {
   try {
     await api('/todos', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, conversation_id: conv.conversation_id }),
+      body: JSON.stringify({ text, conversation_id: conv.conversation_id, ...(dueDate === undefined ? {} : { due_date: dueDate }) }),
     });
   } catch (e) {
     if (e && e.status === 401) return;
@@ -16816,7 +17057,12 @@ function conversationTurns(conv) {
   // turn added or answered while the page is open never moves into the bar.
   const foldHolder = conv.fold_open || null;
   const firstFoldPass = !!foldHolder && !foldHolder.ids;
-  if (firstFoldPass) foldHolder.ids = [];
+  if (firstFoldPass) {
+    foldHolder.ids = [];
+    // Where this open's turn list started: latest-first reads freeze the set
+    // over a window, and turns before it were never judged.
+    foldHolder.from = allTasks[0].task_id;
+  }
   const tailNodes = [];
   for (const task of allTasks.slice(end)) tailNodes.push(...renderTurnContent(task, conv, newestAnswered, { hideQuestion: !!task.system_turn }));
   if (!tasks.length) {
@@ -16859,7 +17105,10 @@ function conversationTurns(conv) {
   const viewStampMs = foldStamp ? Date.parse(foldStamp) : NaN;
   const foldTasks = [];
   const freshTasks = [];
-  for (const task of earlierTasks) {
+  // A record saved without the window start falls back to its first folded turn.
+  const windowStart = foldHolder ? (foldHolder.from || (foldHolder.ids || [])[0]) : null;
+  const windowAt = earlierTasks.findIndex((t) => t.task_id === windowStart);
+  for (const [at, task] of earlierTasks.entries()) {
     let seen = !(hasOpenSnap && !foldStamp);
     if (Number.isFinite(viewStampMs)) {
       const ts = Date.parse(task.updated_at || task.created_at || '');
@@ -16880,8 +17129,10 @@ function conversationTurns(conv) {
     // foldHolder.ids by refreshConversation, so being in the frozen set now
     // also means "count as seen" (it folds like the rest, never renders as a
     // newly added turn); a turn absent from the set still stays expanded.
+    // A turn before the frozen window (a restored open loading the whole
+    // history) keeps the view-stamp verdict above.
     if (foldHolder && !firstFoldPass) {
-      seen = foldHolder.ids.indexOf(task.task_id) !== -1;
+      seen = foldHolder.ids.indexOf(task.task_id) !== -1 || (at < windowAt && seen);
     }
     // An older answer being redone stays in view while the work runs.
     if (task.versions && ['done', 'failed', 'cancelled'].indexOf(task.state) === -1) seen = false;
@@ -23468,6 +23719,8 @@ window.VIPage.openSystem = function (focusId) {
 
 async function boot() {
   clientPerfInit();
+  // The to-do card names 'today': repaint it when the day turns. The signature makes a quiet minute free.
+  if (typeof renderTodoStripIntoDom === 'function') setInterval(renderTodoStripIntoDom, 60000);
   const root = viewRoot();
   if (root) root.className = 'view-root';
 

@@ -253,6 +253,38 @@ public final class DictationApiClient {
     return post(otherProfile(), path, json, readMs);
   }
 
+  /** The open profile is reached at its own address, not through the relay: quick hands needs that. */
+  boolean direct() {
+    Profile p = openProfile();
+    return p != null && p.directOrigin != null && !p.directOrigin.isEmpty()
+        && p.directOrigin.equals(p.originFor(p.lastPath));
+  }
+
+  /** postJson over a connection that is kept: the answer is read to its end and nothing is disconnected. */
+  String postKept(String key, String path, String json, int readMs) throws Exception {
+    Map<String, ?> all = context.getSharedPreferences(ProfileStore.PREFS, Context.MODE_PRIVATE).getAll();
+    Profile p = ProfileStore.find(ProfileStore.decode(all), key);
+    DictationTarget t = p == null ? null : new DictationTarget(p);
+    if (t == null || !t.signedIn()) return null;
+    if (t.base == null) throw new IllegalStateException("dictation profile has no origin");
+    HttpURLConnection conn = (HttpURLConnection) new URL(t.base + path).openConnection();
+    conn.setConnectTimeout(8000);
+    conn.setReadTimeout(readMs);
+    conn.setRequestMethod("POST");
+    conn.setRequestProperty("Authorization", "Bearer " + t.token);
+    conn.setRequestProperty("Content-Type", "application/json");
+    conn.setRequestProperty("Connection", "keep-alive");
+    conn.setDoOutput(true);
+    byte[] body = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    conn.setFixedLengthStreamingMode(body.length);
+    java.io.OutputStream out = conn.getOutputStream();
+    out.write(body);
+    out.close();
+    int code = conn.getResponseCode();
+    if (code != 200) throw new java.io.IOException("HTTP " + code);
+    return readAll(conn.getInputStream());
+  }
+
   private static String post(Profile open, String path, String json, int readMs) throws Exception {
     DictationTarget t = open == null ? null : new DictationTarget(open);
     if (t == null || !t.signedIn()) return null;

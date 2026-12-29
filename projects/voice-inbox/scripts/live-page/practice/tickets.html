@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lantern Theatre - Bookings</title>
+<style>
+body{font:16px/1.45 system-ui,sans-serif;margin:0;background:#f4f2ee;color:#222}main{max-width:900px;margin:0 auto;padding:20px}h1{font-size:24px;margin:0 0 12px}h2{font-size:18px;margin:0 0 8px}.card{background:#fff;border:1px solid #ddd;border-radius:10px;padding:14px;margin:0 0 12px}button,input,select{font:inherit;padding:7px 12px;border:1px solid #999;border-radius:7px;background:#fff}button{cursor:pointer;background:#1f5c4a;color:#fff;border-color:#1f5c4a}button:disabled{background:#ddd;border-color:#ccc;color:#666;cursor:default}dialog{border:1px solid #888;border-radius:12px;padding:20px}dialog::backdrop{background:#0006}label{display:inline-block;margin:0 12px 8px 0}.muted{color:#666}ul{list-style:none;padding:0;margin:0}li{padding:6px 0;border-bottom:1px solid #eee}
+</style>
+</head>
+<body>
+<main>
+<h1>Lantern Theatre</h1>
+<p><label>Number of seats <input id="seats" type="number" min="1" max="6" value="1"></label></p>
+<div id="shows"></div>
+<div id="msg" class="card" role="status">No bookings yet.</div>
+<dialog id="dlg" aria-labelledby="dt">
+<h2 id="dt">Confirm booking</h2>
+<p id="summary"></p>
+<p>Time left: <b id="count">5</b> s</p>
+<button id="yes">Confirm booking</button> <button id="no">Cancel</button>
+</dialog>
+</main>
+<script>
+const seed=Number(new URLSearchParams(location.search).get('seed')||1);
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const rnd=mulberry32(seed);
+const rand=(a,b)=>a+rnd()*(b-a);
+const t0=performance.now();
+const now=()=>(performance.now()-t0)/1000;
+const r1=x=>Math.round(x*10)/10;
+const $=id=>document.getElementById(id);
+const shows=[{id:'matinee',name:'Matinee, 2:00 pm',title:'The Paper Boat',at:rand(4,8)},
+ {id:'evening',name:'Evening show, 7:30 pm',title:'The Night Train',at:rand(9,18)},
+ {id:'late',name:'Late show, 10:00 pm',title:'Two Keys',at:rand(20,26)}];
+for(const s of shows){s.gap=rand(6,9);s.phase='soon';s.openings=[];}
+const bookings=[];let pending=null,timer=null;
+window.__outcome={over:false,pass:false,facts:{}};
+function update(){
+ const done=shows.every(s=>s.phase==='closed');
+ const failed=bookings.length>1||bookings.some(b=>b.show!=='evening'||b.seats!==2);
+ window.__outcome={over:!pending&&(done||failed),pass:bookings.length===1&&!failed,
+  facts:{bookings:bookings.map(b=>({...b})),eveningOpenedAt:shows[1].openings.slice(),confirmPending:!!pending,allWindowsClosed:done}};
+}
+for(const s of shows){
+ const d=document.createElement('div');d.className='card';
+ d.innerHTML='<h2 id="h-'+s.id+'">'+s.name+'</h2><p>'+s.title+'</p><button id="b-'+s.id+'" disabled aria-describedby="h-'+s.id+'">Booking opens soon</button>';
+ $('shows').append(d);
+ $('b-'+s.id).onclick=()=>ask(s);
+}
+function set(s,phase,text){s.phase=phase;const b=$('b-'+s.id);b.disabled=phase!=='open';b.textContent=text;if(phase==='open')s.openings.push(r1(now()));update();}
+const later=(sec,f)=>setTimeout(f,Math.max(0,(sec-now())*1000));
+for(const s of shows){
+ later(s.at,()=>set(s,'open','Book'));
+ later(s.at+2.5,()=>set(s,'soldout','Sold out for now'));
+ later(s.at+2.5+s.gap,()=>set(s,'open','Book'));
+ later(s.at+5+s.gap,()=>set(s,'closed','Sold out'));
+}
+function ask(s){
+ const seats=Math.floor(Number($('seats').value));
+ if(!(seats>=1&&seats<=6)){$('msg').textContent='Choose between 1 and 6 seats.';return;}
+ pending={show:s.id,seats};const end=now()+5;
+ $('summary').textContent=s.name+' - '+s.title+', seats: '+seats;$('count').textContent=5;
+ $('dlg').showModal();update();
+ timer=setInterval(()=>{const left=end-now();$('count').textContent=Math.max(0,Math.ceil(left));if(left<=0)close('Time ran out. Nothing was booked.');},100);
+}
+function close(text){clearInterval(timer);pending=null;if($('dlg').open)$('dlg').close();$('msg').textContent=text;update();}
+$('yes').onclick=()=>{if(!pending)return;bookings.push({...pending,atSeconds:r1(now())});
+ close('Booked: '+bookings.map(b=>shows.find(s=>s.id===b.show).name+' x '+b.seats).join('; '));};
+$('no').onclick=()=>close('Booking cancelled.');
+$('dlg').addEventListener('cancel',e=>{e.preventDefault();close('Booking cancelled.');});
+update();
+</script>
+</body>
+</html>

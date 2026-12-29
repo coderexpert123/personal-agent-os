@@ -46,10 +46,10 @@ const DAY_MS = 86_400_000;
 const DEFAULT_WINDOW_DAYS = 14;
 const DEFAULT_MAX_AGE_DAYS = 45;
 const DEFAULT_MIN_SAMPLES = 20;
-/** Only free-stack lane runs on real CLIs (opencode, kilo) contribute quality
+/** Only free-stack lane runs on real CLIs (opencode, kilo, nvpi) contribute quality
  *  telemetry. Kaggle CLIs pass no `-m` — their model field is a label, not a
  *  model id — and are excluded by construction. */
-export const LANE_QUALITY_CLIS: readonly string[] = ['opencode', 'kilo'];
+export const LANE_QUALITY_CLIS: readonly string[] = ['opencode', 'kilo', 'nvpi'];
 
 export interface ProfileRecalibrateDeps {
   loadConfigFn?: () => Promise<PaConfig>;
@@ -73,7 +73,7 @@ function positiveInt(value: unknown, fallback: number): number {
 }
 
 /** Map free-stack lane hop rows into telemetry-shaped records for the measured
- *  layer. Only opencode/kilo rows count (kg CLIs carry a label, not a model id).
+ *  layer. Only opencode/kilo/nvpi rows count (kg CLIs carry a label, not a model id).
  *  Rate-limited rows are availability evidence, not a quality trial — neither
  *  success nor failure. Rows with no real model id (`''`/`'default'`) have no
  *  cell to land in. Tokens spread in only when they are finite numbers > 0;
@@ -84,6 +84,7 @@ export function hopLinesForMeasured(rows: HopLedgerRow[]): WorkerTelemetryRecord
   for (const row of (Array.isArray(rows) ? rows : [])) {
     if (!LANE_QUALITY_CLIS.includes(row.to)) continue;
     if (row.rateLimited === true) continue;
+    if (row.to === 'nvpi' && row.exit === 3) continue; // refused before the model saw the brief
     if (!row.model || row.model === 'default') continue;
     const rec: WorkerTelemetryRecord = {
       at: row.ts,

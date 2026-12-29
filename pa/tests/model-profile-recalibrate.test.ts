@@ -51,8 +51,8 @@ function hop(over: Partial<HopLedgerRow> & { ageDays?: number } = {}): HopLedger
 }
 
 describe('LANE_QUALITY_CLIS', () => {
-  it('is exactly the two real-model free-stack CLIs', () => {
-    assert.deepEqual(LANE_QUALITY_CLIS, ['opencode', 'kilo']);
+  it('is exactly the real-model free-stack CLIs', () => {
+    assert.deepEqual(LANE_QUALITY_CLIS, ['opencode', 'kilo', 'nvpi']);
   });
 });
 
@@ -82,6 +82,14 @@ describe('hopLinesForMeasured (lane-learning WP-01)', () => {
     assert.equal(lines[0].outcome, 'error');
     assert.equal(lines[1].outcome, 'timeout', 'a timeout kill is a quality failure, not an absence');
     assert.equal(lines[1].worker, 'kilo');
+  });
+
+  it('drops an nvpi refusal (exit 3) but keeps its real failures', () => {
+    const lines = hopLinesForMeasured([
+      hop({ to: 'nvpi', model: 'nvidia/a-1', exit: 3 }),
+      hop({ to: 'nvpi', model: 'nvidia/a-1', exit: 1 }),
+    ]);
+    assert.deepEqual(lines.map((l) => l.outcome), ['error']);
   });
 
   it('drops a rateLimited row entirely — availability, not a quality trial', () => {

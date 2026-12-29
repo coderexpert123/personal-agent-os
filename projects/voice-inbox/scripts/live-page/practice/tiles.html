@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Number tiles</title>
+<style>
+body{font:16px/1.45 system-ui,sans-serif;margin:0;background:#f4f2ee;color:#222}main{max-width:900px;margin:0 auto;padding:20px}h1{font-size:24px;margin:0 0 12px}h2{font-size:18px;margin:0 0 8px}.card{background:#fff;border:1px solid #ddd;border-radius:10px;padding:14px;margin:0 0 12px}button,input,select{font:inherit;padding:7px 12px;border:1px solid #999;border-radius:7px;background:#fff}button{cursor:pointer;background:#1f5c4a;color:#fff;border-color:#1f5c4a}button:disabled{background:#ddd;border-color:#ccc;color:#666;cursor:default}dialog{border:1px solid #888;border-radius:12px;padding:20px}dialog::backdrop{background:#0006}label{display:inline-block;margin:0 12px 8px 0}.muted{color:#666}ul{list-style:none;padding:0;margin:0}li{padding:6px 0;border-bottom:1px solid #eee}
+</style>
+</head>
+<body>
+<main>
+<h1>Number tiles</h1>
+<p>Use the arrow keys to slide the tiles. Equal numbers join.</p>
+<canvas id="c" width="440" height="500" aria-label="Game board"></canvas>
+</main>
+<script>
+const seed=Number(new URLSearchParams(location.search).get('seed')||1);
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const rnd=mulberry32(seed);
+const rand=(a,b)=>a+rnd()*(b-a);
+const t0=performance.now();
+const now=()=>(performance.now()-t0)/1000;
+const r1=x=>Math.round(x*10)/10;
+const $=id=>document.getElementById(id);
+const LIMIT=150,MS=120;
+let grid=Array(16).fill(0),score=0,moves=0,busy=false,ended=false,reachedAt=null,anim=null;
+const queue=[];
+window.__outcome={over:false,pass:false,facts:{}};
+function spawn(){const e=grid.map((v,i)=>v?-1:i).filter(i=>i>=0);const a=rnd(),b=rnd();if(e.length)grid[e[Math.floor(a*e.length)]]=b<0.9?2:4;}
+function slide(src,dir){
+ const out=Array(16).fill(0),paths=[];let gain=0,changed=false;
+ for(let k=0;k<4;k++){
+  const line=[0,1,2,3].map(j=>dir==='ArrowLeft'?k*4+j:dir==='ArrowRight'?k*4+3-j:dir==='ArrowUp'?j*4+k:(3-j)*4+k);
+  let n=0,joinable=false;
+  for(const from of line){
+   const v=src[from];if(!v)continue;
+   if(joinable&&out[line[n-1]]===v){out[line[n-1]]=v*2;gain+=v*2;joinable=false;paths.push({from,to:line[n-1],v});changed=true;}
+   else{out[line[n]]=v;paths.push({from,to:line[n],v});if(from!==line[n])changed=true;n++;joinable=true;}
+  }
+ }
+ return{out,paths,gain,changed};
+}
+const dirs=['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'];
+const stuck=()=>dirs.every(d=>!slide(grid,d).changed);
+function update(){
+ const best=Math.max(...grid);
+ window.__outcome={over:ended||reachedAt!==null,pass:reachedAt!==null,facts:{bestTile:best,score,moves,reached256At:reachedAt===null?null:r1(reachedAt),noMovesLeft:stuck(),timeUp:ended&&now()>=LIMIT}};
+}
+function move(dir){
+ if(ended)return;
+ const r=slide(grid,dir);if(!r.changed)return;
+ grid=r.out;score+=r.gain;moves++;
+ if(reachedAt===null&&Math.max(...grid)>=256&&now()<=LIMIT)reachedAt=now();
+ const before=grid.slice();spawn();
+ busy=true;anim={paths:r.paths,before,start:performance.now()};
+ if(stuck())ended=true;
+ update();
+}
+const c=$('c'),g=c.getContext('2d');
+const colours={2:'#eee4da',4:'#ede0c8',8:'#f2b179',16:'#f59563',32:'#f67c5f',64:'#f65e3b',128:'#edcf72',256:'#edcc61'};
+function tile(col,row,v){
+ const x=12+col*106,y=72+row*106;
+ g.fillStyle=v?(colours[v]||'#e3b838'):'#cdc1b4';g.fillRect(x,y,98,98);
+ if(!v)return;
+ g.fillStyle=v<8?'#5a5248':'#fff';g.font='bold 32px system-ui';g.textAlign='center';g.textBaseline='middle';g.fillText(v,x+49,y+51);
+}
+function draw(){
+ g.fillStyle='#f4f2ee';g.fillRect(0,0,440,500);
+ g.fillStyle='#222';g.font='bold 20px system-ui';g.textAlign='left';g.textBaseline='middle';
+ g.fillText('Score '+score,12,24);g.fillText('Best tile '+Math.max(...grid),220,24);
+ g.font='16px system-ui';g.fillText(ended?'Game over':'Time '+Math.max(0,Math.ceil(LIMIT-now())),12,52);
+ g.fillStyle='#bbada0';g.fillRect(4,64,432,432);
+ for(let i=0;i<16;i++)tile(i%4,Math.floor(i/4),0);
+ const p=anim?(performance.now()-anim.start)/MS:1;
+ if(anim&&p<1){
+  for(const m of anim.paths)tile(m.from%4+(m.to%4-m.from%4)*p,Math.floor(m.from/4)+(Math.floor(m.to/4)-Math.floor(m.from/4))*p,m.v);
+ }else{
+  for(let i=0;i<16;i++)if(grid[i])tile(i%4,Math.floor(i/4),grid[i]);
+  if(anim){anim=null;busy=false;}
+  if(queue.length)move(queue.shift());
+ }
+}
+function frame(){if(!ended&&now()>=LIMIT){ended=true;queue.length=0;update();}draw();requestAnimationFrame(frame);}
+addEventListener('keydown',e=>{if(!dirs.includes(e.key))return;e.preventDefault();if(busy)queue.push(e.key);else move(e.key);});
+spawn();spawn();update();requestAnimationFrame(frame);
+</script>
+</body>
+</html>

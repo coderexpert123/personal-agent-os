@@ -297,7 +297,7 @@ describe('todos API (/api/v1/todos, schema v27)', () => {
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       assert.ok(LEDGER_SCHEMA_VERSION >= 27);
       const cols = (db.pragma('table_info(todos)') as Array<{ name: string }>).map((c) => c.name);
-      assert.deepEqual(cols, ['id', 'tenant_id', 'text', 'done', 'created_at', 'updated_at', 'note', 'conversation_id']);
+      assert.deepEqual(cols, ['id', 'tenant_id', 'text', 'done', 'created_at', 'updated_at', 'note', 'conversation_id', 'due_date', 'position', 'low_priority']);
       const idx = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'todos_tenant'")
         .all();
@@ -319,6 +319,7 @@ describe('todos API (/api/v1/todos, schema v27)', () => {
     const dbPath = join(dir, 'ledger.sqlite');
     openLedger(dbPath).close();
     const pre = new Database(dbPath);
+    for (const column of ['due_date', 'position', 'low_priority']) pre.exec('ALTER TABLE todos DROP COLUMN ' + column);
     pre.exec('ALTER TABLE todos DROP COLUMN conversation_id');
     pre.exec('ALTER TABLE todos DROP COLUMN note');
     pre.exec("INSERT INTO tenants (tenant_id, telegram_user_id, telegram_chat_id, created_at) VALUES ('t-1', 1, 1, '2026-01-01T00:00:00.000Z')");
@@ -518,6 +519,89 @@ describe('todos API (/api/v1/todos, schema v27)', () => {
       assert.ok(!prompt().includes('## Linked to-do'));
     } finally {
       fx.cleanup();
+    }
+  });
+
+  it('T15: due_date is created, patched alone, cleared by null or "", and a bad day is refused with 400', async () => {
+    const fx = makeFixture();
+    try {
+      const post = async (body: Record<string, unknown>) => fx.handle(req('POST', '/api/v1/todos', body, fx.opAuth));
+      const made = await post({ text: 'Pay rent', due_date: '2027-03-01' });
+      const id = (made.body as { todo: TodoItem }).todo.id;
+      assert.equal((made.body as { todo: TodoItem }).todo.dueDate, '2027-03-01');
+      const patch = async (body: Record<string, unknown>) => fx.handle(req('PATCH', '/api/v1/todos/' + id, body, fx.opAuth));
+      const dayOf = async (body: Record<string, unknown>) => ((await patch(body)).body as { todo: TodoItem }).todo.dueDate;
+      assert.equal(await dayOf({ due_date: '2028-02-29' }), '2028-02-29');
+      assert.equal(await dayOf({ done: true }), '2028-02-29', 'a patch that says nothing about the date keeps it');
+      assert.equal(await dayOf({ due_date: null }), null);
+      assert.equal(await dayOf({ due_date: '2027-03-02' }), '2027-03-02');
+      assert.equal(await dayOf({ due_date: '' }), null);
+      for (const none of [null, '']) {
+        const res = await post({ text: 'No day', due_date: none });
+        assert.equal((res.body as { todo: TodoItem }).todo.dueDate, null, JSON.stringify(none));
+      }
+      const before = listTodos(fx.db, fx.opTenantId);
+      for (const bad of ['2027-02-30', '2027-13-01', '1-1-2027', '2027-03-01T00:00:00Z', 'null', 'tomorrow', 20270301, false, ['2027-03-01']]) {
+        assert.equal((await post({ text: 'Bad day', due_date: bad })).status, 400, 'POST ' + JSON.stringify(bad));
+        assert.equal((await patch({ due_date: bad })).status, 400, 'PATCH ' + JSON.stringify(bad));
+      }
+      assert.deepEqual(listTodos(fx.db, fx.opTenantId), before, 'a refused request writes nothing');
+      const got = await fx.handle(req('GET', '/api/v1/todos', undefined, fx.opAuth));
+      assert.equal((got.body as { has_due_dates: boolean }).has_due_dates, true);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('T16: making a conversation\'s to-do again keeps the date unless a date or null is given', () => {
+    const fx = makeFixture();
+    try {
+      const task = createTask(fx.db, fx.opTenantId, { source: 'text', requestText: 'x' });
+      const link = { conversationId: task.conversation_id };
+      createTodo(fx.db, fx.opTenantId, 'First words', { ...link, dueDate: '2027-03-01' });
+      assert.equal(createTodo(fx.db, fx.opTenantId, 'Better words', link).dueDate, '2027-03-01');
+      assert.equal(createTodo(fx.db, fx.opTenantId, 'New day', { ...link, dueDate: '2027-03-05' }).dueDate, '2027-03-05');
+      assert.equal(createTodo(fx.db, fx.opTenantId, 'No day', { ...link, dueDate: null }).dueDate, null);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('T18: position and low priority are saved by PATCH and survive re-making a linked to-do', () => {
+    const fx = makeFixture();
+    try {
+      const made = createTodo(fx.db, fx.opTenantId, 'Order me');
+      const moved = setTodo(fx.db, fx.opTenantId, made.id, { position: 12.5, low_priority: true });
+      assert.deepEqual([moved.position, moved.lowPriority], [12.5, true]);
+      assert.equal(setTodo(fx.db, fx.opTenantId, made.id, { position: null }).position, null);
+      assert.throws(() => setTodo(fx.db, fx.opTenantId, made.id, { position: 'x' }), /position/);
+      assert.throws(() => setTodo(fx.db, fx.opTenantId, made.id, { low_priority: 1 }), /low_priority/);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('T17: a v36 todos table gains due_date at its tail and keeps its rows', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'voice-inbox-todos-v37-'));
+    const dbPath = join(dir, 'ledger.sqlite');
+    openLedger(dbPath).close();
+    const columns = (db: ReturnType<typeof openLedger>) => (db.pragma('table_info(todos)') as Array<{ name: string }>).map((c) => c.name);
+    const pre = new Database(dbPath);
+    const fresh = columns(pre);
+    for (const column of ['due_date', 'position', 'low_priority']) pre.exec('ALTER TABLE todos DROP COLUMN ' + column);
+    pre.exec("INSERT INTO tenants (tenant_id, telegram_user_id, telegram_chat_id, created_at) VALUES ('t-1', 1, 1, '2026-01-01T00:00:00.000Z')");
+    pre.exec("INSERT INTO todos VALUES ('td-1', 't-1', 'Old one', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 'kept', NULL)");
+    pre.pragma('user_version = 36');
+    pre.close();
+    openLedger(dbPath).close();
+    const db = openLedger(dbPath);
+    try {
+      assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
+      assert.deepEqual(columns(db), fresh, 'migrated order matches a fresh ledger');
+      assert.deepEqual(listTodos(db, 't-1').map((t) => [t.text, t.note, t.dueDate]), [['Old one', 'kept', null]]);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -1,6 +1,6 @@
-// Unit tests for screencast_bridge.mjs pure helpers (AI-246 WP-C + WP-G).
-// Zero-dep: node:test + node:assert only. The live WS round-trip is covered
-// by the stage-4 manual smoke (a zero-dep WS server is impractical).
+// Unit tests for screencast_bridge.mjs pure helpers (AI-246 WP-C + WP-G), and
+// one end-to-end test of the laptop controls in a headless Chrome of its own
+// (skipped without a Chrome). Zero npm deps.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -31,7 +31,13 @@ import {
   MEMBER_BRIDGE_REFUSAL,
   memberRequestAllowed,
   createRequestInterceptor,
+  injectOneCommand,
+  postFrame,
 } from './screencast_bridge.mjs';
+import { spawn } from 'node:child_process';
+import { existsSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { Cdp, findChrome, pickFreePort, waitForCdpTarget } from './e2e_chrome_helper.mjs';
 
 // PA_HOME points at a dir that does not exist so the config-fallback scan
 // can never read the operator's real ~/.pa/config.yaml mid-test.
@@ -370,8 +376,9 @@ test('injectCommandMessages: key → down + char + up for printable, modifier bi
   );
   assert.deepEqual(messages.map((m) => m.params.type), ['rawKeyDown', 'char', 'keyUp']);
   assert.equal(messages[0].params.modifiers, 8); // shift bit
-  assert.equal(messages[1].params.text, 'a');
-  assert.equal(messages[1].params.key, 'a');
+  // A letter typed with Shift is the capital.
+  assert.equal(messages[1].params.text, 'A');
+  assert.equal(messages[1].params.key, 'A');
   assert.deepEqual(awaits, [{ id: 102, method: 'Input.dispatchKeyEvent' }]);
 });
 
@@ -384,7 +391,8 @@ test('injectCommandMessages: key → no char event for chords and non-printables
   assert.equal(ctrlC.messages[0].params.modifiers, 2); // ctrl bit
 
   const enter = injectCommandMessages({ type: 'key', key: 'Enter', code: 'Enter' }, 100);
-  assert.deepEqual(enter.messages.map((m) => m.params.type), ['rawKeyDown', 'keyUp']);
+  assert.deepEqual(enter.messages.map((m) => m.params.type), ['rawKeyDown', 'char', 'keyUp']);
+  assert.equal(enter.messages[1].params.text, '\r');
 });
 
 test('injectCommandMessages: navigate/back/forward/reload', () => {
@@ -868,4 +876,173 @@ test('BP5: member mode ignores readVoiceInboxPort, viPort falls back to 8787', (
     PA_VOICE_INBOX_TASK_IDS: 'vi-1',
   };
   assert.equal(resolveConfig({ task: 'vi-1', 'target-id': 'HER1' }, env).viPort, 8787);
+});
+
+// --- laptop controls in a Chrome tab (2026-12-28) ----------------------------
+
+test('injectCommandMessages: move → mouseMoved with no button, bounded wait, scaled point', () => {
+  const scaled = scaleInputCommand({ type: 'move', x: 10, y: 20 }, { x: 2, y: 3 });
+  const { messages, awaits } = injectCommandMessages(scaled, 100);
+  assert.deepEqual(messages, [
+    { id: 100, method: 'Input.dispatchMouseEvent',
+      params: { type: 'mouseMoved', x: 20, y: 60, button: 'none', buttons: 0 } },
+  ]);
+  assert.deepEqual(awaits, [{ id: 100, method: 'Input.dispatchMouseEvent', timeoutMs: 3000 }]);
+  const right = scaleInputCommand({ type: 'rightclick', x: 10, y: 20 }, { x: 2, y: 3 });
+  assert.deepEqual([right.x, right.y], [20, 60]);
+});
+
+test('injectCommandMessages: taps carry the modifier bitmask', () => {
+  for (const type of ['tap', 'doubletap', 'longpress', 'rightclick']) {
+    const { messages } = injectCommandMessages({ type, x: 1, y: 2, modifiers: ['Shift', 'Meta'] }, 100);
+    const mouse = messages.filter((m) => m.method === 'Input.dispatchMouseEvent');
+    assert.ok(mouse.length >= 2, type);
+    for (const m of mouse) assert.equal(m.params.modifiers, 12, type);
+  }
+});
+
+test('injectCommandMessages: rightclick → menu guard first, then a right press and release', () => {
+  const { messages, awaits } = injectCommandMessages({ type: 'rightclick', x: 5, y: 6 }, 100);
+  assert.deepEqual(messages.map((m) => m.method), [
+    'Runtime.evaluate', 'Input.dispatchMouseEvent', 'Input.dispatchMouseEvent',
+  ]);
+  assert.match(messages[0].params.expression, /contextmenu/);
+  assert.match(messages[0].params.expression, /preventDefault/);
+  assert.match(messages[0].params.expression, /removeEventListener/);
+  assert.deepEqual(messages.slice(1).map((m) => m.params), [
+    { type: 'mousePressed', x: 5, y: 6, button: 'right', buttons: 2, clickCount: 1 },
+    { type: 'mouseReleased', x: 5, y: 6, button: 'right', buttons: 0, clickCount: 1 },
+  ]);
+  assert.deepEqual(awaits.map((a) => a.id), [100, 102]);
+});
+
+const keyDown = (cmd, platform = 'linux') =>
+  injectCommandMessages({ type: 'key', ...cmd }, 100, platform).messages[0].params;
+
+test('injectCommandMessages: keys carry code and Windows key code', () => {
+  for (const [key, code, vk] of [
+    ['Enter', 'Enter', 13], ['ArrowLeft', 'ArrowLeft', 37], ['F5', 'F5', 116], ['Backspace', 'Backspace', 8],
+    ['Tab', 'Tab', 9], ['Delete', 'Delete', 46], ['Escape', 'Escape', 27], ['PageDown', 'PageDown', 34],
+    ['a', 'KeyA', 65], ['7', 'Digit7', 55], [' ', 'Space', 32], ['/', 'Slash', 191], ['?', 'Slash', 191],
+    ['Shift', 'ShiftLeft', 16], ['Meta', 'MetaLeft', 91],
+  ]) {
+    const p = keyDown({ key });
+    assert.deepEqual([p.key, p.code, p.windowsVirtualKeyCode], [key, code, vk], key);
+  }
+  assert.equal(keyDown({ key: 'z', code: 'KeyY' }).code, 'KeyY'); // the sender's code wins
+  const upper = injectCommandMessages({ type: 'key', key: 'a', modifiers: ['Shift'] }, 100).messages;
+  assert.deepEqual([upper[0].params.key, upper[1].params.text], ['A', 'A']);
+  // An unknown character stays as it was.
+  const odd = keyDown({ key: 'é' });
+  assert.deepEqual([odd.code, odd.windowsVirtualKeyCode], [undefined, undefined]);
+});
+
+test('injectCommandMessages: editing shortcuts carry commands on darwin only', () => {
+  const redo = { key: 'z', modifiers: ['Meta', 'Shift'] };
+  assert.deepEqual(keyDown(redo, 'darwin').commands, ['redo']);
+  assert.equal(keyDown(redo, 'linux').commands, undefined);
+  assert.equal(keyDown(redo, 'win32').commands, undefined);
+  assert.deepEqual(keyDown({ key: 'a', modifiers: ['Meta'] }, 'darwin').commands, ['selectAll']);
+  assert.deepEqual(keyDown({ key: 'ArrowLeft', modifiers: ['Shift'] }, 'darwin').commands,
+    ['moveLeftAndModifySelection']);
+  assert.deepEqual(keyDown({ key: 'Backspace', modifiers: ['Alt'] }, 'darwin').commands, ['deleteWordBackward']);
+  assert.equal(keyDown({ key: 'a' }, 'darwin').commands, undefined);
+});
+
+test('injectCommandMessages: clipboard → insertText, within 1..100000 chars', () => {
+  const { messages, awaits } = injectCommandMessages({ type: 'clipboard', text: 'a\nb' }, 100);
+  assert.deepEqual(messages, [{ id: 100, method: 'Input.insertText', params: { text: 'a\nb' } }]);
+  assert.deepEqual(awaits, [{ id: 100, method: 'Input.insertText' }]);
+  for (const text of ['', 'x'.repeat(100001), undefined, 5]) {
+    assert.deepEqual(injectCommandMessages({ type: 'clipboard', text }, 100).messages, []);
+  }
+});
+
+test('postFrame: every frame says it is a Chrome tab and on which system', async () => {
+  const seen = [];
+  const server = createServer((req, res) => {
+    seen.push(req.headers['x-live-computer']);
+    req.resume();
+    req.on('end', () => res.end());
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const cfg = { viPort: server.address().port, task: 'vi-1', token: 'tok' };
+  try {
+    await postFrame(cfg, Buffer.from('x'), 'darwin');
+    await postFrame(cfg, Buffer.from('x'), 'linux');
+  } finally {
+    server.close();
+  }
+  assert.deepEqual(seen, ['chrome-mac', 'chrome-other']);
+});
+
+const CHROME = findChrome() ||
+  ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome'].find((p) => existsSync(p));
+
+test('e2e: typing, shortcuts, right, double and Shift clicks in a real headless Chrome',
+  { skip: CHROME ? false : 'no Chrome binary', timeout: 90000 }, async () => {
+  const port = await pickFreePort();
+  const profile = mkdtempSync(join(tmpdir(), 'test-chrome-keys-'));
+  const proc = spawn(CHROME, [
+    `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, '--headless=new',
+    '--no-first-run', '--no-default-browser-check', '--use-mock-keychain', 'about:blank',
+  ], { stdio: 'ignore' });
+  const exited = new Promise((r) => proc.once('exit', r));
+  let cdp;
+  try {
+    const target = await waitForCdpTarget(port, (t) => t.type === 'page');
+    cdp = await Cdp.connect(target.webSocketDebuggerUrl);
+    const ev = async (expression) =>
+      (await cdp.send('Runtime.evaluate', { expression, returnByValue: true })).result.value;
+    const io = {
+      send: (m) => cdp.ws.send(JSON.stringify(m)),
+      awaitResponse: (m, ms = 5000) => cdp.send(m.method, m.params, ms, m.id),
+    };
+    let nextId = 100;
+    const run = async (cmd) => {
+      const res = await injectOneCommand(cmd, io, nextId);
+      nextId += res.idsUsed;
+      assert.ok(res.ok, `${cmd.type} ${cmd.key || ''}: ${res.error}`);
+    };
+    await ev(`document.body.innerHTML =
+      '<textarea id=t style="position:fixed;left:0;top:0;width:300px;height:100px"></textarea>' +
+      '<button id=b style="position:fixed;left:0;top:200px;width:100px;height:50px">b</button>';
+      window.log = [];
+      for (const type of ['click', 'dblclick', 'contextmenu']) {
+        b.addEventListener(type, (e) => log.push(e.shiftKey ? 'shift-' + type : type));
+      }
+      t.focus();`);
+    const value = () => ev('t.value');
+
+    await run({ type: 'type', text: 'abcd' });
+    await run({ type: 'key', key: 'ArrowLeft', modifiers: ['Shift'] });
+    await run({ type: 'key', key: 'ArrowLeft', modifiers: ['Shift'] });
+    await run({ type: 'type', text: 'XY' });
+    assert.equal(await value(), 'abXY');
+
+    await run({ type: 'key', key: 'a', modifiers: [process.platform === 'darwin' ? 'Meta' : 'Control'] });
+    await run({ type: 'type', text: 'new' });
+    assert.equal(await value(), 'new');
+
+    await run({ type: 'key', key: 'Enter' });
+    await run({ type: 'key', key: 'x' });
+    await run({ type: 'key', key: 'y' });
+    await run({ type: 'key', key: 'Backspace' });
+    assert.equal(await value(), 'new\nx');
+    await run({ type: 'clipboard', text: '1\n2' });
+    assert.equal(await value(), 'new\nx1\n2');
+
+    await run({ type: 'rightclick', x: 50, y: 225 });
+    await run({ type: 'tap', x: 50, y: 225 });
+    assert.deepEqual(await ev('log.splice(0)'), ['contextmenu', 'click']);
+    await run({ type: 'doubletap', x: 50, y: 225 });
+    assert.ok((await ev('log.splice(0)')).includes('dblclick'));
+    await run({ type: 'tap', x: 50, y: 225, modifiers: ['Shift'] });
+    assert.deepEqual(await ev('log.splice(0)'), ['shift-click']);
+  } finally {
+    cdp?.close();
+    proc.kill();
+    await exited;
+    rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
+  }
 });

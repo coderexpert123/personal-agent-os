@@ -19,10 +19,15 @@ export interface ScreencastDisplays {
   current: number;
 }
 
+/** What a bridge shows: a whole computer, or a Chrome tab on the named system.
+ *  Keys and clicks differ between them. */
+export type ScreencastComputer = 'mac' | 'other' | 'chrome-mac' | 'chrome-other';
+
 export interface ScreencastFrameMeta {
   width?: number | null;
   height?: number | null;
   displays?: ScreencastDisplays | null;
+  computer?: ScreencastComputer | null;
 }
 
 export interface ScreencastFrame {
@@ -32,6 +37,7 @@ export interface ScreencastFrame {
   width: number | null;
   height: number | null;
   displays: ScreencastDisplays | null;
+  computer: ScreencastComputer | null;
 }
 
 /** GET /api/v1/live/:taskId payload fields — live:false carries nulls. */
@@ -42,6 +48,8 @@ export interface ScreencastStatusMeta {
   height: number | null;
   /** Present only while live and known. */
   displays?: ScreencastDisplays;
+  /** Present only while live and sent by the bridge. */
+  computer?: ScreencastComputer;
 }
 
 export interface ScreencastStore {
@@ -106,6 +114,7 @@ export function createScreencastStore(options: ScreencastStoreOptions): Screenca
         width: meta.width ?? null,
         height: meta.height ?? null,
         displays: meta.displays ?? null,
+        computer: meta.computer ?? null,
       });
       return true;
     },
@@ -121,6 +130,7 @@ export function createScreencastStore(options: ScreencastStoreOptions): Screenca
         width: entry?.width ?? null,
         height: entry?.height ?? null,
         ...(entry?.displays ? { displays: entry.displays } : {}),
+        ...(entry?.computer ? { computer: entry.computer } : {}),
       };
     },
     clear(taskId) {

@@ -730,6 +730,16 @@ public final class PhoneStepsTest {
         && PhoneSteps.boxFor(null, PhoneSteps.readScreen(tiles).items) == null);
   }
 
+  /** The list of ordinary steps is shorter than the one of quick hands. */
+  private static void ordinaryWords() {
+    for (String name : new String[]{"McCall", "Payment methods", "Deposit", "Sell", "Renew", "Pay\u200bnow"}) {
+      Pretend p = new Pretend(page(node("Button", name, "clickable=\"true\"", 300)), page(node("TextView", "Opened", "", 300)));
+      Map<String, Object> out = run(p, new Plan().add("action", "tap", "target", "e1", "irreversible", 0.0).add("step_done", 0.9), "Tap it");
+      boolean held = name.equals("Pay\u200bnow");
+      check("an ordinary step on " + name, held == "needs_you".equals(out.get("status")) && held == p.acts.isEmpty());
+    }
+  }
+
   static Map<String, Object> run(Pretend phone, Plan jev, Map<String, String> values, Set<String> plain,
       String... steps) {
     return PhoneSteps.run("use the clock", Arrays.asList(steps), values, new LinkedHashMap<String, String>(), plain,
@@ -1280,6 +1290,7 @@ public final class PhoneStepsTest {
     checkpoints();
     checkFixes();
     guided();
+    ordinaryWords();
 
     // Answers that were not offered are refused.
     Map<String, Object> qs = PhoneSteps.questionsFor(s.items, none, plainText, "");

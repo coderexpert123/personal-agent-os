@@ -17,14 +17,15 @@ Exit codes: 0 time limit or signal, 1 error, 2 bad configuration or arguments,
 3 the transport refused, 4 no picture, 5 frames could not be posted.
 A screen that is only black is not a picture until a real one has come: the
 display is off, or that computer does not allow screen sharing to see it.
-Frames stay in memory. Typed text, keys and coordinates are never logged.
+Frames stay in memory. Typed text, clipboard text, keys and coordinates are never logged.
 
-PA_TEST_MODE=1 only: PA_TEST_VAULT replaces the vault script,
-PA_TEST_FIRST_PICTURE_S shortens the 25 s wait for a picture (and the stall limit)
+PA_TEST_MODE=1 only: PA_TEST_VAULT replaces the vault script, PA_TEST_PBCOPY the
+pbcopy command, PA_TEST_FIRST_PICTURE_S shortens the 25 s wait for a picture (and the stall limit)
 and PA_TEST_GONE_S the 90 s wait for an inbox that does not answer.
 """
 import argparse
 import collections
+import contextlib
 import hashlib
 import http.client
 import io
@@ -66,6 +67,8 @@ Start it only in a turn the operator typed or spoke; if they did not name that c
 A refusal is final: never go around it.
 The picture is in the task's live view; fullscreen allows taps and typing.
 A computer with several displays opens on the first one; the operator switches with the Screen buttons in the live view.
+Two fingers scroll, hold is a right click, and the row of keys under the picture has Cmd/Ctrl and the rest.
+The phone's clipboard can be sent: the text lands at the cursor.
 Stop it (SIGTERM) when they are done."""
 REPO = Path(__file__).resolve().parents[3]
 VAULT = REPO / "pa" / "scripts" / "credential_vault.py"
@@ -90,8 +93,15 @@ NAMED_KEYS = {
     "PageUp": 0xFF55, "PageDown": 0xFF56, "End": 0xFF57, "Space": 0x20,
     **{"F%d" % n: 0xFFBD + n for n in range(1, 13)},
 }
-MODIFIERS = {"ctrl": 0xFFE3, "control": 0xFFE3, "alt": 0xFFE9, "shift": 0xFFE1,
+MODIFIERS = {"ctrl": 0xFFE3, "control": 0xFFE3, "alt": 0xFFE9, "option": 0xFFE9, "shift": 0xFFE1,
              "meta": 0xFFEB, "cmd": 0xFFEB, "command": 0xFFEB}
+MAC_OPTION = 0xFFE7  # Apple's server reads Alt_L as Cmd; only Meta_L is Option there
+MODIFIER_KEYS = ("Meta", "Alt", "Control", "Shift")  # these may also be pressed on their own
+# One wheel click is one point on a Mac and about a notch of 100 pixels elsewhere.
+WHEEL_STEP = {"mac": 1, "other": 100}
+WHEEL_MOST = {"mac": 3000, "other": 20}  # clicks per axis and command
+SCROLL_REST_S = 1  # after this long a part of a step is no longer the same gesture
+PASTE_PAUSE_S = 0.2  # the other computer takes the cut text before the paste key
 
 
 class Fail(Exception):
@@ -405,6 +415,7 @@ def encode(image, max_width, quality):
 class Bridge:
     def __init__(self, args, machine, password, port, token):
         self.args, self.machine, self.password = args, machine, password
+        self.kind = "mac" if machine["auth"] == "ard" else "other"
         self.base = "http://127.0.0.1:%s/api/v1/live/" % port  # --check never calls it
         self.token = token
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # loopback only
@@ -442,6 +453,7 @@ class Bridge:
         self.input_lock = threading.Lock()
         self.pointer_at, self.buttons, self.held_keys = (0, 0), 0, []
         self.reported = False
+        self.scroll_rest, self.scrolled_at = [0.0, 0.0], 0.0  # down and sideways, in desktop pixels
 
     def end(self, code, error=None):
         if not self.stop.is_set():
@@ -677,9 +689,9 @@ class Bridge:
                 snapshot = self.image.copy() if self.version != seen else None
                 seen = self.version
                 if snapshot:
-                    header = None
+                    header = {"x-live-computer": self.kind}
                     if self.displays and self.shown is not None:
-                        header = {"x-live-displays": "%d;%d" % (len(self.displays), self.shown)}
+                        header["x-live-displays"] = "%d;%d" % (len(self.displays), self.shown)
                     taken = self.generation, header
             if snapshot:
                 data, jpeg_size = encode(snapshot, self.args.max_width, self.args.quality)
@@ -771,6 +783,46 @@ class Bridge:
         self.key(keysym, 1)
         self.key(keysym, 0)
 
+    def modifier(self, name):
+        if self.kind == "mac" and name.lower() in ("alt", "option"):
+            return MAC_OPTION
+        return MODIFIERS.get(name.lower())
+
+    @contextlib.contextmanager
+    def holding(self, command):
+        """The command's modifiers stay down for what is done inside."""
+        try:
+            for name in command.get("modifiers") or []:
+                held = self.modifier(name)
+                if held:
+                    self.held_keys.append(held)
+                    self.key(held, 1)
+            if self.held_keys:
+                time.sleep(0.05)  # a Mac drops the modifier of a click that comes at once (measured)
+            yield
+        finally:
+            self.release_keys()
+
+    def scroll(self, command, x_scale, y_scale):
+        now = time.monotonic()
+        stale, self.scrolled_at = now - self.scrolled_at > SCROLL_REST_S, now
+        step, most = WHEEL_STEP[self.kind], WHEEL_MOST[self.kind]
+        block = b""
+        for axis, (delta, scale, back, forward) in enumerate((
+                (command["deltaY"], y_scale, WHEEL_UP, WHEEL_DOWN),
+                (command["deltaX"], x_scale, WHEEL_LEFT, WHEEL_RIGHT))):
+            rest = 0.0 if stale or self.scroll_rest[axis] * delta < 0 else self.scroll_rest[axis]
+            total = rest + delta * scale
+            whole = int(abs(total) // step)
+            self.scroll_rest[axis] = total - (whole if total > 0 else -whole) * step
+            if axis and self.kind == "mac":
+                continue  # Apple's server does nothing with sideways clicks
+            button = forward if total > 0 else back
+            block += (struct.pack(">BBHH", 5, button, *self.pointer_at)
+                      + struct.pack(">BBHH", 5, 0, *self.pointer_at)) * min(whole, most)
+        if block:
+            self.writer.write(block)  # thousands of single writes would take seconds
+
     def inject(self, kind, command):
         if kind == "display":
             index = command.get("index")
@@ -785,30 +837,26 @@ class Bridge:
             self.release_keys()
             self.select()
         elif kind == "type":
-            for char in command["text"].replace("\r\n", "\n"):
-                if self.stop.is_set():
-                    return
-                code = ord(char)
-                named = {"\n": "Enter", "\r": "Enter", "\t": "Tab"}.get(char)
-                self.press(NAMED_KEYS[named] if named else code if code <= 0xFF else 0x01000000 | code)
+            self.type_text(command["text"])
+        elif kind == "clipboard":
+            self.clipboard(command["text"])
         elif kind == "key":
             name = command["key"]
+            modifiers = command.get("modifiers") or []
             keysym = NAMED_KEYS.get(name)
             if keysym is None and len(name) == 1:
+                # Apple's server types a small letter for a small keysym even with Shift held.
+                if name.isalpha() and len(name.upper()) == 1 and any(m.lower() == "shift" for m in modifiers):
+                    name = name.upper()
                 keysym = ord(name) if ord(name) <= 0xFF else 0x01000000 | ord(name)
+            if keysym is None and name in MODIFIER_KEYS and not modifiers:
+                keysym = self.modifier(name)
             if keysym is None:
                 log("input key ignored: not a key this bridge knows")
                 return
-            try:
-                for modifier in command.get("modifiers") or []:
-                    held = MODIFIERS.get(modifier.lower())
-                    if held:
-                        self.held_keys.append(held)
-                        self.key(held, 1)
+            with self.holding(command):
                 self.press(keysym)
-            finally:
-                self.release_keys()
-        elif kind in ("tap", "doubletap", "longpress", "dragstart", "dragmove", "dragend", "scroll"):
+        elif kind in ("tap", "doubletap", "longpress", "rightclick", "move", "dragstart", "dragmove", "dragend", "scroll"):
             if not self.mapping:
                 return
             jpeg_width, jpeg_height, width, height = self.mapping
@@ -816,7 +864,7 @@ class Bridge:
             width, height = self.image.size
             at = (min(max(round(command["x"] * x_scale), 0), width - 1),
                   min(max(round(command["y"] * y_scale), 0), height - 1))
-            if kind == "dragmove":
+            if kind in ("move", "dragmove"):
                 self.pointer(self.buttons, at)
                 return
             if kind == "dragend":
@@ -827,21 +875,58 @@ class Bridge:
             if kind == "dragstart":
                 self.pointer(LEFT)
             elif kind == "scroll":
-                for delta, back, forward in ((command["deltaY"], WHEEL_UP, WHEEL_DOWN),
-                                             (command["deltaX"], WHEEL_LEFT, WHEEL_RIGHT)):
-                    if delta:
-                        for _ in range(min(20, max(1, int(abs(delta) // 60)))):
-                            self.pointer(forward if delta > 0 else back)
-                            self.pointer(0)
+                self.scroll(command, x_scale, y_scale)
             else:
-                for index in range(2 if kind == "doubletap" else 1):
-                    if index:
-                        time.sleep(0.08)
+                with self.holding(command):
+                    for index in range(2 if kind == "doubletap" else 1):
+                        if index:
+                            time.sleep(0.08)
+                            self.pointer(0)
+                        self.pointer(RIGHT if kind in ("longpress", "rightclick") else LEFT)
                         self.pointer(0)
-                    self.pointer(RIGHT if kind == "longpress" else LEFT)
-                    self.pointer(0)
         else:
             log("input of an unknown type ignored")
+
+    def type_text(self, text):
+        for char in text.replace("\r\n", "\n"):
+            if self.stop.is_set():
+                return
+            code = ord(char)
+            named = {"\n": "Enter", "\r": "Enter", "\t": "Tab"}.get(char)
+            self.press(NAMED_KEYS[named] if named else code if code <= 0xFF else 0x01000000 | code)
+
+    def clipboard(self, text):
+        """Puts the text on that computer's clipboard and pastes it; types it where that cannot be done."""
+        if self.kind == "mac":
+            # Apple's server ignores cut text; only this Mac's own clipboard can be set.
+            if "host" in self.machine and sys.platform == "darwin" and self.copy(text):
+                return self.paste("Meta")
+        else:
+            try:
+                data = text.replace("\r\n", "\n").replace("\r", "\n").encode("latin-1")
+            except UnicodeEncodeError:
+                pass  # cut text carries Latin-1 only
+            else:
+                self.writer.write(struct.pack(">BxxxI", 6, len(data)) + data)
+                if not self.stop.wait(PASTE_PAUSE_S):
+                    self.paste("Control")
+                return
+        self.type_text(text)
+
+    def copy(self, text):
+        command = "pbcopy"
+        if os.environ.get("PA_TEST_MODE") == "1" and os.environ.get("PA_TEST_PBCOPY"):
+            command = os.environ["PA_TEST_PBCOPY"]
+        try:
+            subprocess.run([command], input=text.encode("utf-8"), env=dict(os.environ, LANG="en_US.UTF-8"),
+                           timeout=5, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, ValueError, subprocess.SubprocessError):  # their text could hold the clipboard
+            return False
+        return True
+
+    def paste(self, modifier):
+        with self.holding({"modifiers": [modifier]}):
+            self.press(ord("v"))
 
     def release_keys(self):
         while self.held_keys:

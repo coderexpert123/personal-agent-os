@@ -5,8 +5,8 @@
  * steer (they carry the operator's taps and keystrokes into a live browser),
  * so nothing under files/<task_id>/, or anywhere else, persists them.
  *
- * The PWA POSTs one command at a time (page input in fullscreen only, the
- * `display` choice in either mode); the bridge
+ * The PWA POSTs one command, or a batch in order (page input in fullscreen
+ * only, the `display` choice in either mode); the bridge
  * long-polls `drainSince` and injects each command over its existing CDP
  * WebSocket. Unlike the frame store there is no TTL and no sweeper:
  * commands are DRAINED by the consumer, not aged out — the only bound a
@@ -18,9 +18,11 @@
 
 /** The input command types the server accepts (the spec's injection table). */
 export type ScreencastInputType =
+  | 'move'
   | 'tap'
   | 'doubletap'
   | 'longpress'
+  | 'rightclick'
   | 'scroll'
   | 'dragstart'
   | 'dragmove'
@@ -32,7 +34,11 @@ export type ScreencastInputType =
   | 'back'
   | 'forward'
   | 'reload'
+  | 'clipboard'
   | 'display';
+
+/** The phone's clipboard is a whole document, so it has its own length bound. */
+export const CLIPBOARD_MAX_TEXT = 100_000;
 
 /** One normalized input command — the bridge maps `type` + the relevant
  *  fields to CDP calls. Only the fields the type needs are populated; the
@@ -79,6 +85,10 @@ export interface ScreencastInputStore {
    *  A full queue evicts its OLDEST entry first — enqueue never fails for
    *  fullness. */
   enqueue(taskId: string, cmd: ScreencastInputCommand): ScreencastInputEnqueueResult;
+  /** Append all commands in order, or none; returns the last seq. Counts once
+   *  for the rate budget. 'full' = no room for all of them: unlike enqueue it
+   *  evicts nothing, or a batch could push out its own first commands. */
+  enqueueBatch(taskId: string, cmds: ScreencastInputCommand[]): ScreencastInputEnqueueResult | 'full';
   /** Remove and return every queued command with seq > `since`, oldest
    *  first. Commands are consumed by this call — a re-read of the same
    *  cursor sees only newer arrivals. */
@@ -101,7 +111,7 @@ export interface ScreencastInputStore {
 export interface ScreencastInputStoreOptions {
   /** Per-task queued-command cap; overflow drops the oldest entry. */
   maxQueuePerTask: number;
-  /** Store-side `text` length bound (the route enforces the same limit). */
+  /** Store-side `text` length bound, clipboard excepted (CLIPBOARD_MAX_TEXT); the route enforces the same. */
   maxTextLen: number;
   /** Store-side `url` length bound (the route enforces the same limit). */
   maxUrlLen: number;
@@ -185,7 +195,8 @@ export function createScreencastInputStore(options: ScreencastInputStoreOptions)
 
   return {
     enqueue(taskId, cmd) {
-      if (cmd.text !== undefined && cmd.text.length > maxTextLen) return 'invalid';
+      const textBound = cmd.type === 'clipboard' ? CLIPBOARD_MAX_TEXT : maxTextLen;
+      if (cmd.text !== undefined && cmd.text.length > textBound) return 'invalid';
       if (cmd.url !== undefined && cmd.url.length > maxUrlLen) return 'invalid';
       const q = queueFor(taskId);
       const t = now();
@@ -199,6 +210,23 @@ export function createScreencastInputStore(options: ScreencastInputStoreOptions)
       q.cmds.push({ seq, cmd });
       releaseWaiters(taskId, q);
       return seq;
+    },
+    enqueueBatch(taskId, cmds) {
+      for (const cmd of cmds) {
+        if (cmd.text !== undefined && cmd.text.length > maxTextLen) return 'invalid';
+        if (cmd.url !== undefined && cmd.url.length > maxUrlLen) return 'invalid';
+      }
+      if (cmds.length === 0) return 'invalid';
+      const q = queueFor(taskId);
+      const t = now();
+      q.hits = q.hits.filter((h) => t - h < RATE_WINDOW_MS);
+      if (q.hits.length >= rateLimitPerSec) return 'rate-limited';
+      if (q.cmds.length + cmds.length > maxQueuePerTask) return 'full';
+      q.hits.push(t);
+      if (cmds.some((cmd) => cmd.type !== 'display')) q.lastInputAt = t;
+      for (const cmd of cmds) q.cmds.push({ seq: q.nextSeq++, cmd });
+      releaseWaiters(taskId, q); // once, so a waiting bridge gets them together
+      return q.nextSeq - 1;
     },
     drainSince,
     lastInputAt(taskId) {

@@ -65,6 +65,11 @@ grep -qE "state: (configured|degraded-floor)|can't think yet" "$LOG_DIR/provisio
 [ -d "$PA_HOME/outbox" ] || fail "S4 expected $PA_HOME/outbox"
 echo "[trial] S4 ok ($(grep -c "may the assistant connect" "$LOG_DIR/provision.log" || true) CLI ask(s) declined)"
 
+# S5 — secrets floor: the one required principal. The trial has no real owner,
+# so it writes an invented id into the scratch home.
+printf '\nPA_OPERATOR_USER_ID=1000001\n' >> "$PA_HOME/secrets.env" || fail "S5 could not write $PA_HOME/secrets.env"
+echo "[trial] S5 ok"
+
 # S5/S6 (WP-12): the Telegram-absence arms are RETIRED — there is no bot
 # account to opt out of and `pa health` carries no bot-process/TELEGRAM_* rows
 # since the bot checks were deleted. S6 runs plain: every [FAIL] line is hard.
@@ -73,3 +78,26 @@ pa health --no-color > "$LOG_DIR/health.log" 2>&1 || { tail -20 "$LOG_DIR/health
 grep -E "^\s*\[FAIL\]" "$LOG_DIR/health.log" |
   grep -Ev "^\s*\[FAIL\]\s+(bot-process\b|secrets\b.*TELEGRAM_)" > "$LOG_DIR/health-fails.txt" || true
 [ ! -s "$LOG_DIR/health-fails.txt" ] || { cat "$LOG_DIR/health-fails.txt" >&2; fail "S6 health reported FAIL (non-Telegram)"; }
+echo "[trial] S6 ok"
+
+# S7 — machine profile.
+pa doctor > "$LOG_DIR/doctor.log" 2>&1 || { tail -20 "$LOG_DIR/doctor.log" >&2; fail "S7 pa doctor failed"; }
+grep -qi "coexistence" "$LOG_DIR/doctor.log" || fail "S7 expected a coexistence block"
+echo "[trial] S7 ok"
+
+# S8 — first real run. With no reminder due this skill stays quiet, so the
+# acceptance probe below proves the outbox file (its skill-end-to-end check).
+# `pa init` may already have placed it; copy it only when it is missing.
+[ -d "$PA_HOME/skills/reminders" ] || cp -r examples/skills/reminders "$PA_HOME/skills/" || fail "S8 could not copy the example skill"
+pa run reminders > "$LOG_DIR/run.log" 2>&1 || { tail -20 "$LOG_DIR/run.log" >&2; fail "S8 example skill failed"; }
+echo "[trial] S8 ok"
+
+# Checklist item 8 — the acceptance probe. The workflow reads this JSON file.
+pa verify-install --json > "$LOG_DIR/verify-install.json" 2> "$LOG_DIR/verify-install.err"
+node -e '
+  const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  for (const c of r.checks) console.log("[trial] " + c.status + " " + c.id + ": " + c.detail);
+  const ok = r.verdict === "PASS" || (r.verdict === "DEGRADED" && r.degradedFloor === true);
+  console.log("INSTALL_TRIAL_VERDICT=" + (ok ? r.verdict : "FAIL") + " degradedFloor=" + (r.degradedFloor === true));
+  process.exit(ok ? 0 : 1);
+' "$LOG_DIR/verify-install.json" || { tail -20 "$LOG_DIR/verify-install.err" >&2; fail "acceptance probe did not pass"; }

@@ -5,6 +5,8 @@ local port that records every request, so what leaves the machine is checked.
 """
 
 import json
+import os
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -181,6 +183,64 @@ def test_chat_apps_are_worked_like_any_other(phone, jev):
     out = do(phone, jev, "open Timer", plan=[
         {"action": ("tap", 0.9), "target": ("e1", 0.9)}, {"step_done": 0.9}])
     assert out["status"] == "done" and len(jev.asked) == 2
+
+
+def test_a_greyed_button_is_listed_only_when_the_whole_screen_is_asked_for():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+    screen = HOME.replace('text="Delete alarm"', 'text="Delete alarm" enabled="false"')
+    assert "Delete alarm" not in [i["name"] for i in phone_steps.read_screen(screen)[0]]
+    [greyed] = [i for i in phone_steps.read_screen(screen, whole=True)[0] if i["name"] == "Delete alarm"]
+    assert greyed["disabled"] is True and greyed["said"] == ["Delete alarm", "", ""]
+    assert all("said" not in i and "disabled" not in i for i in phone_steps.read_screen(screen)[0])
+
+
+TIDIED = [("Delete Message — delete-msg_851f1e4d97b09", "Delete Message"), ("Chat — chat-input", "Chat"),
+          ("Users In Chat — users-in-chat-toggle", "Users In Chat"), ("Filter users — user-filter", "Filter users"),
+          ("Rosa — message-user-msg_0000299", "Rosa")]
+KEPT = ["Book — BLR-DEL", "Buy — t-shirt", "Delete — delete-all", "Book — 10-30am", "Window — Street wash", "Pay — 5000",
+        "Save - save-draft_1", "— save_draft_1",
+        # The ending says something final that the label does not.
+        "Chat — chat-submit", "Continue — pay-order_12ab"]
+
+
+@pytest.mark.parametrize("said, name", TIDIED + [(k, k) for k in KEPT])
+def test_a_control_is_named_without_a_tacked_on_id_and_nothing_else_is_touched(said, name):
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+    screen = ('<hierarchy><node class="Button" clickable="true" text="%s" bounds="[0,0][100,40]"/>'
+              '<node class="EditText" editable="true" text="%s" content-desc="%s" bounds="[0,50][100,90]"/>'
+              '<node class="Spinner" clickable="true" text="%s" content-desc="%s" bounds="[0,100][100,140]"/>'
+              '<node class="TextView" text="%s" bounds="[0,150][100,190]"/></hierarchy>') % ((said,) * 6)
+    (button, field, pick), outline, _ = phone_steps.read_screen(screen, whole=True)
+    assert button["name"] == name and button["said"][0] == name and f'Button [e1] "{name}"' in outline
+    # A label is tidied; what a field or a list holds, and a plain line of text, stay as they are.
+    assert field["said"] == [said, name, ""] and field["holds"] == said and pick["said"] == [name, said, ""]
+    assert f'- Text "{said}"' in outline
+
+
+def test_the_words_of_a_press_that_cannot_be_taken_back():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+    for name in ("Transmit", "Execute", "Sell", "Withdraw", "Donate now", "Place bid"):
+        assert phone_steps.FINAL_HANDS.search(name), name
+    for name in ("Transmission", "Seller", "Bidding history", "Withdrawal"):
+        assert not phone_steps.FINAL_HANDS.search(name), name
+    # Cleaning alone joins the two words and hides the one that counts; a capital or "_" parts words too.
+    for name in ("Pay\u200bnow", "Send\u2060message", "PayNow", "buy_now"):
+        assert phone_steps.final_word(name), name
+
+
+# Names the word list of ordinary steps does not hold, though quick hands asks about them.
+@pytest.mark.parametrize("name", ["McCall", "Payment methods", "Deposit", "Sell", "Renew", "Pay\u200bnow"])
+def test_ordinary_steps_keep_their_own_list_of_final_words(phone, jev, name):
+    phone.set(**{"ui.xml": HOME.replace("Delete alarm", name)})
+    out = do(phone, jev, "go on", plan=[{"action": ("tap", 0.9), "target": (name, 0.95)}, {"step_done": 0.9}])
+    held = name == "Pay\u200bnow"
+    assert (out["status"] == "needs_you") == held and ("input tap" in phone.touched) != held
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+    assert phone_steps.final_word(name)
 
 
 def test_stop_midway_reports_what_was_done(phone, jev):

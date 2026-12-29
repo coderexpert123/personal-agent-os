@@ -5,6 +5,7 @@
  *   POST /api/v1/voice-live/send       the person is done talking: what is for the assistant goes to it now
  *   POST /api/v1/voice-live/ready      live mode was just switched on
  *   POST /api/v1/voice-live/step       a job on the phone ended and something is left to decide
+ *   POST /api/v1/voice-live/hands      the channel of a job of quick hands (live-hands.ts)
  *   POST /api/v1/voice-live/timing     a list finished with nothing left to decide: its times, only logged
  *   POST /api/v1/voice-live/finger     the app needs a real touch: an app ignored its press, or only the picture shows the place
  *   POST /api/v1/voice-live/give       from live mode with the other profile: a request for this one's assistant
@@ -24,10 +25,10 @@
  */
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { Agent, request } from 'node:https';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { PANEL_ID, PANEL_MARK, cleanPanels, keepPanel, panelText, panelTitle, type LiveCard } from './live-panels.js';
 import { LIVE_SVG_MOST, cleanSvg } from './live-visual.js';
@@ -37,9 +38,12 @@ import { PhoneFinger, type Finger, type FingerLine } from './live-finger.js';
 import { DRAW_STABLE } from './live-draw.js';
 import { findTalk, keepTalk } from './live-talk.js';
 import { LISTEN_LOOK_MS, LISTEN_STABLE, onTimesOf, type HeardWord, type Reading } from './live-listen.js';
-import { WarmChain, WarmModel, type LiveProviderId, type WarmCommand } from './live-warm.js';
+import { DOWN_ERROR_RE, WarmChain, WarmModel, downMsFor, liveProviderReady, markLiveProviderDown, onModelUse, type LiveProviderId, type WarmCommand } from './live-warm.js';
 import { MAC_MASTER_STABLE, MAC_TALK_STABLE, macDeps, macReply } from './live-mac.js';
-import { LiveMaster, MASTER_STABLE, type MasterFallback, type MasterProvider } from './live-master.js';
+import { Conversation, LiveMaster, MASTER_STABLE, type MasterFallback, type MasterProvider } from './live-master.js';
+import { HANDS_FILE, HANDS_STABLE, LiveHands } from './live-hands.js';
+import { Engine } from './live-engine.js';
+import { HANDS_LACKS, type HandsAnswer, type HandsDeps, type HandsEffort, type HandsFlag, type HandsWorld } from './live-hands-types.js';
 import { resolvePythonCommand } from './python-command.js';
 import type Database from 'better-sqlite3';
 import type { ApiRequest, ApiResponse } from './routes.js';
@@ -53,6 +57,10 @@ export const LIVE_MAX_AUDIO_BYTES = 1_500_000;
 /** A screen of 360x800 is 60 to 130 KB in base64. */
 export const LIVE_MAX_PICTURE = 800_000;
 const SESSION = /^[a-z0-9-]{6,40}$/;
+/** The folder of model.json and hands.on only; a practice run names its own, the other switch files stay in the home. */
+const liveSettings = (): string => process.env.PA_LIVE_SETTINGS || join(paHome(), 'live-mode');
+/** When the channel of quick hands last counted as use of live mode. */
+let handsUsedAt = 0;
 /**
  * 30 s of sound from a session that heard nothing (operator, 19 Dec 2026: three tries outside on 4G sent not one word, and
  * nothing was left to check why). The newest this many are kept, in <voice-inbox>/live-mode/unheard.
@@ -156,6 +164,9 @@ function cleanPending(raw: unknown): LivePending | undefined {
   const say = p.say.slice(0, 300);
   if (p.kind === 'hand' && mission) return { kind: 'hand', why: typeof p.why === 'string' ? p.why.slice(0, 300) : '', say, mission, ...(p.other === true ? { other: true as const } : {}) };
   if (p.kind === 'wait') return { kind: 'wait', say };
+  // What may be pressed is the server's own copy; the app's is not read.
+  // The question's id goes back as it came: a yes to an older question is told from one to this one.
+  if (p.kind === 'hands') return { kind: 'hands', say, approve: [], ...(typeof p.id === 'string' && /^[\w.:-]{1,40}$/.test(p.id) ? { id: p.id } : {}), ...(mission ? { mission } : {}) };
   if (p.kind === 'open' && typeof p.conversation === 'string' && CONVERSATION.test(p.conversation)) return { kind: 'open', conversation: p.conversation, say, ...(p.other === true ? { other: true as const } : {}) };
   if (p.kind === 'press' && typeof p.x === 'number' && typeof p.y === 'number' && typeof p.label === 'string') {
     const rest = cleanJob(p.rest);
@@ -237,6 +248,14 @@ function assistantsOf(raw: unknown): { assistants?: LiveAssistants } {
 /**
  * macs: the same for live mode on a Mac (live-mac.ts), whose app says so with `device: "mac"`; the phone's are used without it.
  */
+/** The app can run quick hands; anything else is no flag. */
+export function cleanHands(raw: unknown): HandsFlag | undefined {
+  const flag = raw as { v?: unknown; lacks?: unknown } | null | undefined;
+  if (!flag || typeof flag !== 'object' || flag.v !== 1) return undefined;
+  const lacks = Array.isArray(flag.lacks) ? flag.lacks : [];
+  return { v: 1, lacks: HANDS_LACKS.filter((one) => lacks.includes(one)) };
+}
+
 export async function handleVoiceLiveRoute(
   req: ApiRequest, method: string, rest: string[], role: string | null | undefined, deps: LiveDeps, macs?: () => LiveDeps,
 ): Promise<ApiResponse> {
@@ -257,7 +276,7 @@ async function voiceLive(
 ): Promise<ApiResponse> {
   const err = (status: number, error: string): ApiResponse => ({ status, body: { ok: false, error } });
   if (role !== 'operator') return err(403, 'forbidden');
-  if (rest.length !== 2 || !['listen', 'utterance', 'answer', 'send', 'step', 'ready', 'finger', 'news', 'give', 'back', 'lookup', 'known', 'noise', 'timing', 'keep'].includes(rest[1])) return err(404, 'not found');
+  if (rest.length !== 2 || !['listen', 'utterance', 'answer', 'send', 'step', 'ready', 'finger', 'news', 'give', 'back', 'lookup', 'known', 'noise', 'timing', 'keep', 'hands'].includes(rest[1])) return err(404, 'not found');
   if (method !== 'POST') return err(405, 'method not allowed');
   let body: Record<string, unknown>;
   try { body = JSON.parse(req.body.toString('utf8')) as Record<string, unknown>; } catch { return err(400, 'invalid json'); }
@@ -292,6 +311,11 @@ async function voiceLive(
   // The notes on the app's screen; undefined from an app that has none to show, which then gets what it always got.
   // A hands-free session is heard, not seen: in a car or on a locked phone it has no notes.
   const hands = { ...(body.hands_free === true ? { handsFree: true } : {}), ...(body.locked === true ? { locked: true } : {}), ...(body.car === true ? { car: true } : {}) };
+  // hands above is the hands-free session; quick is the flag of quick hands, when this request may use them.
+  // It is switched on by a file: without that no app gets it, whatever flag it sends.
+  const off = !existsSync(join(liveSettings(), 'hands.on'));
+  const quick = full && !off && hands.locked !== true ? cleanHands(body.hands) : undefined;
+  if (off && deps.hands?.live(body.session)) deps.hands.end(body.session, 'quick hands is switched off');
   const woke = body.woke === true ? { woke: true } : {};
   const panels = body.panels === true && !(hands.handsFree && (hands.car || hands.locked)) ? cleanPanels(body.panels_open, hideSecrets) : undefined;
   // Saving a note is no use of live mode, and it works also after the other profile took the phone.
@@ -332,7 +356,8 @@ async function voiceLive(
   const away = mac ? undefined : deps.elsewhere?.();
   if (away !== undefined) {
     if (rest[1] === 'ready' || rest[1] === 'utterance') deps.log({ kind: 'elsewhere', session: body.session, what: rest[1] });
-    const made = rest[1] === 'ready' ? { left: 0 }
+    const made = rest[1] === 'hands' ? { end: { status: 'handed_back', why: 'another assistant has this phone now' } }
+      : rest[1] === 'ready' ? { left: 0 }
       : rest[1] === 'news' ? { heard: '', route: 'ignore', show: '', left: 0 }
       : rest[1] === 'finger' ? { made: 'no-link' }
       // An old app then sends the words as an utterance and gets the line below.
@@ -340,8 +365,22 @@ async function voiceLive(
       : { heard: '', route: 'done', off: true, show: 'Live mode works with your ' + (assistantsOf(body.assistants).assistants?.other.toLowerCase() ?? away) + ' assistant now. Open that one in this app and start live mode again.' };
     return { status: 200, body: { ok: true, ...made, elsewhere: true } };
   }
+  if (rest[1] === 'hands') {
+    // Marking live mode as in use writes a file; a channel posts many times a second.
+    if (Date.now() - handsUsedAt > 5_000) { handsUsedAt = Date.now(); deps.inUse?.(full); }
+    const gone = { end: { status: 'handed_back', why: 'quick hands is not available' } } as const;
+    const made = deps.hands && typeof body.job === 'string'
+      ? await deps.hands.post(body.session, {
+        job: body.job.slice(0, 20),
+        ...(body.answer && typeof body.answer === 'object' ? { answer: body.answer as HandsAnswer } : {}),
+        ...(typeof body.halt === 'string' ? { halt: body.halt.slice(0, 200) } : {}),
+      }, off || !full || hands.locked === true)
+      : gone;
+    return { status: 200, body: { ok: true, ...made } };
+  }
   deps.inUse?.(full);
   if (rest[1] === 'ready') {
+    if (quick) deps.hands?.ready(body.session);
     deps.master?.start?.(body.session);
     const [, last] = await Promise.all([deps.ready?.(full).catch(() => undefined), news(body.session, deps, true)]);
     // left: the assistant still has something, so the app asks for news.
@@ -392,9 +431,11 @@ async function voiceLive(
   const access = {
     ...(checks ? { checks } : {}),
     ...(body.double_tap === true && full ? { doubleTap: true } : {}),
+    ...(quick ? { hands: quick } : {}),
     ...(body.hidden === 'password' || body.hidden === 'private' ? { hidden: body.hidden as LiveHidden } : {}), ...(full ? { full } : {}),
     ...(seen ? { picture: body.picture as string, ...(/^\d{2,4}x\d{2,4}$/.test(String(body.picture_size)) ? { pictureSize: String(body.picture_size) } : {}) } : {}),
   };
+  if (quick && rest[1] !== 'listen') deps.hands?.ready(body.session);
   const phone = phoneTimes(body);
   const { one, tell } = startComing();
   for (const [old, was] of coming) if (Date.now() - was.at > 900_000) coming.delete(old);
@@ -440,7 +481,7 @@ async function voiceLive(
     const answer = handleUtterance({
       session: body.session, frontApp, screen, apps, ...(panels ? { panels } : {}), busy: body.busy === true, media: body.media === true, ...(body.player === 'playing' || body.player === 'paused' ? { player: body.player } : {}),
       ...(seq !== undefined ? { seq, since: since !== undefined && since <= seq ? since : seq, onWords: known, onProgress: tell } : {}),
-      ...(typeof body.doing === 'string' && body.doing !== '' ? { doing: body.doing } : {}), ...(body.agreed === true ? { agreed: true } : {}), ...(body.listened === true ? { listened: true } : {}), ...access,
+      ...(typeof body.doing === 'string' && body.doing !== '' ? { doing: body.doing } : {}), ...(body.agreed === true ? { agreed: true } : {}), ...(body.listened === true ? { listened: true } : {}), ...(body.typed === true && text !== undefined && text.trim() !== '' && audio === undefined ? { typed: true } : {}), ...access,
       ...asksPin, ...assistantsOf(body.assistants), ...relay(seq !== undefined), ...(Array.isArray(body.told) ? { told: body.told.map(String).slice(0, 5) } : {}), ...(body.undelivered === true ? { undelivered: true } : {}),
       ...(typeof body.mic === 'string' && /^[a-z0-9 +=]{1,80}$/.test(body.mic) ? { mic: body.mic } : {}),
       ...(text !== undefined ? { text } : {}), ...(audio ? { audio } : {}), ...(pending ? { pending } : {}), ...hands, ...woke,
@@ -464,6 +505,7 @@ async function voiceLive(
     ...(Array.isArray(body.steer) ? { steer: body.steer.map(String).slice(0, 5) } : {}),
     ...(typeof body.button === 'string' ? { button: body.button } : {}),
     ...(typeof body.x === 'number' ? { x: body.x } : {}), ...(typeof body.y === 'number' ? { y: body.y } : {}), ...(body.key === 'enter' ? { key: 'enter' as const } : {}), ...(body.touch === true ? { touch: true } : {}),
+    ...(typeof body.hands_job === 'string' ? { handsJob: body.hands_job.slice(0, 20) } : {}),
     ...(phone ? { phone } : {}),
     frontApp, screen, apps, ...(panels ? { panels } : {}), ...access, ...asksPin, ...assistantsOf(body.assistants), ...relay(body.waits === true), onProgress: tell, ...(mission ? { mission } : {}), ...hands,
   }, deps);
@@ -887,16 +929,20 @@ export function liveWarmProviderOrder(env: NodeJS.ProcessEnv = process.env, home
 
 /** One provider's warm command, or undefined when it is not available right now. */
 export async function liveProviderCommand(
-  provider: LiveProviderId, stable: string, file: string, env: NodeJS.ProcessEnv = process.env, home = homedir(),
+  provider: LiveProviderId, stable: string, file: string, env: NodeJS.ProcessEnv = process.env, home = homedir(), o: { effort?: HandsEffort } = {},
 ): Promise<(WarmCommand & { name: string }) | undefined> {
+  // One place pins the model that decides, the master, drawing and quick hands together; the listener is left out.
+  const set = file === LISTENER_FILE ? {} : liveModelSetting();
+  if (set.provider && provider !== set.provider) return undefined;
+  const wanted = { model: file === HANDS_FILE ? set.handsModel ?? set.model : set.model, effort: o.effort };
   const path = env.PATH ?? '';
   if (provider === 'credit') {
     if (!existsSync(apiCreditSwitch()) || apiCreditCommand(path, home) === undefined) return undefined;
-    return claudePlanCommand(stable, file, 'credit', path, home);
+    return claudePlanCommand(stable, file, 'credit', path, home, wanted);
   }
   if (provider === 'plan') {
     if (plainClaudePath(path, home) === undefined) return undefined;
-    return claudePlanCommand(stable, file, 'plan', path, home);
+    return claudePlanCommand(stable, file, 'plan', path, home, wanted);
   }
   if (provider === 'zclaude') {
     if (!existsSync(zclaudeSwitch())) return undefined;
@@ -904,7 +950,7 @@ export async function liveProviderCommand(
       import('../../../pa/dist/src/lib/model-router/glance-writer.js'),
       import('../../../pa/dist/src/lib/member-env.js').then((m) => [...m.MEMBER_SECRET_ALLOWLIST]).catch((): string[] => []),
     ]);
-    return zclaudeLiveCommand(stable, file, writer, secrets, env, home);
+    return zclaudeLiveCommand(stable, file, writer, secrets, env, home, o.effort);
   }
   if (!agyCommandPath(path, home)) return undefined;
   const [writer, secrets] = await Promise.all([
@@ -914,12 +960,18 @@ export async function liveProviderCommand(
   return agyCommand(stable, file, writer, secrets, path, home);
 }
 
+/** Where the rules files of the model processes go. A second copy on this computer names a folder of its own, so that neither puts its rules under the other. */
+function liveRulesDir(): string {
+  const named = process.env.PA_LIVE_RULES_DIR;
+  return named && isAbsolute(named) ? named : join(paHome(), 'quick-ask');
+}
+
 /**
  * Claude on the coding plan (plain claude, which reads the keychain sign-in and therefore cannot use --bare) or on API
  * credits (aclaude, --bare). Both run tool-less with the rules alone; the plan keeps the computer-description block.
  */
 async function claudePlanCommand(
-  stable: string, file: string, kind: 'credit' | 'plan', path: string, home: string,
+  stable: string, file: string, kind: 'credit' | 'plan', path: string, home: string, wanted: { model?: string; effort?: HandsEffort } = {},
 ): Promise<(WarmCommand & { name: string }) | undefined> {
   const [writer, judge, profiles, models] = await Promise.all([
     import('../../../pa/dist/src/lib/model-router/glance-writer.js'), import('../../../pa/dist/src/lib/typesafe-judge-eval.js'), import('../../../pa/dist/src/lib/profiles.js'),
@@ -930,8 +982,8 @@ async function claudePlanCommand(
   const found = models.resolveHopModel('claude', { tier: 'standard', score: 3 }, models.loadModelResolutionDeps());
   // The listener's one-line verdict: the newest Sonnet was as good as Opus at it and twice as quick, Haiku let a third of the room talk through (240 pieces, 25 Dec 2026).
   const listens = file === LISTENER_FILE;
-  const model = (listens ? found.candidates.find((one) => one.includes('sonnet')) : undefined) ?? found.model ?? (listens ? 'sonnet' : 'opus');
-  const cwd = join(paHome(), 'quick-ask');
+  const model = wanted.model ?? (listens ? found.candidates.find((one) => one.includes('sonnet')) : undefined) ?? found.model ?? (listens ? 'sonnet' : 'opus');
+  const cwd = liveRulesDir();
   mkdirSync(cwd, { recursive: true });
   const rules = join(cwd, file);
   writeFileSync(rules, writer.neutraliseMentions(stable), { mode: 0o600 });
@@ -939,16 +991,16 @@ async function claudePlanCommand(
   return {
     command, cwd, name: kind === 'credit' ? model + ' on API credits' : model,
     env: { ...judge.labelerEnv(profiles.resolveProfileCliEnvSync()), ...writer.glanceWriterEnv(process.env) },
-    args: [...(kind === 'credit' ? ['--bare'] : []), ...fence, '--system-prompt-file', rules, '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
+    args: [...(kind === 'credit' ? ['--bare'] : []), ...fence, '--system-prompt-file', rules, '--effort', wanted.effort ?? 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
   };
 }
 
-function zclaudeLiveCommand(stable: string, file: string, writer: { neutraliseMentions: (text: string) => string; glanceWriterEnv: (base: NodeJS.ProcessEnv) => NodeJS.ProcessEnv; glanceWriterArgs: (model: string) => string[] }, secrets: string[], env: NodeJS.ProcessEnv = process.env, home = homedir()): (WarmCommand & { name: string }) | undefined {
+function zclaudeLiveCommand(stable: string, file: string, writer: { neutraliseMentions: (text: string) => string; glanceWriterEnv: (base: NodeJS.ProcessEnv) => NodeJS.ProcessEnv; glanceWriterArgs: (model: string) => string[] }, secrets: string[], env: NodeJS.ProcessEnv = process.env, home = homedir(), effort: HandsEffort = 'low'): (WarmCommand & { name: string }) | undefined {
   const claudePath = plainClaudePath(env.PATH ?? '', home);
   const key = zclaudeKey(env, home);
   if (claudePath === undefined || key === undefined || /\.(cmd|bat)$/i.test(claudePath)) return undefined;
   const model = zclaudeModel();
-  const cwd = join(paHome(), 'quick-ask');
+  const cwd = liveRulesDir();
   mkdirSync(cwd, { recursive: true });
   const rulesPath = join(cwd, file);
   writeFileSync(rulesPath, writer.neutraliseMentions(stable), { mode: 0o600 });
@@ -963,7 +1015,7 @@ function zclaudeLiveCommand(stable: string, file: string, writer: { neutraliseMe
   for (const k of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX']) delete childEnv[k];
   return {
     command: claudePath, cwd, name: 'zclaude ' + model, env: childEnv,
-    args: ['--bare', ...fence, '--system-prompt-file', rulesPath, '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
+    args: ['--bare', ...fence, '--system-prompt-file', rulesPath, '--effort', effort, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
     noPictures: false,
   };
 }
@@ -981,8 +1033,8 @@ function agyCommand(stable: string, file: string, writer: { neutraliseMentions: 
   const command = agyCommandPath(path, home);
   if (command === undefined) return undefined;
   const model = agyModel();
-  const agent = file === 'live-master.md' ? 'live-master' : file === 'live-draw.md' ? 'live-draw' : file === LISTENER_FILE ? 'live-listener' : 'live-planner';
-  const cwd = join(paHome(), 'quick-ask', 'live-agy');
+  const agent = file === 'live-master.md' ? 'live-master' : file === 'live-draw.md' ? 'live-draw' : file === LISTENER_FILE ? 'live-listener' : file === HANDS_FILE ? 'live-hands' : 'live-planner';
+  const cwd = join(liveRulesDir(), 'live-agy');
   const folder = join(cwd, '.agents', 'agents');
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, agent + '.md'), [
@@ -1061,6 +1113,20 @@ export const ZCLAUDE_FALLBACK_MODEL = 'glm-5.3-flash[1m]';
 export const ZAI_BASE_URL = 'https://api.z.ai/api/anthropic';
 /** A model id safe for a command line: alphanumerics, dot, plus and hyphen, with [1m] allowed only attached, never spaced. */
 export const MODEL_ID_RE = /^[a-z0-9.+-]+(?:\[1m\])?$/i;
+/**
+ * model.json beside the switches, read each time: {"model"?, "hands_model"?, "provider"?}. The ids are for the Claude
+ * account providers; a provider pins every deciding model to that one. Anything not understood counts as not set.
+ */
+export function liveModelSetting(): { model?: string; handsModel?: string; provider?: LiveProviderId } {
+  let raw: { model?: unknown; hands_model?: unknown; provider?: unknown };
+  try { raw = JSON.parse(readFileSync(join(liveSettings(), 'model.json'), 'utf8')) as typeof raw; } catch { return {}; }
+  if (!raw || typeof raw !== 'object') return {};
+  const id = (value: unknown): string | undefined => (typeof value === 'string' && MODEL_ID_RE.test(value) ? value : undefined);
+  const model = id(raw.model);
+  const handsModel = id(raw.hands_model);
+  const provider = LIVE_WARM_ORDER.find((one) => one === raw.provider);
+  return { ...(model ? { model } : {}), ...(handsModel ? { handsModel } : {}), ...(provider ? { provider } : {}) };
+}
 export function zclaudeModel(switchFile: string = zclaudeSwitch(), fallback: string = ZCLAUDE_FALLBACK_MODEL): string {
   try {
     const first = readFileSync(switchFile, 'utf8').split(/\r?\n/, 1)[0]?.trim() ?? '';
@@ -1419,7 +1485,7 @@ export function liveConfigFingerprint(env: NodeJS.ProcessEnv = process.env, home
   return [
     switchFingerprint(apiCreditSwitch()), switchFingerprint(zclaudeSwitch()), switchFingerprint(agySwitch()), switchFingerprint(devinSwitch()),
     liveWarmProviderOrder(env, home).join(','), apiCreditCommand(env.PATH ?? '', home) ?? '', plainClaudePath(env.PATH ?? '', home) ?? '',
-    agyCommandPath(env.PATH ?? '', home) ?? '', agyModel(), zclaudeModel(), devinModel(),
+    agyCommandPath(env.PATH ?? '', home) ?? '', agyModel(), zclaudeModel(), devinModel(), JSON.stringify(liveModelSetting()),
   ].join('|');
 }
 function plannerChain(stable = TALK_STABLE, file = 'live-mode.md'): WarmChain {
@@ -1467,6 +1533,8 @@ const phoneFinger = new PhoneFinger(fingerLine);
  */
 export function masterFallback(fetchFn: typeof fetch, log: (entry: Record<string, unknown>) => void, stable = MASTER_STABLE): MasterFallback {
   return async (event, history, signal) => {
+    // A pinned provider has no other behind it.
+    if (liveModelSetting().provider) return null;
     const strip = (text: string): string => text.replace(new RegExp('^(?:' + NAMES_LINE + '|' + ASSISTANT_LINE + ').*(?:\\n|$)', 'gm'), '').trim();
     const cleanEvent = strip(event);
     const cleanHistory = history.map(strip).filter((line) => line !== '');
@@ -1481,6 +1549,57 @@ export function masterFallback(fetchFn: typeof fetch, log: (entry: Record<string
     if (!key) return null;
     const groq = await groqPlan({ stable, turn }, key, fenced, log);
     return groq ? { text: groq, by: 'Groq' } : null;
+  };
+}
+
+let liveHands: HandsDeps | undefined;
+
+type TypeSafe = typeof import('../../../pa/dist/src/lib/typesafe-client.js');
+
+/** What quick hands needs of this server: the live providers, the small model, redaction, the engine and the log. */
+export function handsWorld(log: (entry: Record<string, unknown>) => void, fetchFn: typeof fetch = fetch): HandsWorld {
+  return {
+    providers: () => {
+      const pin = liveModelSetting().provider;
+      return liveWarmProviderOrder().filter((id) => !pin || id === pin).map((id) => ({
+        id,
+        pictures: id !== 'agy',
+        ready: () => liveProviderReady(id),
+        failed: (text: string) => { if (DOWN_ERROR_RE.test(text)) markLiveProviderDown(id, downMsFor(text)); },
+        open: async (effort: HandsEffort) => {
+          const how = await liveProviderCommand(id, HANDS_STABLE, HANDS_FILE, process.env, homedir(), { effort });
+          if (how === undefined) return undefined;
+          const child = spawn(how.command, how.args, { cwd: how.cwd, env: how.env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+          return new Conversation(child, how.dialect ?? 'claude', undefined, undefined, how.name);
+        },
+      }));
+    },
+    ask: async (request, purpose, picture) => {
+      try {
+        if (picture === undefined) {
+          const mod = await loadQuickAsk();
+          const made = await mod?.quickChoice(request as Parameters<QuickAsk['quickChoice']>[0], { purpose, budgetMs: SORT_BUDGET_MS });
+          return made?.ok ? made.answers as LiveAnswers : null;
+        }
+        // The one system that reads a picture here: it goes along as an asset the state points to.
+        const mod: TypeSafe = await import('../../../pa/dist/src/lib/typesafe-client.js');
+        const withPicture = ((url: string | URL | Request, init?: RequestInit) => {
+          const sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          sent.assets = { 'img-1': { type: 'image', format: picture.startsWith('iVBOR') ? 'png' : 'jpeg', data_base64: picture } };
+          return fetchFn(url, { ...init, headers: { ...(init?.headers as Record<string, string>), 'TypeSafe-Danger-Zone-Images': 'true' }, body: JSON.stringify(sent) });
+        }) as typeof fetch;
+        const made = await mod.askSystemOne(
+          { ...request, state: { ...(request.state as Record<string, unknown>), screen_picture: 'img-1' } } as Parameters<TypeSafe['askSystemOne']>[0],
+          { purpose, timeoutMs: SORT_BUDGET_MS, fetchFn: withPicture, lenient: true },
+        );
+        return made.ok ? made.answers as LiveAnswers : null;
+      } catch { return null; }
+    },
+    clean: loadRedact,
+    // What the engine says may quote the program, so it is blanked like what goes to a model; without the blanking it is left out.
+    engine: (host) => new Engine(host, (line) => void loadRedact().then((clean) => log({ kind: 'hands-engine', line: clean ? hideSecrets(clean(line)) : '' }))),
+    log,
+    now: Date.now,
   };
 }
 
@@ -1532,6 +1651,8 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       appendFileSync(join(dir, 'log.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n');
     } catch { /* a log line is never worth a failed answer */ }
   };
+  // One line for each model call. It names no session, so the review of sessions passes it over.
+  onModelUse((use) => log({ kind: 'use', ...use }));
   const runner = (): WarmRunner => {
     if (warm) return warm;
     const now = liveConfigFingerprint();
@@ -1594,7 +1715,7 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
       const by = made?.name ?? 'model';
       log({ kind: 'model', by, ms: made?.ms, out: made?.out, picture: parts.picture ? true : undefined, ...(made?.pictureLeftOut ? { pictureLeftOut: true } : {}), ok: made !== null });
       if (made) return { text: made.text.replace(/\(at\)/g, '@'), by };
-      if (parts.stale?.()) return null;
+      if (parts.stale?.() || liveModelSetting().provider) return null;
       const unnamed = turn.replace(new RegExp('^(?:' + NAMES_LINE + '|' + ASSISTANT_LINE + ').*\n', 'gm'), '');
       // Final automatic backups: direct Devin, then Groq. Nothing runs after Groq.
       const devin = await devinPlan({ stable: parts.stable, turn: unnamed, stale: parts.stale }, fetchFn, log);
@@ -1674,6 +1795,8 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
         chain.end();
       }
     },
+    // Making it starts no process. Not in tests, which bring their own model.
+    ...(warm === undefined ? { hands: (liveHands ??= new LiveHands(handsWorld(log, fetchFn))) } : {}),
     ...(device === 'phone' ? { elsewhere: () => phoneControlledBy() } : {}),
     finger: (finger) => phoneFinger.make(finger),
     inUse: (full) => {

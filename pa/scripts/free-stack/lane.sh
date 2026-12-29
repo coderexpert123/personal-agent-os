@@ -217,11 +217,11 @@ emit_step() { # $1 = full plain-language sentence; $2/$3 = the candidate cli/mod
   local sw=("--sub-worker-run=$ASYNC_LANE_ID")
   if [ -n "${2:-}" ]; then
     sw+=("--sub-worker-cli=$2")
-    case "$2" in opencode|kilo) [ -n "${3:-}" ] && sw+=("--sub-worker-model=$3");; esac
+    case "$2" in opencode|kilo|nvpi) [ -n "${3:-}" ] && sw+=("--sub-worker-model=$3");; esac
   elif [ -n "$last_work_cli" ]; then
     # run-level line (WP-H): the last candidate that held work, same rules as a milestone line
     sw+=("--sub-worker-cli=$last_work_cli")
-    case "$last_work_cli" in opencode|kilo) [ -n "$last_work_model" ] && sw+=("--sub-worker-model=$last_work_model");; esac
+    case "$last_work_cli" in opencode|kilo|nvpi) [ -n "$last_work_model" ] && sw+=("--sub-worker-model=$last_work_model");; esac
   elif [ -n "$skipped_seen" ]; then
     # nothing ever won (WP-H): the compact skipped summary; the writer caps the payload at the last 3
     sw+=("--sub-worker-skipped=$(printf '%s' "$skipped_seen" | awk -F, '{if (NF>3) printf "%s,%s,%s", $(NF-2), $(NF-1), $NF; else printf "%s", $0}')")
@@ -393,6 +393,8 @@ invoke_once() { # one dispatch of invoke's arguments
     case "$1" in
       opencode) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- "$oc" run $(oc_standalone "$oc") --auto $(oc_logflags "$oc") -m "$2" "$3" > "$4" 2>&1;;
       kilo)     lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      # nvpi (operator 2026-12-29): NVIDIA free trial models, build briefs only; one shared cap tag (40 requests a minute per key).
+      nvpi)     lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- nvpi --lane "$2" "$BRIEFS" "$3" > "$4" 2>&1;;
       dclaude)  lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- dclaude -p "$3" --dangerously-skip-permissions "$2" > "$4" 2>&1;;
       kgzclaude|kgqclaude) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
       zclaude) lane_timeout "$(( $5 + 60 ))" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" $(hop_stop_args "$5") -- "$1" -p "$3" --model sonnet --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
@@ -412,6 +414,7 @@ invoke_once() { # one dispatch of invoke's arguments
     case "$1" in
       opencode) lane_timeout "$5" "$oc" run $(oc_standalone "$oc") --auto $(oc_logflags "$oc") -m "$2" "$3" > "$4" 2>&1;;
       kilo)     lane_timeout "$5" "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      nvpi)     lane_timeout "$5" nvpi --lane "$2" "$BRIEFS" "$3" > "$4" 2>&1;;
       dclaude)  lane_timeout "$5" dclaude -p "$3" --dangerously-skip-permissions "$2" > "$4" 2>&1;;
       kgzclaude|kgqclaude) lane_timeout "$5" "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
       zclaude) lane_timeout "$5" "$1" -p "$3" --model sonnet --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
@@ -553,7 +556,7 @@ self_probe() {
     case ",$seen," in *",$cli,"*) continue;; esac   # one result line per CLI (§11.2c), first chain candidate represents it
     seen="${seen:+$seen,}$cli"
     model=${c#*:}; tag=$(echo "$cli-$model" | tr '/:' '__')
-    if [ "$LANE_OS" != windows ] && ! command -v "$cli" >/dev/null 2>&1; then
+    if { [ "$LANE_OS" != windows ] || [ "$cli" = nvpi ]; } && ! command -v "$cli" >/dev/null 2>&1; then
       echo "PROBE $cli $model MISSING — $cli not found on PATH"
       continue
     fi
@@ -565,7 +568,7 @@ self_probe() {
       echo "PROBE $cli $model ALIVE — fresh shared verdict"
       continue
     fi
-    ptime=180; [ "$cli" = opencode ] && ptime=420; [ "$cli" = kilo ] && ptime=300
+    ptime=180; [ "$cli" = opencode ] && ptime=420; case "$cli" in kilo|nvpi) ptime=300;; esac
     probe="$LOGDIR/selfprobe-$tag.txt"
     if [ "$cli" = zclaude ]; then lane_timeout "$ptime" zclaude -p "Reply with exactly: PROBE_OK" --dangerously-skip-permissions > "$probe" 2>&1
     else invoke "$cli" "$model" "Reply with exactly: PROBE_OK" "$probe" "$ptime"; fi
@@ -650,7 +653,7 @@ while IFS= read -r line || [ -n "$line" ]; do
       # verdict or governor write — an environment fact must never read as model evidence, and the
       # RUNNER-BLOCKER's silent one-second exhaustion must stay structurally impossible. Windows
       # keeps its legacy probe-failure flow byte-unchanged.
-      if [ "$LANE_OS" != windows ] && ! command -v "$cli" >/dev/null 2>&1; then
+      if { [ "$LANE_OS" != windows ] || [ "$cli" = nvpi ]; } && ! command -v "$cli" >/dev/null 2>&1; then
         record_skip "$cli" "$model"; skip_note not-installed
         echo "$(date +%H:%M:%S) SKIP $brief ($cli $model) — not installed on this machine" >> "$STATUS"
         continue
@@ -668,7 +671,7 @@ while IFS= read -r line || [ -n "$line" ]; do
       # kg 3-slot block + dclaude $LOCK. Tag deviation from spec S1 (seeded operator rows): dclaude
       # is one swe2 group; kgzclaude/kgqclaude share one per-CLI pool regardless of model label.
       MCAPSLOTS="${PA_HOME:-$HOME/.pa}/model-concurrency-slots"; mkdir -p "$MCAPSLOTS" 2>/dev/null
-      mtag="$cli-$model"; case "$cli" in dclaude) mtag="dclaude-swe2";; kgzclaude|kgqclaude) mtag="$cli-default";; zclaude) mtag="zclaude-glm";; esac; mtag=$(echo "$mtag" | tr '/:' '__')
+      mtag="$cli-$model"; case "$cli" in dclaude) mtag="dclaude-swe2";; kgzclaude|kgqclaude) mtag="$cli-default";; nvpi) mtag="nvpi-nvidia";; zclaude) mtag="zclaude-glm";; esac; mtag=$(echo "$mtag" | tr '/:' '__')
       MCAP=$(pa model-cap --cap "$mtag" 2>/dev/null); case "$MCAP" in ''|*[!0-9]*) MCAP="${PA_MODEL_CAP_DEFAULT:-3}";; esac
       MSLOT=""; now=$(date +%s)
       if [ "${PA_MODEL_CONCURRENCY:-}" != 0 ]; then
@@ -682,7 +685,7 @@ while IFS= read -r line || [ -n "$line" ]; do
           echo "$(date +%H:%M:%S) SKIP $brief ($cli $model) — model cap $MCAP busy ($mtag)" >> "$STATUS"; continue; fi
       fi
       probe="$LOGDIR/probe-$brief-$tag.txt"
-      ptime=180; [ "$cli" = opencode ] && ptime=420; [ "$cli" = kilo ] && ptime=300
+      ptime=180; [ "$cli" = opencode ] && ptime=420; case "$cli" in kilo|nvpi) ptime=300;; esac
 
       if vd=$(verdict_dead_fresh "$tag" 2>/dev/null); then
         reset_val=$(printf '%s' "$vd" | awk '{print $2}')
@@ -787,6 +790,8 @@ while IFS= read -r line || [ -n "$line" ]; do
       LANE_IDLE_LOG="$log"; invoke "$cli" "$model" "$(prompt "$brief")" "$log" "${LANE_CANDIDATE_TIMEOUT:-5400}"; rc=$?; LANE_IDLE_LOG=""
       [ -n "$MSLOT" ] && rm -rf "$MSLOT" 2>/dev/null
       if ! vsrc="$(brief_verdict "$log" "$rpt" "$rpt_before")"; then
+        # nvpi exits 3 when it refuses to send the brief (personal details, no fence): no strike, the model never saw it.
+        if [ "$cli" = nvpi ] && [ "$rc" = 3 ]; then echo "$(date +%H:%M:%S) SKIP $brief ($cli $model) — $(grep -am1 '^nvpi: ' "$log" | cut -c7-)" >> "$STATUS"; record_skip "$cli" "$model"; reason_note "$tag" setup; continue; fi
         if ratelimited "$log"; then
           verdict_write_dead "$tag" "$log" "lane:$ASYNC_LANE_ID" "$mtag"
           notereset "$log"

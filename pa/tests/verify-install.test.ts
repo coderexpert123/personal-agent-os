@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { join, resolve } from 'path';
+import { spawnSync } from 'child_process';
 
 // Acceptance-probe tests for `pa verify-install` (Wave C WP-C7, spec
 // plans/2026-09-17-public-install-package-WAVE-C-SPEC.md §WP-C7). Each case
@@ -251,6 +252,32 @@ describe('verify-install', () => {
     for (const id of ['health', 'skill-end-to-end', 'worker-reply', 'coexistence-untouched', 'restore-proven', 'report-lint', 'pii-guard-semantic-off']) {
       assert.ok(ids.includes(id), `missing check id ${id}`);
     }
+  });
+
+  // Install trial 2026-12-29, on the real built CLI: with no AI program that can
+  // run, the "No workers available" text passed as a reply, and a late
+  // notification line followed the JSON on stdout.
+  it('real CLI, no usable AI program: stdout is only the JSON and worker-reply is the degraded floor', () => {
+    const home = freshHome();
+    writeFileSync(join(home, 'config.yaml'), [
+      'workers:',
+      '  - name: absent-helper',
+      '    command: absent-helper-program',
+      '    args: []',
+      '    check: absent-helper-program --version',
+      '    priority: 1',
+      '',
+    ].join('\n'), 'utf8');
+    const paJs = resolve(__dirname, '..', 'bin', 'pa.js'); // dist/tests -> dist/bin
+    const run = spawnSync(process.execPath, [paJs, 'verify-install', '--json'], {
+      env: { ...process.env, PA_HOME: home, HOME: home, USERPROFILE: home },
+      encoding: 'utf8', timeout: 300_000, windowsHide: true,
+    });
+    const parsed = JSON.parse(run.stdout);
+    const reply = parsed.checks.find((c: any) => c.id === 'worker-reply');
+    assert.equal(reply.status, 'WARN', JSON.stringify(reply));
+    assert.equal(reply.detail, DEGRADED_FLOOR_MESSAGE);
+    assert.equal(parsed.degradedFloor, true);
   });
 
   // --- DEFECT 1 (install trial 2026-09-18): on a fresh install `pa health`

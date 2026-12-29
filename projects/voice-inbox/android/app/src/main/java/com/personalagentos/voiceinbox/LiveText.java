@@ -18,12 +18,15 @@ final class LiveText {
   static final int LINE = 90;
   /** An answer or a thought: three short lines on the screen. */
   static final int MOST = 150;
-  /** A question is read in full: what came back from the assistant, and "Shall I take you there?" after it. */
-  static final int ASKS = 260;
 
   static String clip(String text, int max) {
     String flat = text == null ? "" : text.replaceAll("\\s+", " ").trim();
     return flat.length() <= max ? flat : flat.substring(0, max - 1).trim() + "\u2026";
+  }
+
+  /** A reply on the screen. A question is never cut: what would be pressed may stand anywhere in it. */
+  static String shown(String text, boolean asks) {
+    return clip(text, asks ? Integer.MAX_VALUE : MOST);
   }
 
   /** A reply as it is read aloud: no links, markdown or symbols, which a voice would spell out. */

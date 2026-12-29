@@ -71,6 +71,118 @@ final class PhoneSteps {
       "\\b(send|pay|buy|purchase|order|checkout|subscribe|delete|erase|remove|uninstall|reset|format|"
       + "book|reserve|confirm|submit|post|publish|share|transfer|accept|agree|allow|authori[sz]e|approve|grant|"
       + "sign out|log out|call|install|clear|block|force stop|disable)\\b", Pattern.CASE_INSENSITIVE);
+  /** The longer list of quick hands, whose programs press by themselves. Ordinary steps keep FINAL. */
+  static final Pattern FINAL_HANDS = Pattern.compile(
+      FINAL.pattern().substring(0, FINAL.pattern().length() - ")\\b".length())
+      + "|transmit|execute|sell|withdraw|donate|bid|check[ -]?out|payment|deposit|top[ -]?up|renew)\\b", Pattern.CASE_INSENSITIVE);
+
+  // Characters nobody sees, and Cyrillic and Greek letters that look like a Latin one: plain() in phone_steps.py.
+  private static final Pattern UNSEEN = Pattern.compile("[\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5\\u180b-\\u180e"
+      + "\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u206f\\u3164\\ufe00-\\ufe0f\\ufeff\\uffa0]");
+  private static final Map<Character, Character> LOOKS = new java.util.HashMap<Character, Character>();
+  static {
+    for (String pair : ("аa еe оo рp сc уy хx іi јj ѕs ԁd һh ԛq ԝw ӏl АA ВB ЕE КK МM НH ОO РP СC ТT УY ХX ІI ЈJ ЅS "
+        + "οo αa νv ρp υu ιi κk τt χx εe ΑA ΒB ΕE ΖZ ΗH ΙI ΚK ΜM ΝN ΟO ΡP ΤT ΥY ΧX ıi ɑa ɡg").split(" ")) {
+      LOOKS.put(pair.charAt(0), pair.charAt(1));
+    }
+  }
+  private static final Pattern LETTERS = Pattern.compile("\\p{L}+");
+
+  /** A name as a person reads it. */
+  static String plain(String name) {
+    String text = UNSEEN.matcher(java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKC)).replaceAll("");
+    Matcher word = LETTERS.matcher(text);
+    StringBuffer out = new StringBuffer();
+    while (word.find()) word.appendReplacement(out, Matcher.quoteReplacement(latin(word.group())));
+    word.appendTail(out);
+    return out.toString().replaceAll("[\\s\\u0085\\u2028\\u2029]+", " ").trim();
+  }
+
+  /** A word made of look-alike and Latin letters only, with at least one look-alike, in Latin ones. */
+  private static String latin(String word) {
+    StringBuilder out = new StringBuilder();
+    boolean looks = false;
+    for (int i = 0; i < word.length(); i++) {
+      char c = word.charAt(i);
+      Character like = LOOKS.get(c);
+      if (like == null && Character.UnicodeScript.of(c) != Character.UnicodeScript.LATIN) return word;
+      looks |= like != null;
+      out.append(like == null ? c : like.charValue());
+    }
+    return looks ? out.toString() : word;
+  }
+
+  private static final Pattern BORDER = Pattern.compile(
+      "(?<=\\p{L})(?=\\p{Nd})|(?<=\\p{Nd})(?=\\p{L})|(?<=\\p{Ll})(?=\\p{Lu})");
+
+  /**
+   * A name as a word list reads it besides: "_" parts words, so does a letter beside a digit, and a capital after a
+   * small letter. For testing only.
+   */
+  private static String apart(String name) {
+    return BORDER.matcher(name.replace('_', ' ')).replaceAll(" ");
+  }
+
+  /**
+   * The forms a name is read in. The one with a space for each unseen character does not hang on how the phone's word
+   * borders treat such a character. Cleaning alone can join words and hide one, so the name as written counts too.
+   */
+  private static String[] forms(String text) {
+    String spaced = UNSEEN.matcher(text).replaceAll(" "), read = plain(text);
+    return new String[]{text, apart(text), spaced, apart(spaced), read, apart(read)};
+  }
+
+  /**
+   * For an ordinary step: does the name, as written or as a person reads it, say that the press may be final? The form with
+   * a space for each unseen character does not hang on how the phone's word borders treat such a character.
+   */
+  static boolean finalStep(String text) {
+    return FINAL.matcher(text).find() || FINAL.matcher(UNSEEN.matcher(text).replaceAll(" ")).find() || FINAL.matcher(plain(text)).find();
+  }
+
+  /** The words that make a press of quick hands final, in any form of the text. */
+  static Set<String> finalsIn(String text) {
+    Set<String> out = new HashSet<String>();
+    for (String form : forms(text)) {
+      Matcher found = FINAL_HANDS.matcher(form);
+      while (found.find()) out.add(found.group().toLowerCase(java.util.Locale.ROOT));
+    }
+    return out;
+  }
+
+  /** Does it say that a press of quick hands may be final? */
+  static boolean finalWord(String text) {
+    return !finalsIn(text).isEmpty();
+  }
+
+  /** As MAX_TEXT in PhoneScreenReader, less the half of a pair it may drop: a text this long was cut by the read. */
+  static final int DUMP_TEXT = 299;
+
+  // EditorInfo's words for what a keyboard's action key does, mirrored so that this class needs no Android types.
+  private static final int ACTION = 0xff, NO_ENTER_ACTION = 0x40000000, SEARCH = 3, SEND = 4;
+
+  /**
+   * What Enter in a field presses, as its keyboard says it: the app's own word, else the one for search or send.
+   * null: not known. The server takes a word it is told for all that Enter does, so an own word counts only when it is
+   * a final one, and "Go", "Next" and "Done" say too little.
+   */
+  static String sends(int imeOptions, CharSequence label) {
+    if ((imeOptions & NO_ENTER_ACTION) != 0) return null;
+    if (label != null && label.toString().trim().length() > 0) return finalWord(label.toString()) ? squash(label.toString()) : null;
+    int action = imeOptions & ACTION;
+    return action == SEND ? "Send" : action == SEARCH ? "Search" : null;
+  }
+
+  /**
+   * Is what the keyboard tells about the focused field, and not still about the box before it? held and near: the field's
+   * text on the screen and at the cursor; hint and boxHint: its hint on both sides. Empty boxes are told apart by it.
+   */
+  static boolean sameBox(String held, CharSequence near, String hint, CharSequence boxHint) {
+    String has = held.trim(), got = near == null ? null : near.toString().trim();
+    if (got == null) return false;
+    if (!has.isEmpty()) return has.equals(got) || !got.isEmpty() && has.contains(got);
+    return got.isEmpty() && !hint.trim().isEmpty() && boxHint != null && hint.trim().equals(boxHint.toString().trim());
+  }
 
   static final int MAX_STEPS = 12;
   // No cap on moves (operator, 18 Dec 2026): about three minutes alone, then a check-in.
@@ -301,12 +413,22 @@ final class PhoneSteps {
     boolean field, focused, password;
     String holds = "";
     Boolean on; // null: not a switch
+    boolean disabled; // only in a whole reading, as the next two
+    String[] said; // text, content-desc and hint as they stand
+    String res = ""; // the node's resource id
+    String raw = ""; // the name as the screen has it, neither cut nor shortened
+    String up; // the id of the nearest item around it
+    boolean unread; // the phone's read cut a text of the name
+    boolean entry; // a text box by its class, whether or not it can be typed into
+    String sends; // a focused field: what Enter in it presses, when the keyboard says
   }
 
   static final class Screen {
     final List<Item> items = new ArrayList<Item>();
     String outline = "";
     final Set<String> apps = new LinkedHashSet<String>();
+    Item focus; // in a whole reading: what has the keys and is no item
+    boolean cut; // the phone's read stopped at its most parts
   }
 
   private static final Map<String, String> ROLES = new LinkedHashMap<String, String>();
@@ -347,25 +469,75 @@ final class PhoneSteps {
     return s.trim().replaceAll("\\s+", " ");
   }
 
-  static String own(Element n) {
-    if (is(n, "password")) return "(password field)";
+  // "Delete Message — delete-msg_851f1e4d97b09": some pages end a control's spoken name with its technical id.
+  private static final Pattern TACKED_ON = Pattern.compile(
+      "(?s)(.*?[^\\s\\p{Z}])[\\s\\p{Z}]+[\u2014\u2013][\\s\\p{Z}]+([a-z0-9]+(?:[-_][a-z0-9]+)+)[\\s\\p{Z}]*");
+  private static final Pattern WORD = Pattern.compile("[a-z0-9]+");
+  /** Words that widen what a press does are part of the name, unless the label says them itself. */
+  private static final List<String> WIDER = java.util.Arrays.asList("all", "every", "everything", "everyone", "account", "forever");
+
+  /** The name without such an ending; anything that may mean something stays. The twin of without_id in phone_steps.py. */
+  static String withoutId(String name) {
+    if (name.indexOf('\u2014') < 0 && name.indexOf('\u2013') < 0) return name;
+    Matcher found = TACKED_ON.matcher(name);
+    if (!found.matches()) return name;
+    String label = found.group(1), token = found.group(2);
     List<String> said = new ArrayList<String>();
-    said.add(attr(n, "text"));
-    said.add(attr(n, "content-desc"));
-    String hint = attr(n, "hint");
+    Matcher word = WORD.matcher(label.toLowerCase(java.util.Locale.ROOT));
+    while (word.find()) said.add(word.group());
+    boolean technical = token.indexOf('_') >= 0;
+    for (String piece : token.split("[-_]")) {
+      if (WIDER.contains(piece) && !said.contains(piece)) return name;
+      technical |= piece.length() >= 6 && piece.matches(".*[0-9].*") || said.contains(piece);
+    }
+    // An ending that says something final the label does not stays: it may be the only place that says so.
+    return technical && finalWords(label).containsAll(finalWords(apart(token.replace('-', ' ')))) ? label : name;
+  }
+
+  private static List<String> finalWords(String text) {
+    List<String> out = new ArrayList<String>();
+    Matcher found = FINAL_HANDS.matcher(plain(text));
+    while (found.find()) out.add(found.group().toLowerCase(java.util.Locale.ROOT));
+    return out;
+  }
+
+  /** text, content-desc and hint. What can be used says its label without a tacked-on id; a value stays as it is. */
+  private static String[] words(Element n) {
+    String[] words = {attr(n, "text"), attr(n, "content-desc"), attr(n, "hint")};
+    String cls = attr(n, "class");
+    boolean field = is(n, "editable") || cls.endsWith("EditText");
+    if (!field && !is(n, "clickable") && !is(n, "checkable")) return words;
+    // A field's text, and the content-desc of a list or slider, are what it holds.
+    int value = field ? 0 : cls.endsWith("Spinner") || cls.endsWith("SeekBar") ? 1 : -1;
+    for (int i = 0; i < words.length; i++) if (i != value) words[i] = withoutId(words[i]);
+    return words;
+  }
+
+  static String own(Element n) {
+    return own(n, false);
+  }
+
+  /** raw: as the screen has it, neither shortened of an id nor cut. */
+  private static String own(Element n, boolean raw) {
+    if (is(n, "password")) return "(password field)";
+    String[] words = raw ? new String[]{attr(n, "text"), attr(n, "content-desc"), attr(n, "hint")} : words(n);
+    List<String> said = new ArrayList<String>();
+    said.add(words[0]);
+    said.add(words[1]);
+    String hint = words[2];
     if (said.get(0).isEmpty() && !hint.isEmpty() && !said.contains(hint)) said.add(hint);
     LinkedHashSet<String> kept = new LinkedHashSet<String>();
     for (String s : said) if (!s.trim().isEmpty()) kept.add(squash(s));
     String joined = String.join(" / ", kept);
-    return joined.length() > 200 ? joined.substring(0, 200) : joined;
+    return !raw && joined.length() > 200 ? joined.substring(0, 200) : joined;
   }
 
-  private static String plainWords(Element at) {
+  private static String plainWords(Element at, boolean raw) {
     for (Element child : kids(at)) {
       if (!is(child, "clickable") && !is(child, "checkable")) {
-        String w = own(child);
+        String w = own(child, raw);
         if (!w.isEmpty()) return w;
-        w = plainWords(child);
+        w = plainWords(child, raw);
         if (!w.isEmpty()) return w;
       }
     }
@@ -374,10 +546,14 @@ final class PhoneSteps {
 
   /** The row's own name: the first thing it says, never its preview line. */
   static String firstWords(Element node) {
-    String w = plainWords(node);
+    return firstWords(node, false);
+  }
+
+  private static String firstWords(Element node, boolean raw) {
+    String w = plainWords(node, raw);
     if (!w.isEmpty()) return w;
     for (Element n : all(node)) {
-      w = own(n);
+      w = own(n, raw);
       if (!w.isEmpty()) return w;
     }
     return "";
@@ -420,7 +596,27 @@ final class PhoneSteps {
     return false;
   }
 
+  /** The most items of a whole reading: the wall of quick hands judges every one. */
+  static final int MAX_WALL = 2000;
+  /** As MAX_NODES in PhoneScreenReader: a read with so many parts may be cut. */
+  static final int DUMP_PARTS = 1500;
+  /** As MAX_DEPTH in PhoneScreenReader: what lies under a part this deep is not read. */
+  static final int DUMP_DEPTH = 60;
+
   static Screen readScreen(String xml) {
+    return readScreen(xml, false);
+  }
+
+  /** All of what a box holds is selected, from either end; the places are those the box reports. */
+  static boolean allSelected(String held, int start, int end) {
+    return !held.trim().isEmpty() && Math.min(start, end) == 0 && Math.max(start, end) >= held.length();
+  }
+
+  /**
+   * whole: what cannot be pressed now stays in, marked disabled, no item is left out for the count of 120, and each
+   * item carries what it said (quick hands, read_screen(whole=True)).
+   */
+  static Screen readScreen(String xml, boolean whole) {
     Screen screen = new Screen();
     Element root;
     try {
@@ -432,9 +628,32 @@ final class PhoneSteps {
       return screen;
     }
     List<String> rows = new ArrayList<String>();
-    for (Entry e : outline(root, screen)) lines(e, 0, rows);
+    screen.cut = whole && cut(root);
+    for (Entry e : outline(root, screen, whole, null, false)) lines(e, 0, rows);
     screen.outline = String.join("\n", rows);
     return screen;
+  }
+
+  /** The phone's read may have stopped: so many parts, or one as deep as it goes. */
+  private static boolean cut(Element root) {
+    org.w3c.dom.NodeList parts = root.getElementsByTagName("node");
+    for (int i = 0; i < parts.getLength(); i++) {
+      int depth = 0;
+      for (org.w3c.dom.Node up = parts.item(i).getParentNode(); up != root && up != null; up = up.getParentNode()) depth++;
+      if (depth >= DUMP_DEPTH) return true;
+    }
+    return parts.getLength() >= DUMP_PARTS;
+  }
+
+  /** Was a text that the item's name is made of cut by the read? A field's text is what it holds. */
+  private static boolean unread(Element node, boolean field, String name) {
+    for (Element n : all(node)) {
+      for (String key : new String[]{"text", "content-desc", "hint"}) {
+        String words = attr(n, key);
+        if (words.length() >= DUMP_TEXT && !(field && "text".equals(key)) && name.contains(squash(words))) return true;
+      }
+    }
+    return false;
   }
 
   private static void lines(Entry e, int depth, List<String> rows) {
@@ -444,11 +663,13 @@ final class PhoneSteps {
     for (Entry k : e.inner) lines(k, depth + 1, rows);
   }
 
-  private static List<Entry> outline(Element node, Screen screen) {
+  /** up: the item around this node. keys: the wrapper this node is one button with has the keys. */
+  private static List<Entry> outline(Element node, Screen screen, boolean whole, String up, boolean keys) {
     if (attr(node, "text").contains(BANNER_TEXT)) return new ArrayList<Entry>();
     String line = "";
     String text = own(node);
     boolean keep = false;
+    String around = up; // what the children have around them
     boolean isNode = "node".equals(node.getTagName());
     if (isNode) {
       String pkg = attr(node, "package");
@@ -456,8 +677,10 @@ final class PhoneSteps {
       String cls = attr(node, "class");
       String shortName = (cls.isEmpty() ? "View" : cls.substring(cls.lastIndexOf('.') + 1))
           .replace("AppCompat", "").replace("Material", "");
-      boolean field = is(node, "editable") || cls.endsWith("EditText");
-      String role = field ? "TextInput" : GROUPS.matcher(shortName).find() ? "Group"
+      // Quick hands take for a field only what can be typed into: the rest of that class is pressed like a button.
+      boolean entry = cls.endsWith("EditText");
+      boolean field = is(node, "editable") || !whole && entry;
+      String role = field ? "TextInput" : entry ? "Button" : GROUPS.matcher(shortName).find() ? "Group"
           : ROLES.containsKey(shortName) ? ROLES.get(shortName) : shortName;
       Matcher box = BOUNDS.matcher(attr(node, "bounds"));
       int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
@@ -467,9 +690,9 @@ final class PhoneSteps {
         x2 = Integer.parseInt(box.group(3));
         y2 = Integer.parseInt(box.group(4));
       }
-      boolean usable = (is(node, "clickable") || is(node, "checkable") || field)
-          && !"false".equals(attr(node, "enabled")) && !sameButton(node) && x2 > x1 && y2 > y1
-          && screen.items.size() < MAX_ELEMENTS;
+      boolean usable = (is(node, "clickable") || is(node, "checkable") || field || entry)
+          && (whole || !"false".equals(attr(node, "enabled"))) && !sameButton(node) && x2 > x1 && y2 > y1
+          && screen.items.size() < (whole ? MAX_WALL : MAX_ELEMENTS);
       line = role;
       Item item = null;
       if (usable) {
@@ -478,20 +701,32 @@ final class PhoneSteps {
         Element flip = flips.size() == 1 ? flips.get(0) : null;
         item = new Item();
         item.id = "e" + (screen.items.size() + 1);
-        item.name = text.isEmpty() ? firstWords(node) : text;
+        item.name = text.isEmpty() ? withoutId(firstWords(node)) : text;
+        if (whole) {
+          item.said = words(node);
+          item.disabled = "false".equals(attr(node, "enabled"));
+          item.res = attr(node, "resource-id");
+          item.focused = keys || is(node, "focused");
+          item.raw = own(node, true);
+          if (item.raw.isEmpty()) item.raw = firstWords(node, true);
+          item.up = up;
+          item.unread = unread(node, field, item.raw);
+          item.entry = entry;
+        }
         item.role = role;
         item.field = field;
         String index = attr(node, "i");
         item.index = index.isEmpty() ? -1 : Integer.parseInt(index);
         item.box = new int[]{x1, y1, x2, y2};
-        if (field) {
-          item.focused = is(node, "focused");
+        if (field || entry) {
+          item.focused = keys || is(node, "focused");
           item.password = is(node, "password");
           item.holds = attr(node, "text");
         }
         if (flip != null) item.on = is(flip, "checked");
         screen.items.add(item);
         line += " [" + item.id + "]";
+        around = item.id;
       }
       if (!text.isEmpty()) line += " \"" + text + "\"";
       List<String> states = new ArrayList<String>();
@@ -501,10 +736,23 @@ final class PhoneSteps {
       if ("false".equals(attr(node, "enabled"))) states.add("disabled");
       if (!states.isEmpty()) line += " (" + String.join(", ", states) + ")";
       if (item != null) item.line = line;
+      else if (whole && is(node, "focused") && !sameButton(node) && !is(node, "password") && !own(node).isEmpty()) {
+        Item has = new Item();
+        has.name = own(node);
+        has.raw = own(node, true);
+        has.role = role;
+        has.field = field;
+        has.said = new String[]{has.name, has.name, ""};
+        screen.focus = has;
+      }
       keep = usable || !text.isEmpty() || is(node, "checkable");
     }
     List<Entry> inner = new ArrayList<Entry>();
-    for (Element child : kids(node)) inner.addAll(outline(child, screen));
+    // The child of a wrapper that is one button with it takes the wrapper's keys.
+    boolean passed = isNode && (keys || is(node, "focused")) && sameButton(node);
+    for (Element child : kids(node)) {
+      inner.addAll(outline(child, screen, whole, around, passed));
+    }
     List<Entry> out = new ArrayList<Entry>();
     if (keep) {
       out.add(new Entry(line, inner));
@@ -513,6 +761,30 @@ final class PhoneSteps {
     if (inner.size() < 2 || !isNode) return inner;
     out.add(new Entry("Group", inner));
     return out;
+  }
+
+  /**
+   * What the phone says has the keys, for a whole reading that does not show it: something scrolled out of sight is in
+   * no read. Nothing changes when an item has the keys, or for a thing that is no field and says nothing.
+   */
+  static void keysOn(Screen screen, String cls, String text, String desc, String hint, boolean field, boolean password) {
+    if (screen.focus != null) return;
+    for (Item item : screen.items) if (item.focused) return;
+    if (password) text = desc = hint = "";
+    List<String> said = new ArrayList<String>();
+    for (String words : new String[]{text, desc, text.isEmpty() ? hint : ""}) {
+      if (!words.trim().isEmpty() && !said.contains(squash(words))) said.add(squash(words));
+    }
+    if (said.isEmpty() && !field && !password) return;
+    Item has = new Item();
+    has.name = has.raw = String.join(" / ", said);
+    String shortName = cls.substring(cls.lastIndexOf('.') + 1);
+    has.role = field ? "TextInput" : shortName.endsWith("EditText") ? "Button"
+        : ROLES.containsKey(shortName) ? ROLES.get(shortName) : shortName;
+    has.field = field;
+    has.password = password;
+    has.said = new String[]{text, desc, hint};
+    screen.focus = has;
   }
 
   static String describe(Item item) {
@@ -1094,7 +1366,7 @@ final class PhoneSteps {
           int x = spot ? Integer.parseInt(place.group(1)) : 0, y = spot ? Integer.parseInt(place.group(2)) : 0;
           // "Slide to pay" is a slider too.
           // A hold only opens a menu: what is in it is a press of its own.
-          if (!holds && FINAL.matcher(what).find() && (slides || !HARMLESS.matcher(what).find())) {
+          if (!holds && finalStep(what) && (slides || !HARMLESS.matcher(what).find())) {
             Screen seen = screen == null ? new Screen() : readScreen(screen);
             Map<String, Object> one = new LinkedHashMap<String, Object>();
             one.put("irreversible", questionsFor(seen.items, asNotes, hider, "").get("irreversible"));
@@ -1360,7 +1632,7 @@ final class PhoneSteps {
           }
           // A tap that only opens or selects is free; a final one is the assistant's to make.
           boolean mayBeFinal = noul(answers, "irreversible") >= 0.5;
-          boolean named = item != null && FINAL.matcher(item.name).find()
+          boolean named = item != null && finalStep(item.name)
               && !(phone.guided() && noul(answers, "irreversible") < OPENS_BAR);
           if (!"type".equals(kind) && !opens && item != null && uses && (named || mayBeFinal)) {
             return back("needs_you", "this press may be final; press it yourself only if the yes covers it",
@@ -1386,7 +1658,7 @@ final class PhoneSteps {
             if (to == null || to == item) {
               return back("handed_back", "not sure where to drop it", "step", step, "candidates", near);
             }
-            if (FINAL.matcher(to.name).find()) {
+            if (finalStep(to.name)) {
               return back("needs_you", "this drop may be final; make it yourself only if the yes covers it",
                   "step", step, "button", describe(to));
             }

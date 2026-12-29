@@ -227,7 +227,9 @@ node pa/dist/bin/pa.js run <skill-name>
 Expected: the run completes and a non-empty file appears under
 `~/.pa/outbox/` with a modification time after the run started. If it
 fails: **"The test run did not produce its output file. I will show you the
-run log so we can see where it stopped."**
+run log so we can see where it stopped."** The `reminders` example writes
+nothing when no reminder is due; `pa verify-install` tests its delivery with
+a reminder that is due.
 
 ---
 

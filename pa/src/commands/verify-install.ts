@@ -16,7 +16,7 @@ import { join } from 'path';
 import { paHome, skillsDir } from '../paths.js';
 import { loadConfig } from '../config.js';
 import { loadSkill } from '../skills.js';
-import { runWithFailover } from '../workers.js';
+import { runWithFailover, NO_WORKERS_AVAILABLE_ERROR } from '../workers.js';
 import { repoRootFromModule, resolveRepoRoot } from '../lib/git-root.js';
 import { applyAdditive, restore, list, type CoexistenceEntry } from '../lib/coexistence.js';
 import { jargonFindings } from '../lib/docs-lint.js';
@@ -277,8 +277,11 @@ async function defaultRunWorker(): Promise<{ reply: string } | null> {
   if (!config.workers || config.workers.length === 0) return null;
   // The prompt pins the length explicitly, and a still-short first reply gets
   // ONE retry with the same seeded prompt — two deterministic chances before a
-  // legitimately terse reply can fail the probe.
-  let last = '';
+  // legitimately terse reply can fail the probe. Only a successful run supplies
+  // a reply: an error text is never one ("No workers available" is 20
+  // characters and used to pass the length check on a machine with no AI program).
+  let shortReply: string | undefined;
+  let lastError = '';
   for (let attempt = 0; attempt < WORKER_PROBE_ATTEMPTS; attempt++) {
     try {
       const { result } = await runWithFailover(WORKER_PROBE_PROMPT, {
@@ -286,13 +289,20 @@ async function defaultRunWorker(): Promise<{ reply: string } | null> {
         idleTimeout: 120_000,
         resource: 'verify-install:worker-probe',
       });
-      last = result.success ? result.output : (result.error ?? '');
-      if (last.trim().length >= MIN_WORKER_REPLY_LEN) return { reply: last };
+      if (result.success) {
+        if (result.output.trim().length >= MIN_WORKER_REPLY_LEN) return { reply: result.output };
+        shortReply = result.output;
+      } else if (result.error === NO_WORKERS_AVAILABLE_ERROR || result.limitWall === true) {
+        return null; // nothing can answer right now: the degraded floor, not a broken install
+      } else {
+        lastError = result.error ?? '';
+      }
     } catch (err: any) {
-      last = err?.message ?? String(err);
+      lastError = err?.message ?? String(err);
     }
   }
-  return { reply: last };
+  if (shortReply !== undefined) return { reply: shortReply };
+  throw new Error(`no AI program answered: ${lastError.slice(0, 160)}`);
 }
 
 // ---- Check 4 helper: key-level diff of snapshot vs live ----
@@ -391,16 +401,22 @@ export async function coexistenceUntouchedCheck(
  *  matches" pollution. Non-string chunks always go to the original write so
  *  protocol bytes can never be rerouted. */
 export async function runQuietStdout<T>(fn: () => Promise<T>): Promise<T> {
+  const restoreStdout = divertStdoutStrings();
+  try {
+    return await fn();
+  } finally {
+    restoreStdout();
+  }
+}
+
+/** The one diversion behind the rule above; returns the undo. */
+function divertStdoutStrings(): () => void {
   const origWrite = process.stdout.write.bind(process.stdout);
   (process.stdout as any).write = ((chunk: any, ...rest: any[]) =>
     typeof chunk === 'string'
       ? (process.stderr as any).write(chunk, ...rest)
       : origWrite(chunk, ...rest)) as any;
-  try {
-    return await fn();
-  } finally {
-    (process.stdout as any).write = origWrite;
-  }
+  return () => { (process.stdout as any).write = origWrite; };
 }
 
 export async function runVerifyInstall(io: VerifyInstallIo = {}): Promise<VerifyInstallResult> {
@@ -683,11 +699,17 @@ export async function verifyInstallCommand(args: string[] = []): Promise<void> {
   const io: VerifyInstallIo = {};
   if (skillIdx >= 0 && args[skillIdx + 1]) io.skillName = args[skillIdx + 1];
 
-  const result = json ? await runQuietStdout(() => runVerifyInstall(io)) : await runVerifyInstall(io);
   if (json) {
-    console.log(JSON.stringify(result));
+    const restoreStdout = divertStdoutStrings();
+    const report = await runVerifyInstall(io);
+    restoreStdout();
+    console.log(JSON.stringify(report));
+    // A probe can leave a notification running; its late log line must not
+    // follow the JSON, so the diversion stays on until the process ends.
+    divertStdoutStrings();
     return;
   }
+  const result = await runVerifyInstall(io);
   console.log('\nVerify install\n' + '─'.repeat(50));
   for (const c of result.checks) {
     console.log(`  [${c.status.toUpperCase().padEnd(4)}] ${c.id}  ${c.detail}`);

@@ -9,6 +9,7 @@ web addresses and shortcuts are done directly. One JSON object per line goes to 
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import queue
@@ -18,9 +19,11 @@ import sys
 import threading
 import time
 import urllib.error
+import unicodedata
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import phone_steps  # noqa: E402
@@ -34,6 +37,23 @@ SLOW, SLOWER = 45, 120
 HEAR_OUT, JUDGE_HOLD = 15, 9
 CUT, MOST = 0.8, 45
 SCREEN_CHARS = 4000
+# Quick hands: items and characters sent, a wall reading's life, a picture's most characters.
+HANDS_ITEMS, HANDS_OUTLINE, WALL_AGE, PICTURE_MOST = 400, 14_000, 0.3, 800_000
+# The server closes a connection nobody uses; after this long a new one is opened before the post.
+IDLE_LINE = 4
+EMPTY_WAIT = 1.5  # seconds an empty screen is read again before it counts as unreadable
+TYPE_IT = "that is a password box: the person types it themselves"
+TOO_MUCH = "there is too much on this screen to check it: scroll or open a smaller part"
+ONCE = "a button like this is pressed once, not twice"
+LINE_END = "a line end may send it here: type it without"
+UNSAID = "it was not said why this key may go"
+MOVED_KEYS = "something else has the keys now"
+ONLY_MOVE = {"tab", "escape", "left", "right", "up", "down", "home", "end", "pageup", "pagedown"}
+KEYED = {"Slider", "Radio", "CheckBox", "Switch"}  # on these a letter or an arrow does what a press would
+ON_KEYED = ONLY_MOVE - {"tab", "escape"} | {"space", "delete", "backspace"}
+MOST_WHOLE = 1000  # characters of a name that can still be judged whole
+# The Mac app stops reading at 4,000 parts and reads the menu bar with up to 400 more: from here a reading may be cut.
+MOST_PARTS = 3_600
 LOST = "Could not reach your assistant. Say it again in a moment."
 SLOW_LINE = "This takes longer than usual. Shall I go on?"
 SAID = "the person said something about it"
@@ -80,6 +100,9 @@ BACK = re.compile(r"^\s*(?:press|go)\s+(?:the\s+)?back\b(?!.*\b(?:twice|times|un
 # A send, a delete, a sign-out or a shutdown by keyboard has no button to name in the question.
 KEYS_ASKED = re.compile(r"(?:enter|return|delete)$|^(?:.*\+)?(?:shift\+(?:cmd|command)|(?:cmd|command)\+shift)\+(?:q|d)$", re.I)
 HARMLESS = re.compile(r"\b(?:search|box|field|tab|slider|seek ?bar)\b", re.I)
+NAMED_KEYS = {"enter", "escape", "tab", "space", "backspace", "delete", "left", "right", "up", "down", "home", "end", "pageup", "pagedown"}
+COMBO = re.compile(r"((?:(?:cmd|ctrl|alt|shift)\+)*)(.+)")
+MODIFIERS = ("cmd", "ctrl", "alt", "shift")
 
 
 class Stopped(Exception):
@@ -96,7 +119,7 @@ def asks(reply: dict) -> bool:
 
 
 def moves(reply: dict | None) -> bool:
-    return bool(reply) and reply.get("route") in ("open_app", "job", "press")
+    return bool(reply) and reply.get("route") in ("open_app", "job", "press", "hands")
 
 
 def step_line(steps: list, done: int) -> str:
@@ -274,6 +297,64 @@ class Server:
                 raise
         return self.send("voice-live/" + path, body, wait, self.token(fresh_from=token))
 
+    def stream(self) -> "Stream":
+        return Stream(self)
+
+
+class Stream:
+    """One connection kept open for the posts of a channel, with the same sign-in."""
+
+    def __init__(self, server: Server):
+        self.server = server
+        where = urllib.parse.urlsplit(server.base)
+        self.kind = http.client.HTTPSConnection if where.scheme == "https" else http.client.HTTPConnection
+        self.host, self.prefix = where.netloc, where.path
+        self.line: http.client.HTTPConnection | None = None
+        self.used = 0.0
+
+    def close(self) -> None:
+        if self.line is not None:
+            self.line.close()
+            self.line = None
+
+    def once(self, path: str, data: bytes, wait: float, token: str) -> tuple[int, bytes]:
+        if time.monotonic() - self.used > IDLE_LINE:
+            self.close()
+        if self.line is None:
+            self.line = self.kind(self.host, timeout=wait)
+        if self.line.sock is not None:
+            self.line.sock.settimeout(wait)
+        try:
+            self.line.request("POST", self.prefix + "/api/v1/voice-live/" + path, data,
+                              {"Content-Type": "application/json", "Authorization": "Bearer " + token})
+            answer = self.line.getresponse()
+            got = answer.read()
+            self.used = time.monotonic()
+            return answer.status, got
+        except Exception:
+            self.close()
+            raise
+
+    def post(self, path: str, body: dict, wait: float) -> dict:
+        data = json.dumps(body).encode()
+        token = self.server.token()
+        renewed = reopened = False
+        while True:
+            try:
+                status, got = self.once(path, data, wait, token)
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                # Closed before a byte of the answer. A post that answers an operation is not sent twice.
+                if reopened or "answer" in body:
+                    raise
+                reopened = True
+                continue
+            if status == 401 and not renewed:
+                token, renewed = self.server.token(fresh_from=token), True
+                continue
+            if status != 200:
+                raise OSError(f"the assistant answered {status}")
+            return json.loads(got)
+
 
 class Live:
     def __init__(self, app: App, server: Server):
@@ -281,6 +362,10 @@ class Live:
         self.session = "mac-" + uuid.uuid4().hex[:13]
         self.on = True
         self.full = False
+        self.lacks = ["hold"]  # what the app cannot do, told to the server with a request
+        self.peeks = True  # the app has the short look for a password box, until it says it does not
+        self.sees = True  # likewise the words shown at a spot,
+        self.aims = True  # and whether a text field has the keys
         self.apps: list = []
         self.browsers: dict = {}
         self.names: dict = {}  # the server takes no "-" in an app's id
@@ -314,7 +399,7 @@ class Live:
 
     def question(self, line: str) -> None:
         with self.lock:
-            self.words.ask(clip(line, 260))
+            self.words.ask(" ".join(str(line).split()))  # whole: a yes must not be to words that were cut off
         self.app.tell("beep", text="ask")
 
     def settled(self) -> None:
@@ -348,7 +433,7 @@ class Live:
         if self.asking and not mid and now - self.asked_at > QUESTION:
             kind = (self.pending or {}).get("kind")
             self.settled()
-            self.show({"press": "Left it. Nothing was pressed.", "hand": "Left it. Your assistant did not get it.", "open": "It is in your inbox."}.get(kind, ""))
+            self.show({"press": "Left it. Nothing was pressed.", "hands": "Left it. Nothing was pressed.", "hand": "Left it. Your assistant did not get it.", "open": "It is in your inbox."}.get(kind, ""))
         most = AWAY if self.away else IDLE
         if not self.working and not self.thinks and now - self.useful_at > (most + LAST_WORDS if mid else most):
             self.end("Live mode switched itself off after a quiet while")
@@ -381,12 +466,22 @@ class Live:
     # --- Seeing ---
 
     def look(self) -> dict:
-        """The window in front: app, bundle, xml, and why it is hidden."""
+        """The window in front: app, bundle, xml, whether it has a password box, and why it is hidden."""
         seen = self.app.ask("look")
         if not seen.get("ok"):
-            return {"app": "", "bundle": "", "xml": None, "hidden": "", "why": seen.get("why", ""), "width": 1440, "height": 900, "page": "", "title": ""}
-        seen["hidden"] = "private" if seen["bundle"] in PRIVATE else "password" if seen.get("password") else ""
+            return {"app": "", "bundle": "", "xml": None, "boxed": False, "hidden": "", "why": seen.get("why", ""), "width": 1440, "height": 900, "page": "", "title": ""}
+        seen["boxed"] = bool(seen.get("password"))
+        seen["hidden"] = "private" if seen["bundle"] in PRIVATE else "password" if seen["boxed"] else ""
         return seen
+
+    @staticmethod
+    def in_password_box(look: dict) -> bool:
+        """Is the cursor in a password box? Keys would go into it."""
+        try:
+            nodes = ET.fromstring((look["xml"] or "").strip()).iter("node")
+        except ET.ParseError:
+            return look["boxed"]
+        return any(n.get("password") == "true" and n.get("focused") == "true" for n in nodes)
 
     def seen(self, look: dict, picture: bool = True) -> dict:
         body = {"front_app": look["app"], "screen": "", **({"hidden": look["hidden"]} if look["hidden"] else {}), **({"full": True} if self.full else {})}
@@ -420,21 +515,23 @@ class Live:
         if path in ("utterance", "step"):
             self.listed.wait(6)
             body["apps"] = self.apps
+        if path in ("ready", "utterance", "step") and self.full:
+            body["hands"] = {"v": 1, "lacks": list(self.lacks)}
         return self.server.post(path, body)
 
-    def hear(self, wav: str | None = None, text: str = "", media: bool = False, mic: str = "", agreed: bool = False) -> None:
+    def hear(self, wav: str | None = None, text: str = "", media: bool = False, mic: str = "", agreed: bool = False, typed: bool = False) -> None:
         soon, self.soon = self.soon, None
         piece = self.turn.heard(time.monotonic())
         if self.working and wav:
             self.held = time.monotonic() + JUDGE_HOLD
         with self.lock:
             self.waiting += 1
-        self.sending.put((wav, text, media, mic, agreed, soon, piece))
+        self.sending.put((wav, text, media, mic, agreed, typed, soon, piece))
 
     def send_all(self) -> None:
         """In the order it was said."""
         while self.on:
-            wav, text, media, mic, agreed, soon, piece = self.sending.get()
+            wav, text, media, mic, agreed, typed, soon, piece = self.sending.get()
             reply, failed = None, LOST
             try:
                 try:
@@ -452,6 +549,8 @@ class Live:
                     body["mic"] = mic
                 if agreed:
                     body["agreed"] = True
+                if typed:
+                    body["typed"] = True
                 if media or now - self.paused_at < 1800:
                     body["player"] = "playing" if media else "paused"
                 if self.doing and (self.working or now - self.doing_at < DOING):
@@ -713,6 +812,7 @@ class Live:
     def work_through(self, reply: dict, mine: int) -> dict | None:
         while True:
             heard, mission, job, press = reply.get("heard", ""), reply.get("mission"), reply.get("job"), reply.get("press")
+            quick = reply.get("hands")
             self.show(clip(reply.get("show", ""), 150))
             result: dict = {"status": "opened"}
             if reply.get("launch"):
@@ -722,6 +822,13 @@ class Live:
             elif press:
                 why = self.press_it(press, mine)
                 result = {"status": "handed_back", "why": why} if why else {"status": "done"}
+            elif quick:
+                try:
+                    result = Hands(self, quick, mine).run()
+                except Stopped:
+                    if self.over(mine):
+                        return None
+                    result = {"status": "handed_back", "why": SAID, "hands_job": quick["job"]}
             if self.over(mine):
                 return None
             if job and result["status"] != "handed_back":
@@ -772,13 +879,15 @@ class Live:
         """The press the person said yes to, only while that very button is still there. "", or why not."""
         look = self.look()
         if press.get("key") == "enter":
+            if self.in_password_box(look):
+                return TYPE_IT
             return self.did(self.app.ask("keys", text="enter"))
         x, y, wanted = press.get("x", 0), press.get("y", 0), press.get("label", "")
         if press.get("touch"):
             if not self.touched or self.touched[0] != self.where(look) or time.monotonic() - self.touched[1] > 180:
                 return "the page is another one now, so nothing was pressed"
         else:
-            items = phone_steps.read_screen(look["xml"] or "")[0]
+            items = phone_steps.read_screen(look["xml"] or "", most=2000)[0]
             if not any(self.label(i) == wanted and i["box"][0] <= x <= i["box"][2] and i["box"][1] <= y <= i["box"][3] for i in items):
                 return f"the button {wanted} is no longer there, so nothing was pressed"
         if self.over(mine):
@@ -880,7 +989,7 @@ class Live:
         what = (hold.group(3) if hold else drag.group(5) if drag else touch.group(3) if touch else "").strip()
         if keys and KEYS_ASKED.search(re.sub(r"\s", "", keys.group(1))):
             return back("these keys may send, delete or sign out: press the button for it instead")
-        if (drag or touch) and phone_steps.FINAL.search(what) and (drag or not HARMLESS.search(what)):
+        if (drag or touch) and phone_steps.final_step(what) and (drag or not HARMLESS.search(what)):
             look = self.look()
             commits = 1.0
             try:
@@ -1000,6 +1109,7 @@ class Live:
             self.app.answered(message)
         elif kind == "start":
             self.full = message.get("full") is True
+            self.lacks = [] if message.get("hold") else ["hold"]
             self.show("Listening")
             self.spawn(self.begin)
             self.spawn(self.send_all)
@@ -1022,7 +1132,8 @@ class Live:
             self.hear(wav=message["wav"], media=message.get("media") is True, mic=message.get("mic", ""))
         elif kind == "say":  # typed words, for a try without a microphone
             self.soon = self.look_soon()
-            self.hear(text=message.get("text", ""))
+            # Typed words are meant for it: they are never dropped as talk in the room.
+            self.hear(text=message.get("text", ""), typed=True)
         elif kind == "heard":
             print("live mode: microphone", {k: message.get(k) for k in ("seconds", "peak", "room")}, file=sys.stderr, flush=True)
         elif kind == "mic_lost":
@@ -1032,6 +1143,647 @@ class Live:
             self.round += 1
             return False
         return True
+
+# --- Quick hands: a program on the server, the screen and the presses here ----------------
+
+
+class Halt(Exception):
+    """This side ends the job: something is in front that may be neither read nor pressed."""
+
+
+class Refused(Exception):
+    """A press the wall does not let through."""
+
+    def __init__(self, kind: str, button: str, **more):
+        super().__init__(kind)
+        self.data = {"kind": kind, "button": button, **more}
+
+
+class Moved(Exception):
+    """Something the server has not judged lies there now."""
+
+
+def typed(text: str) -> str:
+    """Text as it is typed: line ends alike, and no other control character (the tab stays)."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(c for c in text if c in "\n\t" or unicodedata.category(c) != "Cc" and c not in "\u2028\u2029")
+
+
+def fold(name: str) -> str:
+    return " ".join(str(name).lower().split())
+
+
+def focused(item: dict) -> bool:
+    if item.get("field"):
+        return bool(item.get("focused"))
+    states = re.search(r'(?:"|\]) \(([a-z, ]+)\)$', item.get("line", ""))
+    return bool(states) and "focused" in states.group(1).split(", ")
+
+
+def name_of(item: dict) -> str:
+    """Its label alone: what a field, list or slider holds is its value, and changes."""
+    text, described, hint = (" ".join(str(part).split()) for part in item["said"])
+    if item.get("field"):
+        return (described or hint)[:200]
+    if item["role"] in ("Select", "Slider"):
+        return text[:200]
+    return item["name"]
+
+
+def commits(item: dict) -> bool:
+    """A press on it may be final. A text field only takes the cursor."""
+    if item.get("field"):
+        return False
+    # A name too long to be judged whole may say anything further on.
+    return len(whole_name(item)) > MOST_WHOLE or any(phone_steps.final_word(t) for t in (item.get("raw", ""), whole_name(item), item["name"]))
+
+
+def whole_name(item: dict) -> str:
+    """The name as name_of gives it, uncut."""
+    text, described, hint = (" ".join(str(part).split()) for part in item["said"])
+    if item.get("field"):
+        return described or hint
+    if item["role"] in ("Select", "Slider"):
+        return text
+    return item.get("raw") or item["name"]
+
+
+def final_words(item: dict) -> set:
+    """The words in its name that say a press may be final, in every reading of the name."""
+    name = whole_name(item)[:MOST_WHOLE]
+    return {found.lower() for text in (name, phone_steps.plain(name), name_of(item))
+            for form in (text, phone_steps.apart(text)) for found in phone_steps.FINAL_HANDS.findall(form)}
+
+
+def judged_name(item: dict) -> str:
+    """The name as the server knows it."""
+    return fold(name_of(item)[:200])
+
+
+def holds(item: dict, x: float, y: float) -> bool:
+    x1, y1, x2, y2 = item["box"]
+    return x1 <= x <= x2 and y1 <= y <= y2
+
+
+def size(item: dict) -> int:
+    x1, y1, x2, y2 = item["box"]
+    return (x2 - x1) * (y2 - y1)
+
+
+def under(items: list, x: float, y: float) -> list:
+    """What a press at this place may reach: every item there but those the smallest one is inside of, along the page's tree."""
+    here = sorted((i for i in items if holds(i, x, y)), key=size)
+    if not here:
+        return []
+    least = size(here[0])
+    by_id = {i["id"]: i for i in items}
+    around = set()
+    for item in here:
+        if size(item) != least:
+            continue
+        named, up = bool(name_of(item)), item.get("up")
+        while up in by_id and up not in around:
+            if not named and name_of(by_id[up]):
+                named = True  # a thing without a name goes by the nearest named one around it
+            else:
+                around.add(up)
+            up = by_id[up].get("up")
+    def inside(item: dict, outer: str) -> bool:
+        up, seen = item.get("up"), set()
+        while up in by_id and up not in seen:
+            if up == outer:
+                return True
+            seen.add(up)
+            up = by_id[up].get("up")
+        return False
+
+    def says_more(outer: dict) -> bool:
+        """A final word of its own, which nothing usable inside it says: then a press within it may be that."""
+        return bool(final_words(outer) - set().union(set(), *(final_words(i) for i in items if inside(i, outer["id"]))))
+
+    # A bigger thing that merely lies over it, a sheet or a banner, stays: the press may reach that instead.
+    return [i for i in here if size(i) == least or i["id"] not in around or says_more(i)]
+
+
+def app_of(look: dict, browsers) -> str:
+    """Where a yes is valid: a web page's host with its port in a browser, else the app as it is named to the server."""
+    page = urllib.parse.urlsplit(look.get("page", ""))
+    if look.get("bundle") in browsers and page.scheme in ("http", "https") and page.netloc:
+        host = page.netloc.rsplit("@", 1)[-1].lower()
+        return host[4:] if host.startswith("www.") else host
+    return look.get("app", "")
+
+
+class Hands:
+    """One job of the channel: posts, does one operation at a time, and lets nothing final through without its yes."""
+
+    def __init__(self, live: Live, quick: dict, mine: int):
+        self.live, self.mine = live, mine
+        self.job = quick["job"]
+        self.silence = quick.get("silence_s", 15)
+        self.stream = live.server.stream()
+        self.app_name, self.approved = "", []
+        self.free: list = []  # cleared for the operation in hand, and no longer
+        self.held: list = []  # keys and buttons that are down
+        self.pressed: set = set()  # what the mouse button that is down was let through on
+        self.pointer: tuple | None = None
+        self.kept: tuple | None = None
+        self.fits: dict = {}  # (longest asked, png) -> the longest that fitted
+
+    # --- The loop ---
+
+    def run(self) -> dict:
+        answer = None
+        try:
+            while True:
+                self.wanted()
+                self.live.useful_at = time.monotonic()
+                try:
+                    message = self.post({"answer": answer} if answer else {})
+                except (OSError, ValueError, http.client.HTTPException) as exc:
+                    print("live mode: hands", type(exc).__name__, exc, file=sys.stderr, flush=True)
+                    return self.back("the link to the assistant was lost")
+                answer = None
+                if not isinstance(message, dict):
+                    message = {}
+                if "start" in message:
+                    self.start(message["start"])
+                elif "op" in message:
+                    answer = self.operate(message["op"])
+                elif message.get("wait") is True:
+                    self.live.show(message.get("show", ""))
+                elif "end" in message:
+                    return self.ended(message["end"])
+                else:
+                    return self.back("the assistant did not go on")
+        except Halt as exc:
+            self.halt(str(exc))
+            return self.back(str(exc))
+        finally:
+            self.release()
+            close = getattr(self.stream, "close", None)
+            if close:
+                close()
+
+    def ended(self, end: dict) -> dict:
+        """What the server says it ends with. A button to ask about is named as press_it will look for it."""
+        out = self.back(end.get("why", ""), end.get("status", "handed_back"))
+        out.update({k: end[k] for k in ("button", "x", "y", "key") if k in end})
+        if out["status"] != "needs_you" or "x" not in out or "y" not in out:
+            return out
+        here = under(self.reading(fresh=True)["items"], out["x"], out["y"])
+        if not here:
+            return self.back("the button moved while it was being looked at")
+        wanted = fold(out.get("button", ""))
+        out["button"] = self.live.label(next((i for i in here if fold(name_of(i)) == wanted), here[0]))
+        return out
+
+    def back(self, why: str, status: str = "handed_back") -> dict:
+        return {"status": status, "why": why, "hands_job": self.job}
+
+    def post(self, body: dict) -> dict:
+        full = {"session": self.live.session, "device": "mac", "full": self.live.full, "job": self.job, **body}
+        return self.stream.post("hands", full, self.silence)
+
+    def halt(self, why: str) -> None:
+        self.release()
+        try:
+            self.post({"halt": why})
+        except (OSError, ValueError, http.client.HTTPException):
+            pass  # the server ends the job when it hears nothing
+
+    def wanted(self) -> None:
+        """Live mode still on, the same request, and nothing said about it."""
+        try:
+            self.live.guard(self.mine)
+        except Stopped:
+            self.halt("live mode was stopped" if self.live.over(self.mine) else SAID)
+            raise
+
+    def release(self) -> None:
+        for what in list(self.held):
+            self.live.app.ask("hold", what=what, down=False)
+        self.held = []
+        self.pressed = set()
+
+    def start(self, start: dict) -> None:
+        self.app_name = start.get("app", "")
+        self.approved = []
+        for entry in start.get("approved", []):
+            if "key" in entry:
+                self.approved.append({"in": fold(entry.get("in", "")), "left": int(entry.get("times", 1))})
+            else:
+                self.approved.append({"labels": {fold(v) for v in entry.get("labels", [])}, "left": int(entry.get("times", 1))})
+        self.live.show(start.get("show", ""))
+
+    def operate(self, op: dict) -> dict:
+        at = time.monotonic()
+        made: dict = {"id": op.get("id")}
+        try:
+            self.free = list(op.get("free") or [])
+            run = getattr(self, "op_" + str(op.get("name", "")), None)
+            self.wanted()
+            if run is None:
+                raise phone_steps.Covered("no such operation")
+            data = run(op.get("args") or {})
+            made.update(ok=True, data=data)
+        except Refused as exc:
+            made.update(ok=False, refused=exc.data)
+        except Moved as exc:
+            made.update(ok=False, moved=True, why=str(exc))
+        except phone_steps.Covered as exc:
+            made.update(ok=False, why=str(exc))
+        except (KeyError, TypeError, ValueError) as exc:
+            print("live mode: hands op", type(exc).__name__, exc, file=sys.stderr, flush=True)
+            made.update(ok=False, why="it did not work")
+        self.free = []
+        made["ms"] = int((time.monotonic() - at) * 1000)
+        return made
+
+    # --- Seeing ---
+
+    def reading(self, fresh: bool = False) -> dict:
+        """The window, every item on it, and its outline. Ends the job when it may not be read."""
+        if not fresh and self.kept and time.monotonic() - self.kept[0] <= WALL_AGE:
+            return self.kept[1]
+        at = time.monotonic()
+        look = self.live.look()
+        if look["hidden"] == "private":
+            raise Halt("a private app is in front")
+        # Only here, with full access, is a page with a password box read: never what the box holds, and no picture.
+        if look["hidden"] and not self.live.full:
+            raise Halt("a password box is on the screen")
+        if look["xml"] is None:
+            raise Halt("the screen cannot be read")
+        try:
+            tree = ET.fromstring(look["xml"].strip())
+        except ET.ParseError:
+            raise Halt("the screen cannot be read")
+        items, outline, _ = phone_steps.read_screen(look["xml"], most=2000, whole=True)
+        focus = look.get("focus") or {}
+        seen = {"look": look, "items": items, "outline": outline, "app": app_of(look, self.live.browsers),
+                "full": len(items) >= 2000 or look.get("nodes", 0) >= MOST_PARTS, "secret": bool(focus.get("secret")),
+                # A field may say which button Enter in it presses.
+                "sends": {tuple(int(v) for v in re.findall(r"-?\d+", node.get("bounds", ""))): node.get("sends")
+                          for node in tree.iter("node") if node.get("sends") is not None},
+                # What has the keys, only when it is not one of the items.
+                "focus": None if focus.get("secret") or not focus or any(focused(i) for i in items) else
+                         {"role": phone_steps.ROLES.get(str(focus.get("role", "")), str(focus.get("role", ""))),
+                          "name": " ".join(str(focus.get("name", "")).split())}}
+        self.kept = (at, seen)
+        return seen
+
+    def op_elements(self, args: dict) -> dict:
+        seen = self.reading(fresh=True)
+        look, items = seen["look"], []
+        listed = {one["id"] for one in seen["items"][:HANDS_ITEMS]}
+        for one in seen["items"][:HANDS_ITEMS]:
+            x1, y1, x2, y2 = one["box"]
+            item = {"id": one["id"], "role": one["role"], "name": name_of(one)[:200], "x": one["x"], "y": one["y"], "w": x2 - x1, "h": y2 - y1}
+            if one.get("field"):
+                if not one.get("password"):
+                    item["value"] = one["holds"]
+            elif one["role"] in ("Select", "Slider"):
+                item["value"] = one["said"][1]
+            full = whole_name(one)
+            if len(full) > 200:
+                item["whole"] = full[:MOST_WHOLE]
+            if len(full) > MOST_WHOLE:
+                item["endless"] = True
+            if one.get("field") and one["box"] in seen["sends"]:
+                item["sends"] = " ".join(seen["sends"][one["box"]].split())[:200]
+            if "on" in one:
+                item["on"] = one["on"]
+            if one.get("up") in listed:
+                item["up"] = one["up"]
+            for flag, there in (("disabled", one.get("disabled")), ("focused", focused(one)), ("secure", one.get("password")), ("final", commits(one))):
+                if there:
+                    item[flag] = True
+            items.append(item)
+        outline = seen["outline"]
+        if len(outline) > HANDS_OUTLINE:
+            tail = "\n(more: scroll or seek)"
+            cut = outline.rfind("\n", 0, HANDS_OUTLINE - len(tail) + 1)
+            outline = outline[:cut if cut > 0 else HANDS_OUTLINE - len(tail)] + tail
+        more = {}
+        if seen["full"] or len(seen["items"]) > HANDS_ITEMS:
+            more["full"] = True
+        if seen["focus"]:
+            more["focus"] = {**seen["focus"], "name": seen["focus"]["name"][:200]}
+        return {"app": seen["app"], **({"title": look["title"]} if look["title"] else {}), "w": look["width"], "h": look["height"], "items": items, "outline": outline, **more}
+
+    def may_picture(self) -> tuple:
+        """The screen's size, when a picture of it may be taken."""
+        # A short look, where the app has one, is enough to say there is no password box. It counts covered ones too,
+        # so one it does see is judged by the whole reading, which also judges a screen the short look could not read.
+        if self.live.peeks:
+            seen = self.live.app.ask("peek")
+            if seen.get("ok") and "bundle" in seen:
+                if seen["bundle"] in PRIVATE:
+                    raise Halt("a private app is in front")
+                if not seen.get("password"):
+                    return seen["width"], seen["height"]
+            elif str(seen.get("why", "")).startswith("unknown"):
+                self.live.peeks = False
+        look = self.reading(fresh=True)["look"]
+        if look["boxed"]:
+            raise phone_steps.Covered("no picture: a password box is on the page")
+        return look["width"], look["height"]
+
+    def op_picture(self, args: dict) -> dict:
+        width, height = self.may_picture()
+        asked, png = int(args.get("longest", 1280)), args.get("png") is True
+        longest = self.fits.get((asked, png), asked)  # a size found too big is not tried again in this job
+        for _ in range(4):
+            at = time.monotonic()
+            shot = self.live.app.ask("picture", longest=longest, png=png)
+            if not shot.get("ok"):
+                raise phone_steps.Covered(shot.get("why", "no picture could be taken"))
+            if len(shot["data"]) <= PICTURE_MOST:
+                self.fits[(asked, png)] = longest
+                if self.live.peeks:
+                    self.may_picture()  # and not for a box that came up while it was taken
+                # An app that does not say the age took it somewhere between the question and now.
+                age = shot["age_ms"] if "age_ms" in shot else int((time.monotonic() - at) * 1000)
+                return {"data": shot["data"], "type": "png" if png else "jpeg", "width": shot["width"], "height": shot["height"],
+                        "left": 0, "top": 0, "w": width, "h": height, "age_ms": age}
+            longest = round(longest * 0.7)
+        raise phone_steps.Covered("the picture is too big to send")
+
+    # --- The wall ---
+
+    def readable(self) -> dict:
+        """A reading of now, fit to judge a press on."""
+        seen, until = self.reading(fresh=True), time.monotonic() + EMPTY_WAIT
+        # A page is empty for a moment right after a press that changes it, and so is an app's window.
+        while not seen["items"] and not seen["outline"].strip():
+            if time.monotonic() >= until:
+                raise phone_steps.Covered("the screen cannot be read, so nothing was pressed")
+            time.sleep(0.1)
+            seen = self.reading(fresh=True)
+        return seen
+
+    def freed(self, app: str, **wanted) -> bool:
+        key = "key" in wanted
+        return any(e.get("app") == app and (("key" in e and fold(e.get("in", "")) == wanted["in_"]) if key else ("label" in e and fold(e["label"]) == wanted["label"]))
+                   for e in self.free)
+
+    def lying(self, seen: dict, names: list | None, *spots) -> list:
+        """What lies at these places. Every named item there must be one the server has judged."""
+        if seen["full"]:
+            raise phone_steps.Covered(TOO_MUCH)
+        here: list = []
+        judged = {fold(n) for n in names or ()}
+        for x, y in spots:
+            at = under(seen["items"], x, y)
+            here += [i for i in at if i not in here]
+            top = [i for i in at if size(i) == size(at[0])]
+            # A name was cleared here and nothing nameless was: what lies on top now is something else.
+            if top and judged - {""} and "" not in judged and not any(name_of(i) for i in top):
+                raise Moved("something without a name is there now")
+        self.known(names, here)
+        return here
+
+    def to_be_seen(self, args: dict, here: list, *spots) -> list:
+        """What the page shows at the very spot, where that says more than what was named or freed: judged like an item."""
+        cleared = {fold(n) for n in args.get("names") or () if fold(n)} | {fold(e["label"]) for e in self.free if "label" in e}
+        cleared |= {fold(whole_name(i)) for i in here if judged_name(i) in cleared}
+        more = []
+        for x, y in spots:
+            if not self.live.sees:
+                break
+            got = self.live.app.ask("spot", x=x, y=y)
+            if not got.get("ok"):
+                if not str(got.get("why", "")).startswith("unknown"):
+                    raise phone_steps.Covered(got.get("why", "it did not work"))
+                self.live.sees = False  # an app that cannot say
+                break
+            words = " ".join(str(got.get("words", "")).split())
+            if phone_steps.final_word(words) and not any(fold(words) in name for name in cleared):
+                more.append({"name": words[:200], "raw": words, "said": [words, "", ""], "role": "Button", "field": False, "x": x, "y": y})
+        return more
+
+    @staticmethod
+    def known(names: list | None, items: list) -> None:
+        judged = {fold(n) for n in names or ()}
+        for one in items:
+            if judged_name(one) and judged_name(one) not in judged:
+                raise Moved(f'"{name_of(one)[:80]}" is there now')
+
+    def entry(self, app: str, match, button: str, **more) -> dict | None:
+        """The yes that covers it, not yet used up; refused when there is none."""
+        mine = [e for e in self.approved if match(e)] if app == self.app_name else []
+        for one in mine:
+            if one["left"] > 0:
+                return one
+        raise Refused("spent" if mine else "final", button, **more)
+
+    def allow(self, app: str, items: list, without: set | frozenset = frozenset()) -> bool:
+        """May these be pressed? Takes one from each yes that is needed, before the press. True when a yes was used."""
+        for one in items:
+            if one.get("disabled"):
+                raise phone_steps.Covered(f"{name_of(one) or 'it'} is disabled")
+        taken, seen = [], set()
+        for one in items:
+            label = judged_name(one)
+            if not commits(one) or label in seen or label in without or self.freed(app, label=label):
+                continue
+            seen.add(label)
+            taken.append(self.entry(app, lambda e: label in e.get("labels", ()), name_of(one), **{k: one[k] for k in ("x", "y") if k in one}))
+        for entry in taken:
+            entry["left"] -= 1
+        return bool(taken)
+
+    def allow_enter(self, app: str, field: str) -> bool:
+        name = fold(field)
+        if self.freed(app, key="enter", in_=name):
+            return False
+        entry = self.entry(app, lambda e: e.get("in") == name, f'Enter in "{field}"' if field else "Enter", key="enter")
+        entry["left"] -= 1
+        return True
+
+    def ask_app(self, op: str, **more) -> None:
+        self.kept = None  # what was read before is not what is there after
+        made = self.live.app.ask(op, **more)
+        if not made.get("ok"):
+            raise phone_steps.Covered(made.get("why", "it did not work"))
+
+    # --- Doing ---
+
+    def at_place(self, args: dict) -> tuple:
+        """The reading and what is under the place; the label asked for must still be there."""
+        x, y, label = args["x"], args["y"], args.get("label")
+        seen = self.readable()
+        if label and not any(judged_name(i) == fold(label[:200]) for i in seen["items"] if holds(i, x, y)):
+            raise phone_steps.Covered(f"{label} is no longer there")
+        return seen, self.lying(seen, args.get("names"), (x, y))
+
+    def op_press(self, args: dict) -> dict:
+        x, y, label = args["x"], args["y"], args.get("label")
+        seen, here = self.at_place(args)
+        here += self.to_be_seen(args, here, (x, y))
+        if args.get("times", 1) > 1 and any(commits(i) and not self.freed(seen["app"], label=judged_name(i)) for i in here):
+            raise phone_steps.Covered(ONCE)  # one yes is one press
+        spent = self.allow(seen["app"], here)
+        self.pointer = (x, y)
+        self.ask_app("click", x=x, y=y, right=bool(args.get("long")), times=args.get("times", 1))
+        name = label or next((name_of(i) for i in here if name_of(i)), "")
+        return {"label": name, **({"spent": True} if spent else {})}
+
+    def op_type(self, args: dict) -> dict:
+        text, replace, at = typed(str(args["text"])), args.get("replace") is not False, "x" in args
+        if at:
+            seen, here = self.at_place(args)
+        else:
+            seen = self.readable()
+            here = [i for i in seen["items"] if focused(i)]
+        field = next((i for i in here if i.get("field")), None)
+        if field is None:
+            raise phone_steps.Covered("that is no text field")
+        if any(i.get("password") for i in here):
+            raise phone_steps.Covered(TYPE_IT)
+        if "\n" in text and not self.freed(seen["app"], key="enter", in_=judged_name(field)):
+            raise phone_steps.Covered(LINE_END)
+        spent = False
+        if at:
+            spent = self.allow(seen["app"], here + self.to_be_seen(args, here, (args["x"], args["y"])))  # the click that puts the cursor there is a press
+            self.pointer = (args["x"], args["y"])
+            self.ask_app("click", x=args["x"], y=args["y"], right=False, times=1)
+            time.sleep(0.05)
+            self.wanted()
+        self.ask_app("type", text=text, replace=replace)
+        after = self.reading(fresh=True)["items"]
+        spot = (args["x"], args["y"]) if at else (field["x"], field["y"])
+        now = next((i for i in under(after, *spot) if i.get("field")), None)
+        return {"value": now.get("holds") if now else None, **({"spent": True} if spent else {})}
+
+    def key_wall(self, combo: str, args: dict) -> tuple:
+        """The app's words for this key, and whether a yes was used on it. Refuses what may send or delete."""
+        found = COMBO.fullmatch(combo)
+        mods = [m for m in found.group(1).split("+") if m] if found else []
+        key = found.group(2) if found else ""
+        # One closed list: a named key, or one character that is seen. A sign for Enter or Space would pass as any letter.
+        if not found or key not in NAMED_KEYS and not (len(key) == 1 and key.isprintable() and not key.isspace()):
+            raise phone_steps.Covered("no such key: " + combo)
+        mods += [m for m in MODIFIERS if m in self.held and m not in mods]
+        words = "+".join(mods + ["delete" if key == "backspace" else key])
+        # A terminal takes ctrl+m and ctrl+j as Enter.
+        if "ctrl" in mods and key.lower() in ("m", "j"):
+            key, mods = "enter", [m for m in mods if m != "ctrl"]
+        chord = [m for m in mods if m != "shift"]
+        bare, free, on, unfocused = not chord, args.get("free"), args.get("on"), args.get("unfocused")
+        if free == "nav" and bare and key in ONLY_MOVE:
+            return words, False  # it only moves: nothing is read for it
+        if free == "text":
+            if not (bare and key != "enter" or chord in (["cmd"], ["ctrl"]) and key.lower() in ("a", "c", "x", "v", "z")):
+                raise phone_steps.Covered(UNSAID)
+            self.typing_in()
+            return words, False
+        if free or not (on or unfocused):
+            raise phone_steps.Covered(UNSAID)
+        seen = self.readable()
+        look, app = seen["look"], seen["app"]
+        if seen["secret"] or self.live.in_password_box(look):
+            raise phone_steps.Covered(TYPE_IT)
+        has = next((i for i in seen["items"] if focused(i)), None)
+        if has is None and seen["focus"]:
+            name, role = seen["focus"]["name"], seen["focus"]["role"]
+            has = {"name": name, "raw": name, "said": [name, name, ""], "role": role, "field": role == "TextInput"}
+        # The server said what it saw having the keys: it must still be so.
+        if on and (has is None or (has["role"], judged_name(has)) != (on.get("role"), fold(str(on.get("name", ""))[:200]))):
+            raise Moved(MOVED_KEYS)
+        if unfocused and has is not None:
+            raise Moved(MOVED_KEYS)
+        field = has if has and has.get("field") else None
+        control = has if has and not field else None
+        if control is not None:
+            pushes = key in ("enter", "space") and control["role"] != "Slider"
+            if pushes or control["role"] in KEYED and (key in ON_KEYED or len(key) == 1):
+                if seen["full"]:
+                    raise phone_steps.Covered(TOO_MUCH)
+                if pushes:
+                    self.known(args.get("names"), [control])
+                if bare:
+                    return words, self.allow(app, [control])
+        if key == "enter" and bare and field is not None:
+            return words, self.allow_enter(app, name_of(field))
+        # There a single key or a shortcut can send or delete. Elsewhere the server has judged it, or counted the yes for it.
+        if field is None and (len(key) == 1 or chord or key in ("delete", "backspace")) and (look["bundle"] in CHAT or CHAT_SITES.match(look["page"])):
+            raise phone_steps.Covered("keys without a text box are not typed here: type in the box instead")
+        return words, False
+
+    def typing_in(self) -> None:
+        """An editable field has the keys, or nothing goes. An app that can say so at once is not asked for the whole screen."""
+        if self.live.aims:
+            got = self.live.app.ask("typing")
+            if got.get("ok") and "field" in got:
+                if got.get("secret"):
+                    raise phone_steps.Covered(TYPE_IT)
+                if not got["field"]:
+                    raise Moved(MOVED_KEYS)
+                return
+            if str(got.get("why", "")).startswith("unknown"):
+                self.live.aims = False
+        seen = self.readable()
+        if seen["secret"] or self.live.in_password_box(seen["look"]):
+            raise phone_steps.Covered(TYPE_IT)
+        has = next((i for i in seen["items"] if focused(i)), None)
+        if not (has.get("field") if has else (seen["focus"] or {}).get("role") == "TextInput"):
+            raise Moved(MOVED_KEYS)
+
+    def op_key(self, args: dict) -> dict:
+        words, spent = self.key_wall(str(args["keys"]), args)
+        self.ask_app("keys", text=words)
+        return {"spent": True} if spent else {}
+
+    def op_drag(self, args: dict) -> dict:
+        x1, y1, x2, y2 = args["x1"], args["y1"], args["x2"], args["y2"]
+        seen = self.readable()
+        here = self.lying(seen, args.get("names"), (x1, y1), (x2, y2))
+        spent = self.allow(seen["app"], here + self.to_be_seen(args, here, (x1, y1), (x2, y2)))
+        self.pointer = (x2, y2)
+        self.ask_app("drag", x1=x1, y1=y1, x2=x2, y2=y2)
+        return {"spent": True} if spent else {}
+
+    def op_scroll(self, args: dict) -> dict:
+        look = self.reading()["look"]
+        self.ask_app("scroll", x=args.get("x", look["width"] / 2), y=args.get("y", look["height"] / 2), dy=-round(args["dy"]), dx=0)
+        return {}
+
+    def op_hold(self, args: dict) -> dict:
+        if "hold" in self.live.lacks:
+            raise phone_steps.Covered("this app cannot keep a key down")
+        what, down = str(args["what"]), args.get("down")
+        if down is None and what != "mouse":
+            raise phone_steps.Covered("a key is either down or up")
+        place = {k: args[k] for k in ("x", "y") if k in args}
+        spent = False
+        if what == "mouse":
+            spot = (place["x"], place["y"]) if len(place) == 2 else self.pointer
+            holding = "mouse" in self.held
+            # A press where it goes down; while it is down, moving onto a button and letting go there are presses too.
+            if down is True or (holding and len(place) == 2):
+                if spot is None:
+                    raise phone_steps.Covered("there is no place to press")
+                seen = self.readable()
+                here = self.lying(seen, args.get("names"), spot)
+                here += self.to_be_seen(args, here, spot)
+                if down is True:
+                    self.pressed = set()  # each time the button goes down is a press of its own
+                spent = self.allow(seen["app"], here, self.pressed)
+                self.pressed |= {judged_name(i) for i in here}
+            self.pointer = spot
+        elif down is True and what not in MODIFIERS:
+            spent = self.key_wall(what, args)[1]
+        self.ask_app("hold", what=what, **({} if down is None else {"down": down}), **place)
+        if down is True and what not in self.held:
+            self.held.append(what)
+        elif down is False:
+            if what in self.held:
+                self.held.remove(what)
+            if what == "mouse":
+                self.pressed = set()
+        return {"spent": True} if spent else {}
 
 
 def main() -> None:

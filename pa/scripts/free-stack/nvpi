@@ -1,0 +1,92 @@
+#!/bin/sh
+# nvpi: Pi on NVIDIA's free trial models (terms: evaluation only, no personal data).
+#   nvpi [pi args...]                                  hand use, works in ~/pi-lab
+#   nvpi --lane <model> <briefs-dir> <msg>            one free-stack build job (lane.sh, lane-v2.sh)
+# A lane job runs with a clean environment inside a macOS sandbox: under the home folder it can read
+# only this repo (not its other plans/), the one briefs folder and the tools it needs. A brief that
+# matches the operator's personal terms (~/.pa/pii-tripwires.txt) is refused, so the next helper takes it.
+# Without the sandbox the lane form refuses to start. Exit 3 = refused before the model saw anything, so
+# the lanes skip it without a strike. The key comes from the vault at launch.
+set -u
+PI_BIN="$(command -v pi)" || { echo "nvpi: pi: command not found" >&2; exit 127; }
+SELF="$0"; while [ -L "$SELF" ]; do l="$(readlink "$SELF")"; case "$l" in /*) SELF="$l";; *) SELF="$(dirname "$SELF")/$l";; esac; done
+REPO="$(cd "$(dirname "$SELF")/../../.." && pwd -P)"
+nv_key() { [ -n "${NVPI_TEST_KEY:-}" ] && { printf '%s' "$NVPI_TEST_KEY"; return 0; }; python3 "$REPO/pa/scripts/credential_vault.py" get --service nvidia-api-key 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])' 2>/dev/null; }
+
+if [ "${1:-}" != --lane ]; then
+  PI_LAB="${PI_LAB:-$HOME/pi-lab}"; export PI_LAB
+  mkdir -p "$PI_LAB" && cd "$PI_LAB" || exit 1
+  NVIDIA_API_KEY="$(nv_key)" && [ -n "$NVIDIA_API_KEY" ] || { echo "nvpi: setup error: NVIDIA key not found in the vault" >&2; exit 3; }
+  export NVIDIA_API_KEY
+  exec "$PI_BIN" --no-context-files --no-skills --no-mcp --no-approve --provider nvidia --model "${NVPI_MODEL:-nvidia/nemotron-3.5-super-vl-120b-a12b}" "$@"
+fi
+
+[ $# -eq 4 ] || { echo "nvpi: usage: nvpi --lane <model> <briefs-dir> <message>" >&2; exit 2; }
+SBX=/usr/bin/sandbox-exec
+[ -x "$SBX" ] || { echo "nvpi: setup error: No such file or directory: $SBX (lane jobs need the macOS sandbox)" >&2; exit 3; }
+MODEL="$2"; MSG="$4"
+BRIEFS=""; [ -z "$3" ] || BRIEFS="$(cd "$3" 2>/dev/null && pwd -P)" || { echo "nvpi: setup error: No such file or directory: $3" >&2; exit 3; }
+H="$(cd "$HOME" && pwd -P)"
+# A folder that holds the home folder, this repo or a whole personal area would open everything below it.
+[ -z "$BRIEFS" ] || case "$H/|$BRIEFS" in "$BRIEFS"/*|*"|/"|*/plans|*"|$H/.pa"|*"|$H/Personal Assistant"|*"|$H/Documents") echo "nvpi: setup error: refusing to open $BRIEFS" >&2; exit 3;; esac
+[ -z "$BRIEFS" ] || case "$REPO/" in "$BRIEFS"/*) echo "nvpi: setup error: refusing to open $BRIEFS" >&2; exit 3;; esac
+BRIEF="$(printf '%s\n' "$MSG" | sed -nE 's/^Read (.*\.md) and execute it exactly\..*/\1/p' | head -n 1)"
+if [ -n "$BRIEF" ]; then python3 - "$BRIEF" <<'PY' || exit 3
+import os, re, sys, warnings
+warnings.simplefilter("ignore")
+home = os.path.expanduser("~")
+try:
+    text = open(sys.argv[1], encoding="utf-8", errors="replace").read().replace(home, "~")
+    terms = open(os.path.join(os.environ.get("PA_HOME") or home + "/.pa", "pii-tripwires.txt"), encoding="utf-8", errors="replace").read().splitlines()
+except OSError as e:
+    sys.exit(f"nvpi: setup error: could not check the brief for personal details ({e.strerror}); not sent")
+rules = 0
+for term in (t.strip() for t in terms):
+    if not term or term.startswith("#"): continue
+    try: hit = re.search(term, text, re.I); rules += 1
+    except re.error: continue
+    if hit: sys.exit("nvpi: this brief carries personal details; not sent to NVIDIA")
+if not rules: sys.exit("nvpi: setup error: no personal terms to check the brief against; not sent")
+PY
+fi
+KEY="$(nv_key)"; [ -n "$KEY" ] || { echo "nvpi: setup error: NVIDIA key not found in the vault" >&2; exit 3; }
+find /private/tmp -maxdepth 1 -name "nvpi.*" -user "$(id -u)" -mmin +1440 -exec rm -rf {} + 2>/dev/null
+T="$(mktemp -d /private/tmp/nvpi.XXXXXX)" || exit 1
+CHILD=""; trap 'rm -rf "$T"' EXIT; trap '[ -z "$CHILD" ] || { kill "$CHILD"; wait "$CHILD"; } 2>/dev/null; exit 143' TERM INT HUP
+[ -n "$BRIEFS" ] || BRIEFS="$T"   # a self-probe has no briefs folder
+mkdir -p "$T/agent" && cp -R "$H/.pi/agent/extensions" "$T/agent/" && [ -f "$T/agent/extensions/pa-bridge/index.ts" ] || { echo "nvpi: setup error: No such file or directory: pa-bridge (the safety hooks for Pi)" >&2; exit 3; }
+cp "$H/.pi/agent/models-store.json" "$T/agent/" 2>/dev/null
+cat > "$T/fence.sb" <<'SB'
+(version 1)
+(allow default)
+(deny file-read-data file-write* (subpath (param "HOME")) (subpath "/private/tmp") (subpath "/private/var/folders") (subpath "/Volumes"))
+(allow file-read-data file-write* (subpath (param "REPO")))
+(deny file-read-data file-write* (subpath (string-append (param "REPO") "/plans")) (subpath (string-append (param "REPO") "/scratch")))
+(deny file-write* (subpath (string-append (param "REPO") "/.git/hooks")) (literal (string-append (param "REPO") "/.git/config")))
+(allow file-read-data file-write* (subpath (param "BRIEFS")) (subpath (param "TMP")))
+(deny file-write* (literal (string-append (param "TMP") "/fence.sb")))
+; Local settings files, which git ignores and which may hold secrets.
+(deny file-read-data (regex #"/\.env(\.[^/]*)?$") (regex #"/wrangler[^/]*\.toml$") (regex #"/settings\.local\.json$"))
+(allow file-read-data (literal (string-append (param "REPO") "/.env.example")))
+(allow file-read-data (literal (param "HOME")) (subpath (string-append (param "HOME") "/.local/bin")) (subpath (string-append (param "HOME") "/.pa-python")) (subpath (string-append (param "HOME") "/.claude/hooks")) (literal (string-append (param "HOME") "/.claude/settings.json")))
+; The shared build lock and claims, so a build here still waits for other sessions' builds.
+(allow file-read-data file-write* (regex (string-append "^" (regex-quote (param "HOME")) "/\\.pa/(reservations|gate-journal)")))
+(deny network-outbound (remote ip "localhost:9222") (remote ip "localhost:8787") (remote ip "localhost:8790") (remote ip "localhost:5037"))
+(deny appleevent-send)
+; `open` would start an app outside this fence.
+(deny lsopen)
+(deny network-outbound (subpath "/private/tmp"))
+(allow network-outbound (subpath (param "TMP")))
+(deny process-exec (literal "/usr/bin/security") (literal "/usr/bin/osascript"))
+SB
+cd "$REPO" || exit 1
+env -i HOME="$H" USER="${USER:-}" LOGNAME="${LOGNAME:-}" SHELL=/bin/sh LANG="${LANG:-en_US.UTF-8}" TERM=dumb \
+  PATH="/opt/homebrew/bin:/usr/local/bin:$H/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$T" PA_HOME="$H/.pa" GIT_CONFIG_GLOBAL=/dev/null PI_CODING_AGENT_DIR="$T/agent" \
+  PA_FREE_STACK_LANE=1 PA_REPO_ROOT="$REPO" PA_FRAMEWORK_ROOT="$REPO" PI_CODING_AGENT_SESSION_DIR="$T/sessions" npm_config_cache="$T/npm" NVIDIA_API_KEY="$KEY" \
+  "$SBX" -D HOME="$H" -D REPO="$REPO" -D BRIEFS="$BRIEFS" -D TMP="$T" -f "$T/fence.sb" \
+  ${NVPI_TEST_CMD:-"$PI_BIN"} --no-context-files --no-skills --no-mcp --no-approve --no-session --provider nvidia --model "$MODEL" -p "$MSG" < /dev/null > "$T/out" 2>&1 &
+CHILD=$!; wait "$CHILD"; rc=$?; CHILD=""
+cat "$T/out"
+# Pi prints a limit as "429 ...", which the lanes' ratelimited() does not read as one.
+[ "$rc" -ne 0 ] && grep -qE "^429 " "$T/out" && echo "HTTP 429 (NVIDIA rate limit)"
+exit "$rc"

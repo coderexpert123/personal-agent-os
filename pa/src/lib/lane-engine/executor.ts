@@ -929,7 +929,9 @@ async function executeLaneThreadLifecycle(
       const unavailableGiveUpReason = capBusyExpiry
         ? 'The helper stayed busy on other runs'
         : 'Every helper was busy or unavailable';
-      const rawReason = resourceUnavailable
+      const rawReason = run.result.safetyRefused
+        ? run.result.error || ''
+        : resourceUnavailable
         ? (after.unavailableParks ?? 0) > 0
           ? `${unavailableGiveUpReason} — it will not auto-retry this time (parked ${after.unavailableParks ?? 0} times)`
           : `${unavailableGiveUpReason} — it will not auto-retry this time`
@@ -951,7 +953,7 @@ async function executeLaneThreadLifecycle(
         return;
       }
       const newAttempts = after.attempts + 1;
-      if (newAttempts < TOPIC_THREAD_MAX_ATTEMPTS && !resourceUnavailable) {
+      if (newAttempts < TOPIC_THREAD_MAX_ATTEMPTS && !resourceUnavailable && !run.result.safetyRefused) {
         await withHeartbeat(updateThread(key, id, { attempts: newAttempts, lastError: reason, unavailableParks: 0, parkKind: undefined, ...endedWithoutAnswer() }).catch(() => {}));
         await adapter.onRetry(after);
         continue; // same turn, rebuilt prompt (now attempt 2)

@@ -14,6 +14,7 @@ import { stopWorkerByResource } from './lib/worker-stop-core.js';
 import { voiceInboxTaskStates } from './lib/voice-inbox-ledger.js';
 import { resolveProfileCliEnvSync } from './lib/profiles.js';
 import { CLAUDE_SIGNED_OUT_MESSAGE, claudeFallbackEnv, isClaudeSigninFailure, recoverClaudeSignin } from './lib/auth/claude-signin.js';
+import { isSafetyRefusal, withoutResume, SAFETY_REFUSED_ERROR } from './lib/safety-refusal.js';
 // Local binding for the concurrent-dispatch hold (the re-export below keeps
 // the public import path stable for existing consumers).
 import { WORKER_ALREADY_ACTIVE_ERROR, stripUnlistedSecrets } from './worker-exec.js';
@@ -744,6 +745,7 @@ export async function runWithFailover(
   let endedOnLimit = false; // the last helper tried refused because of its limit
   let finalWorkerName = 'none';
   let claudeSigninTried = false;
+  const mustStartFresh = new Set<string>();
   let anyAttempted = false;
 
   // AI-092 gap, closed 2026-08-02. A Telegram /stop kills the worker that is
@@ -1005,9 +1007,16 @@ export async function runWithFailover(
       ? { ...filterSecretsForWorker(allSecrets, worker), ...claudeFallbackEnv() }
       : filterSecretsForWorker(allSecrets, worker);
 
-    const workerExtraArgs = options.getExtraArgs ? options.getExtraArgs(worker) : options.extraArgs;
+    const rawExtraArgs = options.getExtraArgs ? options.getExtraArgs(worker) : options.extraArgs;
+    const workerExtraArgs = mustStartFresh.has(worker.name)
+      ? withoutResume(rawExtraArgs)
+      : rawExtraArgs;
     const nextHopExists = await hasEligibleCandidateAfter(i);
-    const hopPrompt = await promptWithHandover();
+    // A dropped session takes its "continue that session" wording with it.
+    // The retry gets no hand-over text: it quotes the refused run and its log, which can set the refusal off again.
+    const hopPrompt = mustStartFresh.has(worker.name)
+      ? `${options.freshPrompt || prompt}\n\nAn earlier attempt at this turn was stopped. Check what is already done before repeating any action.`
+      : await promptWithHandover();
     // AI-263: arm the registration-window stop watcher for THIS attempt. It
     // sits quiet (one cheap in-memory poll per tick) unless the caller's
     // cancellation flips during the check→register window above.
@@ -1120,8 +1129,9 @@ export async function runWithFailover(
     finalResult = result;
     endedOnLimit = false;
     finalWorkerName = worker.name;
-    // A refusal before the start left nothing to hand over.
-    if (result.error !== WORKER_ALREADY_ACTIVE_ERROR && !isModelCapBusyResult(result) && !isHostSpawnFailureResult(result)) ranBefore = worker.name;
+    // A refusal before the start left nothing to hand over; a safety-refused run is never handed over.
+    const safetyRefusal = (worker.name === 'claude' || worker.name === 'zclaude') && isSafetyRefusal(result.output);
+    if (result.error !== WORKER_ALREADY_ACTIVE_ERROR && !isModelCapBusyResult(result) && !isHostSpawnFailureResult(result) && !safetyRefusal) ranBefore = worker.name;
 
     // WP-1-park: parked-behind-tracked-run logic (after concurrent-dispatch hold).
     // WP1 (2026-11-24): an abandoned dispatch must never take the park arm — it
@@ -1226,6 +1236,40 @@ export async function runWithFailover(
         switchEvents.push({ from: worker.name, to: nextWorker?.name ?? 'none', reason: CLAUDE_SIGNED_OUT_MESSAGE });
       }
       if (options.noFallback) return { result, worker: worker.name };
+      continue;
+    }
+
+    // Safety refusal handling (2026-12-29): when a claude/zclaude worker's
+    // output starts with "API Error:" and contains "safeguards flagged this
+    // message", the model has declined the conversation under its safety
+    // rules. Handle it similarly to the sign-in refusal.
+    if (safetyRefusal) {
+      const hasResumeArg = workerExtraArgs && workerExtraArgs.includes('--resume');
+      if (hasResumeArg && !mustStartFresh.has(worker.name)) {
+        // Case (a): --resume present → retry the same worker once without it
+        // (stripped at the computation site above). Allowed even under
+        // noFallback because it is the same worker and same model.
+        logger.info('workers', `safety refusal on ${worker.name} with --resume — retrying same worker with resume args removed`, ctx);
+        mustStartFresh.add(worker.name);
+        i--; // retry the same worker; the loop's i++ will bring it back
+        continue;
+      }
+      // Case (b): no --resume, or fresh retry already made for this worker.
+      logger.warn('workers', `model declined conversation under safety rules on ${worker.name}`, ctx);
+      result.error = SAFETY_REFUSED_ERROR;
+      result.safetyRefused = true;
+      if (options.onWorkerSwitch) {
+        await options.onWorkerSwitch({
+          from: worker.name,
+          to: null,
+          kind: 'failure',
+          reasonText: 'The model declined this conversation under its safety rules. Choose another model, or Auto.',
+          silent: true,
+        });
+      }
+      if (options.noFallback) {
+        return { result, worker: worker.name };
+      }
       continue;
     }
 

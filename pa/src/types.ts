@@ -587,6 +587,9 @@ export interface RunOptions {
   timeout?: number;
   idleTimeout?: number;
   extraArgs?: string[];
+  /** The prompt for an attempt that had to drop its resumed session (safety
+   *  refusal retry). Absent = the retry gets the original prompt. */
+  freshPrompt?: string;
   resource?: string;   // unique identifier for the task (e.g. topicId, skillName)
   agentName?: string;  // name of the agent (e.g. agy, claude)
   isEvaluator?: boolean; // prevents recursive LLM evaluation of the evaluator itself
@@ -822,6 +825,7 @@ export interface CommandResult {
   sessionId?: string; // CLI session ID (Claude: from NDJSON stream; agy: undefined, discovered from disk)
   evaluatorSummary?: string; // user-facing summary from LLM evaluator (set on both kill and done verdicts)
   alreadyAlertedPaSupport?: boolean; // true when runWithFailover already emitted exhaustion/wall alert
+  safetyRefused?: boolean; // true when the worker's CLI refused under its safety rules
   rateLimitTelemetry?: {
     usedPercent: number;
     windowMinutes: number;

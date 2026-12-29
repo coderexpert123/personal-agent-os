@@ -266,6 +266,8 @@ public class LiveModeService extends Service {
 
   private final LiveWords words = new LiveWords();
   private LiveCaption caption;
+  /** The words of the last question put up. Main thread. */
+  private String askedLine = "";
   /** The floating notes. It lives on after this service, which is why it is not made here (27 Dec 2026). */
   private LivePanelDeck deck;
   private volatile String lastSaid = "";
@@ -740,7 +742,7 @@ public class LiveModeService extends Service {
         if (asking && !mid && now - askedAt > QUESTION_MS) {
           String kind = LiveText.text(pending, "kind");
           answered();
-          if ("press".equals(kind)) show("Left it. Nothing was pressed.");
+          if ("press".equals(kind) || "hands".equals(kind)) show("Left it. Nothing was pressed.");
           else if ("hand".equals(kind)) show("Left it. Your assistant did not get it.");
           else if ("open".equals(kind)) show("It is in your inbox.");
         }
@@ -904,8 +906,12 @@ public class LiveModeService extends Service {
       public void run() {
         if (!on) return;
         long now = SystemClock.elapsedRealtime();
-        if (question) words.ask(line);
-        else words.say(line, now);
+        if (question) {
+          askedLine = line;
+          words.ask(line);
+        } else {
+          words.say(line, now);
+        }
         draw();
         if (question) beep();
       }
@@ -1061,7 +1067,9 @@ public class LiveModeService extends Service {
     if (caption == null || caption.host != service) caption = LiveCaption.over(service);
     if (caption == null) return;
     long now = SystemClock.elapsedRealtime();
-    caption.show(words.at(now));
+    String line = words.at(now);
+    // With pending it wants a yes: what would be pressed may stand anywhere in it, so it is shown whole.
+    caption.show(line, pending != null && line.equals(askedLine));
     long wait = words.changesIn(now);
     if (wait > 0) main.postDelayed(DRAW, wait);
   }
@@ -1588,6 +1596,8 @@ public class LiveModeService extends Service {
     // The profile open in the app is asked too: once it runs there again, the next start is there (operator, 27 Dec 2026).
     String app = client.appKey();
     if (app.equals(client.openKey())) return;
+    // Only the profile that works the phone is told of quick hands.
+    body.remove("hands");
     try {
       String answer = client.postJson(app, "api/v1/voice-live/ready", MiniJson.write(body), 10_000);
       Object parsed = answer == null ? null : MiniJson.parse(answer);
@@ -1635,6 +1645,11 @@ public class LiveModeService extends Service {
         if (!other.isEmpty()) body.put("relays", true);
         else body.remove("relays");
       }
+      // Quick hands post many times a second: only with full access and on the profile's own address.
+      if ("ready".equals(path) || "utterance".equals(path) || "step".equals(path)) {
+        if (fullAccess(this) && client.direct()) body.put("hands", quickFlag());
+        else body.remove("hands");
+      }
       if (handsFree) handsFree(this, body);
       String answer = client.postJson(at, "api/v1/voice-live/" + path, MiniJson.write(body), readMs);
       if (answer == null) return null;
@@ -1647,6 +1662,16 @@ public class LiveModeService extends Service {
       }
       return reply;
     }
+  }
+
+  /** What this app cannot do for quick hands. */
+  private static Map<String, Object> quickFlag() {
+    Map<String, Object> flag = new LinkedHashMap<String, Object>();
+    flag.put("v", 1);
+    List<Object> lacks = new ArrayList<Object>();
+    Collections.addAll(lacks, "hold", "fast_picture", "fast_place");
+    flag.put("lacks", lacks);
+    return flag;
   }
 
   // --- Floating notes -----------------------------------------------------------------
@@ -1731,7 +1756,7 @@ public class LiveModeService extends Service {
       passOn(reply);
       return;
     }
-    if (!"open_app".equals(route) && !"job".equals(route) && !"press".equals(route)) {
+    if (!moves(reply)) {
       answer(reply);
       return;
     }
@@ -1897,7 +1922,7 @@ public class LiveModeService extends Service {
       askedAt = usefulAt;
       asking = true;
     }
-    put(LiveText.clip(LiveText.text(reply, "show"), asks ? LiveText.ASKS : LiveText.MOST), asks);
+    put(LiveText.shown(LiveText.text(reply, "show"), asks), asks);
     aloud(reply);
     if ("assistant".equals(LiveText.text(reply, "route"))) {
       // It went to the assistant: two short tones, so that is never missed (operator, 18 Dec 2026: "you should make some sound").
@@ -2040,6 +2065,7 @@ public class LiveModeService extends Service {
       Map<String, Object> mission = LiveText.map(reply, "mission");
       Map<String, Object> job = LiveText.map(reply, "job");
       Map<String, Object> press = LiveText.map(reply, "press");
+      Map<String, Object> quick = LiveText.map(reply, "hands");
       String launch = LiveText.text(reply, "launch");
       notes(reply);
       show(LiveText.clip(note, LiveText.MOST));
@@ -2057,6 +2083,8 @@ public class LiveModeService extends Service {
         String made = pressIt(press);
         result.put("status", "done".equals(made) ? "done" : "handed_back");
         if (!"done".equals(made)) result.put("why", made);
+      } else if (quick != null) {
+        result = quickHands(quick, mine);
       }
       if (over(mine)) return null;
       if (job != null && !"handed_back".equals(result.get("status"))) result = runJob(job, mine, stopsAtPin);
@@ -2197,7 +2225,7 @@ public class LiveModeService extends Service {
   /** The answer is something to do on the phone. */
   private static boolean moves(Map<String, Object> reply) {
     String route = LiveText.text(reply, "route");
-    return "open_app".equals(route) || "job".equals(route) || "press".equals(route);
+    return "open_app".equals(route) || "job".equals(route) || "press".equals(route) || "hands".equals(route);
   }
 
   private boolean wasAdded() {
@@ -2236,6 +2264,58 @@ public class LiveModeService extends Service {
     } catch (RuntimeException e) {
       Log.w(TAG, "live mode timing: " + e.getClass().getSimpleName());
     }
+  }
+
+  /** One job of quick hands (HandsChannel). The result in the words the server reads; null when live mode stopped. */
+  private Map<String, Object> quickHands(Map<String, Object> open, final int mine) {
+    final String key = client.openKey();
+    Map<String, Object> head = new LinkedHashMap<String, Object>();
+    head.put("session", session);
+    head.put("full", fullAccess(this));
+    if (handsFree) handsFree(this, head);
+    PhoneJobRunner.release();
+    PhoneJobRunner.Quick phone = PhoneJobRunner.quick(sid, finger, fullAccess(this));
+    // The job a "stop" just ended needs a moment to notice.
+    for (int i = 0; i < 20 && phone == null && !over(mine); i++) {
+      SystemClock.sleep(200);
+      phone = PhoneJobRunner.quick(sid, finger, fullAccess(this));
+    }
+    HandsChannel.Link link = new HandsChannel.Link() {
+      @Override
+      public String post(String json, int waitMs) throws Exception {
+        return client.postKept(key, "api/v1/voice-live/hands", json, waitMs);
+      }
+    };
+    HandsChannel.Person person = new HandsChannel.Person() {
+      @Override
+      public boolean over() {
+        return LiveModeService.this.over(mine);
+      }
+
+      @Override
+      public boolean added() {
+        return wasAdded();
+      }
+
+      @Override
+      public boolean locked() {
+        return LiveModeService.locked(LiveModeService.this);
+      }
+
+      @Override
+      public void show(String line) {
+        LiveModeService.this.show(LiveText.clip(line, LiveText.MOST));
+      }
+
+      @Override
+      public String label(String pkg) {
+        String label = knownLabels.get(pkg);
+        return label == null ? pkg : label;
+      }
+    };
+    Object silence = open.get("silence_s");
+    return HandsChannel.run(link, phone, person, head, LiveText.text(open, "job"),
+        silence instanceof Number ? ((Number) silence).intValue() : 15, SAID);
   }
 
   /** One job for Jev, each of its steps named as it comes. The result in the words the server reads. */

@@ -24,6 +24,9 @@
  *   GET http://127.0.0.1:<vi-port>/api/v1/live/<task>/input?since=<seq>
  *     Authorization: Bearer $PA_SCREENCAST_INGEST_TOKEN
  *
+ * Laptop controls: move, rightclick, taps and keys with modifiers[], and
+ * clipboard {text} (typed at the cursor; only its length may ever be logged).
+ *
  * A 404/503 means the server has no input endpoint — the loop exits quietly
  * and screencast continues; a 401 is fatal (bad token).
  *
@@ -514,13 +517,77 @@ function modifierBits(mods) {
   return bits;
 }
 
+// What Chrome needs beside the key name: without the Windows key code, Enter,
+// Backspace, the arrows and shortcuts do nothing.
+const KEY_INFO = new Map([
+  ...[['Enter', 13], ['Tab', 9], ['Backspace', 8], ['Delete', 46], ['Escape', 27], ['PageUp', 33],
+    ['PageDown', 34], ['End', 35], ['Home', 36], ['ArrowLeft', 37], ['ArrowUp', 38], ['ArrowRight', 39],
+    ['ArrowDown', 40]].map(([key, vk]) => [key, [key, vk]]),
+  ...['Shift', 'Control', 'Alt', 'Meta'].map((key, i) => [key, [`${key}Left`, [16, 17, 18, 91][i]]]),
+  ...Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, [`F${i + 1}`, 112 + i]]),
+  ...Array.from('abcdefghijklmnopqrstuvwxyz', (c) => {
+    const upper = c.toUpperCase();
+    return [[c, [`Key${upper}`, upper.charCodeAt(0)]], [upper, [`Key${upper}`, upper.charCodeAt(0)]]];
+  }).flat(),
+  ...Array.from(')!@#$%^&*(', (c, d) => [
+    [String(d), [`Digit${d}`, 48 + d]], [c, [`Digit${d}`, 48 + d]],
+  ]).flat(),
+  [' ', ['Space', 32]],
+  ...[[';:', 'Semicolon', 186], ['=+', 'Equal', 187], [',<', 'Comma', 188], ['-_', 'Minus', 189],
+    ['.>', 'Period', 190], ['/?', 'Slash', 191], ['`~', 'Backquote', 192], ['[{', 'BracketLeft', 219],
+    ['\\|', 'Backslash', 220], [']}', 'BracketRight', 221], ['\'"', 'Quote', 222]]
+    .flatMap(([chars, code, vk]) => [...chars].map((c) => [c, [code, vk]])),
+]);
+
+// On macOS a synthetic key does not reach the menu shortcuts, so editing
+// commands must ride the key event (names as in Playwright's macEditingCommands).
+const MAC_COMMANDS = {
+  'Meta+a': 'selectAll', 'Meta+c': 'copy', 'Meta+x': 'cut', 'Meta+v': 'paste',
+  'Meta+z': 'undo', 'Meta+Shift+z': 'redo',
+  'Shift+ArrowLeft': 'moveLeftAndModifySelection', 'Shift+ArrowRight': 'moveRightAndModifySelection',
+  'Shift+ArrowUp': 'moveUpAndModifySelection', 'Shift+ArrowDown': 'moveDownAndModifySelection',
+  'Alt+ArrowLeft': 'moveWordLeft', 'Alt+ArrowRight': 'moveWordRight',
+  'Alt+ArrowUp': ['moveBackward', 'moveToBeginningOfParagraph'],
+  'Alt+ArrowDown': ['moveForward', 'moveToEndOfParagraph'],
+  'Alt+Shift+ArrowLeft': 'moveWordLeftAndModifySelection',
+  'Alt+Shift+ArrowRight': 'moveWordRightAndModifySelection',
+  'Alt+Shift+ArrowUp': 'moveParagraphBackwardAndModifySelection',
+  'Alt+Shift+ArrowDown': 'moveParagraphForwardAndModifySelection',
+  'Meta+ArrowLeft': 'moveToLeftEndOfLine', 'Meta+ArrowRight': 'moveToRightEndOfLine',
+  'Meta+ArrowUp': 'moveToBeginningOfDocument', 'Meta+ArrowDown': 'moveToEndOfDocument',
+  'Meta+Shift+ArrowLeft': 'moveToLeftEndOfLineAndModifySelection',
+  'Meta+Shift+ArrowRight': 'moveToRightEndOfLineAndModifySelection',
+  'Meta+Shift+ArrowUp': 'moveToBeginningOfDocumentAndModifySelection',
+  'Meta+Shift+ArrowDown': 'moveToEndOfDocumentAndModifySelection',
+  'Shift+Home': 'moveToBeginningOfDocumentAndModifySelection',
+  'Shift+End': 'moveToEndOfDocumentAndModifySelection',
+  'Shift+Backspace': 'deleteBackward', 'Alt+Backspace': 'deleteWordBackward',
+  'Meta+Backspace': 'deleteToBeginningOfLine',
+};
+
+function macCommands(key, bits) {
+  const held = [[1, 'Alt'], [2, 'Control'], [4, 'Meta'], [8, 'Shift']].filter(([bit]) => bits & bit);
+  const name = [...held.map(([, n]) => n), key.length === 1 ? key.toLowerCase() : key].join('+');
+  return MAC_COMMANDS[name] && [MAC_COMMANDS[name]].flat();
+}
+
+// A page with no menu of its own would open Chrome's native one: on the real
+// screen, not in the picture. Removing the last guard first keeps one at most,
+// even when a page stops the event before it reaches the window.
+const MENU_GUARD =
+  "(function(){removeEventListener('contextmenu',window.__paNoMenu);" +
+  'window.__paNoMenu=function(e){e.preventDefault()};' +
+  "addEventListener('contextmenu',window.__paNoMenu,{once:true})})()";
+
+const CLIPBOARD_MAX = 100000;
+
 // Maps one queued operator command to the CDP wire messages that inject it.
 // ids are handed out sequentially from idStart (main uses 100+; 1-5 are
 // screencast/emulation). `awaits` lists the {id, method} responses the sender
 // should wait for; an entry may carry sleepAfterMs — sleep that long AFTER
 // its response arrives (longpress holds the press before the release).
 // Unknown command shapes map to nothing — the caller logs and skips them.
-export function injectCommandMessages(cmd, idStart) {
+export function injectCommandMessages(cmd, idStart, platform = process.platform) {
   const empty = { messages: [], awaits: [] };
   if (!cmd || typeof cmd !== 'object' || typeof cmd.type !== 'string') return empty;
   let id = idStart;
@@ -532,8 +599,11 @@ export function injectCommandMessages(cmd, idStart) {
   // Taps use real mouse events: touch-emulated taps never reach cross-origin
   // iframes (reCAPTCHA), and dispatchMouseEvent hangs while touch emulation is
   // on. Measured 2026-10-14 Chrome 154: works in foreground and minimized.
+  const held = modifierBits(cmd.modifiers);
   const mouse = (type, extra) =>
-    msg('Input.dispatchMouseEvent', { type, x: cmd.x, y: cmd.y, button: 'left', ...extra });
+    msg('Input.dispatchMouseEvent', {
+      type, x: cmd.x, y: cmd.y, button: 'left', ...extra, ...(held && { modifiers: held }),
+    });
   const tapPair = (clickCount) => [
     mouse('mousePressed', { buttons: 1, clickCount }),
     mouse('mouseReleased', { buttons: 0, clickCount }),
@@ -557,6 +627,19 @@ export function injectCommandMessages(cmd, idStart) {
           { id: released.id, method: released.method },
         ],
       };
+    }
+    case 'rightclick': {
+      const guard = msg('Runtime.evaluate', { expression: MENU_GUARD });
+      const pressed = mouse('mousePressed', { button: 'right', buttons: 2, clickCount: 1 });
+      const released = mouse('mouseReleased', { button: 'right', buttons: 0, clickCount: 1 });
+      return {
+        messages: [guard, pressed, released],
+        awaits: [{ id: guard.id, method: guard.method }, { id: released.id, method: released.method }],
+      };
+    }
+    case 'move': {
+      const moved = mouse('mouseMoved', { button: 'none', buttons: 0 });
+      return { messages: [moved], awaits: [{ id: moved.id, method: moved.method, timeoutMs: 3000 }] };
     }
     case 'dragstart': {
       // Real mouse events required — touch-emulated events never reach cross-origin iframes
@@ -635,15 +718,32 @@ export function injectCommandMessages(cmd, idStart) {
     }
     case 'type':
       return single('Input.insertText', { text: String(cmd.text ?? '') });
+    case 'clipboard': {
+      const { text } = cmd;
+      if (typeof text !== 'string' || !text || text.length > CLIPBOARD_MAX) return empty;
+      return single('Input.insertText', { text });
+    }
     case 'key': {
       const modifiers = modifierBits(cmd.modifiers);
-      const base = { key: cmd.key, code: cmd.code, modifiers };
-      const messages = [msg('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...base })];
-      // A single printable key emits a char event — but not under ctrl/meta/
-      // alt, where the chord is a shortcut, not text input (shift still is).
-      if (typeof cmd.key === 'string' && cmd.key.length === 1 && !(modifiers & 7)) {
+      let { key } = cmd;
+      if (modifiers & 8 && /^[a-z]$/.test(key)) key = key.toUpperCase();
+      const info = KEY_INFO.get(key);
+      const base = {
+        key,
+        code: cmd.code || info?.[0],
+        modifiers,
+        ...(info && { windowsVirtualKeyCode: info[1] }),
+      };
+      const commands = platform === 'darwin' && typeof key === 'string' && macCommands(key, modifiers);
+      const messages = [
+        msg('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...base, ...(commands && { commands }) }),
+      ];
+      // A single printable key (and Enter) emits a char event — but not under
+      // ctrl/meta/alt, where the chord is a shortcut, not text (shift still is).
+      const text = key === 'Enter' ? '\r' : typeof key === 'string' && key.length === 1 ? key : undefined;
+      if (text !== undefined && !(modifiers & 7)) {
         messages.push(
-          msg('Input.dispatchKeyEvent', { type: 'char', ...base, text: cmd.text ?? cmd.key })
+          msg('Input.dispatchKeyEvent', { type: 'char', ...base, text: cmd.text ?? text })
         );
       }
       const up = msg('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
@@ -723,10 +823,15 @@ async function fetchJson(url, deadlineMs) {
   }
 }
 
-async function postFrame(cfg, buf) {
+export async function postFrame(cfg, buf, platform = process.platform) {
   const res = await fetch(frameUrl(cfg), {
     method: 'POST',
-    headers: { authorization: `Bearer ${cfg.token}`, 'content-type': 'image/jpeg' },
+    headers: {
+      authorization: `Bearer ${cfg.token}`,
+      'content-type': 'image/jpeg',
+      // Tells the app which keys and controls this picture takes.
+      'x-live-computer': platform === 'darwin' ? 'chrome-mac' : 'chrome-other',
+    },
     body: buf,
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);

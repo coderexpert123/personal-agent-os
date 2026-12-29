@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import zlib
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -77,6 +78,7 @@ class Vnc:
         self.displays = displays
         self.image = side_by_side(displays) if displays else image or two_tone(1920, 1080)
         self.chosen, self.events = [], []  # message 13; it and the pointer, in order
+        self.input = []  # keys and pointer buttons, in the order they came
         self.auth, self.silent = auth, silent
         self.size, self.first, self.key_bytes = size, first, key_bytes  # for a hostile server
         self.slow = False
@@ -206,10 +208,15 @@ class Vnc:
                 elif kind == 4:
                     down, keysym = struct.unpack(">BxxI", read(7))
                     self.keys.append((keysym, down))
+                    self.input.append(("key", keysym, down))
                 elif kind == 5:
                     mask, x, y = struct.unpack(">BHH", read(5))
                     self.pointer.append((mask, x, y))
                     self.events.append((mask, x, y))
+                    self.input.append(("button", mask))
+                elif kind == 6:  # ClientCutText
+                    length = struct.unpack(">3xI", read(7))[0]
+                    self.input.append(("cut", read(length)))
                 elif kind == 13:
                     every, _, ident = struct.unpack(">BHI", read(7))
                     self.chosen.append((every, ident))
@@ -283,7 +290,8 @@ class Inbox:
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["content-length"]))
-                inbox.frames.append((self.task(), body, time.monotonic(), self.headers.get("x-live-displays")))
+                inbox.frames.append((self.task(), body, time.monotonic(), self.headers.get("x-live-displays"),
+                                     self.headers.get("x-live-computer")))
                 self.reply(inbox.status, {"ok": inbox.status == 200})
 
             def do_DELETE(self):
@@ -352,6 +360,11 @@ class World:
         self.vault_marker = tmp_path / "vault-called"
         self.stub = self.script("vault.py", "import json,sys\nopen(%r,'a').write(' '.join(sys.argv[1:]))\n"
                                 "print(json.dumps({'password': %r}))\n" % (str(self.vault_marker), PASSWORD))
+        # Every run gets a stand-in for pbcopy, so no test can reach the real clipboard.
+        self.copied = tmp_path / "copied"
+        self.pbcopy = self.script("pbcopy.py", "import os,sys\nopen(%r,'wb').write(sys.stdin.buffer.read())\n"
+                                  "open(%r,'w').write(os.environ.get('LANG', ''))\n"
+                                  % (str(self.copied), str(tmp_path / "copied-lang")))
 
     def script(self, name, body):
         path = self.tmp / name
@@ -384,7 +397,7 @@ class World:
     def env(self, **extra):
         env = {"PATH": os.environ["PATH"], "HOME": str(self.tmp), "PA_HOME": str(self.tmp),
                "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
-               "PA_TEST_MODE": "1", "PA_TEST_VAULT": self.stub,
+               "PA_TEST_MODE": "1", "PA_TEST_VAULT": self.stub, "PA_TEST_PBCOPY": self.pbcopy,
                "VOICE_INBOX_PORT": str(self.inbox.port), "PA_SCREENCAST_INGEST_TOKEN": TOKEN}
         env.update(extra)
         return env
@@ -673,10 +686,10 @@ def test_still_screen_keepalive_and_the_other_commands(world):
                            (0xFFEB, 0), (0xFFE1, 0), (0xFFE3, 0)]
 
     server.keys.clear()
-    for name in ("Enter", "Escape", "Delete", "PageDown", "F12", "Space", "x", "Shift"):
+    for name in ("Enter", "Escape", "Delete", "PageDown", "F12", "Space", "x", "Shift"):  # Shift alone is pressed
         world.inbox.send(type="key", key=name)
-    world.until(lambda: len(server.keys) >= 14, "the named keys")
-    assert [k for k, down in server.keys if down] == [0xFF0D, 0xFF1B, 0xFFFF, 0xFF56, 0xFFC9, 0x20, 0x78]
+    world.until(lambda: len(server.keys) >= 16, "the named keys")
+    assert [k for k, down in server.keys if down] == [0xFF0D, 0xFF1B, 0xFFFF, 0xFF56, 0xFFC9, 0x20, 0x78, 0xFFE1]
 
     server.pointer.clear()
     world.inbox.send(type="scroll", x=800, y=450, deltaX=0, deltaY=100)
@@ -684,10 +697,10 @@ def test_still_screen_keepalive_and_the_other_commands(world):
     assert server.pointer == [(0, 960, 540), (16, 960, 540), (0, 960, 540)]
     server.pointer.clear()
     world.inbox.send(type="scroll", x=800, y=450, deltaX=-10, deltaY=-100000)
-    world.clicks(server, 43, "capped scroll")
+    world.clicks(server, 41, "capped scroll")
     time.sleep(0.2)
     masks = [m for m, _, _ in server.pointer]
-    assert masks.count(8) == 20 and masks.count(32) == 1 and len(masks) == 43
+    assert masks.count(8) == 20 and masks.count(32) == 0 and len(masks) == 41  # 12 px sideways is no notch yet
 
     server.pointer.clear()
     world.inbox.send(type="navigate", url="http://example.com/secret-path")
@@ -1189,11 +1202,15 @@ def test_view_only_changes_the_display_and_nothing_else(world):
     world.inbox.send(type="dragstart", x=100, y=100)
     world.inbox.send(type="type", text="a")
     world.inbox.send(type="key", key="Enter")
+    server.input.clear()  # cut text and keys land here too
+    world.inbox.send(type="rightclick", x=100, y=100)  # while the first frame's mapping still stands
+    world.inbox.send(type="clipboard", text="exmpl text")
     world.inbox.send(type="display", index=2)
     until_shown(world, (1000, 800), "2;2")
     world.inbox.send(type="tap", x=100, y=100)
     world.inbox.send(type="display", index=1)
     until_shown(world, (1200, 900), "2;1")
+    assert server.input == [] and not world.copied.exists()
     assert server.pointer == [] and server.keys == []
     proc.send_signal(signal.SIGTERM)
     code, _, err = world.finish(proc)
@@ -1278,3 +1295,233 @@ def test_too_many_displays_are_refused(world):
     world.configure(world.entry(server))
     code, _, err = world.run("--check")
     assert code == 1 and "displays" in err
+
+
+# --- hands: scrolling, moving, modifiers --------------------------------------
+
+def test_mac_scroll_is_one_click_per_desktop_pixel(world):
+    server = world.vnc(auth="ard")
+    server, _ = world.streaming("--max-width", "960", server=server)
+    assert world.inbox.image().size == (960, 540)
+    settle(server)
+    world.inbox.send(type="scroll", x=480, y=270, deltaX=50, deltaY=150)
+    world.clicks(server, 601, "300 clicks down")
+    time.sleep(0.3)
+    assert server.pointer == [(0, 960, 540)] + [(16, 960, 540), (0, 960, 540)] * 300
+
+
+def test_mac_scroll_keeps_the_rest_until_the_direction_changes(world):
+    server, _ = world.streaming("--max-width", "1920", server=world.vnc(auth="ard"))
+    settle(server)
+    for _ in range(6):
+        world.inbox.send(type="scroll", x=800, y=450, deltaX=0, deltaY=0.4)
+    world.clicks(server, 10, "two clicks from six small scrolls")
+    time.sleep(0.3)
+    assert [m for m, _, _ in server.pointer].count(16) == 2 and len(server.pointer) == 10
+    server.pointer.clear()
+    world.inbox.send(type="scroll", x=800, y=450, deltaX=0, deltaY=-1.2)  # 0.4 down is still kept
+    world.clicks(server, 3, "one click up")
+    time.sleep(0.3)
+    assert server.pointer == [(0, 800, 450), (8, 800, 450), (0, 800, 450)]
+
+
+def test_other_computer_scrolls_one_click_per_hundred_pixels(world):
+    server, _ = world.streaming("--max-width", "1920")
+    settle(server)
+    world.inbox.send(type="scroll", x=800, y=450, deltaX=0, deltaY=60)
+    world.inbox.send(type="scroll", x=800, y=450, deltaX=0, deltaY=60)
+    world.inbox.send(type="scroll", x=800, y=450, deltaX=100, deltaY=0)
+    world.clicks(server, 7, "one click down, one sideways")
+    time.sleep(0.3)
+    at = (800, 450)
+    assert server.pointer == [(0, *at), (0, *at), (16, *at), (0, *at), (0, *at), (64, *at), (0, *at)]
+
+
+@pytest.mark.parametrize("auth, delta, most", [("ard", 5000, 3000), ("vnc", 5000, 20)])
+def test_one_huge_scroll_is_capped(world, auth, delta, most):
+    server, _ = world.streaming("--max-width", "1920", server=world.vnc(auth=auth))
+    settle(server)
+    world.inbox.send(type="scroll", x=800, y=450, deltaX=0, deltaY=delta)
+    world.inbox.send(type="move", x=100, y=100)  # arrives last: every click is in by then
+    world.until(lambda: server.pointer[-1:] == [(0, 100, 100)], "the move after the scroll")
+    assert [m for m, _, _ in server.pointer].count(16) == most
+
+
+def test_part_of_a_scroll_step_is_forgotten_after_a_second(world):
+    server, _ = world.streaming("--max-width", "1920", server=world.vnc(auth="ard"))
+    settle(server)
+    world.inbox.send(type="scroll", x=800, y=450, deltaX=0, deltaY=0.6)
+    world.clicks(server, 1, "the first small scroll")
+    time.sleep(1.5)  # past the rest time: another gesture
+    world.inbox.send(type="scroll", x=800, y=450, deltaX=0, deltaY=0.6)
+    world.inbox.send(type="move", x=100, y=100)
+    world.until(lambda: server.pointer[-1:] == [(0, 100, 100)], "the move after the scrolls")
+    assert server.pointer == [(0, 800, 450), (0, 800, 450), (0, 100, 100)]
+
+
+def test_a_click_that_fails_halfway_lets_the_modifiers_go():
+    # Only a failing write can break a click itself, so the connection is stood in for here.
+    spec = importlib.util.spec_from_file_location("machine_screen_bridge", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    args = module.parse_args(["--task", TASK, "--machine", "example-pc"])
+    bridge = module.Bridge(args, {"auth": "vnc"}, PASSWORD, 1, TOKEN)
+    written = []
+
+    class Writer:
+        def write(self, data):
+            if data[:2] == bytes([5, 1]):  # the left button going down
+                raise RuntimeError("the click failed")
+            written.append(data)
+
+    bridge.writer, bridge.image, bridge.mapping = Writer(), two_tone(1920, 1080), (1920, 1080, 1920, 1080)
+    with pytest.raises(RuntimeError):
+        bridge.inject("tap", {"x": 800, "y": 450, "modifiers": ["Shift"]})
+    keys = [struct.unpack(">BBxxI", d)[1:] for d in written if d[0] == 4]
+    assert keys == [(1, 0xFFE1), (0, 0xFFE1)]
+
+
+def test_a_tap_with_a_broken_modifier_leaves_none_held(world):
+    server, proc = world.streaming()
+    settle(server)
+    server.input.clear()
+    world.inbox.send(type="tap", x=800, y=450, modifiers=["Shift", 7])  # fails with Shift already down
+    world.inbox.send(type="tap", x=800, y=450)
+    world.until(lambda: len(server.input) >= 6, "the tap after the broken one")
+    # Looked at while running: the end of a run would release the key anyway.
+    assert server.input == [("button", 0), ("key", 0xFFE1, 1), ("key", 0xFFE1, 0),
+                            ("button", 0), ("button", 1), ("button", 0)]
+    proc.send_signal(signal.SIGTERM)
+    assert "input tap failed" in world.finish(proc)[2]
+
+
+def test_move_moves_the_pointer_and_presses_nothing(world):
+    server, _ = world.streaming()
+    settle(server)
+    world.inbox.send(type="move", x=100, y=100)
+    world.inbox.send(type="dragstart", x=200, y=100)
+    world.inbox.send(type="move", x=300, y=100)
+    world.inbox.send(type="dragend", x=300, y=100)
+    world.clicks(server, 6, "a move, then a drag")
+    assert server.pointer == [(0, 120, 120), (0, 240, 120), (1, 240, 120), (1, 360, 120),
+                              (1, 360, 120), (0, 360, 120)]
+
+
+@pytest.mark.parametrize("auth, alt", [("ard", 0xFFE7), ("vnc", 0xFFE9)])
+def test_taps_hold_their_modifiers_around_the_clicks(world, auth, alt):
+    server, _ = world.streaming(server=world.vnc(auth=auth))
+    settle(server)
+    server.input.clear()
+
+    def held(buttons, *keys):
+        return ([("button", 0)] + [("key", k, 1) for k in keys] + [("button", b) for b in buttons]
+                + [("key", k, 0) for k in reversed(keys)])
+
+    want = (held((1, 0), 0xFFE1, 0xFFEB, alt) + held((1, 0, 0, 1, 0), 0xFFE1) + held((4, 0), alt))
+    world.inbox.send(type="tap", x=800, y=450, modifiers=["Shift", "Meta", "Alt"])
+    world.inbox.send(type="doubletap", x=800, y=450, modifiers=["Shift"])
+    world.inbox.send(type="longpress", x=800, y=450, modifiers=["Option"])
+    world.until(lambda: len(server.input) >= len(want), "the held clicks")
+    time.sleep(0.2)
+    assert server.input == want
+
+
+def test_shift_gives_a_capital_and_a_modifier_can_be_pressed_alone(world):
+    server, _ = world.streaming()
+    world.inbox.send(type="key", key="a", modifiers=["Meta", "Shift"])
+    world.inbox.send(type="key", key="Meta")
+    world.until(lambda: len(server.keys) >= 8, "the chord and the key alone")
+    assert server.keys == [(0xFFEB, 1), (0xFFE1, 1), (0x41, 1), (0x41, 0), (0xFFE1, 0), (0xFFEB, 0),
+                           (0xFFEB, 1), (0xFFEB, 0)]
+
+
+@pytest.mark.parametrize("auth, kind", [("ard", "mac"), ("vnc", "other")])
+def test_every_frame_says_what_kind_of_computer_it_is(world, auth, kind):
+    server, _ = world.streaming(server=world.vnc(auth=auth))
+    server.paint((0, 0, 480, 270), GREEN)
+    world.until(lambda: len(world.inbox.frames) >= 2, "a second frame")
+    assert {f[4] for f in world.inbox.frames} == {kind}
+
+
+# --- right click and the phone's clipboard ------------------------------------
+
+HINDI = "\u0928\u092e\u0938\u094d\u0924\u0947 \u00e9\nline 2"
+darwin_only = pytest.mark.skipif(sys.platform != "darwin", reason="pbcopy is a Mac's")
+
+
+def typed(text):
+    """What typing the text looks like to the server."""
+    keys = [0xFF0D if c == "\n" else ord(c) if ord(c) <= 0xFF else 0x01000000 | ord(c) for c in text]
+    return [("key", k, down) for k in keys for down in (1, 0)]
+
+
+def chord(modifier, key="v"):
+    return [("key", modifier, 1), ("key", ord(key), 1), ("key", ord(key), 0), ("key", modifier, 0)]
+
+
+def sent(world, server, want, text, at_first_key=None):
+    """Sends the text as the clipboard; the server must see exactly this, and no log the text."""
+    proc = world.procs[-1]
+    settle(server)
+    server.input.clear()
+    world.inbox.send(type="clipboard", text=text)
+    if at_first_key:
+        world.until(lambda: server.input, "the first key")
+        at_first_key()
+    world.until(lambda: len(server.input) >= len(want), "the clipboard")
+    time.sleep(0.4)
+    assert server.input == want
+    proc.send_signal(signal.SIGTERM)
+    code, out, err = world.finish(proc)
+    assert code == 0 and "line 2" not in out + err and "ignored" not in err and "failed" not in err
+
+
+def test_rightclick_is_the_right_button_with_the_modifiers_held(world):
+    server, _ = world.streaming()
+    settle(server)
+    server.input.clear()
+    world.inbox.send(type="rightclick", x=800, y=450, modifiers=["Shift"])
+    want = [("button", 0), ("key", 0xFFE1, 1), ("button", 4), ("button", 0), ("key", 0xFFE1, 0)]
+    world.until(lambda: len(server.input) >= len(want), "the right click")
+    time.sleep(0.2)
+    assert server.input == want and server.pointer[-1] == (0, 960, 540)
+
+
+@darwin_only
+def test_this_mac_gets_the_clipboard_and_then_cmd_v(world):
+    # A slow pbcopy: a paste that did not wait for it would arrive before the file.
+    world.pbcopy = world.script("slow.py", "import time\ntime.sleep(0.5)\n" + Path(world.pbcopy).read_text().split("\n", 1)[1])
+    server, _ = world.streaming(server=world.vnc(auth="ard"))
+    seen = []
+    sent(world, server, chord(0xFFEB), HINDI, at_first_key=lambda: seen.append(world.copied.exists()))
+    assert seen == [True]
+    assert world.copied.read_bytes() == HINDI.encode("utf-8")
+    assert (world.tmp / "copied-lang").read_text() == "en_US.UTF-8"
+
+
+@darwin_only
+def test_a_failing_pbcopy_is_typed_instead(world):
+    world.pbcopy = world.script("broken.py", "import sys\nsys.exit(1)\n")
+    server, _ = world.streaming(server=world.vnc(auth="ard"))
+    sent(world, server, typed(HINDI), HINDI)
+
+
+def test_a_mac_over_a_transport_is_typed_into(world):
+    server = world.vnc(auth="ard")
+    relay = world.script("relay.py", RELAY % str(world.tmp / "asked"))
+    world.configure(world.entry(server, host=None, port=None, transport=[relay, str(server.port)]))
+    world.start()
+    world.until(lambda: world.inbox.frames, "a frame through the transport")
+    sent(world, server, typed(HINDI), HINDI)
+    assert not world.copied.exists()
+
+
+def test_another_computer_gets_cut_text_and_then_ctrl_v(world):
+    server, _ = world.streaming()
+    sent(world, server, [("cut", b"\xe9\nline 2")] + chord(0xFFE3), "\u00e9\r\nline 2")
+    assert not world.copied.exists()
+
+
+def test_another_computer_is_typed_into_when_latin_1_cannot_hold_the_text(world):
+    server, _ = world.streaming()
+    sent(world, server, typed(HINDI), HINDI)

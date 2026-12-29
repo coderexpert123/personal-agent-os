@@ -53,6 +53,70 @@ export interface WarmAnswer { text: string; ms: number; out?: number; name?: str
 /** What one line of the model's output says: a whole answer, or a piece of one being written ('' when it only shows it is alive). */
 export interface WarmStreamEvent { kind: 'result' | 'delta'; text?: string; isError?: boolean; out?: number; error?: string }
 
+/** One model call, for the live log: numbers, the process's name and the model id, never words. */
+export interface ModelUse { by: string; model?: string; usage: Record<string, number>; cost?: number; cut?: true }
+
+let listener: ((use: ModelUse) => void) | undefined;
+/** The server process has one listener for every model call. */
+export function onModelUse(tell: ((use: ModelUse) => void) | undefined): void {
+  listener = tell;
+}
+function told(use: ModelUse): void {
+  try { listener?.(use); } catch { /* a listener is never worth a failed answer */ }
+}
+
+/** The plain number fields of a usage object, as the provider named them. */
+function numbers(usage: unknown): Record<string, number> {
+  const fields = typeof usage === 'object' && usage !== null ? Object.entries(usage) : [];
+  return Object.fromEntries(fields.filter((field): field is [string, number] => typeof field[1] === 'number'));
+}
+
+/** Counts the calls of one process: one for each answer, and one for an answer that was cut off. */
+export class UseMeter {
+  private begun: { model?: string; usage: Record<string, number> } | undefined;
+  private model: string | undefined;
+  private total = 0;
+  private over = false;
+  constructor(private readonly by: string) {}
+
+  /** One line of the process's output, read for its numbers only. */
+  line(raw: string, dialect: WarmDialect = 'claude'): void {
+    if (this.over || !(raw.includes('"message_start"') || raw.includes('"result"'))) return;
+    let m: {
+      type?: unknown; usage?: unknown; total_cost_usd?: unknown; result?: unknown;
+      event?: unknown; message?: unknown;
+    };
+    try { m = JSON.parse(raw) as typeof m; } catch { return; }
+    if (m === null || typeof m !== 'object') return;
+    const event = m.event as { type?: unknown; message?: { model?: unknown; usage?: unknown } } | undefined;
+    if (dialect === 'claude' && m.type === 'stream_event' && event?.type === 'message_start') {
+      this.model = typeof event.message?.model === 'string' ? event.message.model : undefined;
+      this.begun = { ...(this.model !== undefined ? { model: this.model } : {}), usage: numbers(event.message?.usage) };
+      return;
+    }
+    if (dialect === 'agy' ? m.event !== 'result' : m.type !== 'result') return;
+    const begun = this.begun;
+    this.begun = undefined;
+    let usage = numbers(dialect === 'agy' ? (m.result as { usage?: unknown } | undefined)?.usage : m.usage);
+    const total = dialect === 'claude' && typeof m.total_cost_usd === 'number' ? m.total_cost_usd : undefined;
+    const cost = total === undefined ? undefined : total - this.total;
+    if (total !== undefined) this.total = total;
+    // An interrupted answer ends with zeros while the total grew: what it began with says its numbers.
+    if (!Object.values(usage).some((n) => n > 0)) {
+      if (begun) usage = begun.usage;
+      else if (!(cost !== undefined && cost > 0)) return;
+    }
+    told({ by: this.by, ...(this.model !== undefined ? { model: this.model } : {}), usage, ...(cost !== undefined && cost >= 0 ? { cost } : {}) });
+  }
+
+  /** The process is gone and its output is read. */
+  end(): void {
+    if (this.begun) told({ by: this.by, ...this.begun, cut: true });
+    this.begun = undefined;
+    this.over = true;
+  }
+}
+
 const READY = 2;
 const KEEP_MS = 180_000;
 /** A sign-in may be renewed meanwhile, so one that waited this long is replaced. */
@@ -179,6 +243,7 @@ export class WarmModel {
     const child = spawn(how.command, how.args, { cwd: how.cwd, env: how.env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
     const one: Waiting = { child, at: Date.now(), over: false, answered: false, dialect: how.dialect ?? 'claude', noPictures: how.noPictures === true, name: how.name, intro: how.intro };
     const end = (): void => { one.over = true; one.answer?.(null); };
+    const meter = new UseMeter(how.name ?? one.dialect);
     let rest = '';
     child.stdout?.on('data', (part: Buffer) => {
       rest += part.toString('utf8');
@@ -186,6 +251,7 @@ export class WarmModel {
         const line = rest.slice(0, at);
         rest = rest.slice(at + 1);
         try {
+          meter.line(line, one.dialect);
           const ev = parseWarmLine(line, one.dialect);
           if (ev?.kind === 'result') one.answer?.(ev);
           else if (ev?.kind === 'delta') one.writes?.(ev.text ?? '');
@@ -194,6 +260,7 @@ export class WarmModel {
     });
     child.on('error', end);
     child.on('exit', end);
+    child.on('close', () => meter.end());
     child.stdin?.on('error', end);
     if (!prime || how.primer === undefined) return one;
     if (await this.prime(one, how.primer)) return one;
