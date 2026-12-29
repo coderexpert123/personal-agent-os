@@ -141,7 +141,7 @@ export function warmVoice(deps: VoiceDeps = defaultVoiceDeps('')): void {
   warmStarting = true;
   void deps.key().catch(() => undefined).then((key) => {
     warmStarting = false;
-    if (!key || Date.now() >= warmUntil) return;
+    if (!key) return;
     const start = (): void => {
       if (warmTimer || Date.now() >= warmUntil) return;
       // A nudge from an earlier warm may still be on the wire; wait for it

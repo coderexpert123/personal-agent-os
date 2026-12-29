@@ -189,6 +189,7 @@ function runGate(worktree: string, journalDir: string, paGateBase?: string): Pro
   };
   delete env.NODE_TEST_CONTEXT; // the gate's nested node --test runs must not be darkened
   delete env.PA_GATE_FULL; // never inherit a forced-full from the outer run
+  delete env.PA_GATE_EXTRA_TESTS; // nor its red-on-base files: they would join the fixture's commands
   if (paGateBase === undefined) delete env.PA_GATE_BASE;
   else env.PA_GATE_BASE = paGateBase;
   const run = new Promise<GateRun>((resolveRun, rejectRun) => {
