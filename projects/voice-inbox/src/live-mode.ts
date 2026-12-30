@@ -85,6 +85,8 @@ export const LIVE_ADJUST_SURE = 0.6;
 export const LIVE_PLAYER_SURE = 0.7;
 /** Below this a longer line about switching off asks for something else first: such lines had 0.46 to 0.82, a plain goodbye 0.99 (19 Dec 2026). */
 export const LIVE_END_SURE = 0.9;
+/** After a start, within this many ms a mistake-induced off switch fires. */
+export const LIVE_START_MS = 60_000;
 /** The sentence breaks off: on 45 lines broken ones had 0.92 and up, finished ones 0.25 and down (18 Dec 2026, "Can you play some good ..."). */
 export const LIVE_CUT = 0.75;
 /**
@@ -242,6 +244,27 @@ export function stripHail(text: string): string {
   return rest === '' ? text : rest;
 }
 
+/** Match phrases that say live mode was started by mistake. */
+const MISTAKE = [
+  /\b(?:i )?(?:have |i've )?(?:just )?(?:started|opened|woke|called|triggered|switched|turned) (?:you|live mode)(?: on| up)? (?:by (?:accident|mistake)|accidentally)\b/g,
+  /\b(?:i )?(?:have |i've )?(?:just )?accidentally (?:started|opened|woke|called|triggered|switched|turned) (?:on )?(?:you|live mode)(?: on| up)?\b/g,
+  /\bclose (?:it|yourself)\b/g,
+];
+const MISTAKE_FILLER = /\b(?:no|okay|ok|sorry|oh|oops|ah|um|please|just|so|hey|buddy|now)\b/g;
+/** The whole line says it was started by mistake, or to close: anything more in it is a request and is worked out as usual. */
+export function startedByMistake(text: string): boolean {
+  let rest = text.toLowerCase().replace(/’/g, "'").replace(/[^\p{L}\p{N}' ]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  let hit = false;
+  for (const one of MISTAKE) rest = rest.replace(one, () => { hit = true; return ' '; });
+  return hit && rest.replace(MISTAKE_FILLER, ' ').trim() === '';
+}
+
+/** "Close it" and nothing that names live mode: in a talk used before, a new call may mean the app left in front. */
+const onlyCloseIt = (text: string): boolean => /\bclose it\b/i.test(text) && !/\b(?:yourself|accident|accidentally|mistake)\b/i.test(text);
+
+/** Only asks to close the app in front: a plain press does not do that, the planner swipes it away from the recent apps (30 Dec 2026). */
+const CLOSE_APP = /^\W*(?:(?:no|okay|ok|hey|please|just|now|i said|can you|could you)\W+)*(?:close (?:it|this one|this app|this|that app|that|the app|the application)(?:\W+(?:please|now))*\W*)+$/i;
+
 /** After they only called, what they say within this time is for the assistant. */
 export const LIVE_CALLED_MS = 12_000;
 const wasCalled = (s: Session, now: number): boolean => s.called !== undefined && now - s.called <= LIVE_CALLED_MS;
@@ -272,6 +295,9 @@ const LOCKED_ASK = "Your phone is locked, so I can't do that on it. Shall I give
 /** For the planner only: finding out is the one thing that goes to the assistant without a question. */
 const FIND_LINE = 'To find something out: "web" first, then a page in the phone\'s browser if one page will do. When it takes many pages or minutes, or the phone cannot: {"computer": true, "find": true, "why": "...", "request": "<the whole question, with what the talk says it is about>"}. It is looked up in the background without asking them, and the answer is read out here. "find" is never for sending, buying, writing or changing anything.';
 const ONLY_FIND = 'Only find this out and answer in two or three plain sentences of 50 words at most, since they are read aloud to them; the answer first. Do not send, buy, book or change anything.';
+
+/** For the planner only: which of its lines are shown and not read out. */
+const QUIET_LINE = 'A line that only says something is done, open or playing after work on the phone is shown, not read out: put "quiet": true beside that "say". Never beside an answer, something you found, a question, or anything that went wrong or is left for them to do.';
 
 /** In place of a reply that needs the phone unlocked: the question whether their assistant shall have the request. */
 async function lockedAway(deps: LiveDeps, s: Session, reply: LiveReply, o: { request: string; trail: string[]; keep: boolean }): Promise<LiveReply> {
@@ -344,6 +370,8 @@ export interface LiveReply {
   hands?: HandsOpen;
   /** The line put on the screen for a moment. */
   show: string;
+  /** Read aloud in a hands-free session in place of "show"; '' reads nothing: a bare "Done" (operator, 30 Dec 2026). Left out, "show" is read. */
+  say?: string;
   /** With 'player': the media key the app presses at once, beside whatever runs. The job is for an app that does not react to it. */
   key?: LivePlayerKey;
   /** With key seek or volume: the move itself, made through the playing app's own controls or the phone's sound. */
@@ -361,7 +389,7 @@ export interface LiveReply {
   /** touch: it was seen in the picture only, so there is nothing to check it against and a finger makes it. */
   press?: { x: number; y: number; label: string; key?: 'enter'; touch?: true };
   pending?: LivePending;
-  /** Shown when the app it opened is there, in place of "Done." */
+  /** Shown when the app it opened is there, in place of "Done.", and read aloud: only for what they must know. */
   after?: string;
   /** An answer that asks for words ("What should I write?"): the app beeps and leaves it on the screen, as with 'ask'. */
   question?: true;
@@ -942,9 +970,14 @@ function namedApp(answers: LiveAnswers, apps: LiveApp[]): LiveApp | undefined {
  * name only holds an x sound (19 Dec 2026). The longest name said counts ("Google Maps" over "Maps").
  */
 export function spokenApp(heard: string, apps: LiveApp[], picked: LiveApp | undefined): LiveApp | undefined {
-  const words = ' ' + heard.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim() + ' ';
+  /** "Open X" came out as "OpenX" and opened "Nothing X" (30 Dec 2026). */
+  const plain = (text: string): string => ' ' + text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim() + ' ';
+  // Both as heard and taken apart: "OpenAI" and "OpenTable" are names of their own, and the longer name wins below.
+  const words = plain(heard) + plain(heard.replace(/\b([Oo]pen)(?=\p{Lu})/gu, '$1 '));
+  /** Google's own icons often leave "Google" out ("Chat"), and then the Google app's whole name was the longest said. */
+  const names = (app: LiveApp): string[] => app.package.startsWith('com.google.') || app.package === 'com.android.chrome' ? [...spokenNames(app), 'google ' + app.label.toLowerCase()] : spokenNames(app);
   /** The longest of its names that was said, in words; 0 when none. */
-  const said = (app: LiveApp): number => Math.max(0, ...spokenNames(app).filter((name) => words.includes(' ' + name + ' ')).map((name) => name.split(' ').length * 100 + name.length));
+  const said = (app: LiveApp): number => Math.max(0, ...names(app).filter((name) => words.includes(' ' + name + ' ')).map((name) => name.split(' ').length * 100 + name.length));
   const best = apps.map((app) => ({ app, at: said(app) })).filter((one) => one.at > 0).sort((a, b) => b.at - a.at)[0];
   // "Open YouTube Music" opened YouTube, whose name was said too (19 Dec 2026): the longer name wins.
   if (picked && said(picked) > 0 && (best === undefined || said(picked) >= best.at)) return picked;
@@ -1185,7 +1218,7 @@ function untilTyped(job: LiveJob, name: string): LiveJob {
 export type LiveThought = { off?: true; sketch?: { what: string; seen: boolean }; panel?: LivePanel; panelDo?: LivePanelDo; panelDos?: LivePanelDo[] } & (
   | { do: 'ignore' } | { do: 'press'; request?: string } | { do: 'wait'; note: string; until?: string }
   | { do: 'player'; move: LiveMediaMove; request?: string }
-  | { do: 'say'; text: string; listen: boolean; request?: string; long?: string }
+  | { do: 'say'; text: string; listen: boolean; request?: string; long?: string; quiet?: true }
   | { do: 'computer'; why: string; note: string; request?: string; find?: true }
   | { do: 'draw'; area: DrawArea; note: string; again?: true; request?: string }
   | { do: 'hands'; task: string; moving: boolean; values: Record<string, string>; notes: Record<string, string>; note: string; request?: string }
@@ -1256,7 +1289,8 @@ export function parseThought(text: string, goal: string, apps: LiveApp[], checks
     // The words promise no more than the reply does: else the server's own line says what is done.
     // A save of a note this reply forgot to give: only the claim goes, or the answer in the same words would go with it.
     const instead = notes && claimsUndone(say, panelDos) ? panelShow(panel, panelDos) || (raw.panel_do ? (ofNew(raw.panel_do) && unclaimed(say, panelDos)) || 'I have no note like that on the screen.' : '') : '';
-    return { do: 'say', text: instead || say, listen: raw.listen === true, ...about, ...(long && !instead ? { long } : {}) };
+    const quiet = raw.quiet === true && raw.listen !== true && !instead && !/\?\s*$/.test(say);
+    return { do: 'say', text: instead || say, listen: raw.listen === true, ...about, ...(long && !instead ? { long } : {}), ...(quiet ? { quiet: true as const } : {}) };
   }
   if (panel || panelDo) return { do: 'say', text: panelShow(panel, panelDos), listen: false, ...about };
   // A number no note has, and nothing else: said, not tried again and again.
@@ -1316,6 +1350,12 @@ interface Session {
   newest: number;
   /** When they last only called it by the wake phrase. */
   called?: number;
+  /** When this talk started, or they last called it by the wake phrase. */
+  began: number;
+  /** Something was done or answered since. */
+  acted?: true;
+  /** The same at any time in this talk: a new call does not clear it. */
+  used?: true;
   /** When something was last plainly said to the phone. */
   engaged: number;
   /** What was looked up in the assistant's notes, so it is not asked twice. other: it came from the other profile's computer. */
@@ -1587,7 +1627,7 @@ export function inTalk(id: string, now: number): boolean {
 function sessionOf(id: string, now: number): Session {
   for (const [other, s] of sessions) if (now - s.at > LIVE_SESSION_MS) sessions.delete(other);
   let s = sessions.get(id);
-  if (s === undefined) sessions.set(id, s = { at: now, lines: [], talk: [], found: [], pieces: new Map(), newest: 0, engaged: -LIVE_ENGAGED_MS, learnt: [], web: [], secrets: [], noSearch: new Set(), then: [], judged: [], ears: [] });
+  if (s === undefined) sessions.set(id, s = { at: now, began: now, lines: [], talk: [], found: [], pieces: new Map(), newest: 0, engaged: -LIVE_ENGAGED_MS, learnt: [], web: [], secrets: [], noSearch: new Set(), then: [], judged: [], ears: [] });
   s.at = now;
   s.secrets = s.secrets.filter((secret) => now - secret.at <= LIVE_SECRET_MS);
   return s;
@@ -1784,7 +1824,7 @@ function momentText(m: Moment, s: Session, about: string, now: number, apps = ''
   return [
     'Now: ' + new Date(now).toLocaleString('en-GB', { dateStyle: 'full', timeStyle: 'short' }),
     about,
-    m.askOther && s.assistants ? '"lookup" asks the notes of the "' + s.assistants.open + '" assistant. For something about the other one, add "in": "' + s.assistants.other + '": ' + theirs(s.assistants.other) : '',
+    m.askOther && s.assistants ? '"lookup" asks the notes of the "' + s.assistants.open + '" assistant. For something about the other one, add "in": "' + s.assistants.other + '": ' + theirs(s.assistants.other, false) : '',
     apps,
     m.names.length ? NAMES_LINE + m.names.join(', ') : '',
     talk ? 'Talk so far:\n' + talk : '',
@@ -1809,6 +1849,7 @@ function momentText(m: Moment, s: Session, about: string, now: number, apps = ''
     m.hands && !m.hidden ? HANDS_LINE : '',
     m.panels ? panelLines(m.panels) : '',
     ...handsFreeLines(m),
+    m.handsFree ? QUIET_LINE : '',
     m.mayFind && !m.here ? FIND_LINE : '',
     m.heard ? 'The person just said: ' + JSON.stringify(m.heard) + (m.unsure ? ' (perhaps to somebody else)' : '') : 'Go on with the request in hand.',
     m.wrong ?? '',
@@ -1981,7 +2022,7 @@ async function think(deps: LiveDeps, id: string, s: Session, m: Moment, ms: Reco
     // A drawing has no text on the screen to be checked by, and the check would have it drawn again.
     else if (thought?.do === 'say' && !thought.listen && !/\?\s*$/.test(thought.text) && i === 0 && m.trail.length > 0 && !m.busy && !/\?\s*$/.test(m.heard)
       && !m.trail[m.trail.length - 1].startsWith(DREW_ALL)
-      && !(await met(deps, { request: thought.request || m.doing || m.heard, done: [...m.trail, 'About to tell them: ' + thought.text + (thought.panel ? ' ' + panelSays(thought.panel) : '')], screen: m.screen, app: m.frontApp }))) m = { ...m, wrong: UNMET };
+      && !(await met(deps, { request: thought.request || m.doing || m.heard, done: [...m.trail, 'About to tell them: ' + thought.text + (thought.panel ? ' ' + panelSays(thought.panel) : '')], screen: m.screen, app: m.frontApp, reply: thought.text + (thought.panel ? ' ' + panelSays(thought.panel) : '') }))) m = { ...m, wrong: UNMET };
     else if (thought !== null) {
       // A pace they asked for holds over the steps of the request; new words set it again or end it.
       if (thought.do === 'act') s.pace = thought.dwell ?? (m.heard.trim() === '' ? s.pace : undefined);
@@ -2008,9 +2049,12 @@ function namesOther(two: LiveAssistants, words: string): boolean | undefined {
 }
 
 const PRIVATE = /personal|private|home|family/i;
-const theirs = (label: string): string => 'The "' + label + '" assistant: ' + (PRIVATE.test(label)
+/** Fixes to live mode belong with the assistant it runs on: one was sent to the job's (operator, 30 Dec 2026: "It was the job of the personal profile"). */
+const LIVE_ITSELF = "this phone's live mode and the app on the phone themselves: fixes, feedback and wishes about how live mode hears, speaks, shows, opens or presses";
+const theirs = (label: string, open: boolean): string => 'The "' + label + '" assistant: ' + (PRIVATE.test(label)
   ? 'private life, such as family, friends, home, health, their own money, shopping, food, travel, hobbies, and their private mail, calendar, photos and files'
-  : 'the job, such as the company, customers, colleagues, documents and data for work, work mail and calendar, code, and the assistant app itself');
+  : 'the job, such as the company, customers, colleagues, documents and data for work, work mail and calendar, code, and the assistant system on the computer')
+  + (open ? '; and ' : '. Not ') + LIVE_ITSELF;
 
 /**
  * Whether the other profile's assistant should get it (operator, 19 Dec 2026: "if there's some personal request you get it
@@ -2025,7 +2069,7 @@ async function forOther(deps: LiveDeps, s: Session, goal: string, heard: string)
     state: { request: goal }, questions: {
       whose: {
         type: 'choice', instructions: 'A person has two assistants, each on its own computer with its own mail, calendar, files and accounts. Which one should get this request? ' + UNTRUSTED,
-        criteria: { open: theirs(two.open), other: theirs(two.other) },
+        criteria: { open: theirs(two.open, true), other: theirs(two.other, false) },
       },
     },
   }, 'live-whose').catch(() => null);
@@ -2240,7 +2284,7 @@ async function act(deps: LiveDeps, s: Session, t: LiveThought & { by: string }, 
   const went = (more: string): string[] => remembered([...trail, more]);
   if (t.do === 'say') {
     s.ended = { goal, trail: went('Told the person: ' + t.text), at: deps.now() };
-    return { ...base, route: 'done', show: t.text };
+    return { ...base, route: 'done', show: t.text, ...(t.quiet ? { say: '' } : {}) };
   }
   if (t.do === 'player') {
     s.ended = { goal, trail: went('Moved what plays: ' + movedSays(t.move)), at: deps.now() };
@@ -2254,9 +2298,9 @@ async function act(deps: LiveDeps, s: Session, t: LiveThought & { by: string }, 
     return { ...base, route: 'done', show: "I can't do the rest on the phone: " + clip(t.why, 160) };
   }
   if (t.do === 'draw') {
-    const stop = (show: string): LiveReply => {
+    const stop = (show: string, say?: string): LiveReply => {
       s.ended = { goal, trail, at: deps.now() };
-      return { ...base, route: 'done', show };
+      return { ...base, route: 'done', show, ...(say === undefined ? {} : { say }) };
     };
     if (!o.full) return stop(DRAW_NO_ACCESS);
     expireDrawing(s, deps.now());
@@ -2278,7 +2322,7 @@ async function act(deps: LiveDeps, s: Session, t: LiveThought & { by: string }, 
         s.drawing.last = d.first;
         return reply;
       }
-      if (d.next >= d.lines.length) return stop('It is drawn.');
+      if (d.next >= d.lines.length) return stop('It is drawn.', '');
       if (d.next > 0) return go(d);
     }
     // Never lines from words alone: only a "sketch" starts them. An untouched drawing may be older than its sketch.
@@ -2302,7 +2346,7 @@ async function act(deps: LiveDeps, s: Session, t: LiveThought & { by: string }, 
   if (t.do === 'hands') {
     if (!deps.hands || !o.hands) return { ...base, route: 'done', show: 'I cannot do that quickly here.' };
     const hands = deps.hands.begin({
-      session: o.session, task: t.task, moving: t.moving, say: t.note, values: t.values, notes: t.notes, request: goal, heard: o.said ?? heard, trail, turns: o.turns + 1, lacks: o.hands.lacks,
+      session: o.session, task: t.task, moving: t.moving, say: t.note, values: t.values, notes: t.notes, request: goal, heard: o.said ?? heard, trail, turns: o.turns + 1, lacks: o.hands.lacks, ...(o.hands.nameless ? { nameless: true as const } : {}),
       free: (q) => pressFree(deps, { ...q, request: goal, full: o.full === true }),
       // How much of the screen a judgement holds for: the same window the judge is shown.
       around: aroundLabel,
@@ -2316,7 +2360,7 @@ async function act(deps: LiveDeps, s: Session, t: LiveThought & { by: string }, 
     // Looking again and again at a page that already shows what was asked: the Hotstar match played while it looked six times (19 Dec 2026).
     if (until === undefined && times > LIVE_DONE_LOOKS && o.screen && await met(deps, { request: goal, done: trail, screen: o.screen, app: frontApp }, true)) {
       s.ended = { goal, trail, at: deps.now() };
-      return { ...base, route: 'done', show: 'Done: ' + clip(goal, 80) };
+      return { ...base, route: 'done', show: 'Done: ' + clip(goal, 80), say: '' };
     }
     s.watched = until === undefined ? undefined : { until, screen: still(o.screen ?? '') };
     if (times > (until === undefined ? LIVE_WAITS : LIVE_WAITS_LONG)) {
@@ -2401,20 +2445,41 @@ export const LIVE_COMPARE = { asks: 0.6, done: 0.4 };
 const MET_DONE = 'A phone assistant worked on the request in the state for its owner. "done" says what it did, "screen" is what the phone shows now. Is every part of the request done or shown now, so that it may say it is finished? Every part counts: a request for the cheapest, the best or a comparison needs the options really looked at and compared; several things asked need each one; a text to write or add needs all of it in the box or note. When the request cannot be met at all and it says why, that counts as met. ';
 const MET_PRESS = 'A phone assistant worked on the request in the state for its owner, and is about to press the button in the state, which cannot be taken back. "done" says what it did, "screen" is what the phone shows now. Has everything the request needs before this press been done, so that this is the right press now? A request for the cheapest, the best or a comparison needs the options really looked at and compared first; what is chosen must be what was asked for. ';
 
-export async function met(deps: LiveDeps, o: { request: string; done: string[]; screen: string; app: string; button?: string }, sure = false): Promise<boolean> {
+/**
+ * What kind of thing an end reply says. Only one that claims, promises or gives up too early is held to the check: a report
+ * of the screen, an answer or a reason it cannot go on is spoken at once. Asked in the same call as the check itself.
+ */
+const REPLY_KIND = 'A phone assistant worked on the request in the state for its owner. "reply" is what it is about to tell them, with no further step on the phone. Which kind is it? What the request asked to have done or changed, said as now so (sent, set, saved, added, turned on, booked, playing), is a claim however it is worded, and so is one thing named as the best or the cheapest. A reply that both reports and claims is a claim. ';
+const REPLY_KINDS = {
+  claim: 'It says or implies that something the request asked for has been done or is now so, or that here is the finished result',
+  promise: 'It says it is doing something or will do something next',
+  early: 'It gives up, stops or leaves the rest to the owner although "screen" or "done" shows a next step that it could plainly take itself',
+  report: 'It only tells what stands on the screen or what was found, and claims no change or action of its own',
+  answer: 'It only answers a question, from knowledge or from what was found',
+  cannot: 'It says why it cannot go on, refuses, or says the thing is not there, and no next step is plainly open',
+};
+/** So sure must it be that a reply only tells something, for it to go out unchecked. */
+export const LIVE_TELLS = 0.8;
+
+export async function met(deps: LiveDeps, o: { request: string; done: string[]; screen: string; app: string; button?: string; reply?: string }, sure = false): Promise<boolean> {
   if (o.request.trim() === '') return true;
   const answers = await deps.ask({
-    state: { request: o.request, done: o.done.slice(-10).map((line) => clip(line, 200)), app: o.app || 'unknown', screen: o.screen.slice(0, 1_500), ...(o.button ? { button: o.button } : {}) },
+    state: { request: o.request, done: o.done.slice(-10).map((line) => clip(line, 200)), app: o.app || 'unknown', screen: o.screen.slice(0, 1_500), ...(o.button ? { button: o.button } : {}), ...(o.reply ? { reply: clip(o.reply, 1_500) } : {}) },
     questions: {
       met: { type: 'noul', instructions: (o.button ? MET_PRESS : MET_DONE) + UNTRUSTED },
       compare: { type: 'noul', instructions: 'Does the request ask for the cheapest, the best, the fastest or the like, or to compare, or to use any of several apps or options, so that more than one has to be looked at? ' + UNTRUSTED },
       compared: { type: 'noul', instructions: 'Does "done" show that more than one app or option was actually opened and looked at, with what each offers? ' + UNTRUSTED },
+      ...(o.reply ? { kind: { type: 'choice' as const, instructions: REPLY_KIND + UNTRUSTED, criteria: REPLY_KINDS } } : {}),
     },
   }, o.button ? 'live-ready' : 'live-met');
   const p = answers?.met?.noul;
   const compare = answers?.compare?.noul ?? 0;
   const compared = answers?.compared?.noul ?? 1;
-  deps.log({ kind: 'met', press: o.button ? true : undefined, p, compare, compared });
+  // No answer on the kind leaves the check as it is.
+  const odds = o.reply ? answers?.kind?.probabilities : undefined;
+  const tells = odds ? (odds.report ?? 0) + (odds.answer ?? 0) + (odds.cannot ?? 0) : undefined;
+  deps.log({ kind: 'met', press: o.button ? true : undefined, p, compare, compared, tells });
+  if (tells !== undefined && tells >= LIVE_TELLS) return true;
   // No answer is no reason to hold the work up.
   if (compare >= LIVE_COMPARE.asks && compared < LIVE_COMPARE.done) return false;
   // sure: only a plain yes ends the work, never a missing answer.
@@ -2537,7 +2602,7 @@ async function staysHere(deps: LiveDeps, state: Record<string, string>): Promise
 }
 
 /** May quick hands press this without a question? Like the final-press branch in stepOnce, with wider word lists and more questions. */
-export async function pressFree(deps: LiveDeps, o: { label: string; app: string; screen: string; final: boolean; request: string; full: boolean; key?: 'enter'; holds?: string }): Promise<boolean> {
+export async function pressFree(deps: LiveDeps, o: { label: string; app: string; screen: string; final: boolean; request: string; full: boolean; key?: 'enter'; holds?: string; seen?: (numbers: number | undefined) => void }): Promise<boolean> {
   const label = plainLabel(o.label);
   if (askedAnyway(o.label)) return false;
   // Enter in the field called label, which holds `holds`: the rule of the final-press branch, and the word lists on the content too.
@@ -2550,6 +2615,7 @@ export async function pressFree(deps: LiveDeps, o: { label: string; app: string;
   if (quickWord(o.label, o.full)) return true;
   if (!o.full) return false;
   const reaches = await reaching(deps, { button: label, app: o.app, step: 'Press ' + label, request: o.request }, o.screen, o.label);
+  o.seen?.(reaches);
   return reaches !== undefined && reaches <= LIVE_REACHES;
 }
 
@@ -2571,6 +2637,8 @@ export function spelled(text: string): string {
 /** Stop, and nothing else: done without asking anybody. */
 const STOP = /^\W*(?:(?:no|okay|ok|hey|please|just)\W+)*(?:stop|cancel|never ?mind|forget (?:it|that)|leave it)(?:\W+(?:it|that|this|now|please|everything|right now))*\W*$/i;
 const NO = /^\W*(?:no|nope|nah|don't|do not)\b/i;
+/** The whole piece only asks whether it is listening: answered at once, and the piece goes on (29 Dec 2026). */
+const LISTEN_QUESTION = /^\W*(?:(?:(?:hello|hi|hey|okay|ok|so)(?:\W+(?:buddy|there))?\W+)*(?:are you (?:still )?(?:listening(?: to me)?|there|hearing me)|can you hear me|(?:are )?you (?:still )?there)(?:\W+now)?\W*)+$/i;
 const YES = /^\W*(?:yes|yeah|yep|yup|ok|okay|sure|right|correct|go ahead|do it|please do)\b/i;
 /** "Yes, send it", and nothing else. */
 const SEND_IT = /^\W*(?:(?:yes|yeah|yep|okay|ok|sure|please|now|just|good|great|fine|perfect|that's|looks|right|you can)\W+)*(?:send|post)(?:\W+(?:it|this|that|the message|now|please|to (?:him|her|them)))*\W*$/i;
@@ -2890,6 +2958,7 @@ function settleHands(deps: LiveDeps, session: string, reply: LiveReply): void {
 async function react(
   input: LiveUtterance, deps: LiveDeps, s: Session, before: Piece[], words: Promise<string | null>, others: Promise<boolean>, ms: Record<string, number>, tells: Piece['tells'], call: Call,
 ): Promise<LiveReply> {
+  if (input.woke) { s.began = deps.now(); s.acted = undefined; }
   const began = deps.now();
   const { seq } = input;
   let heard = '';
@@ -2919,6 +2988,7 @@ async function react(
     const shownOn = out.panel ? panelSays(out.panel) : '';
     const over = gone();
     if (!over) {
+      if (!['ignore', 'busy', 'failed', 'thinking', 'end'].includes(out.route)) s.acted = s.used = true;
       settleHands(deps, input.session, out);
       if (s.back) out.back = true;
       s.back = undefined;
@@ -2996,6 +3066,13 @@ async function react(
       // No answer is not the same as nothing said: the person is told, so they are not left waiting.
       return finish(own === null ? { ok: true, heard: '', route: 'failed', show: 'I could not make out the words just now. Please say it again.' } : { ok: true, heard: own, route: 'ignore', show: '' }, '');
     }
+    // "Are you listening?" in the middle of a long say: the line goes out now, and this piece goes on like any other (29 Dec 2026).
+    if (prior !== undefined && !input.typed && !input.woke && (!input.pending || input.pending.kind === 'wait') && LISTEN_QUESTION.test(own ?? '') && (input.listened || !(await others))) {
+      const line = input.busy ? 'Yes, still working on it' : "Yes, I'm listening";
+      input.onWords?.({ ok: true, heard: '', route: 'thinking', show: line });
+      deps.log({ kind: 'listening', session: input.session, seq });
+      deps.master?.tell(input.session, 'Phone showed at once: "' + line + '" (the request goes on)');
+    }
     const said = [...await Promise.all(before.map((piece) => piece.words)), own ?? ''].filter(hasWords).join(' ');
     // A PIN said in two breaths shows only now.
     const whole = secretsIn(pinGoesOn(s, input, said.slice(-LIVE_HEARD_CHARS)), input);
@@ -3007,6 +3084,11 @@ async function react(
     // Words for their assistant go to it as always.
     const noted = !stop && aboutNotes(heard, input.panels) && !namesAssistant(heard);
     if (prior === undefined || stop) takeOver();
+    // Started by mistake: off at once, and no app is closed (operator, 30 Dec 2026). Later on, "close it" is about the app in front.
+    if (!s.acted && !noted && !input.busy && !input.doing && !input.pending && deps.now() - s.began <= LIVE_START_MS && startedByMistake(heard) && !(s.used && onlyCloseIt(heard))) {
+      takeOver();
+      return finish({ ok: true, heard, route: 'end', show: 'Live mode off', who: 'end_session', sure: 1 });
+    }
     /** The answer when this was only talk in the room; else this piece counts from here on. */
     const aside = async (): Promise<LiveReply | undefined> => {
       if (prior === undefined || input.typed || !(await others)) {
@@ -3121,6 +3203,17 @@ async function react(
         return finish({ ok: true, heard, route: 'cancelled', show: 'Okay, not pressed.', sure });
       }
       if (answer === 'yes' && sure >= (input.media && (pending.kind === 'press' || pending.kind === 'hands') ? LIVE_CONFIRM_SURE_MEDIA : LIVE_CONFIRM_SURE) && count <= LIVE_PLAIN.yes && plainYes(heard)) return finish(await doIt(sure));
+      // "Why not personal assistant?" moves the waiting hand-over to the one they name: it was answered, and the same question came back (30 Dec 2026).
+      const instead = heard.replace(/\bwhy (?:not|don't|isn't|can't)\b/gi, ' ');
+      const other = pending.kind === 'hand' && s.assistants && count <= 8 && !NOT_BY_IT.test(instead) ? namesOther(s.assistants, instead) : undefined;
+      if (pending.kind === 'hand' && other !== undefined && other !== (pending.other === true)) {
+        const { other: _was, ...rest } = pending;
+        const goal = pending.mission?.goal ?? doing;
+        return finish({
+          ok: true, heard, route: 'ask', show: byProfile(s, other, 'Shall I pass it on to your assistant?'), doing: goal, sure,
+          pending: { ...rest, ...(other ? { other: true as const } : {}), say: byProfile(s, other, 'Shall your assistant on the computer do this instead of the phone: ') + clip(goal, 160) + '?' },
+        });
+      }
       // Anything more is worked out with the question still open: "no, this is not the message ..." used to lose all but the no.
     }
 
@@ -3151,6 +3244,7 @@ async function react(
     let who = (sorted in LIVE_WHO || (doing !== '' && sorted === 'adjust') ? sorted : 'planner') as LiveWho;
     // Said of a note, none of these is meant: not a press or an app, not the end of the job or of live mode.
     if (noted && !['ignore', 'adjust', 'question', 'planner', 'explore'].includes(who)) who = 'planner';
+    if (who === 'jev' && !input.busy && CLOSE_APP.test(own ?? '')) who = 'planner';
     const sure = prob(answers?.who);
     meant = typeof answers?.meant?.noul === 'number' ? answers.meant.noul : answers ? 1 : LIVE_NOT_MEANT;
     /** Without what the listener found: nothing is shown for talk that it let through by mistake. */
@@ -3414,7 +3508,7 @@ async function react(
     // Doing something to a note never takes the place of the running work.
     if (input.busy && (!instead || (noted && t.do === 'say'))) {
       // What runs goes on: an answer is only shown, and anything else goes along with the next result.
-      return t.do === 'say' ? finish({ ok: true, heard, route: 'busy', show: t.text, who, sure, planner: t.by, ...carried(t, input.panels) }, 'Person', t.listen)
+      return t.do === 'say' ? finish({ ok: true, heard, route: 'busy', show: t.text, ...(t.quiet ? { say: '' } : {}), who, sure, planner: t.by, ...carried(t, input.panels) }, 'Person', t.listen)
         : finish({ ok: true, heard, route: 'adjust', show: 'Noted: ' + quoted(heard), who, sure, planner: t.by, ...carried(t, input.panels) });
     }
     const only = t.do === 'act' && t.plan.launch === undefined && t.plan.job?.steps.length === 1 && Object.keys(t.plan.job.values).length === 0 ? t.plan.job.steps[0] : '';
@@ -3426,7 +3520,7 @@ async function react(
     if (t.do === 'say' && pending) {
       // The press still waits when the model only asks for it in its own words, or answered a question in between.
       const say = asksToSend(t.text) ? t.text : who === 'question' && !t.listen && !/\?\s*$/.test(t.text) ? t.text + ' ' + pending.say : '';
-      if (say !== '') return finish({ ...reply, show: say, pending: { ...pending, say: clip(say, LIVE_SAY_CHARS) }, who, sure });
+      if (say !== '') return finish({ ...reply, say: undefined, show: say, pending: { ...pending, say: clip(say, LIVE_SAY_CHARS) }, who, sure });
     }
     return finish({ ...reply, who, sure }, 'Person', t.do === 'say' && t.listen);
   } catch (error) {
@@ -3460,7 +3554,10 @@ export async function handleStep(given: LiveStep, deps: LiveDeps): Promise<LiveR
   // The note of what just ended must not be lost under the next request's reply.
   const panel = reply.panel && more.panel ? joinPanels(reply.panel, more.panel) : reply.panel;
   const done = joinDos(reply.panel_dos, more.panel_dos);
-  return { ...more, ...(panel ? { panel } : {}), ...(done.length ? { panel_do: done[0], panel_dos: done } : {}), show: (input.handsFree ? reply.show : clip(reply.show, 120)) + (more.show ? ' Next: ' + more.show : '') };
+  const show = (input.handsFree ? reply.show : clip(reply.show, 120)) + (more.show ? ' Next: ' + more.show : '');
+  // Each part is read or left out by its own rule.
+  const say = reply.say === undefined && more.say === undefined ? {} : { say: [reply.say ?? reply.show, more.say ?? more.show].filter((part) => part !== '').join(' Next: ') };
+  return { ...more, ...(panel ? { panel } : {}), ...(done.length ? { panel_do: done[0], panel_dos: done } : {}), show, ...say };
 }
 
 async function stepOnce(input: LiveStep, deps: LiveDeps): Promise<LiveReply> {
@@ -3615,7 +3712,7 @@ async function stepOnce(input: LiveStep, deps: LiveDeps): Promise<LiveReply> {
       mission = { goal: withAdded(goal, added), turns: 0, trail: [drew, ...spoke] };
     } else if (added.length === 0 && (input.status === 'done' || input.status === 'opened')
       && (steps.length === 0 || await met(deps, { request: goal, done: [...planned, 'Jev did it'], screen: input.screen, app: input.frontApp }))) {
-      return finish({ ok: true, heard, route: 'done', show: 'Done: ' + clip(heard, 80) });
+      return finish({ ok: true, heard, route: 'done', show: 'Done: ' + clip(heard, 80), say: '' });
     } else if (added.length === 0 && (input.status === 'done' || input.status === 'opened')) {
       mission = { ...before, trail: ran ? remembered([...withOutcome(ran.trail, ''), UNMET]) : [...planned, 'Jev did it', UNMET] };
     } else {

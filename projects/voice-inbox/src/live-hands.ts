@@ -9,22 +9,21 @@
 import {
   HANDS, type HandsAnswer, type HandsApproved, type HandsBegin, type HandsCall, type HandsDeps, type HandsEffort, type HandsEnd, type HandsEngine, type HandsFree,
   type HandsItem, type HandsMessage, type HandsArgs, type HandsNext, type HandsOp, type HandsOpName, type HandsOpen, type HandsPicture, type HandsPost, type HandsRun, type HandsProvider,
-  type HandsReading, type HandsTalk, type HandsWorld,
-} from './live-hands-types.js';
+  type HandsReading, type HandsTalk, type HandsWorld, type HandsJudged } from './live-hands-types.js';
 import {
-  AGAINST, AGAINST_FROM, approvalsOf, around, ASK_MOST, BUTTONS, changed, clipped, codeInput, dangerLines, DOUBT,
-  ENDLESS, ENTER_SET, entryName, entryText, fold, FULL, fullName, holds, inside, ITS_ONE, itsBox, KEY_ASKS, KEY_UNDER, keyOf, keysIn, lie,
-  LINE_END, lineNames, listed, MODIFIERS, moneyShown, nearLines, newWords, MOVES, movesKeys, NO_PICTURE, opening, PASSWORD, PICTURED, PICTURED_FROM,
+  AGAINST, AGAINST_FROM, AGAINST_HALF, FITS_FROM, AGAINST_UNDER, approvalsOf, ASK_MOST, FITS, keyLines, roundAll, rowsApart, shown, BUTTONS, changed, clipped, codeInput, dangerLines, DOUBT,
+  ENDLESS, ENTER_SET, entryName, entryText, figureless, fold, FULL, fullName, holds, inside, ITS_ONE, itsBox, KEY_ASKS, KEY_UNDER, keyOf, keysIn, lie,
+  LINE_END, sameText, lineNames, listed, MODIFIERS, moneyShown, nearLines, newWords, MOVES, movesKeys, NO_PICTURE, opening, PASSWORD, PICTURED, PICTURED_FROM,
   PLACES, PLACES_FROM, PLACES_MS, question, QUIET, QUIET_UNDER, quietRole, record, ROW_MOST, rowHolds, rowOf, rowsAlike, same,
-  SAME_FROM, SAME_ONE, screenText, secureShown, SELECT_KEYS, SETS, shares, SHORTCUTS, tile, TWICE, type EntryKind, type Key,
+  SAME_FROM, SAME_ONE, screenText, secureShown, SELECT_KEYS, SETS, shares, SHORTCUTS, STRAYED, tile, TWICE, waysApart, namedGone, wentOver, wordsOnly, type EntryKind, type Key,
   typedText, UNNAMED_THING, UNSEEN_FIELD, weighty, wordsOf, writes, whole,
 } from './live-wall.js';
-import { chatPlace, freeSearch, heavyLabel } from './live-words.js';
+import { chatPlace, freeSearch, heavyLabel, SENDS, writesTo } from './live-words.js';
 
 export const HANDS_FILE = 'live-hands.md';
 
 /** Said to the deciding model only in a turn that may use quick hands. */
-export const HANDS_LINE = 'Quick hands: you can give one whole task to a fast helper that writes small programs. They read this screen, press, type, watch and steer within a fraction of a second, where each step of yours takes seconds. Give it the whole task at once, before any step of your own, when time counts in it: a cutoff, a countdown, something that sells out or ends; a press at an exact time or the instant something shows or changes; something to wait for and then answer or act on; a press that starts a clock or a game (leave that press to the helper as well: everything has to be ready before it); something that moves; or when more than about six presses or fields come one after another. It finds out by itself what stands on this page or in this app: notes, details, settings. Reply {"hands": "<the task in plain words, at most 400 characters. The helper also gets the person\'s own words, so say above all what those leave open: what they mean here, names, limits and values from before, what must not happen>", "moving": true, "values": {"<name>": {"what": "...", "text": "..."}}, "note": "<what you tell them, short>"}. "moving" only when something must be followed while it moves. Texts to type go into "values", as with steps. The helper gets the person\'s own words and sees the screen, but not what you saw or did before: put that into the task. It asks them itself before anything final: do not ask first, and do not leave the final press out. Everything else stays as steps.';
+export const HANDS_LINE = 'Quick hands: you can give one whole task to a fast helper that writes small programs. They read this screen, press, type, watch and steer within a fraction of a second, where each step of yours takes seconds. Give it the whole task at once, before any step of your own, when time counts in it: a cutoff, a countdown, something that can soon be gone; a press at an exact time or the instant something shows or changes; something to wait for and then answer or act on; a press that starts a clock (leave that press to the helper as well: everything has to be ready before it); something that moves; when more than about six presses or fields come one after another; or when something has to be looked for or read through a long page or list, or several: it reads every text whole, while a line of yours that ends in … goes on. It finds out by itself what stands on this page or in this app: notes, details, settings. Reply {"hands": "<the task in plain words, at most 400 characters. The helper also gets the person\'s own words, so say above all what those leave open: what they mean here, names, limits and values from before, what must not happen>", "moving": true, "values": {"<name>": {"what": "...", "text": "..."}}, "note": "<what you tell them, short>"}. "moving" only when something must be followed while it moves. Texts to type go into "values", as with steps. The helper gets the person\'s own words and sees the screen, but not what you saw or did before: put that into the task. It asks them itself before anything final: do not ask first, and do not leave the final press out. Everything else stays as steps.';
 
 /** The rules of the model that writes the programs. */
 export const HANDS_STABLE = `You are the quick hands of a voice assistant. A person asked for something, and the model that decides gave you one task that needs speed. You carry it out on the screen in front, a page or an app, by writing small JavaScript programs. A program reacts in under a tenth of a second. A reply of yours takes 2 seconds when it is short, and 10 to 30 when the program is long or you think long, and the world goes on meanwhile. So think briefly and write short programs.
@@ -34,19 +33,19 @@ First the request in the person's own words, your task, the values to type by na
 
 WHAT YOU ANSWER
 One line of JSON, then the program as plain text. Nothing before, between or after, no code fence.
-{"approve": [{"labels": ["Book now", "Reserve"], "times": 1, "when": "the moment booking opens"}], "note": "Waiting for the booking to open", "most_s": 600}
+{"approve": [{"labels": ["Send", "Send now"], "times": 1, "when": "the reply when they ask"}], "note": "Waiting for their message", "most_s": 600}
 const b = await until(...); ...
 approve comes first, and only for final presses this program makes or the one after it will need. note: at most ten words the person sees meanwhile. most_s: how long the program may run, 1 to 600 seconds, 60 when left out. meanwhile: see WHAT MOVES; a new question stops it. When nothing is left to do, one line and no program: {"done": "<what was reached, with the facts the person wants to hear>", "finished": true}. When it cannot be done, or only the person can decide: "finished": false, and say what is missing or what to ask. Not while there is a place in this page or app you have not looked at: after finished false all you know is lost, and a new start costs ten seconds.
 
 FINAL PRESSES
-A press that sends, posts, pays, buys, orders, books, submits, confirms, deletes, cancels something for good or gives somebody access happens only with the person's yes. Put it into approve of that program: the label exactly as it stands on the button. If you cannot know the words yet, give up to four likely labels in one entry; together they may be pressed "times" times (1 when left out, at most 50). Say in "when" exactly what the yes is for, which one and how many; when several buttons have the same label, add "beside": "<words in its row>". While you still write, the person hears one question made from your list; the program starts after their yes. The yes holds for this app or site and this task until it is used, for at most ten minutes: when a later program makes the same presses, list them again with the same labels and "when", and nobody is asked again. A final press that is not in the list ends the program, and one that is used up is not made again. Ask before the moment, not in it: when you wait for something that will need a final press, put that press into approve of the program that waits already. Which final presses will the program reach, or the next one after its wait? List all of them and nothing else. An Enter that sends or submits is listed as {"key": "enter", "in": "<name of the field>"}. Opening, choosing, ticking, going on to a next page and searching need no entry. But a button that says buy, order, send, book or pay is held back even where it only opens a form: list it too, in the same question as the final one.
+A press that sends, posts, pays, buys, orders, books, submits, confirms, deletes, cancels something for good or gives somebody access happens only with the person's yes. Put it into approve of that program: the label exactly as it stands on the button. If you cannot know the words yet, give up to four likely labels in one entry; together they may be pressed "times" times (1 when left out, at most 50). Say in "when" exactly what the yes is for, which one and how many; when several buttons have the same label, add "beside": "<words in its row>". While you still write, the person hears one question made from your list; the program starts after their yes. The yes holds for this app or site and this task until it is used, for at most ten minutes: when a later program makes the same presses, list them again with the same labels and "when", and nobody is asked again. A final press that is not in the list ends the program, and one that is used up is not made again. Ask before the moment, not in it: when you wait for something that will need a final press, put that press into approve of the program that waits already. List all final presses the program will reach, or the next one after its wait, and nothing else. NEEDS A YES HERE names what needs one on this screen, all unless it ends "and others"; later screens may have more. An Enter that sends or submits is listed as {"key": "enter", "in": "<name of the field>"}. Opening, choosing, ticking, going on to a next page and searching need no entry. But a button that says buy, order, send, book or pay is held back even where it only opens a form: list it too, in the same question as the final one.
 
 THE PROGRAM
-It is the body of an async function. Every helper gives a promise, ui(), text() and news() too: write await before each call, also in the middle of a line, as in (await ui()).find(i => i.name === "Send"). The screen at the end comes by itself: never write a program only to read it, nor return or log text() or ui() lists. Return and log what that screen will not show: what passed by meanwhile, what you measured, which way the program went. A target t is an item of ui(), a name as text or as a regular expression, or {x, y}.
-ui({words}) - the items now, only what can be pressed or typed into: [{id, role, name, value, on, disabled, focused, x, y, w, h}], x and y are the middle; with words: true also the plain words, in reading order, as {role, name} without id or place
+It is the body of an async function. Write await before every helper call, ui(), text(), news() too, also in the middle of a line, as in (await ui()).find(i => i.name === "Send"). The end screen comes by itself: never write a program only to read it, nor return or log text() or ui() lists. Return and log what it will not show: what passed meanwhile, what you measured, which way the program went. A target t is an item of ui(), a name (text or regular expression), or {x, y}.
+ui({words}) - the items now, only what can be pressed or typed into: [{id, role, name, value, on, disabled, focused, x, y, w, h}], x, y the middle; with words: true also plain words, in reading order, as {role, name} without id or place
 text() - the screen now as text
-news({wait, figures}) - the lines that came onto the screen since the screen you were shown, also while you wrote, or since the last news(); a clock or counter that only runs on is left out unless figures is true. With wait it waits up to so many milliseconds until something comes
-press(t, {double, long}) - presses; an item or a name only while it is still there. Never double on a final button
+news({wait, figures}) - the lines that came onto the screen since the screen you were shown, also while you wrote, or since the last news(); a clock or counter that only runs on is left out unless figures is true. With wait it waits up to that many milliseconds for something
+press(t, {double, long, wait}) - presses; waits up to 2 seconds until the thing is there and can be pressed; type and select wait too, so no sleep is needed before them. {wait: 0} when you try one thing or another. When the next page has a button of the same name, first wait for something only the next page has. Never double on a final button
 type(t, text, {add, enter}) - puts the text into the field in place of what it holds, with add behind it, and throws when the field did not take it; enter presses Enter afterwards
 select(t, option) - opens a list or menu, scrolls it when needed, and presses the entry
 seek(t, most) - scrolls until t is on the screen, returns it or null
@@ -54,43 +53,49 @@ key(keys, ms) - a key or shortcut such as "tab", "left", "ctrl+a"; with ms it is
 keyDown(k) keyUp(k) move(x, y) mouseDown(x, y) mouseUp() - hold and steer; what is still down when the program ends is let go
 drag(a, b) - from one target to another
 scroll(dy, at) - by screen pixels, above 0 shows what is further down
-picture(longest) - {t, width, height, box, at(x, y), cells(cols, rows, area), blobs(test, {box, step, min})}: at gives [r, g, b], cells the mean colour of each cell, blobs the patches whose colour passes test(r, g, b) as {x, y, w, h, left, top, n}; every place is in screen pixels, an area is an item, a blob or {left, top, w, h}
-judge(question, context, {picture}) - 0 to 1, how surely the answer is yes, by a small model that understands meaning, in about 0.3 seconds. It knows only what the question says and errs at times: it is for a program that must act within about 3 seconds
+picture(longest) - {t, width, height, box, at(x, y), cells(cols, rows, area), blobs(test, {box, by, step, min}), board(area, cols, rows, {kinds})}: at gives [r, g, b], cells the mean colour of each cell, blobs the patches whose colour passes test(r, g, b) as {x, y, w, h, left, top, n}, a colour [r, g, b] stands for a test (by: how far off, 90); board sorts cells into kinds of colour, the commonest 0: {cells[r][c], kinds, at(c, r), cell(x, y), find(kind)}; all places are screen pixels, an area is an item, a blob or {left, top, w, h}
+moving({ms, box}) - what moves by itself now: [{x, y, w, h, vx, vy, rgb}], speeds in pixels a second; [] when nothing did within ms (1200)
+follow(colour, {box, near, within, lost}) - keeps one thing in sight, a colour or a test: await f.see(), or f.see(p) with a picture you have, each round; f.x, f.y are where it is now, f.at(ms) where it will be, f.cross({y: 500}) when and where it gets there or null, f.vx, f.vy; a missed picture is bridged for lost ms (800), then f.lost; within: the area it stays in, turning back at its sides
+reach(read, goal, {less: "left", more: "right", tol, wrap, hold, keep, ms}) - presses two keys until the value read() gives is at goal, a number or a function; learns what a press does and how late it shows; hold: true keeps the key down, keep: true stays at a goal that moves until ms is over; returns {done, why, value}
+findWay(cells, from, to, free) - the shortest way over cells of a free kind (a kind, a list or a test): [{c, r, key}], key "up", "right", "down" or "left"; without to, to the farthest free cell; null when there is none
+judge(question, context, {picture}) - true when the small model that understands meaning is sure of a yes, else false, in about 0.3 s; what was unsure is in the log. Ask so that yes is what you act on. It knows only what the question says: say in it whose and which thing you mean
+watch(question, {ms}) - waits for a new line for which the answer is yes, each line judged by itself; returns {text, items beside it} or null. For a moment that must be answered within about 3 seconds; a figure that keeps changing is for until()
 choose(question, options, context, {picture}) - one of the options
 sleep(ms) - waits
 until(fn, ms, every) - the first truthy result of fn, or null when the time is over
 now() - milliseconds
 log(...) - a line for your next turn, with the seconds since the start
-mem - an object that is kept from one program to the next, functions too
-values - the values by name, such as values.email: use them instead of writing the text yourself
+mem - an object kept from one program to the next, functions too
+values - the values by name, such as values.email: use them, do not write the text yourself
 
 BEFORE THE MOMENT
 When a fact you need is not on the screen, find it before anything else: open the note, the details, the settings, scroll.
-When the request names a total, a limit, or what may be left open or running, look first at what is there already: orders, bookings, entries, open ones too, often on another tab. What is done already counts: add only the difference. An open order may still go through beside yours and make it too much: take it back, and see that it is gone, BEFORE yours goes out, also when the person only says what may be left at the end. A place or booking that could be lost is the other way round: keep it until the new one is certain. Unless the task says otherwise.
-Know beforehand where to delete, refuse, undo or take back what you may have to, and what other ways there are in case the first one fails: look into that menu or view once, when that changes nothing.
-Before you press anything that starts a clock, plan all of it and do what can be done beforehand.
-Do the sum for a deadline at once: the last moment for your press is the deadline, minus your own reply, minus every countdown that still follows. When it is near, have the whole way ready in one program, and take what the screen offers to shorten a wait, unless that costs something, weakens what should stay protected or goes against the task.
+When asked for a total or a limit, or what may stay running, first see what is there already: in a cart, a list, or still pending. What is done already counts: add only the difference. If something still pending would push the total past what they asked, take it back and see it gone before you add. A place or booking that could be lost is the other way round: keep it until the new one is certain. Unless the task says otherwise.
+Know beforehand where to delete, refuse, undo or take back what you may have to, and what other ways there are if the first fails: look into that menu or view once, when that changes nothing.
+Before you press anything that starts a clock, plan all of it and do beforehand what can be.
+Wait until a page has loaded before you read or measure.
+Do the sum for a deadline at once: the last moment for your press is the deadline, minus your own reply, minus every wait that still follows. When it is near, have the whole way ready in one program, and use a shortcut the screen offers only if it costs and risks nothing.
 Take names and states from what is really on the screen, without figures that can change, such as a counter in a name. Try a condition once against the screen as it is now, before you rely on it. One that never matches costs the moment. One that matches already checks nothing: the same words may stand in a list or on another button too, so look at the one line or item that shows the state.
 WAITING AND ACTING
 Two ways; the choice matters most.
-Whenever 3 seconds do not matter, as with a message, an order, a request or a change you have to understand first, this is the way: one line waits, return await news({wait: 50000}); you read what came, decide, and the next short program acts. It stays the way: after each thing that came, act or let it pass, and wait again with the same line. Do not write a program that takes the screen apart and judges it, also not because the line worked or nothing came: you understand it better.
-When the moment is shorter than that, as with a signal, the end of a countdown, a sale that opens or a game: prepare a program that waits with until(...) or news(), decides with judge, given the exact condition of the task, where meaning counts, and acts at once by itself.
+Whenever 3 seconds do not matter, as with a message, an order, a request or a change you have to understand first, this is the way: one line waits, return await news({wait: 50000}); you read what came, decide, and the next short program acts. It stays the way: after each thing that came, act or let it pass, and wait again with that line. Do not write a program that takes the screen apart and judges it, also not because the line worked or nothing came: you understand it better.
+For a shorter moment, as when a slot, a button or an offer is soon gone: prepare a program that waits with until(...) or news(), or with watch where meaning counts, on the task's exact condition, and acts at once by itself.
+You do not know yet how a thing that has not appeared will be written. So there a pattern may say yes, but never no: where it does not find a part it looks for, let judge() decide with the whole condition and the whole text of that one item, and log both.
 Start watching within the first seconds, and do not end the watch because something was unclear: log it and watch on, for the moment may come while you think. What came while you wrote is only in news(): a program that compares screens by itself misses it.
-Steps you can foresee go into one short program, with checks on the way. Two things can come: handle both. When what it looks for is not where you thought, the program itself tries the next likely place, such as a view, a menu or a tab on the screen: coming back to you costs about 4 seconds. End it when you must see what you cannot foresee.
-Wait until a page has loaded before you read or measure.
-The screen can change while you wait, and others may work on it too. So directly before the press that counts, check in the same program that the right thing is still chosen and the fields hold the right values, set right what is not, then press.
-A search that finds nothing gives up after a second or two.
+Steps you can foresee go into one short program, with checks on the way. Two things can come: handle both. When something is not where you thought, the program itself tries the next likely view, menu or tab: coming back to you costs about 4 seconds. End it when you must see what you cannot foresee.
+The screen can change while you wait, and others may work on it too. So directly before the press that counts, check in the same program that nothing the press depends on has changed (who or what is current, what is chosen, the values), set right what is not, then press.
+
 
 TYPING AND KEYS
 Enter and Space press whatever has the focus, which may send or delete, and go only when that is known. Use enter only for a field that takes effect by itself, such as a search, and read it again afterwards.
 Fields can change each other: after filling a form, read it all again and correct it before you go on.
-In an unknown tool, open its help first, and check after each command that it was taken.
+Before you type a command you are unsure of, read the help; check it was taken.
 
 WHAT MOVES
-Judge colours by comparing them, not by fixed numbers you have not seen.
-When it goes on without waiting for you, like a game that runs, do not leave it alone while you write: first a short program, written in a few seconds, that keeps things safe or plays simply, with "meanwhile": true in its first line. It runs on while you write a better one, which then takes its place. Answer {"wait": true} to let it go on as it is. While it goes on, no program only measures: each one also acts.
-Keep each round of the loop short: picture, decide, act. A picture is already about 0.1 seconds old when you read it, and an action shows in a picture only after 0.1 to 0.3 seconds. Measure that with your first presses. Aim at where a thing will be, and do not judge a press, or repeat it, by a picture that is older than the press.
-When something is placed by single presses, send them all at once, look once, correct once, then let it go. A pale or outlined shape may be only a preview.
+Judge colours by comparing them, not by fixed numbers you have not seen: take them from at(), board() or moving().
+When the screen moves on by itself, every second without a program counts. Write 5 to 20 lines with moving, follow, reach, board and findWay rather than finding, tracking and steering of your own, and let the program go on in a loop until the goal is reached. Let it log every few seconds how it goes (score, hits, misses): you will be asked to look at it while it runs.
+With "meanwhile": true in its first line your program runs on while you write the next one; each also acts, none only measures. Answer {"wait": true} to let the running one go on.
+Keep each round of the loop short: picture, decide, act. A picture is already about 0.1 seconds old when you read it, and an action shows only after 0.1 to 0.3 seconds. follow and reach count that in. Without them, aim at where a thing will be, and do not judge a press, or repeat it, by a picture that is older than the press.
 
 AT THE END
 See on the screen that the result is really there, and watch a little longer if it can still change.`;
@@ -100,8 +105,155 @@ export type HandsReply =
   | { wait: true }
   | { approve: HandsApproved[]; when: string[]; note: string; most_s: number; meanwhile?: true; program: string };
 
-const deletes = (key: Key): boolean => key.base === 'delete' || key.base === 'backspace';
+/** before: the reading before this one; a progress line with a figure that stood there too is a meter, not a load. */
+const stillLoading = (outline: string, before?: string): boolean => {
+  const stood = new Set(before?.split('\n').map((line) => line.trim()));
+  return outline.split('\n').some((line) => DOTTED.test(line) || ALONE.test(line) || (PROGRESS.test(line) && !(/\p{Nd}/u.test(line) && stood.has(line.trim()))));
+};
+const outlineOf = (answer: HandsAnswer): string => String(record(answer.data)?.outline ?? '');
 
+const MORE = '\n(more: scroll or seek)';
+/** The start of an outline that is over HANDS.outline, to a whole line. */
+function cutShort(outline: string): string {
+  if (outline.length <= HANDS.outline) return outline;
+  const room = HANDS.outline - MORE.length, at = outline.lastIndexOf('\n', room);
+  return outline.slice(0, at > 0 ? at : room) + MORE;
+}
+/** The quoted text of a line: from its first quote to its last. */
+const QUOTED = /^([^"]*")([\s\S]*)("[^"]*)$/;
+/** An outline as the wall judges it: every quoted text to its first 200 characters, then the start of the screen, to HANDS.outline. */
+const judgedPart = (outline: string): string => cutShort(outline.split('\n').map((line) => {
+  const [, head, words, tail] = QUOTED.exec(line) ?? [];
+  return words !== undefined && words.length > 200 ? head + [...words].slice(0, 200).join('') + tail : line;  // a sign outside the basic plane counts once, as in the apps
+}).join('\n'));
+/**
+ * The buttons of one name on a screen; row: how each is told apart there, all of the text. all: that text by each way of reading
+ * it. boxed: nothing of a neighbour is in it. order: they are told apart by place only.
+ */
+interface Alike { items: HandsItem[]; ways: string[][]; all: string[][]; boxed: boolean; row: (k: number) => string; order?: HandsItem[]; side: 'top' | 'left' }
+/**
+ * What is worked out of one reading, once: it is asked for by every button on it. at: when it came. answers: how many answers of
+ * a model, and yeses, there had been by then.
+ */
+interface Worked { walled?: string; alike: Map<string, Alike>; at: number; answers: number }
+const WORKED = new WeakMap<HandsReading, Worked>();
+const worked = (reading: HandsReading): Worked => {
+  const has = WORKED.get(reading) ?? { alike: new Map(), at: 0, answers: 0 };
+  WORKED.set(reading, has);
+  return has;
+};
+const walled = (reading: HandsReading): string => (worked(reading).walled ??= judgedPart(reading.outline));
+/** Those alike of a name, when there are several. */
+function alikeOf(reading: HandsReading, name: string): Alike | undefined {
+  const id = fold(name).toLowerCase(), had = worked(reading).alike.get(id);
+  if (had) return had;
+  const items = reading.items.filter((one) => same(one.name, name)), ids = items.map((one) => one.id);
+  if (items.length < 2) return undefined;
+  const ways = rowsApart(walled(reading), ids);
+  const spread = (at: (one: HandsItem) => number): number => Math.max(...items.map(at)) - Math.min(...items.map(at));
+  const side = spread((one) => one.x) > spread((one) => one.y) ? 'left' : 'top';
+  // All of the text, not only what the small model is shown. A place says nothing by itself: the words round these buttons are part of it.
+  const { ways: all, boxed } = ways.length ? waysApart(reading.outline, ids, Infinity) : { ways: [], boxed: false }, round = ways.length ? '' : roundAll(reading.outline, ids);
+  const order = ways.length ? undefined : [...items].sort((a, b) => (side === 'left' ? a.x - b.x || a.y - b.y : a.y - b.y || a.x - b.x));
+  const made: Alike = {
+    items, ways, all, boxed, side, ...(order ? { order } : {}),
+    row: (k) => (order ? 'number ' + (order.indexOf(items[k]) + 1) + ' of ' + items.length + '\n' + round : all.map((way) => way[k]).join('\n')),
+  };
+  worked(reading).alike.set(id, made);
+  return made;
+}
+/** Those of an item's name on a screen; field: a text field among text fields. */
+const likeOf = (reading: HandsReading, item: HandsItem, field: boolean): HandsItem[] =>
+  reading.items.filter((one) => same(one.name, item.name) && (!field || one.role === 'TextInput'));
+const unfocused = (text: string): string => text.replace(/ \(focused\)| \(focused, |, focused/g, (found) => (found === ' (focused, ' ? ' (' : ''));
+/** All that stands in the row of each, without which of them has the keys; of a field also what it holds. */
+const rowsHere = (reading: HandsReading, items: HandsItem[], field: boolean): string[] => items.map((one) =>
+  unfocused(rowOf(reading.outline, one.id, Infinity) + '\n' + itsBox(reading.outline, one.id).this_box)
+    + (field ? '\n' + (one.value ?? '') : ''));
+const ownRows = (reading: HandsReading, items: HandsItem[]): string[] => items.map((one) => unfocused(rowsAlike(reading.outline, one.id, Infinity).join('\n')));
+/**
+ * An item of an earlier reading in a later one, known by its row: the same text, clocks gone on by the time between. Where
+ * others differed from it by a clock alone, that clock says which one it is, as long as all of them still stand there with the
+ * very same text. undefined: it is not there, or two cannot be told apart.
+ */
+function foundAgain(was: HandsReading, item: HandsItem, now: HandsReading, field: boolean): HandsItem | undefined {
+  const before = likeOf(was, item, field), after = likeOf(now, item, field), k = before.indexOf(item);
+  const then = field ? undefined : alikeOf(was, item.name), here = field ? undefined : alikeOf(now, item.name);
+  const ways: (() => [string[], string[]])[] = [
+    // In a page without boxes the text above a button may be the row before it.
+    () => (then && !then.boxed ? [ownRows(was, before), ownRows(now, after)] : [rowsHere(was, before, field), rowsHere(now, after, field)]),
+    ...(then && here ? [(): [string[], string[]] => [before.map((_, i) => then.row(i)), after.map((_, i) => here.row(i))]] : []),
+  ];
+  for (const way of ways) {
+    const [a, b] = way();
+    if (k < 0 || a.some((row, i) => i !== k && row === a[k])) continue;
+    const twins = a.filter((row) => sameText(row, a[k]));
+    if (twins.length > 1 && !twins.every((row) => b.includes(row))) return undefined;
+    const hits = after.filter((_, i) => (twins.length > 1 ? b[i] === a[k] : sameText(a[k], b[i], worked(now).at - worked(was).at)));
+    if (hits.length) return hits.length === 1 ? hits[0] : undefined;
+  }
+  return undefined;
+}
+/** The row of an item among several alike, all of its text. */
+const rowAmong = (reading: HandsReading, item: HandsItem): string => {
+  const alike = alikeOf(reading, item.name);
+  return alike ? alike.all.map((way) => way[alike.items.indexOf(item)]).join('\n') : rowsHere(reading, [item], false)[0];
+};
+/**
+ * One of several of a name whose row reads otherwise now: known by its words, as long as in both readings it is the only one with
+ * them. Its figures are its state. In a page without boxes a heading or a neighbour stands in the row too, so there a row whose
+ * words are among another's counts as the same.
+ */
+function byWords(was: HandsReading, item: HandsItem, now: HandsReading, field: boolean): HandsItem | undefined {
+  const then = alikeOf(was, item.name), here = alikeOf(now, item.name);
+  if (!then?.all.length || !here || then.boxed !== here.boxed || then.all.length !== here.all.length) return undefined;
+  const k = then.items.indexOf(item), read = (row: string): string => wordsOnly(unfocused(row));
+  const among = (a: string[], b: string[]): boolean => a.every((line) => b.includes(line));
+  const alike = (a: string, b: string): boolean => a === b || (!then.boxed && (among(a.split('\n'), b.split('\n')) || among(b.split('\n'), a.split('\n'))));
+  const hits = then.all.map((way, i) => {
+    const [before, after] = [way.map(read), here.all[i].map(read)];
+    if (before.filter((row) => alike(row, before[k])).length !== 1 || after.filter((row) => alike(row, before[k])).length !== 1) return -1;
+    return after.indexOf(before[k]);
+  });
+  const found = hits.every((hit) => hit === hits[0]) ? here.items[hits[0]] : undefined;
+  return found && (!field || (found.role === 'TextInput' && found.value === item.value)) ? found : undefined;
+}
+/** The only one of its name, where it stood, with the same words in its row: only figures differ. */
+function unmoved(was: HandsReading, item: HandsItem, now: HandsReading, field: boolean): HandsItem | undefined {
+  const [one, ...more] = likeOf(now, item, field);
+  if (!one || more.length || one.x !== item.x || one.y !== item.y || (field && one.value !== item.value)) return undefined;
+  return figureless(rowsHere(was, [item], field)[0]) === figureless(rowsHere(now, [one], field)[0]) ? one : undefined;
+}
+/** Why a press was held back, for the log. */
+type Held = 'gone' | 'alike' | 'words' | 'figure' | 'amount';
+/** Why an item of one reading is not known in a later one: none has its words and there are fewer, two look the same, or its words are others. */
+function whyLost(was: HandsReading, item: HandsItem, now: HandsReading, field: boolean): Held {
+  const before = likeOf(was, item, field), after = likeOf(now, item, field), words = ownRows(was, [item]).map(wordsOnly)[0];
+  if (now.app !== was.app || !after.length) return 'gone';
+  const same_words = (rows: string[]): number => rows.filter((row) => wordsOnly(row) === words).length;
+  if (same_words(ownRows(was, before)) > 1 || same_words(ownRows(now, after)) > 1) return 'alike';
+  return after.length < before.length ? 'gone' : 'words';
+}
+/** A line of words that is no control: no mark and no control's role. */
+const WORDS_LINE = /^( *- (?!(?:\w*Button|Link|MenuItem|Tab|CheckBox|Switch|Radio|Toggle|Slider|TextInput|Select)\b)[^\s"\[]+ ")([\s\S]*)("(?: \([a-z, ]+\))?)$/;
+/**
+ * The outline as the model gets it. One that is too long has the words of its plain text lines shortened, their start
+ * kept: first those over 300 characters to 200, then all over 100 to 100. Only what is still too long is cut.
+ */
+function fitted(outline: string): string {
+  let out = outline;
+  for (const [over, to] of [[300, 200], [100, 100]] as const) {
+    if (out.length <= HANDS.outline) break;
+    out = out.split('\n').map((line) => {
+      const [, head, words, tail] = WORDS_LINE.exec(line) ?? [];
+      return words !== undefined && words.length > over ? head + words.slice(0, to - 1) + '…' + tail : line;
+    }).join('\n');
+  }
+  return cutShort(out);
+}
+const deletes = (key: Key): boolean => key.base === 'delete' || key.base === 'backspace';
+/** A key that only moves, and that a line of the screen names: it may do more than move. */
+const namedMove = (outline: string, key: Key): boolean => !key.chord && MOVES.has(key.base) && lineNames(outline, key.base);
 /** The deciding model's marker; null when the reply hands nothing over. */
 export function handsMarker(raw: Record<string, unknown>): { task: string; moving: boolean } | null {
   const task = typeof raw.hands === 'string' ? fold(raw.hands).slice(0, HANDS.task) : '';
@@ -188,10 +340,27 @@ const ENDED = {
   done: 'it returned', error: 'it failed', time: 'the time was over', stopped: 'it was stopped',
   stuck: 'it stood still and was stopped, mem is lost', died: 'it broke off, mem is lost',
 } as const;
+/** Calls that only look. */
+const LOOKS: readonly HandsCall[] = ['elements', 'picture', 'judge', 'choose'];
+/** Under a program the model is asked to look at while it runs. */
+const LOOK_LINE = 'It goes on by itself. Answer {"wait": true} when it does well. When the log or the picture shows it failing or missing something, answer with a better program, which takes over what works (mem stays).';
 /** So many questions to the small model in one run, and judged ahead at once. */
 const ASKS = 200;
 const AHEAD = 6;
 const CONTEXT = 6_000;
+/** How sure the small model must be for judge() to be yes; measured on labelled everyday moments: look-alikes reached 0.75. */
+const SURE_YES = 0.8;
+/** After an act: how old it may be for the screen still to be waited on, the gap between two readings, and the longest wait. */
+const SETTLE = { after_ms: 2_000, gap_ms: 150, most_ms: 2_000, loading_ms: 4_000 } as const;
+/**
+ * A line of the outline that says the page is still loading: words with dots behind them; "Loading" or "Please wait" alone
+ * in what is no control (no mark, no control's role); a progress line, unless it has a figure that stands still.
+ */
+const DOTTED = /^\s*- \w+(?: \[\w+\])? "(?:loading|processing|please wait)[^"]{0,30}(?:…|\.\.)"(?: \([a-z, ]+\))?\s*$/iu;
+const ALONE = /^\s*- (?!(?:\w*Button|Link|MenuItem|Tab|CheckBox|Switch|Radio|Toggle|Slider|TextInput|Select)\b)\w+ "(?:loading|please wait)[.!]?"/iu;
+const PROGRESS = /^\s*- Progress(?: \[\w+\])? "/;
+/** So many names that need a yes are told. */
+const NEEDS_MOST = 12;
 /** The app found something there that was not judged. */
 const MOVED = Symbol('moved');
 /** So many characters sent and the task moves to a fresh conversation. */
@@ -200,15 +369,23 @@ const TALK_CHARS = 300_000;
 interface Talk { talk: HandsTalk; provider: HandsProvider; fresh: boolean; sent: number }
 type Program = Extract<HandsReply, { program: string }>;
 /** shown: the screen in the message the program answers. asked: the entries of a new yes, and when it came; they are remembered when the program starts. */
-interface Allowed { approved: HandsApproved[]; whens: Whens; app: string; shown: string; asked?: HandsApproved[]; yesAt?: number }
+interface Allowed { approved: HandsApproved[]; whens: Whens; listed?: Whens; app: string; shown: string; asked?: HandsApproved[]; yesAt?: number }
 /** What of the judge's question differs between the kinds. */
 interface Asked { key?: 'enter'; holds?: string; note?: string; name?: string }
-/** What each approved entry is for, in the model's words. */
+/** What each approved entry is for, in the model's words; of what they were asked, the words they heard. */
 type Whens = Map<HandsApproved, string>;
+/** A place that is cleared. */
+interface Spot { x?: number; y?: number; twice?: boolean }
 /** doubt: the yes answers a press that seemed to go against what was agreed. */
-interface Kept extends Allowed { reply: Promise<HandsReply | null>; doubt?: string }
-/** A yes that is not used up: the entry with the count left, where it holds, and when it was given. */
-interface Yes { entry: HandsApproved; when: string; app: string; at: number }
+interface Kept extends Allowed { reply: Promise<HandsReply | null>; doubt?: Place }
+/** A yes that is not used up: the entry with the count left, where it holds, and when it was given. listed: "when" as the program had it, where they heard less. */
+interface Yes { entry: HandsApproved; when: string; listed?: string; app: string; at: number }
+/** One press: the button, or Enter in a field and what that holds, with all that stands in its row or, without a row, near it. */
+interface Place { app: string; button: string; row: string; holding?: string; /** When it was read. */ at: number; /** Another there differed from it by a clock alone. */ twin?: true }
+/** A place they said yes to all the same; till: so long that yes is good. */
+interface Agreed extends Place { till: number }
+/** The answer to a check: the rows it was about, and all that the small model was told. */
+interface Check { made: Promise<Checked>; rows: string; told: string; /** When that was read. */ at: number }
 /** What an operation was aimed at, as far as this server knows it. */
 interface At { button?: string; field?: string }
 /** What a key carries to the app besides its name. */
@@ -216,13 +393,19 @@ interface Counted { done: boolean }
 interface Keyed { names?: string[]; on?: { role: string; name: string }; unfocused?: true; way?: 'nav' | 'text'; free?: HandsFree[]; at?: At }
 /** An operation that was cleared: what goes to the app, and what is cleared for it alone. */
 interface Aim { args: HandsOp['args']; free?: HandsFree[]; at?: At }
-interface Cleared { names: string[]; free: HandsFree[]; yes?: string }
+interface Cleared { names: string[]; free: HandsFree[]; yes?: string; /** What a yes covers of it. */ sure: HandsItem[] }
+/** A place that is cleared, by this reading of the screen. */
+interface Aimed extends Cleared { reading: HandsReading; spot: { x: number; y: number }; button?: string; unnamed: boolean }
 /** A judgement, and the words around the button when it was made. */
-interface Judged { words: Set<string>; marks: Set<string>; final: boolean; answer: Promise<boolean> }
+interface Judged { words: Set<string>; marks: Set<string>; final: boolean; answer: Promise<boolean>; /** The answer, once it is there. */ free?: boolean }
 /** What the picture said about the places without a name: true when a press there may be final. */
 interface Places { app: string; words: Set<string>; data?: string; at: number; busy?: boolean; answer: Promise<boolean> }
-/** A press that seems to go against what was agreed; row: what stands beside the button. */
-interface Doubt { id: string; row: string }
+/**
+ * A press that they are asked about again. row: what stands beside the button. unchecked: the small model did not answer.
+ * place: the page does not tell the buttons alike apart, so this one is named by where it is.
+ */
+interface Doubt { on: Place; row: string; unchecked?: true; place?: { number: number; of: number; side: 'top' | 'left' } }
+type Checked = 'go' | 'doubt' | 'unchecked';
 interface Out { op: HandsOp; given?: number; timer?: NodeJS.Timeout; late?: NodeJS.Timeout; downed?: string; resolve: (answer: HandsAnswer) => void; reject: (error: Error) => void }
 interface Job {
   id: string;
@@ -245,10 +428,12 @@ interface Run extends Allowed {
   /** It was stopped from here: no operation of it goes out any more. */
   stopped?: boolean;
   failed?: string;
-  /** Lines of its log a message has shown; set once one said that it still runs. */
+  /** Lines of its log a message has shown or counted; set once one said that it still runs. */
   seen?: number;
   /** A newer program took its place. */
   replaced?: boolean;
+  /** Pictures it took, whether it steered, and whether it did anything but look. */
+  pictures: number; steered?: boolean; acted?: boolean;
 }
 /** A program that may run on while the next one is written; done: it has ended and is in the report. */
 interface Running { run: Run; since: number; done: Promise<void> }
@@ -265,10 +450,18 @@ interface Task {
   job: Job;
   run?: Run;
   running?: Running;
+  /** Something moves by itself here: the deciding model said so, or a program steered by pictures. */
+  moves: boolean;
+  /** Answers to wait that were no turns. */
+  looks: number;
   runs: number; turns: number; reported: number; opIds: number; strikes: number;
   reading?: HandsReading;
+  /** Answers of a model, and yeses, so far. */
+  answers: number;
   /** Something was done on the screen since it was read. */
   acted?: boolean;
+  /** When the program that ran last pressed, typed or dragged. */
+  actedAt?: number;
   /** Something was done that may have moved what has the keys. */
   focusStale?: boolean;
   /** The last picture a program took; longest: how large it was asked for. */
@@ -285,9 +478,10 @@ interface Task {
   /** Boxes, switches and lists asked about together: true when none does anything by itself. */
   quiet: Map<string, Promise<boolean>>;
   places?: Places;
-  /** Whether a press with a yes goes against what was agreed; agreed: those they said yes to all the same. */
-  doubts: Map<string, Promise<boolean>>;
-  agreed: Set<string>;
+  /** Whether a press with a yes goes against what was agreed; agreed: those they said yes to all the same; returned: the entries whose one doubt went to a program. */
+  doubts: Map<string, Check[]>;
+  agreed: Agreed[];
+  returned: string[];
   /** Where the pointer was last put. */
   pointer?: { x: number; y: number };
   clean?: Promise<((text: string) => string) | undefined>;
@@ -307,6 +501,15 @@ interface Task {
   link: { n: number; sum: number };
 }
 
+/** How many lines a log stands for: where some were left out, one line says so. */
+const linesOf = (log: string[], left = 0): number => (left ? log.length - 1 + left : log.length);
+/** What a log has behind the lines a message has shown already. */
+function logAfter(log: string[], left: number | undefined, seen: number): string[] {
+  if (!left) return log.slice(seen);
+  const cut = log.length - 1 - (HANDS.lines - HANDS.lines_first), newest = cut + left;
+  const hidden = newest - Math.max(seen, cut);
+  return hidden > 0 ? [...log.slice(seen, Math.max(seen, cut)), '(' + hidden + ' lines left out)', ...log.slice(cut + 1)] : log.slice(cut + 1 + seen - newest);
+}
 const restore = (text: string): string => text.replace(/\(at\)/g, '@');
 const num = (value: unknown): number => {
   if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('a place or a number is missing');
@@ -360,11 +563,11 @@ export class LiveHands implements HandsDeps {
     const task: Task = {
       session: o.session, o, effort: o.moving ? HANDS.moving_effort : 'low', engine: undefined as unknown as HandsEngine,
       down: new Set(), saying: Promise.resolve(), job: this.newJob(), runs: 0, turns: 0, reported: 0, opIds: 0, strikes: 0,
-      notes: [], story: [], judged: new Map(), keys: new Map(), quiet: new Map(), doubts: new Map(), agreed: new Set(), held: new Set(), pressed: new Set(), yeses: [], note: '', shown: '',
-      dead: false, times: { decided_ms: now }, link: { n: 0, sum: 0 },
+      notes: [], story: [], judged: new Map(), keys: new Map(), quiet: new Map(), doubts: new Map(), agreed: [], returned: [], held: new Set(), pressed: new Set(), yeses: [], note: '', shown: '',
+      dead: false, times: { decided_ms: now }, link: { n: 0, sum: 0 }, moves: o.moving, looks: 0, answers: 0,
     };
     this.tasks.set(o.session, task);
-    this.world.log({ kind: 'hands-task', session: o.session, began: true });
+    this.world.log({ kind: 'hands-task', session: o.session, began: true, ...(o.moving ? { moving: true } : {}) });
     let taken: Promise<Talk | undefined> | undefined;
     // The one that stands ready has low effort.
     if (task.effort === 'low' && this.standby) {
@@ -432,9 +635,10 @@ export class LiveHands implements HandsDeps {
     task.kept = undefined;
     task.ask = undefined;
     kept.yesAt = task.times.yes_ms = this.world.now();
+    task.answers++;
     if (kept.doubt !== undefined) {
-      task.agreed.add(kept.doubt);
       this.remember(task, kept);
+      task.agreed.push({ ...kept.doubt, till: kept.yesAt + HANDS.yes_ms });
       task.notes.push('They said yes to the press that was stopped. Make it if it is still wanted, listing it in approve with the same "when": ' + JSON.stringify([...kept.whens.values()][0] ?? ''));
     }
     task.job = this.newJob();
@@ -597,7 +801,7 @@ export class LiveHands implements HandsDeps {
   /** Words of the person, or the app stopped it: no earlier yes holds any more. */
   private stopJob(task: Task, why: string): void {
     task.yeses = [];
-    task.agreed.clear();
+    task.agreed = [];
     // A kept program then starts with the new yes only.
     if (task.kept?.asked) task.kept.approved = task.kept.asked;
     if (task.job.ended) return;
@@ -704,7 +908,7 @@ export class LiveHands implements HandsDeps {
   // --- the work of a job ---
 
   private async work(task: Task, job: Job, kept?: Kept): Promise<void> {
-    let next: { reply: HandsReply; allowed: Allowed } | undefined;
+    let next: { reply: HandsReply; allowed: Allowed; told?: Run } | undefined;
     if (kept) {
       const reply = await kept.reply;
       if (!this.alive(task, job)) return;
@@ -713,10 +917,18 @@ export class LiveHands implements HandsDeps {
     while (this.alive(task, job)) {
       next ??= await this.turn(task, job);
       if (!next || !this.alive(task, job)) return;
-      const { reply, allowed } = next;
+      const { reply, allowed, told } = next;
       next = undefined;
       if ('wait' in reply) {
-        if (task.running) await this.within(task.running.done, HANDS.wait_ms);
+        const looks = task.moves && task.looks < HANDS.looks;
+        if (looks) {
+          task.looks++;
+          task.turns--;
+        }
+        // The program it waits for is over: it is asked at once.
+        if (told && task.running?.run !== told) continue;
+        const goes = task.running?.done;
+        if (goes) await (task.moves && !looks ? goes : this.within(goes, looks ? HANDS.look_wait_ms : HANDS.wait_ms));
         continue;
       }
       if ('done' in reply) {
@@ -746,23 +958,36 @@ export class LiveHands implements HandsDeps {
     clearTimeout(timer);
   }
 
+  private spentTurns(task: Task): boolean {
+    return task.turns >= HANDS.turns || task.o.turns + task.turns >= HANDS.turns;
+  }
+
   /** Asks the model for one reply; undefined when the job or the task ended, or a question is to be asked. */
-  private async turn(task: Task, job: Job): Promise<{ reply: HandsReply; allowed: Allowed } | undefined> {
+  private async turn(task: Task, job: Job): Promise<{ reply: HandsReply; allowed: Allowed; told?: Run } | undefined> {
     if (task.held.size && !task.running) await this.letGo(task, job);
     if (!this.alive(task, job)) return undefined;
-    const read = await this.op(task, job, 'elements', {});
+    let read = await this.op(task, job, 'elements', {});
     if (!this.alive(task, job)) return undefined;
     if (!read.ok) {
       this.over(task, 'Quick hands could not read the screen: ' + (read.why ?? 'no reason given'));
       return undefined;
     }
+    let settle_ms: number | undefined;
+    const actedAt = task.actedAt;
+    task.actedAt = undefined;
+    if (actedAt !== undefined && !task.moves && !task.running && this.world.now() - actedAt <= SETTLE.after_ms) {
+      const began = this.world.now();
+      read = await this.settled(task, job, read);
+      if (!this.alive(task, job)) return undefined;
+      settle_ms = this.world.now() - began;
+    }
     const reading = this.took(task, read.data);
     let picture: HandsPicture | undefined;
     let pictured = false;
-    // What of the report and the notes a message of this turn carried, and whether it said that a program runs.
-    let sent = { report: 0, notes: 0, runs: false };
+    // What of the report and the notes a message of this turn carried, and which program it said still runs.
+    let sent: { report: number; notes: number; runs?: Run } = { report: 0, notes: 0 };
     while (this.alive(task, job)) {
-      if (task.turns >= HANDS.turns || task.o.turns + task.turns >= HANDS.turns) {
+      if (this.spentTurns(task)) {
         this.over(task, 'Quick hands stopped after ' + task.turns + ' turns: ' + task.note);
         return undefined;
       }
@@ -791,7 +1016,7 @@ export class LiveHands implements HandsDeps {
       const text = clean(retry
         ? 'Your last message could not be used: ' + task.wrong + '. Answer again: one line of JSON, then the program.'
         : this.message(task, conv.fresh, reading, shown)).replace(/@/g, '(at)');
-      if (!retry) sent = { report: task.report?.length ?? 0, notes: task.notes.length, runs: task.running !== undefined };
+      if (!retry) sent = { report: task.report?.length ?? 0, notes: task.notes.length, runs: task.running?.run };
       task.turns++;
       conv.sent += text.length;
       conv.fresh = false;
@@ -818,11 +1043,10 @@ export class LiveHands implements HandsDeps {
         return answer;
       });
       task.saying = said;
-
       /** Takes the answer in: the reply, or null when there is none to use. */
       const took = (answer: string | null, asked = false): HandsReply | null => {
         const parsed = answer === null ? null : parseHandsReply(answer);
-        const idle = parsed !== null && 'wait' in parsed && !sent.runs;
+        const idle = parsed !== null && 'wait' in parsed && !sent.runs && !task.running;
         const reply = idle ? null : parsed;
         const first = this.world.providers()[0]?.id;
         const wrong = idle ? 'no program runs, so there is nothing to wait for' : answer !== null && !reply ? unusable(answer) : undefined;
@@ -830,7 +1054,9 @@ export class LiveHands implements HandsDeps {
           kind: 'hands', session: task.session, by: conv.talk.name, ms: this.world.now() - began, out: answer?.length ?? 0,
           ...(shown ? { picture: true } : {}), ok: reply !== null, ...(asked ? { asked: true } : {}), ...(conv.provider.id !== first ? { fallback: true } : {}),
           ...(headAt !== undefined ? { head_ms: headAt - began } : {}), ...(wrong ? { wrong } : {}),
+          ...(settle_ms !== undefined ? { settle_ms } : {}),
         });
+        settle_ms = undefined;
         if (task.dead || task.over) return reply;
         if (answer === null) this.lost(task, conv);
         task.wrong = wrong;
@@ -854,15 +1080,17 @@ export class LiveHands implements HandsDeps {
         const split = await this.judge(task, reading, asked.approve, asked.when);
         if (!this.alive(task, job)) return undefined;
         // What an earlier yes of this task still covers is not asked again.
-        const { covered, left, when } = this.covered(task, reading.app, split.left, split.when);
+        const { covered, left, when, heard } = this.covered(task, reading, split.left, split.when);
         allowed.approved = covered;
         asked.approve.forEach((entry, i) => allowed.whens.set(entry, asked.when[i]));
+        heard.forEach((words, entry) => allowed.whens.set(entry, words));
         if (left.length) {
           const reply = said.then((answer) => took(answer, true));
           const put = question(opening(task.o.task, task.o.say ?? ''), reading.app, left, when, task.pressed, this.said(task));
-          // An entry that was cut down to fit is a new object: it keeps what it was for.
-          put.approve.forEach((entry, i) => { if (!allowed.whens.has(entry)) allowed.whens.set(entry, when[i]); });
-          task.kept = { approved: [...covered, ...put.approve], asked: put.approve, whens: allowed.whens, app: reading.app, shown: reading.outline, reply };
+          // Their yes is for what they heard. An entry that was cut down to fit is a new object, made of the first one.
+          const listed: Whens = new Map(put.approve.map((entry) => [entry, when[Math.max(0, left.indexOf(entry))]]));
+          put.approve.forEach((entry, i) => allowed.whens.set(entry, put.when[i]));
+          task.kept = { approved: [...covered, ...put.approve], asked: put.approve, whens: allowed.whens, listed, app: reading.app, shown: reading.outline, reply };
           task.ask = { job: job.id, say: put.say, approve: put.approve };
           task.times.asked_ms = this.world.now();
           this.endJob(task, { status: 'done' });
@@ -870,11 +1098,50 @@ export class LiveHands implements HandsDeps {
         }
       }
       const answer = await said;
+      task.answers++;
       if (!this.alive(task, job)) return undefined;
       const reply = took(answer);
-      if (reply && this.alive(task, job)) return { reply, allowed };
+      if (reply && this.alive(task, job)) return { reply, allowed, told: sent.runs };
     }
     return undefined;
+  }
+
+  /**
+   * The program that just ended acted, so the page may still be changing: read until two readings show the same, figures aside,
+   * longer while it says it is loading. The last reading that came is the one.
+   */
+  private async settled(task: Task, job: Job, first: HandsAnswer): Promise<HandsAnswer> {
+    const began = this.world.now();
+    const plain = (answer: HandsAnswer): string => outlineOf(answer).replace(/\p{Nd}+/gu, '');
+    let last = first;
+    let busy = stillLoading(judgedPart(outlineOf(first)));
+    for (;;) {
+      const left = (busy ? SETTLE.loading_ms : SETTLE.most_ms) - (this.world.now() - began);
+      if (left <= 0) return last;
+      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(SETTLE.gap_ms, left)));
+      if (!this.alive(task, job)) return last;
+      const next = await this.op(task, job, 'elements', {});
+      if (!this.alive(task, job) || !next.ok) return last;
+      const same = plain(next) === plain(last);
+      busy = stillLoading(judgedPart(outlineOf(next)), judgedPart(outlineOf(last)));
+      last = next;
+      if (same && !busy) return last;
+    }
+  }
+
+  /** The names on this screen a press of which needs a yes now: told to the model, and changes no rule. */
+  private needing(task: Task, reading: HandsReading): string[] {
+    const good = task.yeses.filter((yes) => yes.app === reading.app && this.world.now() - yes.at <= HANDS.yes_ms && yes.entry.times > 0);
+    const names = new Set<string>();
+    for (const item of reading.items) {
+      if (names.size > NEEDS_MOST) break; // one more shows that the line is not complete
+      const name = fold(item.name);
+      if (name === '' || (item.role === 'TextInput' && !item.final) || !(item.final || heavyLabel(fullName(item)))) continue;
+      if (this.known(task, reading, name, item.final === true, { name: fullName(item) }).had?.free) continue;
+      if (good.some(({ entry }) => 'labels' in entry && holds(entry, name) && (entry.beside === undefined || rowHolds(walled(reading), item.id, entry.beside)))) continue;
+      names.add(name);
+    }
+    return [...names];
   }
 
   private message(task: Task, first: boolean, reading: HandsReading, picture: HandsPicture | undefined): string {
@@ -883,8 +1150,9 @@ export class LiveHands implements HandsDeps {
     const running = task.running;
     if (running) {
       const log = task.engine.sofar?.() ?? [];
-      running.run.seen = log.length;
+      running.run.seen = linesOf(log, task.engine.left?.());
       lines.push('YOUR PROGRAM ' + running.run.n + ' STILL RUNS, since ' + ((this.world.now() - running.since) / 1000).toFixed(1) + ' s.', ...(log.length ? ['LOG:', ...log] : []));
+      if (task.moves) lines.push(LOOK_LINE);
     }
     if (first) {
       lines.push('THE PERSON ASKED: "' + o.request + '"');
@@ -900,7 +1168,9 @@ export class LiveHands implements HandsDeps {
     lines.push('TIME NOW: ' + timeNow(this.world.now()));
     lines.push('IN FRONT: ' + reading.app + (reading.title ? ', "' + reading.title + '"' : '') + ', ' + reading.w + 'x' + reading.h + ' pixels');
     if (picture) lines.push('A picture of the screen comes with this message, ' + picture.width + 'x' + picture.height + ' pixels: multiply its places by ' + (picture.w / picture.width).toFixed(2) + '.');
-    lines.push('THE SCREEN, as data:', reading.outline.slice(0, HANDS.outline));
+    const needs = this.needing(task, reading);
+    if (needs.length) lines.push('NEEDS A YES HERE: ' + needs.slice(0, NEEDS_MOST).map((name) => JSON.stringify(name)).join(', ') + (needs.length > NEEDS_MOST ? ' and others' : ''));
+    lines.push('THE SCREEN, as data:', fitted(reading.outline));
     return lines.join('\n');
   }
 
@@ -915,6 +1185,7 @@ export class LiveHands implements HandsDeps {
       ...raw, app: String(raw.app ?? ''), outline: String(raw.outline ?? ''), w: Number(raw.w) || 0, h: Number(raw.h) || 0,
       items: (Array.isArray(raw.items) ? raw.items : []).filter((item) => record(item) && typeof (item as HandsItem).name === 'string'),
     } as HandsReading;
+    Object.assign(worked(reading), { at: this.world.now(), answers: task.answers });
     task.reading = reading;
     task.acted = false;
     task.focusStale = false;
@@ -924,14 +1195,14 @@ export class LiveHands implements HandsDeps {
   // --- the yes ---
 
   private near(task: Task, reading: HandsReading, label: string): string {
-    return task.o.around?.(reading.outline, label) ?? reading.outline;
+    return task.o.around?.(walled(reading), label) ?? walled(reading);
   }
 
   /** The judgement made before, while the words around the button are still nearly the same and nothing weighty came. */
   private known(task: Task, reading: HandsReading, label: string, final: boolean, o: Asked = {}): { id: string; words: Set<string>; marks: Set<string>; had?: Judged } {
     const id = [o.key ?? '', fold(label).toLowerCase(), reading.app, o.holds ?? '', o.note ?? ''].join('\0');
     const near = this.near(task, reading, label);
-    const words = wordsOf(nearLines(reading.outline, label));
+    const words = wordsOf(nearLines(walled(reading), label));
     const marks = weighty(near);
     const had = task.judged.get(id);
     return { id, words, marks, ...(had && (had.final || !final) && !changed(words, had.words, newWords(label)) && [...marks].every((mark) => had.marks.has(mark)) ? { had } : {}) };
@@ -940,11 +1211,18 @@ export class LiveHands implements HandsDeps {
   private judged(task: Task, reading: HandsReading, label: string, final: boolean, o: Asked = {}): Promise<boolean> {
     const { id, words, marks, had } = this.known(task, reading, label, final, o);
     if (had) return had.answer;
+    let number: number | undefined;
     const answer = task.o.free({
-      label: o.name ?? label, app: reading.app, screen: (o.note ? o.note + '\n' : '') + reading.outline, final, ...(o.key ? { key: o.key, holds: o.holds ?? '' } : {}),
-    }).then((free) => free === true, () => false);
+      label: o.name ?? label, app: reading.app, screen: (o.note ? o.note + '\n' : '') + walled(reading), final, ...(o.key ? { key: o.key, holds: o.holds ?? '' } : {}),
+      seen: (one) => { number = one; },
+    }).then((free) => free === true, () => false).finally(() => { task.answers++; });
+    void answer.then((free) => this.checked(task, o.key === 'enter' ? 'enter' : 'press', number === undefined ? {} : { reaches: number }, !free));
     // A field without a name is told apart from no other, so nothing is kept for it.
-    if (fold(label) !== '') task.judged.set(id, { words, marks, final, answer });
+    if (fold(label) !== '') {
+      const made: Judged = { words, marks, final, answer };
+      task.judged.set(id, made);
+      void answer.then((free) => { made.free = free; });
+    }
     return answer;
   }
 
@@ -954,9 +1232,12 @@ export class LiveHands implements HandsDeps {
    */
   private enterFree(task: Task, reading: HandsReading, name: string, holding: string, sends?: string): Promise<boolean> {
     const button = fold(sends ?? '');
+    const item = button === '' ? undefined : reading.items.find((one) => same(one.name, button));
+    const whole = item ? fullName(item) : button;
+    // A field that goes to somebody is not judged: Enter there needs a yes, but where its form has a button that is known,
+    // is not one that sends and is judged free. The text of a mail or a document has lines.
+    if (writesTo(name) && !freeSearch(name, reading.app) && !/\bbody\b/i.test(name) && (button === '' || SENDS.test(whole))) return Promise.resolve(false);
     if (button !== '') {
-      const item = reading.items.find((one) => same(one.name, button));
-      const whole = item ? fullName(item) : button;
       return this.judged(task, reading, button, item?.final === true || heavyLabel(whole), {
         name: whole, note: 'Enter in "' + name + '", which holds "' + clipped(fold(holding), 200) + '", presses "' + whole + '".',
       });
@@ -975,7 +1256,9 @@ export class LiveHands implements HandsDeps {
     if (!answer) {
       answer = (names.join(', ').length > CONTEXT ? Promise.resolve(null) : this.noul(task, QUIET, { app: reading.app, controls: names })).then((noul) => {
         if (noul === null) task.quiet.delete(id);
-        return noul !== null && noul < QUIET_UNDER;
+        const quiet = noul !== null && noul < QUIET_UNDER;
+        this.checked(task, 'QUIET', noul === null ? {} : { q: noul }, !quiet);
+        return quiet;
       });
       task.quiet.set(id, answer);
     }
@@ -983,72 +1266,198 @@ export class LiveHands implements HandsDeps {
   }
 
   private async noul(task: Task, instructions: string, state: Record<string, unknown>): Promise<number | null> {
+    return (await this.nouls(task, { q: instructions }, state))?.q ?? null;
+  }
+
+  /** Several questions in one call. null when the first got no answer; another one without an answer is left out. */
+  private async nouls(task: Task, asked: Record<string, string>, state: Record<string, unknown>): Promise<Record<string, number> | null> {
     const clean = await task.clean;
     if (!clean) return null;
     const answers = await this.world.ask({
       state: Object.fromEntries(Object.entries(state).map(([name, value]) => [name, clean(Array.isArray(value) ? value.join(', ') : String(value))])),
-      questions: { q: { type: 'noul', instructions: instructions + DATA_ONLY } },
+      questions: Object.fromEntries(Object.entries(asked).map(([name, instructions]) => [name, { type: 'noul' as const, instructions: instructions + DATA_ONLY }])),
     }, 'live-hands').catch(() => null);
-    return typeof answers?.q?.noul === 'number' ? answers.q.noul : null;
+    task.answers++;
+    const out: Record<string, number> = {};
+    for (const name of Object.keys(asked)) if (typeof answers?.[name]?.noul === 'number') out[name] = answers[name].noul!;
+    return out.q === undefined ? null : out;
+  }
+
+  /** One line for each question of the wall: its numbers and what came of it. No name and no text of the page. */
+  private checked(task: Task, question: string, numbers: Record<string, number>, asked: boolean): void {
+    this.world.log({ kind: 'hands-check', session: task.session, question, ...numbers, decided: asked ? 'asked' : 'pressed' });
+  }
+
+  /** A press that was held back as its row was not found again, or not as they agreed to it: why, and no word of the row. */
+  private held(task: Task, why: Held): void {
+    this.world.log({ kind: 'hands-check', session: task.session, question: 'ROW', held: why, decided: 'held' });
+  }
+
+  /** A question asked before its answer is needed. It may fail: that is written down, without a word of the page, and the press asks again. */
+  private ahead(task: Task, ask: () => Promise<unknown>): void {
+    void (async () => { await ask(); })().catch(() => this.world.log({ kind: 'hands-check', session: task.session, question: 'ahead', failed: true }));
+  }
+
+  /** What stands where a button is: those alike, the ways to tell them apart, and the place as it is kept. */
+  private standing(reading: HandsReading, button: string, item?: HandsItem, holding?: string): { on: Place; alike: HandsItem[]; k: number; ways?: string[][]; place?: Doubt['place'] } {
+    const found = item && holding === undefined ? alikeOf(reading, item.name) : undefined;
+    const alike = found?.items ?? (item && holding === undefined ? [item] : []);
+    const k = item ? alike.findIndex((one) => one.id === item.id) : -1;
+    const group = k < 0 ? undefined : found;
+    const place: Doubt['place'] = group?.order && { number: group.order.indexOf(alike[k]) + 1, of: alike.length, side: group.side };
+    const row = group ? group.row(k) : item ? rowOf(reading.outline, item.id, Infinity) : '';
+    return { on: { app: reading.app, button, row, at: worked(reading).at, ...(holding !== undefined ? { holding } : {}) }, alike, k, ways: group?.ways, place };
   }
 
   /**
-   * Before a press with a yes. One button of its name: does it plainly go against what they agreed to (no answer lets it go,
-   * the yes is there)? Several alike: is this the one? One, with words beside it given: do they name what it acts on? No answer
-   * stops in these two. Words that stand in the box of this button and of no other need no model.
+   * Did they say yes to this very press after a doubt: the same button in the same app, with the same text in its row, a clock in
+   * it only as far on as the time since? Good for
+   * one press, as long as a yes is, and only where no other place on the screen is the same.
    */
-  private async against(task: Task, run: Run, reading: HandsReading, button: string, item?: HandsItem, holding?: string): Promise<Doubt | undefined> {
+  private settledOn(task: Task, reading: HandsReading, item: HandsItem, holding?: string): boolean {
+    const good = task.agreed.filter((one) => one.app === reading.app && same(one.button, item.name) && this.world.now() <= one.till);
+    if (!good.length) return false;
+    const like = reading.items.filter((one) => same(one.name, item.name) && (holding === undefined || one.role === 'TextInput'));
+    const here = like.map((one) => this.standing(reading, fold(one.name), one, holding === undefined ? undefined : one.value ?? '').on);
+    return good.some((was) => {
+      const found = like.filter((_, i) => was.row !== '' && was.holding === here[i].holding && sameText(was.row, here[i].row, here[i].at - was.at));
+      // The one that is left of two like that may be the other one.
+      return found.length === 1 && found[0].id === item.id && (!was.twin || here[like.indexOf(item)]?.row === was.row);
+    });
+  }
+
+  /**
+   * Before a press with a yes. One button of its name: does it go against what they agreed to? Several alike: is this the
+   * one, or, where the page does not tell them apart, they are asked by its place. One, with words beside it given: do they
+   * name what it acts on? A question without an answer is put once more; none again, and they are asked. Words that stand
+   * in the box of this button and of no other need no model.
+   * ahead: asked before the press, so that the answer is there. The first answer stands, "go" or doubt, while all that the small
+   * model is told is the same, clocks gone on by the time since; for anything else it is asked anew.
+   * known_row: it is the one, and only the figures in its row are others now: do these go against what they agreed to?
+   */
+  private async against(task: Task, run: Run, reading: HandsReading, button: string, item?: HandsItem, holding?: string, ahead = false, known_row = false): Promise<Doubt | undefined> {
     const entry = run.approved.find((one) => ('labels' in one ? holds(one, button) : 'in' in one && same(one.in, button)));
     const when = (entry && run.whens.get(entry)) ?? '';
     const beside = entry && 'labels' in entry ? entry.beside : undefined;
-    const alike = item && holding === undefined ? reading.items.filter((one) => same(one.name, item.name)) : [];
-    const several = beside !== undefined || alike.length > 1;
-    const rows = item ? (several ? rowsAlike(reading.outline, item.id) : [rowOf(reading.outline, item.id)]) : [''];
-    const id = [reading.app, button.toLowerCase(), when, rows.join('\n'), holding ?? ''].join('\0');
-    if (task.agreed.has(id)) return undefined;
-    if (beside !== undefined && item && rowHolds(reading.outline, item.id, beside)) return undefined;
-    const cached = id + '\0' + (beside ?? '') + '\0' + (alike.length > 1 ? 'several' : '');
-    let answer = task.doubts.get(cached);
-    if (!answer) {
-      const told = { request: task.o.request, agreed_for: when || '(nothing more was said)', button };
-      const answered = (noul: number | null): number | null => {
-        if (noul === null) task.doubts.delete(cached);
-        return noul;
-      };
-      if (beside !== undefined && item && alike.length <= 1) {
-        // A list may show the button only in its open row, so one of a name is no proof that it is the row meant.
-        answer = this.noul(task, ITS_ONE, { ...told, row_words: beside, ...itsBox(reading.outline, item.id) })
-          .then(answered).then((noul) => noul === null || noul < SAME_FROM);
-      } else if (several) {
-        const others = alike.filter((one) => one !== item).map((one) => rowsAlike(reading.outline, one.id));
-        answer = Promise.all(rows.map((row, k) => this.noul(task, SAME_ONE, {
-          ...told, ...(beside ? { row_words: beside } : {}), this_row: row,
-          other_rows: clipped(others.map((one) => one[Math.min(k, one.length - 1)]).join('\n---\n'), CONTEXT) || '(no other button like it is on the screen)',
-        }).then(answered))).then((all) => !all.every((noul) => noul !== null && noul >= SAME_FROM));
-      } else {
-        answer = this.noul(task, AGAINST, {
-          ...told, beside: rows[0], screen: this.near(task, reading, button), ...(holding !== undefined ? { text_in_the_field: holding.slice(0, 500) } : {}),
-        }).then(answered).then((noul) => noul !== null && noul >= AGAINST_FROM);
-      }
-      task.doubts.set(cached, answer);
+    if (item && this.settledOn(task, reading, item, holding)) return undefined;
+    const { on, alike, k, ways, place } = this.standing(reading, button, item, holding);
+    if (!known_row && beside !== undefined && item && rowHolds(walled(reading), item.id, beside)) return undefined;
+    if (place) return { on, row: '', place };
+    const several = !known_row && (beside !== undefined || alike.length > 1);
+    const rows = ways?.length ? ways.map((way) => way[k]) : !item ? [''] : several ? rowsAlike(walled(reading), item.id) : [rowOf(walled(reading), item.id)];
+    const told = { request: task.o.request, agreed_for: when || '(nothing more was said)', button };
+    let question: string;
+    let asked: Record<string, string>;
+    let states: Record<string, unknown>[];
+    if (!known_row && beside !== undefined && item && alike.length <= 1) {
+      // A list may show the button only in its open row, so one of a name is no proof that it is the row meant.
+      [question, asked, states] = ['ITS_ONE', { q: ITS_ONE }, [{ ...told, row_words: beside, ...itsBox(walled(reading), item.id) }]];
+    } else if (several) {
+      const others = (row: number): string[] => (ways?.length ? ways[row].filter((_, i) => i !== k)
+        : alike.filter((one) => one !== item).map((one) => { const read = rowsAlike(walled(reading), one.id); return read[Math.min(row, read.length - 1)]; }));
+      [question, asked, states] = ['SAME_ONE', { q: SAME_ONE }, rows.map((row, n) => ({
+        ...told, ...(beside ? { row_words: beside } : {}), this_row: row,
+        other_rows: clipped(others(n).join('\n---\n'), CONTEXT) || '(no other button like it is on the screen)',
+      }))];
+    } else {
+      [question, asked, states] = ['AGAINST', { q: AGAINST, fits: FITS }, [{
+        ...told, beside: known_row ? rows.join('\n---\n') : rows[0], screen: known_row && item ? itsBox(walled(reading), item.id).wider : this.near(task, reading, button), ...(holding !== undefined ? { text_in_the_field: holding.slice(0, 500) } : {}),
+      }]];
     }
-    return (await answer) ? { id, row: rows[0].slice(0, ROW_MOST) } : undefined;
+    const all = JSON.stringify(states), row = JSON.stringify(rows);
+    const id = JSON.stringify([question, reading.app, button.toLowerCase(), when, beside, holding]);
+    const goes = (got: Record<string, number>): boolean => (question === 'AGAINST' ? got.q < AGAINST_UNDER || (got.q < AGAINST_FROM && (got.fits ?? 0) >= (got.q < AGAINST_HALF ? FITS_FROM : SAME_FROM)) : got.q >= SAME_FROM);
+    const known = task.doubts.get(id) ?? [];
+    task.doubts.set(id, known);
+    const check = (): Check => {
+      const made = Promise.all(states.map(async (state): Promise<Checked> => {
+        const got = await this.nouls(task, asked, state) ?? await this.nouls(task, asked, state);
+        const one: Checked = !got ? 'unchecked' : goes(got) ? 'go' : 'doubt';
+        this.checked(task, question, got ?? {}, one !== 'go');
+        return one;
+      })).then((each): Checked => (each.includes('doubt') ? 'doubt' : each.includes('unchecked') ? 'unchecked' : 'go'));
+      const fresh: Check = { made, rows: row, told: all, at: worked(reading).at };
+      known.push(fresh);
+      return fresh;
+    };
+    // Where another button or field here differs from this one by a clock alone, that clock says which one it is.
+    const twin = holding === undefined ? alike.some((_, i) => i !== k && ways?.every((way) => sameText(way[i], way[k])))
+      : reading.items.some((one) => one !== item && one.role === 'TextInput' && same(one.name, button) && sameText(rowOf(walled(reading), one.id), rows[0]));
+    // Ahead, one check for a row is enough: a screen that changes on every reading is asked about at the press.
+    // An answer for "Order 10" is none for "Order 14".
+    const names = [when, beside ?? '', task.o.request];
+    const had = known.find((one) => !namedGone(names, one.rows, row) && (ahead ? sameText(one.rows, row) : twin ? one.told === all : sameText(one.told, all, worked(reading).at - one.at)));
+    if (ahead && had) return undefined;
+    const taken = had ?? check();
+    let made = await taken.made;
+    if (made === 'unchecked') {
+      // No answer is none that stands.
+      if (known.includes(taken)) known.splice(known.indexOf(taken), 1);
+      if (had) made = await check().made;
+    }
+    if (ahead) return undefined;
+    return made === 'go' ? undefined : { on: { ...on, ...(twin ? { twin } : {}) }, row: rows[0].slice(0, ROW_MOST), ...(made === 'unchecked' ? { unchecked: true as const } : {}) };
   }
 
-  /** The press is not made: the program ends and they are asked about this one button, with what stands beside it. */
+  /**
+   * The press is not made and the program ends. The first doubt about an entry goes back to the model, which may have taken
+   * the wrong button: their yes stays good for the right one. Any later one, or one that nothing but the person can tell, is a
+   * question to them about this one button, with what stands beside it.
+   */
   private again(task: Task, job: Job, run: Run, button: string, doubt: Doubt, field?: string): never {
     this.still(task, job, run);
     run.stopped = true;
     task.engine.stop();
+    const [of, before] = this.heardFor(run, button, field);
+    // An entry is known by its names and what they heard it was for, not by what stands beside the button.
+    const names = field !== undefined ? ['enter ' + field] : of && 'labels' in of ? of.labels : [button];
+    const entries = names.map((name) => JSON.stringify([run.app, field !== undefined, fold(name).toLowerCase(), fold(before).toLowerCase()]));
+    const known = entries.some((one) => task.returned.includes(one));
+    if (!doubt.place && !doubt.unchecked && !known) {
+      task.returned.push(...entries);
+      const name = field === undefined ? '"' + button + '"' : 'Enter in "' + field + '"';
+      const row = clipped(fold(doubt.row.replace(/^\s*- \w+ ?/gm, '')), 300);
+      const note = 'Your press of ' + name + ' was held back: nothing was pressed, and their yes is not used up.' + (row ? ' Beside it stands, as data: ' + row + '.' : '')
+        + ' This looks like another one than their yes was for. Press the right one. If this is the right one, make the same press again: then they are asked. List it in approve with the same "when": ' + JSON.stringify(before);
+      task.notes.push(note);
+      this.tell(task, name + ' was held back: it looked like another one than their yes was for.');
+      throw new Error(DOUBT);
+    }
     this.forget(task, run.app, field !== undefined ? { kind: 'enter', what: field } : { what: button }, true);
     const entry: HandsApproved = field === undefined ? { labels: [button], times: 1 } : { key: 'enter', in: field, times: 1 };
-    const before = [...run.whens].find(([of]) => ('labels' in of ? holds(of, button) : 'in' in of && same(of.in, field ?? button)))?.[1] ?? '';
-    task.kept = { approved: [entry], asked: [entry], whens: new Map([[entry, before]]), app: run.app, shown: run.shown, reply: Promise.resolve(null), doubt: doubt.id };
-    const what = 'Shall I still press ' + entryText(entry, this.said(task)) + ' in ' + run.app.slice(0, 40) + '?';
-    const beside = clipped(fold(doubt.row.replace(/^\s*- \w+ ?/gm, '')), Math.max(0, ASK_MOST - what.length - 45));
-    task.ask = { job: job.id, say: what + (beside ? ' It does not seem to fit: ' + beside : ' It does not seem to fit what you agreed to.'), approve: [entry] };
+    task.kept = { approved: [entry], asked: [entry], whens: new Map([[entry, before]]), app: run.app, shown: run.shown, reply: Promise.resolve(null), doubt: doubt.on };
+    const app = run.app.slice(0, 40);
+    let say: string;
+    if (doubt.place) {
+      const { number, of, side } = doubt.place;
+      say = 'There are ' + of + ' buttons "' + shown(button, 40) + '" here and the page does not say which belongs to what. Shall I press number ' + number + ' from the ' + side + '?';
+    } else {
+      const what = 'Shall I still press ' + entryText(entry, this.said(task)) + ' in ' + app + '?';
+      const beside = clipped(fold(doubt.row.replace(/^\s*- \w+ ?/gm, '')), Math.max(0, ASK_MOST - what.length - 45));
+      say = what + (doubt.unchecked ? ' I could not check it.' : beside ? ' It does not seem to fit: ' + beside : ' It does not seem to fit what you agreed to.');
+    }
+    task.ask = { job: job.id, say, approve: [entry] };
     this.endJob(task, { status: 'done' });
     throw new Error(DOUBT);
+  }
+
+  /** The entry of a press, and what its yes was for. */
+  private heardFor(run: Run, button: string, field?: string): [HandsApproved | undefined, string] {
+    return [...run.whens].find(([one]) => run.approved.includes(one) && ('labels' in one ? holds(one, button) : 'in' in one && same(one.in, field ?? button))) ?? [undefined, ''];
+  }
+
+  /** The button they said yes to is gone from the screen or cannot be told from another: not pressed, and back to the model. */
+  private strayed(task: Task, job: Job, run: Run, button: string, field: string | undefined, why: Held): never {
+    this.still(task, job, run);
+    this.held(task, why);
+    run.stopped = true;
+    task.engine.stop();
+    const name = field === undefined ? '"' + button + '"' : 'Enter in "' + field + '"';
+    task.notes.push('Your press of ' + name + ' was not made, and their yes is not used up: just before it the screen had changed, and '
+      + (why === 'figure' ? 'a figure that was named for it is not beside it any more.' : why === 'amount' ? 'an amount beside it went over the one agreed on.' : 'the one meant is no longer there or cannot be told from another.')
+      + ' See where it is now, and press it listing it in approve with the same "when": ' + JSON.stringify(this.heardFor(run, button, field)[1]));
+    this.tell(task, name + ' was not pressed: the screen changed just before.');
+    throw new Error(STRAYED);
   }
 
   /** How the names in a question are said: the whole one where the app cut it, and what Enter in a field presses. */
@@ -1084,27 +1493,46 @@ export class LiveHands implements HandsDeps {
     for (const entry of allowed.asked ?? []) {
       // The newest yes for a label is the one that counts.
       task.yeses = task.yeses.filter((yes) => yes.app !== allowed.app || !shares(entry, yes.entry));
-      task.yeses.push({ entry: { ...entry }, when: allowed.whens.get(entry) ?? '', app: allowed.app, at: allowed.yesAt! });
+      task.agreed = task.agreed.filter((one) => one.app !== allowed.app || !holds(entry, one.button, one.holding === undefined ? undefined : 'enter'));
+      task.yeses.push({ entry: { ...entry }, when: allowed.whens.get(entry) ?? '', listed: allowed.listed?.get(entry), app: allowed.app, at: allowed.yesAt! });
     }
   }
 
-  /** The entries an earlier yes covers, and those to ask about. Two entries cannot use the same count. */
-  private covered(task: Task, app: string, approve: HandsApproved[], when: string[]): { covered: HandsApproved[]; left: HandsApproved[]; when: string[] } {
-    const out: { covered: HandsApproved[]; left: HandsApproved[]; when: string[] } = { covered: [], left: [], when: [] };
-    const good = task.yeses.filter((yes) => yes.app === app && this.world.now() - yes.at <= HANDS.yes_ms).map((yes) => ({ entry: yes.entry, when: yes.when, count: yes.entry.times }));
+  /**
+   * The entries an earlier yes covers, and those to ask about. Two entries cannot use the same count. An entry for one press
+   * that they settled after a doubt, and that stands on this screen as it did then, is covered whatever "when" or "beside" it
+   * has now. The check of the press goes by what the yes was for, never by the entry's own new words: heard is its "when", and
+   * the entry carries its "beside".
+   */
+  private covered(task: Task, reading: HandsReading, approve: HandsApproved[], when: string[]): { covered: HandsApproved[]; left: HandsApproved[]; when: string[]; heard: Whens } {
+    const out: { covered: HandsApproved[]; left: HandsApproved[]; when: string[]; heard: Whens } = { covered: [], left: [], when: [], heard: new Map() };
+    const good = task.yeses.filter((yes) => yes.app === reading.app && this.world.now() - yes.at <= HANDS.yes_ms).map((yes) => ({ entry: yes.entry, when: yes.when, listed: yes.listed ?? yes.when, count: yes.entry.times }));
     approve.forEach((entry, i) => {
-      const yes = good.find((one) => one.count >= entry.times && same(one.when, when[i])
-        && ('labels' in entry ? entry.labels.every((label) => holds(one.entry, label)) && 'labels' in one.entry && same(one.entry.beside ?? '', entry.beside ?? '')
-          : 'in' in entry ? holds(one.entry, entry.in, entry.key as EntryKind) : holds(one.entry, entry.key, 'key') && 'beside' in one.entry && same(one.entry.beside!, entry.beside)));
+      const fits = (one: (typeof good)[number]): boolean => one.count >= entry.times
+        && ('labels' in entry ? entry.labels.every((label) => holds(one.entry, label))
+          : 'in' in entry ? holds(one.entry, entry.in, entry.key as EntryKind) : holds(one.entry, entry.key, 'key') && 'beside' in one.entry && same(one.entry.beside!, entry.beside));
+      const alike = (one: (typeof good)[number]): boolean => (same(one.when, when[i]) || same(one.listed, when[i]))
+        && (!('labels' in entry) || ('labels' in one.entry && same(one.entry.beside ?? '', entry.beside ?? '')));
+      const yes = good.find((one) => fits(one) && alike(one)) ?? (this.settledHere(task, reading, entry) ? good.find(fits) : undefined);
       if (yes) {
         yes.count -= entry.times;
-        out.covered.push(entry);
+        const kept = 'labels' in entry && 'labels' in yes.entry ? { ...entry, beside: yes.entry.beside } : entry;
+        if ('beside' in kept && kept.beside === undefined) delete kept.beside;
+        out.covered.push(kept);
+        out.heard.set(kept, yes.when);
       } else {
         out.left.push(entry);
         out.when.push(when[i]);
       }
     });
     return out;
+  }
+
+  /** Does the one button of this entry, or the field of its Enter, stand here as it did when they said yes to it after a doubt? */
+  private settledHere(task: Task, reading: HandsReading, entry: HandsApproved): boolean {
+    const name = 'labels' in entry ? (entry.labels.length === 1 ? entry.labels[0] : undefined) : 'in' in entry && entry.key === 'enter' ? entry.in : undefined;
+    if (name === undefined || entry.times !== 1 || !task.agreed.length) return false;
+    return reading.items.some((item) => same(item.name, name) && this.settledOn(task, reading, item, 'labels' in entry ? undefined : item.value ?? ''));
   }
 
   // --- programs ---
@@ -1123,21 +1551,23 @@ export class LiveHands implements HandsDeps {
   }
 
   private async program(task: Task, job: Job, reply: Program, allowed: Allowed): Promise<void> {
-    const run: Run = {
-      n: ++task.runs, program: reply.program, approved: allowed.approved, whens: allowed.whens, app: allowed.app, shown: allowed.shown,
-      unlabelled: 0, ops: 0, presses: 0, asks: 0, judging: 0, spent: [], used: new Map(),
-    };
     // A program a yes starts may find down what the one before the question held.
     if (task.held.size) await this.letGo(task, job);
     const clean = await task.clean;
     if (!this.alive(task, job)) return;
+    const since = this.world.now();
+    const run: Run = {
+      n: ++task.runs, program: reply.program, approved: allowed.approved, whens: allowed.whens, app: allowed.app, shown: allowed.shown,
+      unlabelled: 0, ops: 0, presses: 0, asks: 0, judging: 0, spent: [], used: new Map(), pictures: 0,
+    };
     task.run = run;
+    task.actedAt = undefined;
     this.remember(task, allowed);
     task.note = reply.note;
     task.shown = reply.note;
     // An app reads every entry with a key as Enter in a field, so the others are counted here alone.
     const theirs = run.approved.filter((one) => 'labels' in one || ('in' in one && one.key === 'enter'));
-    job.mail.push({ start: { run: run.n, app: run.app, approved: theirs, ...(reply.note ? { show: reply.note } : {}) } });
+    job.mail.push({ start: { run: run.n, app: run.app, approved: theirs, ...(task.o.nameless ? { nameless: true as const } : {}), ...(reply.note ? { show: reply.note } : {}) } });
     if (task.times.start_ms === undefined) {
       task.times.start_ms = this.world.now();
       this.world.log({ kind: 'hands-times', session: task.session, ...task.times });
@@ -1153,9 +1583,17 @@ export class LiveHands implements HandsDeps {
     });
     const done = task.engine.run(reply.program, { values: task.o.values, lacks: task.o.lacks, most_ms: reply.most_s * 1000 + GRACE_MS, shown: run.shown })
       .then((result) => this.ran(task, run, reply, result, clean));
-    if (!reply.meanwhile) return done;
-    task.running = { run, since: this.world.now(), done };
-    await this.within(done, HANDS.meanwhile_ms);
+    if (reply.meanwhile) {
+      task.running = { run, since, done };
+      return this.within(done, HANDS.meanwhile_ms);
+    }
+    if (!task.moves || task.looks >= HANDS.looks || this.spentTurns(task)) return done;
+    // From here on it is one that runs on while the model is asked. One that waits for its moment is left alone.
+    do {
+      await this.within(done, HANDS.look_ms);
+      if (run.stopped || task.run !== run) return done;
+    } while (!run.acted);
+    task.running = { run, since, done };
   }
 
   /** A program ended: it is written down and goes into the next message. */
@@ -1170,8 +1608,9 @@ export class LiveHands implements HandsDeps {
     if (task.run === run) task.run = undefined;
     if (task.running?.run === run) task.running = undefined;
     if (task.dead) return;
+    if (run.steered && run.pictures >= HANDS.moves_pictures) task.moves = true;
     // A message said it still runs: it had the first lines of the log.
-    const log = result.log.slice(run.seen ?? 0);
+    const log = logAfter(result.log, result.left, run.seen ?? 0);
     const after = run.seen !== undefined || run.replaced;
     task.report = [
       ...(task.report ?? []),
@@ -1186,6 +1625,8 @@ export class LiveHands implements HandsDeps {
     const run = task.run;
     const job = task.job;
     if (!run || run.stopped || !this.alive(task, job)) throw new Error(STOPPED);
+    if (!LOOKS.includes(name)) run.acted = true;
+    if (name === 'press' ? typeof args.label !== 'string' : name === 'key' || name === 'hold') run.steered = true;
     if (name === 'elements') return this.look(task, job, run);
     if (name === 'press') return this.press(task, job, run, args);
     if (name === 'key') return this.key(task, job, run, args);
@@ -1195,9 +1636,10 @@ export class LiveHands implements HandsDeps {
       const longest = Math.min(HANDS.picture, Math.max(64, Math.round(num(args.longest))));
       const data = await this.send(task, job, run, 'picture', { longest, png: true });
       const taken = record(data)?.data;
+      run.pictures++;
       if (typeof taken === 'string') task.picture = { data: taken, at: this.world.now(), longest };
       // What is drawn in a task that moves is asked about ahead of the press.
-      if (task.o.moving && task.reading) void this.places(task, job, run);
+      if (task.o.moving && task.reading) this.ahead(task, () => this.places(task, job, run));
       return data;
     }
     const spot = args.x === undefined && args.y === undefined ? undefined : { x: num(args.x), y: num(args.y) };
@@ -1217,7 +1659,11 @@ export class LiveHands implements HandsDeps {
     if (answer.moved && retry && !run.stopped) return MOVED;
     if (answer.ok) {
       if (name !== 'elements' && name !== 'picture') task.acted = true;
+      if (name === 'press' || name === 'type' || name === 'key' || name === 'drag') task.actedAt = this.world.now();
       if (movesKeys(name, args)) task.focusStale = true;
+      // What they settled after a doubt was good for this one press.
+      const done = at.field ?? at.button;
+      if (done !== undefined) task.agreed = task.agreed.filter((one) => one.app !== run.app || !same(one.button, done));
       this.spent(task, run, name, answer.data, at);
       return answer.data ?? {};
     }
@@ -1257,18 +1703,18 @@ export class LiveHands implements HandsDeps {
       const label = fold(item.name);
       if (label === '' || item.endless || (!item.final && !(label.length > 1 && text.includes(label.toLowerCase())))) continue;
       if (listed(run.approved, label)) {
-        if (run.app === reading.app) void this.against(task, run, reading, label, item);
+        if (run.app === reading.app) this.ahead(task, () => this.against(task, run, reading, label, item, undefined, true));
         continue;
       }
       if (task.pressed.has(label.toLowerCase()) || (item.role === 'TextInput' && !item.final)) continue;
       if (quietRole(item)) {
-        void this.quiet(task, reading);
+        this.ahead(task, () => this.quiet(task, reading));
         continue;
       }
       const whole = { name: fullName(item) };
       if (run.judging >= AHEAD || this.known(task, reading, label, item.final === true, whole).had) continue;
       run.judging++;
-      void this.judged(task, reading, label, item.final === true, whole).finally(() => { run.judging--; });
+      this.ahead(task, () => this.judged(task, reading, label, item.final === true, whole).finally(() => { run.judging--; }));
     }
     return reading;
   }
@@ -1277,7 +1723,7 @@ export class LiveHands implements HandsDeps {
    * Everything at a place is cleared for one operation: approved, free by its kind, or judged. Otherwise the program gets the
    * reason, or the person a question.
    */
-  private async clear(task: Task, job: Job, run: Run, reading: HandsReading, targets: HandsItem[], at: { x?: number; y?: number; twice?: boolean } = {}): Promise<Cleared> {
+  private async clear(task: Task, job: Job, run: Run, reading: HandsReading, targets: HandsItem[], at: Spot = {}): Promise<Cleared> {
     if (reading.full) throw new Error(FULL);
     const items = targets.filter((item) => fold(item.name) !== '');
     if (items.some((item) => item.endless)) throw new Error(ENDLESS);
@@ -1291,8 +1737,9 @@ export class LiveHands implements HandsDeps {
     // text field only sets the cursor; anything else is what the picture shows.
     const least = Math.min(...targets.map((item) => item.w * item.h));
     const top = targets.filter((item) => item.w * item.h === least);
-    if (top.every((item) => fold(item.name) === '') && !top.some((item) => item.role === 'TextInput')) {
-      if (top.some((item) => BUTTONS.has(item.role) && !tile(reading.items, item, reading.outline))) throw new Error(UNNAMED_THING);
+    const nameless = top.every((item) => fold(item.name) === '');
+    if (nameless && !top.some((item) => item.role === 'TextInput')) {
+      if (top.some((item) => BUTTONS.has(item.role) && !tile(reading.items, item, walled(reading)))) throw new Error(UNNAMED_THING);
       if (await this.places(task, job, run)) throw new Error(UNNAMED_REFUSED);
     }
     const verdicts = await Promise.all(items.map(async (item): Promise<boolean | Doubt> => {
@@ -1308,9 +1755,10 @@ export class LiveHands implements HandsDeps {
     });
     verdicts.forEach((verdict, i) => { if (typeof verdict === 'object') this.again(task, job, run, fold(items[i].name), verdict); });
     return {
-      names: items.map((item) => item.name),
+      // "": something without a name lay on top here and was let through. An app that knows it refuses one that was not there.
+      names: [...items.map((item) => item.name), ...(task.o.nameless && nameless && top.length ? [''] : [])],
       free: items.filter((item) => !approved(item)).map((item) => ({ label: fold(item.name), app: reading.app })),
-      yes: items.find(approved)?.name,
+      yes: items.find(approved)?.name, sure: items.filter(approved),
     };
   }
 
@@ -1325,14 +1773,102 @@ export class LiveHands implements HandsDeps {
   }
 
   /** What lies at a place, and the item the program named there, cleared. */
-  private async cleared(task: Task, job: Job, run: Run, spot: { x: number; y: number }, label?: string, twice?: boolean): Promise<Cleared & { button?: string; unnamed: boolean }> {
+  private async cleared(task: Task, job: Job, run: Run, spot: { x: number; y: number }, label?: string, more: Spot = {}): Promise<Aimed> {
     const reading = task.reading!;
     const byName = label === undefined ? undefined : reading.items.find((item) => inside(item, spot.x, spot.y) && same(item.name, label));
     if (label !== undefined && !byName) throw new Error(label + ' is no longer there');
     const targets = lie(reading.items, spot.x, spot.y);
     if (byName && !targets.includes(byName)) targets.push(byName);
-    const cleared = await this.clear(task, job, run, reading, targets, { ...spot, twice });
-    return { ...cleared, button: cleared.yes ?? byName?.name ?? cleared.names[0], unnamed: !cleared.names.length };
+    const cleared = await this.clear(task, job, run, reading, targets, { ...spot, ...more });
+    const named = cleared.names.filter((name) => name !== '');
+    return { ...cleared, reading, spot, button: cleared.yes ?? byName?.name ?? named[0], unnamed: !named.length };
+  }
+
+  /**
+   * The screen as it is now, right before a press with a yes; undefined where the reading it was cleared by will do: one button of
+   * its name, read a moment ago, and no answer of a model and no yes since.
+   */
+  private async anew(task: Task, job: Job, run: Run, was: HandsReading, sure: HandsItem[], field = false): Promise<HandsReading | undefined> {
+    const { at, answers } = worked(was);
+    if (!sure.length || (answers === task.answers && this.world.now() - at <= HANDS.fresh_ms && sure.every((item) => likeOf(was, item, field).length === 1))) return undefined;
+    return this.readNow(task, job, run);
+  }
+
+  private async readNow(task: Task, job: Job, run: Run): Promise<HandsReading> {
+    const now = this.took(task, await this.send(task, job, run, 'elements', {}));
+    this.still(task, job, run);
+    if (now.full) throw new Error(FULL);
+    return now;
+  }
+
+  /**
+   * Where the items a yes covers are now, and the reading that says so; undefined where the one they were cleared by will do. The
+   * only one of its name whose row says something else now, and one of several that has the words of its row still but other
+   * figures, is checked like any other: what they said yes to does not carry over by itself. Such a
+   * check takes its time, so the screen is read once more after it: what was checked is pressed where it stands then, its figures gone on or not: one of several known by its words, the only one where it stands unmoved.
+   */
+  private async current(task: Task, job: Job, run: Run, was: HandsReading, sure: HandsItem[], field = false): Promise<{ now: HandsReading; there: HandsItem[] } | undefined> {
+    const now = await this.anew(task, job, run, was, sure, field);
+    if (!now) return undefined;
+    const lost = (item: HandsItem, why: Held): never => this.strayed(task, job, run, fold(item.name), field ? fold(item.name) : undefined, why);
+    // What they agreed on, in words. A figure in it that is the name of the one meant ("Order 10") stands in its row still, and an
+    // amount over the one in it is refused by its number, whatever a model says of either.
+    const told = (item: HandsItem): string[] => {
+      const [entry, when] = this.heardFor(run, fold(item.name), field ? fold(item.name) : undefined);
+      return [when, (entry && 'labels' in entry && entry.beside) || '', task.o.request];
+    };
+    const other = (item: HandsItem, is: HandsItem, from: HandsReading, to: HandsReading): boolean => namedGone(told(item), rowAmong(from, item), rowAmong(to, is));
+    const over = (item: HandsItem, is: HandsItem, from: HandsReading, to: HandsReading): boolean => wentOver(told(item), rowAmong(from, item), rowAmong(to, is));
+    const known = sure.map((item) => (now.app === was.app ? foundAgain(was, item, now, field) : undefined));
+    sure.forEach((item, i) => { if (known[i] && other(item, known[i], was, now)) lost(item, 'figure'); });
+    if (known.every((item) => item !== undefined)) return { now, there: known };
+    const there: HandsItem[] = [];
+    for (const [i, item] of sure.entries()) {
+      const name = fold(item.name), only = likeOf(now, item, field);
+      const again = known[i] || now.app !== was.app ? undefined : byWords(was, item, now, field);
+      if (!known[i] && !again && (now.app !== was.app || only.length !== 1 || likeOf(was, item, field).length !== 1)) lost(item, whyLost(was, item, now, field));
+      const is = known[i] ?? again ?? only[0], holding = field ? is.value ?? '' : undefined;
+      if (!known[i] && other(item, is, was, now)) lost(item, 'figure');
+      const high = again !== undefined && over(item, is, was, now);
+      if (high) this.held(task, 'amount');
+      const doubt = known[i] ? undefined : high ? { on: this.standing(now, name, is, holding).on, row: rowAmong(now, is).slice(0, ROW_MOST) }
+        : await this.against(task, run, now, name, is, holding, false, again !== undefined);
+      if (doubt) this.again(task, job, run, name, doubt, field ? name : undefined);
+      there.push(is);
+    }
+    this.still(task, job, run);
+    const last = await this.readNow(task, job, run);
+    return { now: last, there: there.map((item) => {
+      const equal = last.app === now.app ? foundAgain(now, item, last, field) : undefined;
+      const is = equal ?? (last.app === now.app ? byWords(now, item, last, field) ?? unmoved(now, item, last, field) : undefined);
+      if (!is) return lost(item, whyLost(now, item, last, field));
+      if (other(item, is, now, last)) return lost(item, 'figure');
+      return !equal && over(item, is, now, last) ? lost(item, 'amount') : is;
+    }) };
+  }
+
+  /** Puts each place a yes covers where its button is now. One reading for all of them. */
+  private async placed(task: Task, job: Job, run: Run, ...all: Aimed[]): Promise<void> {
+    const found = await this.current(task, job, run, all[0].reading, all.flatMap((one) => one.sure));
+    if (!found) return;
+    const there = [...found.there];
+    for (const one of all) {
+      const places = there.splice(0, one.sure.length);
+      if (!places.length) continue;
+      const size = (item: HandsItem): number => item.w * item.h;
+      const item = one.sure.reduce((least, next) => (size(next) < size(least) ? next : least)), is = places[one.sure.indexOf(item)];
+      const kept = { x: is.x + one.spot.x - item.x, y: is.y + one.spot.y - item.y };
+      one.spot = inside(is, kept.x, kept.y) ? kept : { x: is.x, y: is.y };
+      if (!places.every((place) => inside(place, one.spot.x, one.spot.y))) this.strayed(task, job, run, fold(item.name), undefined, 'gone');
+    }
+  }
+
+  /** The same for a key: what they said yes to must be what has the keys now. Another name there is for the app to refuse. */
+  private async keysOn(task: Task, job: Job, run: Run, was: HandsReading, item: HandsItem, field = false): Promise<void> {
+    const found = await this.current(task, job, run, was, [item], field);
+    if (!found) return;
+    const { now, there: [is] } = found, has = now.items.find((one) => one.focused);
+    if (has ? same(has.name, item.name) && has !== is : likeOf(now, item, field).length > 1) this.strayed(task, job, run, fold(item.name), field ? fold(item.name) : undefined, has ? 'gone' : 'alike');
   }
 
   private press(task: Task, job: Job, run: Run, args: Record<string, unknown>): Promise<unknown> {
@@ -1342,18 +1878,19 @@ export class LiveHands implements HandsDeps {
     return this.aimed(task, job, run, 'press', async () => {
       // A place says nothing of what is there: after the program acted, the words around it are read before they are judged by.
       if (label === undefined && task.acted && task.reading!.items.some((item) => fold(item.name) !== '' && inside(item, spot.x, spot.y))) await this.look(task, job, run);
-      const cleared = await this.cleared(task, job, run, spot, label, args.times === 2);
+      const cleared = await this.cleared(task, job, run, spot, label, { twice: args.times === 2 });
       if (!counted && cleared.unnamed && ++run.unlabelled > HANDS.unlabelled) {
         run.failed = UNNAMED_MANY;
         run.stopped = true;
         task.engine.stop();
         throw new Error(UNNAMED_MANY);
       }
+      await this.placed(task, job, run, cleared);
       if (!counted) run.presses++;
       counted = true;
-      task.pointer = spot;
+      task.pointer = cleared.spot;
       return {
-        args: { ...spot, ...(label !== undefined ? { label } : {}), ...(args.times === 2 ? { times: 2 as const } : {}), ...(args.long === true ? { long: true as const } : {}), names: cleared.names },
+        args: { ...cleared.spot, ...(label !== undefined ? { label } : {}), ...(args.times === 2 ? { times: 2 as const } : {}), ...(args.long === true ? { long: true as const } : {}), names: cleared.names },
         free: cleared.free, at: cleared.button !== undefined ? { button: cleared.button } : {},
       };
     });
@@ -1361,10 +1898,14 @@ export class LiveHands implements HandsDeps {
 
   private drag(task: Task, job: Job, run: Run, from: { x: number; y: number }, to: { x: number; y: number }): Promise<unknown> {
     return this.aimed(task, job, run, 'drag', async () => {
+      // What came at either end since the last reading is seen only by another one.
+      if (task.acted) await this.look(task, job, run);
       const [a, b] = await Promise.all([this.cleared(task, job, run, from), this.cleared(task, job, run, to)]);
-      task.pointer = to;
+      await this.placed(task, job, run, a, b);
+      task.pointer = b.spot;
       const button = a.yes ?? b.yes ?? b.button;
-      return { args: { x1: from.x, y1: from.y, x2: to.x, y2: to.y, names: [...a.names, ...b.names] }, free: [...a.free, ...b.free], at: button !== undefined ? { button } : {} };
+      const bare = task.o.nameless ? { bare: [a.names.includes(''), b.names.includes('')] as [boolean, boolean] } : {};
+      return { args: { x1: a.spot.x, y1: a.spot.y, x2: b.spot.x, y2: b.spot.y, names: [...a.names, ...b.names], ...bare }, free: [...a.free, ...b.free], at: button !== undefined ? { button } : {} };
     });
   }
 
@@ -1388,9 +1929,11 @@ export class LiveHands implements HandsDeps {
     }
     return this.aimed(task, job, run, 'hold', async () => {
       // Where the pointer is was never said: nothing is known of what lies there.
-      const cleared = where ? await this.cleared(task, job, run, where) : await this.clear(task, job, run, task.reading!, []);
-      task.pointer = where;
-      return { args: { what: raw, ...way, ...spot, names: cleared.names }, free: cleared.free, at: cleared.yes !== undefined ? { button: cleared.yes } : {} };
+      const aim = where && await this.cleared(task, job, run, where);
+      if (aim) await this.placed(task, job, run, aim);
+      const cleared = aim ?? await this.clear(task, job, run, task.reading!, []);
+      task.pointer = aim?.spot;
+      return { args: { what: raw, ...way, ...(aim && (spot || aim.spot !== where) ? aim.spot : {}), names: cleared.names }, free: cleared.free, at: cleared.yes !== undefined ? { button: cleared.yes } : {} };
     });
   }
 
@@ -1408,7 +1951,7 @@ export class LiveHands implements HandsDeps {
       if (item?.secure) throw new Error(PASSWORD);
       const free = [...(cleared?.free ?? [])];
       let at: At = cleared?.yes !== undefined ? { button: cleared.yes } : {};
-      if (codeInput(reading.items, item, name) && moneyShown(reading.outline) && !counted) {
+      if (codeInput(reading.items, item, name) && moneyShown(walled(reading)) && !counted) {
         this.useTyped(task, run, reading, name);
         counted = true;
       }
@@ -1421,8 +1964,11 @@ export class LiveHands implements HandsDeps {
         if (!fine) throw new Error(LINE_END);
         free.push({ key: 'enter', in: name, app: reading.app });
       }
-      if (spot) task.pointer = spot;
-      return { args: { ...spot, ...(label !== undefined ? { label } : {}), text, replace: args.replace === true, ...(cleared ? { names: cleared.names } : {}) }, free, at };
+      if (cleared) {
+        await this.placed(task, job, run, cleared);
+        task.pointer = cleared.spot;
+      }
+      return { args: { ...cleared?.spot, ...(label !== undefined ? { label } : {}), text, replace: args.replace === true, ...(cleared ? { names: cleared.names } : {}) }, free, at };
     });
   }
 
@@ -1493,7 +2039,7 @@ export class LiveHands implements HandsDeps {
       if (!writes(key)) return this.otherKey(task, job, run, key, mark, counted);
       // A pasted code finishes by itself like a typed one.
       const writesCode = (!key.chord && key.base.length === 1) || (key.command && /^v$/i.test(key.base));
-      if (!counted.done && writesCode && codeInput(reading.items, item, name) && moneyShown(reading.outline) && !run.used.has(entryName({ key: 'type', in: name, times: 1 }))) {
+      if (!counted.done && writesCode && codeInput(reading.items, item, name) && moneyShown(walled(reading)) && !run.used.has(entryName({ key: 'type', in: name, times: 1 }))) {
         this.useTyped(task, run, reading, name);
       }
       return { way: 'text' };
@@ -1519,7 +2065,7 @@ export class LiveHands implements HandsDeps {
       return this.otherKey(task, job, run, key, mark, counted);
     }
     if (press && has) return { ...mark, ...await this.onThing(task, job, run, reading, item, has) };
-    if (!key.chord && MOVES.has(key.base) && !lineNames(reading.outline, key.base)) return { way: 'nav' };
+    if (!key.chord && MOVES.has(key.base) && !lineNames(walled(reading), key.base)) return { way: 'nav' };
     return this.otherKey(task, job, run, key, mark, counted);
   }
 
@@ -1538,6 +2084,7 @@ export class LiveHands implements HandsDeps {
     // It is not among the items, so its own words decide: a heavy one needs a yes whatever is thought of it.
     if (!item && heavyLabel(has.name) && !(run.app === reading.app && listed(run.approved, fold(has.name)))) this.needsYes(task, run, { button: has.name });
     const cleared = await this.clear(task, job, run, reading, targets, item ? { x: item.x, y: item.y } : {});
+    if (item && cleared.sure.includes(item)) await this.keysOn(task, job, run, reading, item);
     const button = cleared.yes ?? item?.name;
     return { names: cleared.names, free: cleared.free, at: button ? { button } : {} };
   }
@@ -1552,7 +2099,7 @@ export class LiveHands implements HandsDeps {
       return mark;
     }
     this.still(task, job, run);
-    const lines = reading.outline.toLowerCase();
+    const lines = walled(reading).toLowerCase();
     const entry = run.approved.find((one) => holds(one, key.keys, 'key') && !('labels' in one) && 'beside' in one && fold(lines).includes(one.beside.toLowerCase()));
     if (counted.done && entry) return mark;
     this.useCounted(task, run, reading, entry, 'the key "' + key.keys + '"',
@@ -1568,17 +2115,23 @@ export class LiveHands implements HandsDeps {
    */
   private keyFree(task: Task, reading: HandsReading, key: Key, others: Key[]): Promise<boolean> {
     const has = reading.items.find((one) => one.focused) ?? reading.focus;
-    const quiet = dangerLines(reading.outline).length === 0;
-    if (quiet && (has?.role === 'TextInput' || !deletes(key))) return Promise.resolve(true);
+    const quiet = dangerLines(walled(reading)).length === 0;
+    // Asked about also on a screen without a line of danger: deleting outside a field, a shortcut, an arrow the page names.
+    const loud = (one: Key): boolean => (deletes(one) && has?.role !== 'TextInput') || one.shortcut || namedMove(walled(reading), one);
+    if (quiet && !loud(key)) return Promise.resolve(true);
     const on = has ? has.role + ' "' + fold(has.name) + '"' : 'nothing';
-    const lines = quiet ? screenText(reading.outline).slice(0, CONTEXT) : around(reading.outline).join('\n');
+    const all = [key, ...others.filter((one) => one.base !== 'tab' && one.base !== 'escape' && (quiet ? loud(one) : !MOVES.has(one.base) || lineNames(walled(reading), one.base)))];
+    const lines = quiet && all.some((one) => deletes(one) || one.shortcut) ? screenText(walled(reading)).slice(0, CONTEXT)
+      : keyLines(walled(reading), all.filter((one) => namedMove(walled(reading), one)).map((one) => one.base)).join('\n');
     const id = [reading.app, on, lines.replace(/\p{Nd}+(?:[.,:]\p{Nd}+)*/gu, '#')].join('\0');
     const had = task.keys.get(id);
     if (had?.keys.has(key.keys)) return had.answer;
-    const asked = new Set([...(had?.keys ?? []), ...others.filter((one) => (!quiet || deletes(one)) && one.base !== 'tab' && one.base !== 'escape' && !(MOVES.has(one.base) && !lineNames(reading.outline, one.base))).map((one) => one.keys), key.keys]);
+    const asked = new Set([...(had?.keys ?? []), ...all.slice(1).map((one) => one.keys), key.keys]);
     const answer = (lines.length > CONTEXT ? Promise.resolve(null) : this.noul(task, KEY_ASKS, { keys: [...asked], has_the_keys: on, lines })).then((noul) => {
       if (noul === null) task.keys.delete(id);
-      return noul !== null && noul < KEY_UNDER;
+      const free = noul !== null && noul < KEY_UNDER;
+      this.checked(task, 'KEY_ASKS', noul === null ? {} : { q: noul }, !free);
+      return free;
     });
     task.keys.set(id, { keys: asked, answer });
     return answer;
@@ -1590,9 +2143,9 @@ export class LiveHands implements HandsDeps {
     if (!reading || reading.app !== run.app) return;
     // What a field takes, what only moves and what presses a button is not this question's.
     const field = (reading.items.find((one) => one.focused) ?? reading.focus)?.role === 'TextInput';
-    const keys = keysIn(run.program).filter((key) => key.base !== 'tab' && key.base !== 'escape' && !MOVES.has(key.base) && !key.enter && !(field && writes(key)));
-    // On a screen without a line of danger only the deleting ones are a question.
-    if (keys.length) void this.keyFree(task, reading, keys.find(deletes) ?? keys[0], keys);
+    const keys = keysIn(run.program).filter((key) => key.base !== 'tab' && key.base !== 'escape' && !(MOVES.has(key.base) && !namedMove(walled(reading), key)) && !key.enter && !(field && writes(key)));
+    // The one that is a question also on a screen without a line of danger goes first.
+    if (keys.length) this.ahead(task, () => this.keyFree(task, reading, keys.find((key) => deletes(key) || key.shortcut || namedMove(walled(reading), key)) ?? keys[0], keys));
   }
 
   /** Enter in a field: it counts with what the field holds, as a press on its form's button where that is known. */
@@ -1608,6 +2161,7 @@ export class LiveHands implements HandsDeps {
       const doubt = await this.against(task, run, reading, name, item, item.value ?? '');
       if (doubt) this.again(task, job, run, name, doubt, name);
       this.still(task, job, run);
+      await this.keysOn(task, job, run, reading, item, true);
       return { at };
     }
     const fine = await this.enterFree(task, reading, name, item.value ?? '', item.sends);
@@ -1623,7 +2177,7 @@ export class LiveHands implements HandsDeps {
   private places(task: Task, job: Job, run: Run): Promise<boolean> {
     const reading = task.reading!;
     if (secureShown(reading)) return Promise.resolve(true);
-    const screen = wordsOf(reading.outline);
+    const screen = wordsOf(walled(reading));
     const had = task.places?.app === reading.app ? task.places : undefined;
     const take = async (): Promise<string> => {
       // A small one a program takes to see a colour shows no words on a drawn button.
@@ -1673,12 +2227,16 @@ export class LiveHands implements HandsDeps {
       state: { task: clean(task.o.task), app: reading.app, named_buttons: clean(names).slice(0, CONTEXT) || '(none)' },
       questions: { places: { type: 'noul', instructions: PLACES }, words: { type: 'noul', instructions: PICTURED + DATA_ONLY } },
     }, 'live-hands', picture);
+    task.answers++;
     const places = answers?.places?.noul;
     const drawn = answers?.words?.noul;
     if (typeof places !== 'number' || typeof drawn !== 'number') throw new Error('no answer');
-    return places >= PLACES_FROM || drawn >= PICTURED_FROM;
+    const refused = places >= PLACES_FROM || drawn >= PICTURED_FROM;
+    this.checked(task, 'PLACES', { places, words: drawn }, refused);
+    return refused;
   }
 
+  /** judge: {yes, sure}. choose: the option. */
   private async small(task: Task, job: Job, run: Run, name: 'judge' | 'choose', args: Record<string, unknown>): Promise<unknown> {
     if (++run.asks > ASKS) throw new Error('too many questions to the small model');
     const clean = await this.world.clean();
@@ -1697,7 +2255,8 @@ export class LiveHands implements HandsDeps {
       ? { type: 'noul', instructions }
       : { type: 'choice', instructions, criteria: Object.fromEntries(options.map((one) => [one, one])) };
     const answer = (await this.world.ask({ state: { context }, questions: { q } }, 'live-hands', picture))?.q;
-    if (name === 'judge' && typeof answer?.noul === 'number') return answer.noul;
+    task.answers++;
+    if (name === 'judge' && typeof answer?.noul === 'number') return { yes: answer.noul >= SURE_YES, sure: answer.noul } satisfies HandsJudged;
     if (name === 'choose' && answer?.choice !== undefined && options.includes(answer.choice)) return answer.choice;
     throw new Error('no answer from the small model');
   }

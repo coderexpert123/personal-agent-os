@@ -27,6 +27,7 @@ public final class HandsRulesTest {
     places();
     selected();
     tackedOn();
+    sameName();
     words();
     keys();
     lineEnds();
@@ -39,11 +40,27 @@ public final class HandsRulesTest {
     lyingThere();
     typable();
     wholeNames();
+    eitherServer();
     onTop();
     keyMarks();
     keyboardWords();
+    longScreen();
     System.out.println((failures == 0 ? "PASS" : "FAIL") + " - " + checks + " checks, " + failures + " failed");
     if (failures > 0) System.exit(1);
+  }
+
+  /** The server shortens for the model, so a long screen goes whole. */
+  private static void longScreen() {
+    for (int count : new int[]{30, 90}) {
+      StringBuilder nodes = new StringBuilder();
+      for (int i = 0; i < count; i++) {
+        nodes.append("<node class=\"android.widget.TextView\" text=\"").append(new String(new char[900]).replace('\0', '\u0b85'))
+            .append("\" bounds=\"[0,").append(i).append("][400,").append(i + 1).append("]\"/>");
+      }
+      String outline = (String) data(one(screen(nodes.toString()), op("elements", entry())), "outline");
+      check(count + " paragraphs", count == 30 ? outline.length() > 27_000 && !outline.endsWith("(more: scroll or seek)")
+          : outline.length() > 59_000 && outline.length() < 60_100 && outline.endsWith("(more: scroll or seek)"));
+    }
   }
 
   private static void reading() {
@@ -69,7 +86,7 @@ public final class HandsRulesTest {
         HandsRules.name(list).equals("Town") && HandsRules.value(list).equals("Pune"));
     check("a slider known by its description alone is judged by it", "final".equals(kind(one(screen(
         "<node class=\"android.widget.SeekBar\" clickable=\"true\" content-desc=\"Slide to pay\" bounds=\"[0,0][400,100]\"></node>"),
-        press(10, 10, "", names())))));
+        press(10, 10, "", names(""))))));
   }
 
   private static void presses() {
@@ -311,7 +328,7 @@ public final class HandsRulesTest {
     String cut = longName.substring(0, 196);
     String[] finals = {
         // 14: the word is in an ending that is taken off the shown name.
-        "Continue \u2014 pay-order_12ab", "Next \u2014 delete_account_1",
+        "Continue \u2014 pay-order_12abcd9", "Next \u2014 delete_account_7b2c9d",
         // 15: or beyond the cut, or in letters that only look Latin, or in the longer list.
         cut + " and delete all", "D\u0435lete", "Se\u200bnd", "Check out", "Top up", "Renew",
         // A sign nobody sees or a trade mark beside the word hides nothing.
@@ -323,7 +340,7 @@ public final class HandsRulesTest {
       check("14, 15: final: " + said, item.get("final") == Boolean.TRUE
           && "final".equals(kind(one(xml, press(10, 10, "", names(String.valueOf(item.get("name"))))))));
     }
-    check("14: a harmless id is still taken off", "Chat".equals(items(button("Chat \u2014 chat-window_9", 0, 0, 9, 9, "")).get(0).name));
+    check("14: a harmless id is still taken off", "Note".equals(items(button("Note \u2014 note-window_9a8b7c", 0, 0, 9, 9, "")).get(0).name));
   }
 
   private static void lyingThere() {
@@ -411,7 +428,27 @@ public final class HandsRulesTest {
         + " clickable=\"true\" text=\"Your seats\" bounds=\"[0,0][400,400]\">" + button + sheet + "</node>"), next)));
     check("19: a drag and a click into a field as well", moved(one(screen(button + sheet), drag(150, 150, 150, 150, names("Next"))))
         && moved(one(screen(field("Note", 100, 100, 200, 200, "") + sheet), type(150, 150, "a", names("Note")))));
-    check("19: nothing named was cleared, nothing is asked of it", ok(one(screen(sheet), press(5, 5, "", names()))));
+    check("19: the server says it let something nameless through", ok(one(screen(sheet), press(5, 5, "", names("")))));
+    check("19: else what lies there came after its reading", moved(one(screen(sheet), press(5, 5, "", names()))));
+    // What came after the last reading: the server had nothing there, and sends an empty list.
+    String bin = button("", 100, 100, 200, 200, ""), note = field("Note", 0, 0, 400, 90, "");
+    Bench photo = new Bench(screen(bin), none());
+    check("20: a bin that came is not pressed", moved(photo.run(press(150, 150, "", names()))) && photo.moves.isEmpty());
+    check("20: nor clicked before typing", !ok(one(screen(bin), type(150, 150, "a", names()))));
+    check("20: nor met by the end of a drag", moved(one(screen(note + bin), drag(10, 10, 150, 150, names("Note")))));
+    Map<String, Object> across = drag(150, 150, 340, 130, names(""));
+    map(across.get("args")).put("bare", list(Boolean.TRUE, Boolean.FALSE));
+    String two = screen(bin + button("", 300, 100, 380, 160, ""));
+    check("20: a drag says it for each end: the far one was not seen", moved(one(two, across)));
+    map(across.get("args")).put("bare", list(Boolean.TRUE, Boolean.TRUE));
+    check("20: both seen, it goes", ok(one(two, across)));
+    check("20: the send arrow after typing", moved(one(screen(note + button("", 300, 100, 380, 160, "")), press(340, 130, "", names()))));
+    check("20: a drawing with nothing listed goes", ok(one(screen(note), press(900, 900, "", names()))));
+    check("20: a field without a name goes", ok(one(screen(field("", 100, 100, 200, 200, "")), type(150, 150, "a", names("")))));
+    Object[] ten = new Object[10];
+    for (int i = 0; i < ten.length; i++) ten[i] = press(150, 150, "", names(""));
+    Bench tiles = new Bench(screen(bin), none());
+    check("20: a tile, again and again", ok(tiles.run(ten)) && tiles.moves.size() == 10);
   }
 
   private static void keyMarks() {
@@ -466,13 +503,19 @@ public final class HandsRulesTest {
 
   /** A technical id at the end of a name (PhoneSteps.withoutId), with the vectors of test_phone_steps.py. */
   private static void tackedOn() {
-    String[][] tidied = {{"Delete Message \u2014 delete-msg_851f1e4d97b09", "Delete Message"}, {"Chat \u2014 chat-input", "Chat"},
-        {"Users In Chat \u2014 users-in-chat-toggle", "Users In Chat"}, {"Filter users \u2014 user-filter", "Filter users"},
-        {"Rosa \u2014 message-user-msg_0000299", "Rosa"}};
+    String[][] tidied = {{"Remove note \u2014 note-row_7f3a9c2e1", "Remove note"}, {"Search \u2014 search_box-k29d4a71", "Search"},
+        {"Shopping list \u2014 list-toggle_a81c3f9", "Shopping list"}, {"Neighbour \u2014 contact-row-id_4be7120d", "Neighbour"},
+        {"Garden \u2013 bed_q4r8t2w6", "Garden"},
+        // The label says the final or widening word itself.
+        {"Submit form \u2014 form_submit-4a9c2e7", "Submit form"}, {"Delete all \u2014 delete_all-9f3k2a7", "Delete all"}};
     String[] kept = {"Book \u2014 BLR-DEL", "Buy \u2014 t-shirt", "Delete \u2014 delete-all", "Book \u2014 10-30am",
-        "Window \u2014 Street wash", "Pay \u2014 5000", "Save - save-draft_1", "\u2014 save_draft_1",
-        // The ending says something final that the label does not.
-        "Chat \u2014 chat-submit", "Continue \u2014 pay-order_12ab"};
+        "Window \u2014 Garden view", "Pay \u2014 5000", "Save - save-draft_8c1f4e2", "\u2014 save_draft_8c1f4e2",
+        // Not a machine-made id: no "_", or no piece of 6 that mixes letters and digits.
+        "Search box \u2014 search-input", "Delete photo \u2014 photo-beach-2024", "Call Mom \u2014 mom-home", "Rent \u2014 rent-march-2025",
+        "Order 2 \u2014 order-9981223", "Alarm \u2014 alarm_1", "Song \u2014 track_12345678", "Note \u2014 a81c3f9d2",
+        "Recipe \u2014 step_12ab",
+        // An id, but the ending says something final or wider that the label does not.
+        "Next \u2014 form_submit-4a9c2e7", "Continue \u2014 pay-order_12abcd9", "Delete \u2014 delete_all-9f3k2a7"};
     List<String> all = new ArrayList<String>();
     for (String[] pair : tidied) all.add(pair[0]);
     all.addAll(Arrays.asList(kept));
@@ -489,6 +532,47 @@ public final class HandsRulesTest {
           && field.holds.equals(said) && pick.said[0].equals(name) && pick.said[1].equals(said)
           && read.outline.contains("- Text \"" + said + "\""));
     }
+  }
+
+  /** A tail stays when dropping it would make two names alike; the vectors of test_phone_steps.py. */
+  private static void sameName() {
+    String beach = "Delete photo \u2014 photo_beach7x2k9", hills = "Delete photo \u2014 photo_hills3m8q1";
+    String home = "Call Mom \u2014 mom-home", work = "Call Mom \u2014 mom-work", note = "Remove note \u2014 note-row_7f3a9c2e1";
+    String[][][] cases = {
+        {{beach, hills}, {beach, hills}},
+        {{home, work}, {home, work}},
+        {{beach, "Delete photo"}, {beach, "Delete photo"}},
+        {{beach, "delete  Photo"}, {beach, "delete Photo"}},
+        {{beach}, {"Delete photo"}},
+        {{beach, beach}, {"Delete photo", "Delete photo"}},
+        {{beach, note}, {"Delete photo", "Remove note"}}};
+    for (String[][] one : cases) {
+      for (boolean rows : new boolean[]{false, true}) {
+        for (boolean whole : new boolean[]{false, true}) {
+          PhoneSteps.Screen read = PhoneSteps.readScreen(screen(pressable(rows, one[0])), whole);
+          List<String> names = new ArrayList<String>();
+          for (PhoneSteps.Item item : read.items) names.add(item.name);
+          boolean said = names.equals(Arrays.asList(one[1]));
+          if (!rows) for (String name : one[1]) said &= read.outline.contains("\"" + name + "\"");
+          check((rows ? "rows " : "buttons ") + (whole ? "whole " : "") + Arrays.toString(one[0]), said);
+        }
+      }
+    }
+    String off = pressable(false, beach, hills).replace("text=\"" + hills + "\"", "text=\"" + hills + "\" enabled=\"false\"");
+    for (boolean whole : new boolean[]{false, true}) {
+      check("a twin that cannot be pressed now counts", PhoneSteps.readScreen(screen(off), whole).items.get(0).name.equals(beach));
+    }
+  }
+
+  /** Buttons, or rows that can be pressed and are named by the line of text inside them. */
+  private static String pressable(boolean rows, String... said) {
+    StringBuilder out = new StringBuilder();
+    for (int i = 0; i < said.length; i++) {
+      String at = " bounds=\"[0," + 50 * i + "][100," + (50 * i + 40) + "]\"";
+      out.append(rows ? "<node class=\"ViewGroup\" clickable=\"true\" text=\"\"" + at + "><node class=\"TextView\" text=\"" + said[i]
+          + "\"" + at + "/></node>" : "<node class=\"Button\" clickable=\"true\" text=\"" + said[i] + "\"" + at + "/>");
+    }
+    return out.toString();
   }
 
   private static void words() {
@@ -727,8 +811,23 @@ public final class HandsRulesTest {
     return list(entry("labels", Arrays.asList(labels), "times", times));
   }
 
+  /** The start of a server that sends "" for what it let through without a name. */
   private static Map<String, Object> start(String app, List<Object> approved) {
-    return entry("app", app, "approved", approved);
+    return entry("app", app, "approved", approved, "nameless", true);
+  }
+
+  /** A server from before that says nothing of it: the names alone decide, as this phone always did. */
+  private static void eitherServer() {
+    String xml = screen(field("Note", 0, 0, 400, 90, "") + button("", 100, 100, 200, 200, ""));
+    Object[][] cases = {{true, names(), false}, {true, names("Note"), false}, {true, names(""), true},
+        {false, names(), true}, {false, names("Note"), false}, {false, names(""), false}};
+    for (Object[] one : cases) {
+      Bench bench = new Bench(xml, none());
+      if (!(Boolean) one[0]) map(bench.starts.get(0)).remove("nameless");
+      @SuppressWarnings("unchecked") List<Object> said = (List<Object>) one[1];
+      check("22: nameless place, server says " + one[0] + ", names " + said,
+          ok(bench.run(press(150, 150, "", said))) == (Boolean) one[2]);
+    }
   }
 
   private static void check(String what, boolean ok) {

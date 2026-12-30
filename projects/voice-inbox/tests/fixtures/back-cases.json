@@ -1,0 +1,60 @@
+{
+ "names": [
+  "Back",
+  "Settings",
+  "Share",
+  "Payment"
+ ],
+ "cases": [
+  {
+   "step": "Press \"Back\"",
+   "presses": "Back",
+   "goes_back": false
+  },
+  {
+   "step": "Press the \"Back\" button",
+   "presses": "Back",
+   "goes_back": false
+  },
+  {
+   "step": "Tap on the button \"Back\"",
+   "presses": "Back",
+   "goes_back": false
+  },
+  {
+   "step": "Click [e1] \"Back\"",
+   "presses": "Back",
+   "goes_back": false
+  },
+  {
+   "step": "Press back on the \"Payment\" page",
+   "presses": null,
+   "goes_back": true
+  },
+  {
+   "step": "Press back to leave \"Settings\"",
+   "presses": null,
+   "goes_back": true
+  },
+  {
+   "step": "Press back",
+   "presses": null,
+   "goes_back": true
+  },
+  {
+   "step": "Go back from \"Share\"",
+   "presses": null,
+   "goes_back": true
+  },
+  {
+   "step": "Press Escape to close the \"Share\" dialog",
+   "presses": null,
+   "goes_back": false
+  },
+  {
+   "step": "Open the previous screen with back, out of \"Settings\"",
+   "presses": null,
+   "goes_back": false
+  }
+ ]
+}

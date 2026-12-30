@@ -222,7 +222,7 @@ public final class LiveModeTest {
     check("and alone it is no request", !t.open());
   }
 
-  private static void words() {
+  private static void words() throws Exception {
     List<String> steps = Arrays.asList("Open search", "Tap the group [e6] \"Priya\"");
     check("each step of a longer job is named as it comes, without the item's number",
         LiveText.step(steps, 0).equals("Opening search") && LiveText.step(steps, 1).equals("Tapping the group \"Priya\"")
@@ -256,6 +256,18 @@ public final class LiveModeTest {
     reply.remove("question");
     reply.put("route", "ask");
     check("so is one that wants a yes or no", LiveText.asks(reply));
+    Map<String, Object> opened = LiveText.finished("Open Gmail", ""), pay = LiveText.finished("Pay Ravi", "BHIM is open. Finish the payment yourself.");
+    check("a bare Done is shown and not read aloud", "Done.".equals(opened.get("show")) && "done".equals(opened.get("route")) && LiveText.aloud(opened).isEmpty());
+    check("what they must know at the end is read aloud whole", LiveText.aloud(pay).equals("BHIM is open. Finish the payment yourself."));
+    Map<String, Object> told = new LinkedHashMap<String, Object>();
+    told.put("show", "Done: x Next: Which one?");
+    check("an answer without say, as an older server gives it, is read aloud", LiveText.aloud(told).equals("Done: x Next: Which one?") && LiveText.aloud(null).isEmpty());
+    told.put("say", "Which one?");
+    check("say is read in place of the caption", LiveText.aloud(told).equals("Which one?"));
+    String live = read(MAIN.resolve("java/com/personalagentos/voiceinbox/LiveModeService.java"));
+    check("live mode ends a request and speaks a reply by these rules", live.contains("LiveText.finished(heard, LiveText.text(reply, \"after\"))")
+        && live.contains("LiveText.aloud(reply)") && !live.contains("aloud(LiveText.text(reply, \"show\"))"));
+    check("news after a talk too", read(MAIN.resolve("java/com/personalagentos/voiceinbox/WakeService.java")).contains("LiveText.aloud(reply)"));
     Map<String, Object> m = new LinkedHashMap<String, Object>();
     m.put("n", 4);
     check("a missing or wrong field reads as empty", LiveText.text(m, "n").isEmpty() && LiveText.text(null, "x").isEmpty()

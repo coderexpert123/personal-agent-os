@@ -104,6 +104,21 @@
           android:value="Wake phrase the person switches on: the phone listens for two words by itself and starts a spoken conversation, with a notification the whole time." />
     </service>
 
+    <!-- The assistant gesture (30 Dec 2026): Android lists the app under "Default digital assistant app" because of
+         this entry, and opens it on the gesture. Not in the family version. -->
+    <activity
+        android:name=".AssistActivity"
+        android:exported="true"
+        android:excludeFromRecents="true"
+        android:showWhenLocked="true"
+        android:taskAffinity=""
+        android:theme="@android:style/Theme.Translucent.NoTitleBar">
+      <intent-filter>
+        <action android:name="android.intent.action.ASSIST" />
+        <category android:name="android.intent.category.DEFAULT" />
+      </intent-filter>
+    </activity>
+
     <!-- Live mode moves what plays (seek) through the playing app's own media
          controls; Android hands those only to a notification listener. It reads
          no notification. Off until notification access is given (19 Dec 2026). -->

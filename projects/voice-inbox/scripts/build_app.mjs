@@ -135,6 +135,7 @@ const FAMILY_REMOVES = [
   ...['.LiveMedia', '.DictationAccessibilityService', '.TouchBackupService', '.LiveModeService', '.DictationService', '.WakeService'].map((n) => ['service', n]),
   ['activity', '.LiveModeActivity'],
   ['activity', '.WakeStartActivity'],
+  ['activity', '.AssistActivity'],
   ['receiver', '.PhoneControlReceiver'],
   ['meta-data', 'android.app.shortcuts'],
   ...['SYSTEM_ALERT_WINDOW', 'WRITE_SECURE_SETTINGS', 'FOREGROUND_SERVICE_MICROPHONE'].map((n) => ['uses-permission', 'android.permission.' + n]),

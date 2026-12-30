@@ -11,6 +11,8 @@ import { HANDS, type HandsCall, type HandsEngine, type HandsHost, type HandsLack
 const LINE_MOST = 4_000_000;
 const READY_MS = 5_000;
 const LOST = 'memory was lost';
+/** The newest lines of a long log; the engine is asked for so many. */
+const TAIL = HANDS.lines - HANDS.lines_first;
 const CALLS = new Set<string>(['elements', 'picture', 'press', 'type', 'key', 'drag', 'scroll', 'hold', 'judge', 'choose']);
 
 // The system's own walls around the child, behind the one of the language: no network, no signals to other processes,
@@ -42,7 +44,8 @@ export function engineCommand(): { command: string; args: string[]; cwd: string 
 }
 
 interface Child { proc: ChildProcess; ready: Promise<boolean>; setReady: (ok: boolean) => void; heard: number; watch?: NodeJS.Timeout; used: boolean; gone: boolean }
-interface Run { n: number; log: string[]; began: number; timer?: NodeJS.Timeout; calls: Promise<void>; done: boolean; finish: (ended: HandsRun['ended'], result?: string) => void }
+/** own: lines of the log that are this server's; left: lines of the program's left out of it. */
+interface Run { n: number; log: string[]; own: number; left: number; began: number; timer?: NodeJS.Timeout; calls: Promise<void>; done: boolean; finish: (ended: HandsRun['ended'], result?: string) => void }
 
 export class Engine implements HandsEngine {
   private child?: Child;
@@ -58,30 +61,33 @@ export class Engine implements HandsEngine {
     this.stop();
     return new Promise((resolve) => {
       const run: Run = {
-        n: ++this.runs, log: [], began: Date.now(), calls: Promise.resolve(), done: false,
+        n: ++this.runs, log: [], own: 0, left: 0, began: Date.now(), calls: Promise.resolve(), done: false,
         finish: (ended, result = '') => {
           if (run.done) return;
           run.done = true;
           clearTimeout(run.timer);
           if (this.current === run) this.current = undefined;
-          resolve({ ended, result, log: run.log, ms: Date.now() - run.began });
+          resolve({ ended, result, log: run.log, ms: Date.now() - run.began, ...(run.left ? { left: run.left } : {}) });
         },
       };
       this.current = run;
-      if (this.lost) { run.log.push(LOST); this.lost = false; }
+      if (this.lost) { run.log.push(LOST); run.own = 1; this.lost = false; }
       const child = this.live();
       void child.ready.then((ok) => {
         if (run.done) return;
         if (!ok) { this.drop(child, 'died'); run.finish('died'); return; }
         child.used = true;
         run.timer = setTimeout(() => { this.send(child, { stop: run.n }); run.finish('time'); }, o.most_ms);
-        this.send(child, { run: run.n, program, values: o.values, lacks: o.lacks, shown: o.shown });
+        this.send(child, { run: run.n, program, values: o.values, lacks: o.lacks, shown: o.shown, tail: TAIL });
       });
     });
   }
 
   /** The lines the running program has logged so far. */
   sofar(): string[] { return [...(this.current?.log ?? [])]; }
+
+  /** How many of its lines were left out of that. */
+  left(): number { return this.current?.left ?? 0; }
 
   stop(): void {
     const run = this.current;
@@ -150,8 +156,16 @@ export class Engine implements HandsEngine {
     if (m.alive === 1) return true;
     if (m.ready === true && m.helpers && typeof m.helpers === 'object') { child.setReady(true); return true; }
     if (typeof m.log === 'string' && Number.isInteger(m.run)) {
-      // One more than the limit: the last line says how many were left out.
+      // One more than the limit: an engine that sends no tail says in its last line how many were left out.
       if (run && run.n === m.run && run.log.length <= HANDS.lines + 1) run.log.push(m.log.slice(0, HANDS.line));
+      return true;
+    }
+    if (Array.isArray(m.tail) && Number.isInteger(m.total) && Number.isInteger(m.run)) {
+      if (m.tail.length !== TAIL || m.total <= HANDS.lines || !m.tail.every((one: unknown) => typeof one === 'string')) return false;
+      if (run && run.n === m.run) {
+        run.left = m.total - HANDS.lines;
+        run.log = [...run.log.slice(0, run.own + HANDS.lines_first), '(' + run.left + ' lines left out)', ...m.tail.map((one: string) => one.slice(0, HANDS.line))];
+      }
       return true;
     }
     if (Number.isInteger(m.end) && typeof m.ok === 'boolean' && typeof m.result === 'string') {
@@ -165,15 +179,20 @@ export class Engine implements HandsEngine {
     return false;
   }
 
-  /** Calls are answered one after another, in the order they came. */
+  /**
+   * Calls are answered one after another, in the order they came; only a question to the small model without a picture
+   * holds nothing up, for it touches no screen: several lines are judged at the same time.
+   */
   private answer(child: Child, run: Run, id: number, name: HandsCall, args: Record<string, unknown>): void {
-    run.calls = run.calls.then(async () => {
+    const aside = (name === 'judge' || name === 'choose') && args.picture !== true;
+    const made = (aside ? Promise.resolve() : run.calls).then(async () => {
       if (run.done) return;
       let reply: Record<string, unknown>;
       try { reply = { answer: id, ok: true, data: await this.host(name, args) }; }
       catch (e) { reply = { answer: id, ok: false, why: e instanceof Error ? e.message : String(e) }; }
       if (!run.done) await this.send(child, reply);
     }).catch(() => this.drop(child, 'died'));
+    if (!aside) run.calls = made;
   }
 
   private send(child: Child, message: unknown): Promise<void> {

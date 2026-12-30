@@ -38,7 +38,7 @@ HEAR_OUT, JUDGE_HOLD = 15, 9
 CUT, MOST = 0.8, 45
 SCREEN_CHARS = 4000
 # Quick hands: items and characters sent, a wall reading's life, a picture's most characters.
-HANDS_ITEMS, HANDS_OUTLINE, WALL_AGE, PICTURE_MOST = 400, 14_000, 0.3, 800_000
+HANDS_ITEMS, HANDS_OUTLINE, WALL_AGE, PICTURE_MOST = 400, 60_000, 0.3, 800_000
 # The server closes a connection nobody uses; after this long a new one is opened before the post.
 IDLE_LINE = 4
 EMPTY_WAIT = 1.5  # seconds an empty screen is read again before it counts as unreadable
@@ -95,6 +95,9 @@ DRAG = re.compile(r"^\s*drag\s+(?:from\s+)?" + SPOT + r"\s+to\s+" + SPOT + r"\s*
 GO = re.compile(r"^\s*(?:go to|open|visit)\s+(?:the\s+)?(?:(?:web\s*)?(?:page|site|address|website)\s+)?<?(https?://\S+?)>?[.\s]*$", re.I)
 KEYS = re.compile(r"^\s*(?:press|use|hit)\s+(?:the\s+)?(?:keys?|shortcut|keyboard shortcut)?\s*"
                   r"((?:(?:cmd|command|ctrl|control|alt|option|shift)\s*\+\s*)+[\w\[\]=\-',./;]+|escape|tab|left|right|up|down|home|end|pageup|pagedown)[.\s]*$", re.I)
+# Only what was just chosen in a text box: "key" has to be said, for "Press Delete" names a button.
+ERASE = re.compile(r"^\s*(?:press|hit|use)\s+(?:the\s+)?(?:key\s+(?:delete|backspace)|(?:delete|backspace)\s+key)[.\s]*$", re.I)
+SELECT_ALL = re.compile(r"(?:cmd|command)\+a$", re.I)
 STROKES = re.compile(r"^\s*type with the keyboard\s*:\s*([\w.,=+\-*/%()^ ]{1,60}?)\s*$", re.I)
 BACK = re.compile(r"^\s*(?:press|go)\s+(?:the\s+)?back\b(?!.*\b(?:twice|times|until|again|then)\b)", re.I)
 # A send, a delete, a sign-out or a shutdown by keyboard has no button to name in the question.
@@ -389,6 +392,7 @@ class Live:
         self.soon = None
         self.sending: queue.Queue = queue.Queue()
         self.touched = None
+        self.chosen = False  # the last move chose everything in the box that has the keyboard
 
     # --- Words on the screen ---
 
@@ -516,7 +520,7 @@ class Live:
             self.listed.wait(6)
             body["apps"] = self.apps
         if path in ("ready", "utterance", "step") and self.full:
-            body["hands"] = {"v": 1, "lacks": list(self.lacks)}
+            body["hands"] = {"v": 1, "lacks": list(self.lacks), "nameless": True}
         return self.server.post(path, body)
 
     def hear(self, wav: str | None = None, text: str = "", media: bool = False, mic: str = "", agreed: bool = False, typed: bool = False) -> None:
@@ -920,6 +924,7 @@ class Live:
         done: list = []
         did: list = []
         progress: dict = {}
+        self.chosen = False
         named = [""]
 
         def narrate() -> None:
@@ -936,7 +941,7 @@ class Live:
                 self.guard(mine)
                 narrate()
                 step = steps[len(done)]
-                if self.is_direct(step):
+                if self.is_direct(step) and not self.erases_by_button(step):
                     made = self.direct(step, job, did, mine)
                     if made is not None:
                         return result(made.pop("status"), made.pop("why"), **made)
@@ -944,7 +949,7 @@ class Live:
                     continue
                 batch = []
                 for one in steps[len(done):]:
-                    if self.is_direct(one):
+                    if batch and self.is_direct(one):
                         break
                     batch.append(one)
                 progress = {}
@@ -978,7 +983,16 @@ class Live:
 
     @staticmethod
     def is_direct(step: str) -> bool:
-        return any(p.match(step) for p in (TOUCH, HOLD, DRAG, GO, KEYS, BACK, STROKES))
+        return any(p.match(step) for p in (TOUCH, HOLD, DRAG, GO, KEYS, BACK, STROKES, ERASE))
+
+    def erases_by_button(self, step: str) -> bool:
+        """A Delete key asked for with nothing chosen means the button of that name, where the screen has one."""
+        if not ERASE.match(step):
+            return False
+        items = phone_steps.read_screen(self.look()["xml"] or "")[0]
+        if self.chosen and any(i.get("field") and focused(i) for i in items):
+            return False
+        return any(not i.get("field") and fold(i["name"]) in ("delete", "\u232b") for i in items)
 
     def direct(self, step: str, job: dict, did: list, mine: int) -> dict | None:
         """A place in the picture, an address or a shortcut. None when it is done, else why not."""
@@ -1013,7 +1027,12 @@ class Live:
             if look["page"] or look["bundle"] in CHAT or look["hidden"]:
                 return back("keys without a text box are not typed here: type in the box instead")
         self.guard(mine)
-        if strokes:
+        chosen, self.chosen = self.chosen, False
+        if ERASE.match(step):
+            if not chosen or not any(i.get("field") and focused(i) for i in phone_steps.read_screen(self.look()["xml"] or "")[0]):
+                return back("nothing is chosen in a text box: choose all of it first, or press the button for it")
+            made, line = self.app.ask("keys", text="delete"), "delete the chosen text"
+        elif strokes:
             made, line = self.app.ask("type", text=strokes.group(1), bare=True), "type " + strokes.group(1)
         elif go:
             made, line = self.app.ask("go", text=go.group(1), bundle=self.browser()), "go to " + go.group(1)
@@ -1029,6 +1048,7 @@ class Live:
             made, line = self.app.ask("click", x=int(at.group(1)), y=int(at.group(2)), right=bool(hold)), ("hold " if hold else "touch ") + what
         if not made.get("ok"):
             return back(made.get("why", "it did not work"))
+        self.chosen = bool(keys and SELECT_ALL.match(re.sub(r"\s", "", keys.group(1))))
         did.append(clip(line, 80))
         time.sleep(0.6)
         return None
@@ -1069,7 +1089,10 @@ class Live:
 
         def act(kind: str, item: dict | None, text: str | None):
             self.guard(mine)
-            if kind in ("back", "enter", "escape"):
+            chosen, self.chosen = self.chosen, False
+            if kind == "type" and chosen and focused(item):
+                made = self.app.ask("type", text=text, replace=True)  # a click would undo the choice
+            elif kind in ("back", "enter", "escape"):
                 made = self.app.ask("keys", text="cmd+[" if kind == "back" else kind)
             elif kind in ("scroll_down", "scroll_up"):
                 made = self.app.ask("scroll", x=last["width"] / 2, y=last["height"] / 2, dy=(-1 if kind == "scroll_down" else 1) * round(last["height"] * 0.55), dx=0)
@@ -1080,8 +1103,11 @@ class Live:
                 if kind == "type" and made.get("ok"):
                     time.sleep(0.25)
                     # A one-line box takes the new text in place of the old; in a note or a message it goes after what is there.
-                    long = "\n" in text or item["box"][3] - item["box"][1] > 60 or (last["bundle"] in CHAT or bool(CHAT_SITES.match(last["page"])))
-                    made = self.app.ask("type", text=text, replace=not long)
+                    chat, tall = last["bundle"] in CHAT or bool(CHAT_SITES.match(last["page"])), item["box"][3] - item["box"][1] > 60
+                    old = item.get("holds") or ""
+                    # On a line of its own, as the phone does it (a line end reads as a space); in a chat a line end may send.
+                    own = tall and not chat and phone_steps.UNSEEN.sub("", old).strip() and not old[-1].isspace()  # invisible marks show nothing
+                    made = self.app.ask("type", text="\n" + text if own else text, replace=not ("\n" in text or tall or chat))
             if not made.get("ok"):
                 raise phone_steps.Covered(made.get("why", "it did not work"))
             time.sleep(0.5)
@@ -1283,6 +1309,7 @@ class Hands:
         self.silence = quick.get("silence_s", 15)
         self.stream = live.server.stream()
         self.app_name, self.approved = "", []
+        self.nameless = False  # the server of this job sends "" among the names
         self.free: list = []  # cleared for the operation in hand, and no longer
         self.held: list = []  # keys and buttons that are down
         self.pressed: set = set()  # what the mouse button that is down was let through on
@@ -1368,6 +1395,8 @@ class Hands:
 
     def start(self, start: dict) -> None:
         self.app_name = start.get("app", "")
+        # A server that sends "" among the names says so.
+        self.nameless = start.get("nameless") is True
         self.approved = []
         for entry in start.get("approved", []):
             if "key" in entry:
@@ -1462,6 +1491,9 @@ class Hands:
             items.append(item)
         outline = seen["outline"]
         if len(outline) > HANDS_OUTLINE:
+            # Too much for whole texts: each keeps its start, so that no line the server judges by is lost behind them.
+            outline = "\n".join(re.sub(r'^([^"]*")(.*)("[^"]*)$', lambda m: m[1] + m[2][:200] + m[3], line) for line in outline.split("\n"))
+        if len(outline) > HANDS_OUTLINE:
             tail = "\n(more: scroll or seek)"
             cut = outline.rfind("\n", 0, HANDS_OUTLINE - len(tail) + 1)
             outline = outline[:cut if cut > 0 else HANDS_OUTLINE - len(tail)] + tail
@@ -1528,19 +1560,22 @@ class Hands:
         return any(e.get("app") == app and (("key" in e and fold(e.get("in", "")) == wanted["in_"]) if key else ("label" in e and fold(e["label"]) == wanted["label"]))
                    for e in self.free)
 
-    def lying(self, seen: dict, names: list | None, *spots) -> list:
+    def lying(self, seen: dict, names: list | None, *spots, bare: list | None = None) -> list:
         """What lies at these places. Every named item there must be one the server has judged."""
         if seen["full"]:
             raise phone_steps.Covered(TOO_MUCH)
         here: list = []
         judged = {fold(n) for n in names or ()}
-        for x, y in spots:
+        for n, (x, y) in enumerate(spots):
             at = under(seen["items"], x, y)
             here += [i for i in at if i not in here]
+            let = bare[n] is True if bare else "" in judged  # a drag says it for each end
             top = [i for i in at if size(i) == size(at[0])]
-            # A name was cleared here and nothing nameless was: what lies on top now is something else.
-            if top and judged - {""} and "" not in judged and not any(name_of(i) for i in top):
-                raise Moved("something without a name is there now")
+            if top and not any(name_of(i) for i in top):
+                # From a server that sends "": nothing nameless was let through here, so this came after the last reading.
+                # From one that does not: a name was cleared here and what lies on top now is something else.
+                if names is not None and not let if self.nameless else judged - {""} and "" not in judged:
+                    raise Moved("something without a name is there now")
         self.known(names, here)
         return here
 
@@ -1739,7 +1774,7 @@ class Hands:
     def op_drag(self, args: dict) -> dict:
         x1, y1, x2, y2 = args["x1"], args["y1"], args["x2"], args["y2"]
         seen = self.readable()
-        here = self.lying(seen, args.get("names"), (x1, y1), (x2, y2))
+        here = self.lying(seen, args.get("names"), (x1, y1), (x2, y2), bare=args.get("bare"))
         spent = self.allow(seen["app"], here + self.to_be_seen(args, here, (x1, y1), (x2, y2)))
         self.pointer = (x2, y2)
         self.ask_app("drag", x1=x1, y1=y1, x2=x2, y2=y2)

@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import {
   handleStep, handleUtterance, handOver, news, receive, giveBack, soFar, parsePlan, parseThought, sortQuestions, cleanApps, cleanMission, aboutPaying, hideSecrets, madeUp, misheard, spelled, takeSecrets, ungreeted,
   LIVE_ENGAGED_MS, LIVE_MISSION_TURNS, LIVE_PIN_QUIET, LIVE_QUIET, LIVE_SECRET_MS, LIVE_LOOK_ANYWAY, LIVE_TRAIL_MOST, LIVE_WAITS_LONG, TALK_STABLE, remembered, type LiveAnswers, type LiveDeps, type LiveMission, type LiveOutcome, type LivePending, type LiveReply,
-  mediaMove, spokenApp, spokenNames, masterEvent, screenNames, relativeVolume, penUnfinished,
+  startedByMistake, LIVE_START_MS, mediaMove, spokenApp, spokenNames, masterEvent, screenNames, relativeVolume, penUnfinished,
   talkOf, LIVE_TALK_HOLD_MS, webOf, webPlace, isWeakBackup, withBackupNotice, WEAK_BACKUP_PREFIX, CHECKS_LINE, DOUBLE_TAP_LINE,
 } from '../live-mode.js';
 import { fingerCommand } from '../live-finger.js';
@@ -904,6 +904,44 @@ describe('live voice control: working a request out on the phone', () => {
 
   const TWO = { open: 'Work', other: 'Personal' };
   const whose = (choice: string, p: number) => (purpose: string): LiveAnswers => (purpose === 'live-whose' ? { whose: { choice, probabilities: { [choice]: p } } } : confirm('yes', 0.95)(purpose));
+
+  it('counts fixes to live mode as the work of the assistant it runs on (30 Dec 2026)', async () => {
+    const asked = async (assistants: { open: string; other: string }) => {
+      const w = world({ answers: whose('open', 0.9), thoughts: COMPUTER });
+      await handleStep(ended({ session: fresh(), heard: 'x', mission: { goal: 'stop live mode from saying done', turns: 1, trail: [] }, assistants, askOther: async () => null }), w.deps);
+      const one = w.asked.find((a) => a.purpose === 'live-whose')!.request.questions.whose as { criteria: Record<string, string> };
+      return { open: one.criteria.open, other: one.criteria.other, turn: w.thought[0].turn };
+    };
+    const own = await asked({ open: 'Personal', other: 'Work' });
+    assert.match(own.open, /^The "Personal" assistant: private life.*; and this phone's live mode and the app on the phone themselves/);
+    assert.match(own.other, /^The "Work" assistant: the job.*the assistant system on the computer\. Not this phone's live mode/);
+    assert.match(own.turn, /add "in": "Work": .*\. Not this phone's live mode/);
+    assert.match((await asked(TWO)).open, /^The "Work" assistant: the job.*; and this phone's live mode/);
+  });
+
+  it('moves a waiting hand-over to the assistant they name (30 Dec 2026)', async () => {
+    const assistants = { open: 'Personal', other: 'Work' };
+    const start = async () => {
+      const session = fresh();
+      const w = world({ answers: whose('other', 0.9), thoughts: COMPUTER });
+      const asks = await handleStep(ended({ session, heard: 'x', mission: { goal: 'sum up the calls', turns: 1, trail: [] }, assistants }), w.deps);
+      assert.equal((asks.pending as { other?: true }).other, true);
+      return { session, asks };
+    };
+    const { session, asks } = await start();
+    const w = world({ answers: confirm('other', 0.9), thoughts: COMPUTER });
+    const moved = await handleUtterance(said('Why not personal assistant?', { session, doing: asks.doing, pending: asks.pending, assistants }), w.deps);
+    assert.deepEqual([moved.route, moved.show, (moved.pending as { other?: true }).other, w.thought.length], ['ask', 'Shall I pass it on to your personal assistant?', undefined, 0]);
+    const yes = world({ answers: confirm('yes', 0.95) });
+    assert.equal((await handleUtterance(said('Yes.', { session, doing: moved.doing, pending: moved.pending, assistants }), yes.deps)).route, 'assistant');
+    assert.ok(yes.sent[0].startsWith('sum up the calls'), 'to the one that is open, at the first yes');
+    for (const words of ['Not the personal assistant.', 'Why the work assistant?']) {
+      const again = await start();
+      const other = world({ answers: confirm('other', 0.9), thoughts: JSON.stringify({ say: 'It is about work.' }) });
+      const got = await handleUtterance(said(words, { session: again.session, doing: again.asks.doing, pending: again.asks.pending, assistants }), other.deps);
+      assert.notEqual(got.show, 'Shall I pass it on to your personal assistant?', words);
+    }
+  });
 
   it('takes a private request to the assistant of the other profile, by what it is about or by its name', async () => {
     const to = async (goal: string, answers: (purpose: string) => LiveAnswers, two: typeof TWO | null = TWO) => {
@@ -2202,6 +2240,38 @@ describe('live voice control: the sessions of 19 Dec 2026', () => {
   });
 });
 
+describe('live voice control: "are you listening?" while they still talk', () => {
+  const post = (path: string, body: unknown, deps: LiveDeps) => handleVoiceLiveRoute(
+    { body: Buffer.from(JSON.stringify(body)) } as unknown as Parameters<typeof handleVoiceLiveRoute>[0], 'POST', ['voice-live', path], 'operator', deps);
+  const run = async (asked: string) => {
+    const session = fresh();
+    const w = world({ answers: who('planner', 0.9) });
+    let free: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => { free = resolve; });
+    const deps: LiveDeps = { ...w.deps, think: async (parts) => { w.thought.push(parts); await held; return { text: say('Fine'), by: 'model' }; } };
+    const piece = (seq: number, text: string) => post('utterance', { session, seq, since: 1, text, listened: true, frontApp: 'Home screen', screen: 'x', apps: APPS }, deps);
+    const first = piece(1, 'I need to finish the upload stuff today.');
+    const second = piece(2, asked);
+    const now = await Promise.race([second, new Promise<null>((resolve) => setTimeout(() => resolve(null), 300))]);
+    const third = piece(3, 'And the payment is not at five.');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    free();
+    await Promise.all([first, second, third]);
+    return { w, now: now?.body as LiveReply | undefined };
+  };
+
+  it('shows the line at once, and the later words still carry everything said', async () => {
+    const { w, now } = await run('Hello? Are you listening?');
+    assert.deepEqual([now?.route, now?.show], ['thinking', "Yes, I'm listening"]);
+    assert.ok(w.thought.some((one) => /upload stuff[\s\S]*listening[\s\S]*payment is not at five/.test(one.turn)), 'nothing said is lost');
+  });
+
+  it('says nothing early when there is more in the question', async () => {
+    const { now } = await run('Are you listening to the radio');
+    assert.notEqual(now?.show, "Yes, I'm listening");
+  });
+});
+
 describe('live voice control: the route', () => {
   const req = (body: unknown) => ({ body: Buffer.from(typeof body === 'string' ? body : JSON.stringify(body)) }) as unknown as Parameters<typeof handleVoiceLiveRoute>[0];
   const post = (path: string, body: unknown, deps: LiveDeps, role = 'operator', method = 'POST') => handleVoiceLiveRoute(req(body), method, ['voice-live', path], role, deps);
@@ -2444,6 +2514,12 @@ describe('live voice control: the abilities and checks of 19 Dec 2026 evening', 
     assert.equal(spokenApp('Open X.', apps, apps[0])?.label, 'X');
     assert.equal(spokenApp('open next smart home', apps, apps[0])?.label, 'Wipro Next Smart Home');
     assert.equal(spokenApp('open google maps', apps, undefined)?.label, 'Google Maps');
+    // "Open Google Chat" opened the Google app: the icon of Google's Chat says only "Chat" (30 Dec 2026).
+    const google = [{ label: 'Google', package: 'com.google.android.googlequicksearchbox' }, { label: 'Chat', package: 'com.google.android.apps.dynamite' }];
+    assert.equal(spokenApp('Open Google Chat.', google, google[0])?.label, 'Chat');
+    assert.equal(spokenApp('Open Google.', google, google[0])?.label, 'Google');
+    assert.equal(spokenApp('Open Google Chrome.', [google[0], { label: 'Chrome', package: 'com.android.chrome' }], google[0])?.label, 'Chrome');
+    assert.equal(spokenApp('Open Google Chat.', [google[0], { label: 'Chat', package: 'com.example.chat' }], google[0])?.label, 'Google');
     assert.equal(spokenApp('open the lights', apps, apps[0])?.label, 'Wipro Next Smart Home');
   });
 
@@ -3474,26 +3550,36 @@ describe('live voice control: shared web search, master backup and weak-backup n
     assert.equal(await searchWeb('ott picks', '', 'tvly-key', make(), now + 6 * 3_600_000), 'Pick one.');
     assert.equal(calls.filter((one) => one.includes('tavily')).length, 1);
     assert.ok(!calls.some((one) => one.includes('mcp.exa.ai')));
-    // No key and Exa rate-limited: the news feed answers, and Exa rests ten minutes.
+    // No key and Exa rate-limited: the news feed answers, and Exa rests 15 s on 429, 10 min on 403.
     calls.length = 0;
     assert.equal(await searchWeb('tech news', '', undefined, make({ exa: 429 }), now), news);
     assert.equal(calls.filter((one) => one.includes('mcp.exa.ai')).length, 1);
-    assert.equal(exaNextAsk(now), now + 10 * 60_000);
-    // While Exa rests, the news feed answers without asking it again.
+    assert.equal(exaNextAsk(now), now + 15_000);
+    // While Exa rests (429: 15 s), the news feed answers without asking it again.
     calls.length = 0;
     assert.equal(await searchWeb('tech news', '', undefined, make(), now + 1), news);
     assert.ok(!calls.some((one) => one.includes('mcp.exa.ai')));
-    // Ten minutes on, Exa is asked again and answers.
+    // Fifteen s on, Exa is asked again and answers.
     calls.length = 0;
-    assert.equal(await searchWeb('tech news', '', undefined, make(), now + 10 * 60_000), exaDigest);
+    assert.equal(await searchWeb('tech news', '', undefined, make(), now + 15_000), exaDigest);
+    assert.equal(calls.filter((one) => one.includes('mcp.exa.ai')).length, 1);
+    // Out of allowance: Exa 403 rests ten minutes.
+    calls.length = 0;
+    assert.equal(await searchWeb('tech news', '', undefined, make({ exa: 403 }), now + 10 * 60_000), news);
+    // At now + 10 min, Exa is not yet resting (429 rested only 15 s), so exaSearch is invoked.
+    assert.equal(calls.filter((one) => one.includes('mcp.exa.ai')).length, 1);
+    assert.equal(exaNextAsk(now + 10 * 60_000), now + 20 * 60_000);
+    // Ten min on, Exa is asked again and answers.
+    calls.length = 0;
+    assert.equal(await searchWeb('tech news', '', undefined, make(), now + 20 * 60_000), exaDigest);
     assert.equal(calls.filter((one) => one.includes('mcp.exa.ai')).length, 1);
     // Exa with nothing to say falls back to the news feed.
     calls.length = 0;
-    assert.equal(await searchWeb('tech news', '', undefined, make({ exaAnswer: '' }), now + 10 * 60_000), news);
+    assert.equal(await searchWeb('tech news', '', undefined, make({ exaAnswer: '' }), now + 20 * 60_000), news);
     assert.equal(calls.filter((one) => one.includes('mcp.exa.ai')).length, 1);
     // No key and nothing to read at all: null.
     calls.length = 0;
-    assert.equal(await searchWeb('tech news', '', undefined, make({ exaAnswer: '', feed: null }), now + 10 * 60_000), null);
+    assert.equal(await searchWeb('tech news', '', undefined, make({ exaAnswer: '', feed: null }), now + 20 * 60_000), null);
     // Weather that cannot be had falls back to a search; with Tavily and Exa both resting, the news feed answers.
     calls.length = 0;
     assert.equal(await searchWeb('Pune weather', 'Atlantis', 'tvly-key', make(), now), news);
@@ -4188,5 +4274,165 @@ describe('live voice control: the saved note card', () => {
       rmSync(home, { recursive: true, force: true });
       if (hadNotify === undefined) delete process.env.PA_NOTIFY_DISABLED; else process.env.PA_NOTIFY_DISABLED = hadNotify;
     }
+  });
+});
+
+describe('live voice control: a report is spoken at once, a claim is checked', () => {
+  const MISSION: LiveMission = { goal: 'find out when the library opens', turns: 1, trail: ['opened Library'] };
+  const kind = (choice: string, p = 0.97): LiveAnswers => ({
+    met: { type: 'noul', noul: 0.04 }, kind: { type: 'choice', choice, probabilities: { [choice]: p, ...(choice === 'claim' ? {} : { claim: 1 - p }) } },
+  });
+  const run = async (answers: LiveAnswers | null) => {
+    const w = world({ answers: (p) => (p === 'live-met' ? answers : null), thoughts: [say('The page says it opens at nine.'), act({ steps: ['Scroll down'] })] });
+    const r = await handleStep(ended({ mission: MISSION, screen: '- Text "Opens at nine"' }), w.deps);
+    return { w, r };
+  };
+
+  for (const choice of ['report', 'answer', 'cannot']) {
+    it('says a reply of the kind "' + choice + '" without asking the planner again', async () => {
+      const { w, r } = await run(kind(choice));
+      assert.equal(w.thought.length, 1);
+      assert.equal(r.route, 'done');
+      assert.equal(r.show, 'The page says it opens at nine.');
+      const asked = w.asked.find((a) => a.purpose === 'live-met')!.request;
+      assert.ok('kind' in asked.questions, 'one call carries the judgement of the kind');
+      assert.equal(w.asked.filter((a) => a.purpose === 'live-met').length, 1);
+    });
+  }
+
+  for (const [name, answers] of [
+    ['a claim', kind('claim')], ['a promise', kind('promise')], ['giving up with a step open', kind('early')],
+    ['a doubtful kind', kind('report', 0.5)], ['no judgement of the kind', { met: { type: 'noul', noul: 0.04 } } as LiveAnswers],
+  ] as const) {
+    it('still asks again for ' + name, async () => {
+      const { w } = await run(answers);
+      assert.equal(w.thought.length, 2);
+      assert.match(w.thought[1].turn, /may not be met yet/);
+    });
+  }
+
+  it('asks the other checks exactly what it asked before', async () => {
+    const w = world({ answers: (p) => (p === 'live-met' ? { met: { type: 'noul', noul: 0.9 } } : null), thoughts: '{"wait":true}' });
+    let mission: LiveMission | undefined = { goal: 'g', turns: 1, trail: [] };
+    for (let i = 0; i < 8 && mission; i++) mission = (await handleStep(ended({ status: 'opened', screen: 'Loading', mission }), w.deps)).mission;
+    const checks = w.asked.filter((a) => a.purpose === 'live-met');
+    assert.ok(checks.length > 0);
+    for (const a of checks) assert.deepEqual(Object.keys(a.request.questions), ['met', 'compare', 'compared']);
+  });
+});
+
+describe('live voice control: started by mistake (30 Dec 2026)', () => {
+  const route = async (w: World, text: string, more: Parameters<typeof said>[1] = {}) => (await handleUtterance(said(text, more), w.deps)).route;
+
+  it('goes off at once, with no model and no app closed', async () => {
+    for (const text of ['I started you by accident.', 'Close it.', 'Close it. Close yourself.', 'Sorry, I accidentally opened you.']) {
+      const w = world({ answers: who('planner', 0.9) });
+      const r = await handleUtterance(said(text), w.deps);
+      assert.deepEqual([r.route, r.job, w.thought.length, w.asked.length], ['end', undefined, 0, 0], text);
+    }
+  });
+
+  it('leaves "close it" alone once something was done, after the first minute, or over a job', async () => {
+    const used = fresh();
+    assert.equal(await route(world({ answers: who('open_app', 1) }), 'Open WhatsApp', { session: used }), 'open_app');
+    assert.notEqual(await route(world({ answers: who('planner', 0.9), thoughts: act({ steps: ['Press the key recents'] }) }), 'Close it.', { session: used }), 'end');
+    const late = fresh();
+    const w = world({ answers: who('ignore', 0.99, meant(0.05)), thoughts: act({ steps: ['Press the key recents'] }) });
+    await route(w, 'what is for dinner', { session: late });
+    w.later(LIVE_START_MS + 1);
+    assert.notEqual(await route(w, 'Close it.', { session: late }), 'end');
+    assert.notEqual(await route(world({ answers: who('adjust', 0.9) }), 'Close it.', { busy: true, doing: 'order dinner' }), 'end');
+  });
+
+  it('starts the minute again on a new call by the wake phrase', async () => {
+    const session = fresh();
+    const w = world({ answers: who('ignore', 0.99, meant(0.05)) });
+    await route(w, 'what is for dinner', { session });
+    w.later(LIVE_START_MS + 1);
+    await route(w, 'Hey buddy.', { session, woke: true });
+    assert.equal(await route(w, 'Close it.', { session }), 'end');
+  });
+
+  it('in a talk used before, a new call leaves "close it" to the app but still goes off for the rest', async () => {
+    for (const [text, off] of [['Close it.', false], ['Close yourself.', true], ['I started you by accident.', true]] as const) {
+      const session = fresh();
+      await route(world({ answers: who('open_app', 1) }), 'Open WhatsApp', { session });
+      const w = world({ answers: who('planner', 0.9), thoughts: act({ steps: ['Press the key recents'] }) });
+      w.later(LIVE_START_MS);
+      assert.equal(await route(w, 'Hey buddy. ' + text, { session, woke: true }) === 'end', off, text);
+    }
+  });
+
+  it('takes only a line that is nothing but that', () => {
+    assert.equal(startedByMistake('I switched you on by mistake'), true);
+    for (const text of ['I started you by accident, open WhatsApp', "Fantastic. That's it.", 'Stop the recording first and then close it.', 'Close it and open Gmail.', 'I opened this by mistake.']) {
+      assert.equal(startedByMistake(text), false, text);
+    }
+  });
+
+  describe('live voice control: the recordings of 30 Dec 2026', () => {
+    const APPS = [{ label: 'X', package: 'com.twitter.android' }, { label: 'Nothing X', package: 'com.nothing.smartcenter' }];
+    const nothingX = { label: 'Nothing X', package: 'com.nothing.smartcenter' };
+
+    it('closes the app in front when Jev says close this/that/the app', async () => {
+      const w = world({ answers: who('jev', 0.88), thoughts: act({ steps: ['Press the key recents'] }) });
+      const r = await handleUtterance(said('Close this.'), w.deps);
+      assert.equal(w.thought.length, 1, 'Close this.');
+      assert.equal(r.route, 'job', 'Close this.');
+    });
+
+    it('closes the app in front when Jev says close that', async () => {
+      const w = world({ answers: who('jev', 0.88), thoughts: act({ steps: ['Press the key recents'] }) });
+      const r = await handleUtterance(said('Close that.'), w.deps);
+      assert.equal(w.thought.length, 1, 'Close that.');
+      assert.equal(r.route, 'job', 'Close that.');
+    });
+
+    it('closes the app in front when Jev says "No. I said close the app."', async () => {
+      const w = world({ answers: who('jev', 0.88), thoughts: act({ steps: ['Press the key recents'] }) });
+      const r = await handleUtterance(said('No. I said close the app.'), w.deps);
+      assert.equal(w.thought.length, 1, 'No. I said close the app.');
+      assert.equal(r.route, 'job', 'No. I said close the app.');
+    });
+
+    it('stays a plain press when saying "Close that tab."', async () => {
+      const w = world({ answers: who('jev', 0.88) });
+      const r = await handleUtterance(said('Close that tab.'), w.deps);
+      assert.equal(w.thought.length, 0, 'stays a plain press');
+    });
+
+    it('does not consult the planner when "Close this." with busy and doing', async () => {
+      const w = world({ answers: who('jev', 0.88), thoughts: act({ steps: ['Press the key recents'] }) });
+      const r = await handleUtterance(said('Close this.', { busy: true, doing: 'order dinner' }), w.deps);
+      assert.equal(w.thought.length, 0, 'planner not consulted');
+    });
+
+    it('spokenApp("OpenX." returns the app labelled "X"', () => {
+      const result = spokenApp('OpenX.', APPS, nothingX);
+      assert.equal(result?.label, 'X', 'OpenX glued is read as Open X');
+    });
+
+    it('reads "OpenX" after other words too, and keeps names that start with Open', () => {
+      for (const heard of ['No. OpenX.', 'Okay, openX.']) assert.equal(spokenApp(heard, APPS, nothingX)?.label, 'X', heard);
+      const apps = ['OpenTable', 'Table', 'OpenAI'].map((label) => ({ label, package: 'x.' + label.toLowerCase() }));
+      assert.equal(spokenApp('OpenTable.', apps, apps[1])?.label, 'OpenTable');
+      assert.equal(spokenApp('OpenAI.', apps, undefined)?.label, 'OpenAI');
+    });
+
+    it('takes a repeated or politely put close to the planner too', async () => {
+      for (const text of ['Close it. Close it.', 'Can you close this?', 'Close this one.', 'Close the application.']) {
+        const w = world({ answers: who('jev', 0.88), thoughts: act({ steps: ['Press the key recents'] }) });
+        const session = fresh();
+        await handleUtterance(said('what is for dinner', { session }), world({ answers: who('ignore', 0.99, meant(0.05)) }).deps);
+        w.later(LIVE_START_MS + 1);
+        await handleUtterance(said(text, { session }), w.deps);
+        assert.equal(w.thought.length, 1, text);
+      }
+    });
+
+    it('spokenApp("Open Nothing X." returns nothingX', () => {
+      const result = spokenApp('Open Nothing X.', APPS, nothingX);
+      assert.equal(result, nothingX, 'Open Nothing X matches Nothing X');
+    });
   });
 });

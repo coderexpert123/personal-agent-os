@@ -29,6 +29,25 @@ final class LiveText {
     return clip(text, asks ? Integer.MAX_VALUE : MOST);
   }
 
+  /**
+   * What a hands-free session reads aloud of a reply: "say" when the server or the app gave one, "" for nothing, else the
+   * caption, so that an older server's answer is never lost (operator, 30 Dec 2026: "you don't need to speak out this done").
+   */
+  static String aloud(Map<String, Object> reply) {
+    Object say = reply == null ? null : reply.get("say");
+    return say instanceof String ? (String) say : text(reply, "show");
+  }
+
+  /** The end of a request nothing is left to do for. What the server gave for it is read aloud; a bare "Done." is only shown. */
+  static Map<String, Object> finished(String heard, String after) {
+    Map<String, Object> done = new LinkedHashMap<String, Object>();
+    done.put("route", "done");
+    done.put("heard", heard);
+    done.put("show", after.isEmpty() ? "Done." : after);
+    if (after.isEmpty()) done.put("say", "");
+    return done;
+  }
+
   /** A reply as it is read aloud: no links, markdown or symbols, which a voice would spell out. */
   static String spoken(String text) {
     if (text == null) return "";

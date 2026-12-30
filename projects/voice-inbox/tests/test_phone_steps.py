@@ -100,6 +100,17 @@ def test_the_best_answer_is_enough_however_low(phone, jev):
     assert out["status"] == "done" and out["odds"][0][2] == [['Group "Timer"', 0.3]]
 
 
+def test_a_button_named_in_the_step_is_pressed_not_the_key_of_its_name(phone, jev):
+    out = do(phone, jev, 'Click the button [e1] "Timer"', plan=[
+        {"action": ('Go back to the previous screen', 0.9), "target": ("none", 0.8)}, {"step_done": 0.6}])
+    assert out["status"] == "done" and phone.touched.strip() == "input tap 540 400"
+
+
+def test_back_stays_back_when_no_such_button_is_there(phone, jev):
+    do(phone, jev, 'Go back to the page "Clocks"', plan=[{"action": ('Go back to the previous screen', 0.9), "target": ("none", 0.8)}, {"step_done": 0.6}])
+    assert "input tap" not in phone.touched and "keyevent" in phone.touched
+
+
 @pytest.mark.parametrize("answer, why", [
     ("none", "not on this screen; nothing here leads toward the goal either"),
     ("ambiguous", "several fit and the screen does not tell them apart")])
@@ -195,13 +206,40 @@ def test_a_greyed_button_is_listed_only_when_the_whole_screen_is_asked_for():
     assert all("said" not in i and "disabled" not in i for i in phone_steps.read_screen(screen)[0])
 
 
-TIDIED = [("Delete Message — delete-msg_851f1e4d97b09", "Delete Message"), ("Chat — chat-input", "Chat"),
-          ("Users In Chat — users-in-chat-toggle", "Users In Chat"), ("Filter users — user-filter", "Filter users"),
-          ("Rosa — message-user-msg_0000299", "Rosa")]
-KEPT = ["Book — BLR-DEL", "Buy — t-shirt", "Delete — delete-all", "Book — 10-30am", "Window — Street wash", "Pay — 5000",
-        "Save - save-draft_1", "— save_draft_1",
-        # The ending says something final that the label does not.
-        "Chat — chat-submit", "Continue — pay-order_12ab"]
+def test_a_long_paragraph_is_whole_for_a_program_and_marked_as_cut_in_the_short_reading():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+    said = "The house rules are read by every guest. " * 9 + "Doors close at ten."
+    screen = ('<hierarchy><node class="TextView" text="%s" bounds="[0,0][100,40]"/>'
+              '<node class="Button" clickable="true" text="%s" bounds="[0,50][100,90]"/></hierarchy>') % (said, said)
+    whole, short = (phone_steps.read_screen(screen, whole=way)[1].split("\n") for way in (True, False))
+    assert whole[0] == f'- Text "{said}"'
+    assert short[0] == f'- Text "{said[:199]}…"'
+    assert whole[1] == short[1] == f'- Button [e1] "{said[:200]}"'  # a name to press by stays as it was
+
+
+def test_a_box_with_much_text_shows_what_was_added_at_its_end():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+    screen = ('<hierarchy><node class="EditText" editable="true" text="%s" content-desc="Note" bounds="[0,0][100,40]"/></hierarchy>')
+    old = "Water the plants and close the shed. " * 12
+    for whole in (True, False):
+        before, after = (phone_steps.read_screen(screen % text, whole=whole)[1] for text in (old, old + "Feed the cat"))
+        assert before != after and "Feed the cat" in after and after.startswith('- TextInput [e1] "Water the plants')
+
+
+TIDIED = [("Remove note — note-row_7f3a9c2e1", "Remove note"), ("Search — search_box-k29d4a71", "Search"),
+          ("Shopping list — list-toggle_a81c3f9", "Shopping list"), ("Neighbour — contact-row-id_4be7120d", "Neighbour"),
+          ("Garden – bed_q4r8t2w6", "Garden"),
+          # The label says the final or widening word itself.
+          ("Submit form — form_submit-4a9c2e7", "Submit form"), ("Delete all — delete_all-9f3k2a7", "Delete all")]
+KEPT = ["Book — BLR-DEL", "Buy — t-shirt", "Delete — delete-all", "Book — 10-30am", "Window — Garden view", "Pay — 5000",
+        "Save - save-draft_8c1f4e2", "— save_draft_8c1f4e2",
+        # Not a machine-made id: no "_", or no piece of 6 that mixes letters and digits.
+        "Search box — search-input", "Delete photo — photo-beach-2024", "Call Mom — mom-home", "Rent — rent-march-2025",
+        "Order 2 — order-9981223", "Alarm — alarm_1", "Song — track_12345678", "Note — a81c3f9d2", "Recipe — step_12ab",
+        # An id, but the ending says something final or wider that the label does not.
+        "Next — form_submit-4a9c2e7", "Continue — pay-order_12abcd9", "Delete — delete_all-9f3k2a7"]
 
 
 @pytest.mark.parametrize("said, name", TIDIED + [(k, k) for k in KEPT])
@@ -217,6 +255,53 @@ def test_a_control_is_named_without_a_tacked_on_id_and_nothing_else_is_touched(s
     # A label is tidied; what a field or a list holds, and a plain line of text, stay as they are.
     assert field["said"] == [said, name, ""] and field["holds"] == said and pick["said"] == [name, said, ""]
     assert f'- Text "{said}"' in outline
+
+
+BEACH, HILLS = "Delete photo — photo_beach7x2k9", "Delete photo — photo_hills3m8q1"
+HOMEWARD, WORKWARD = "Call Mom — mom-home", "Call Mom — mom-work"
+
+
+def _buttons(*said):
+    return "".join('<node class="Button" clickable="true" text="%s" bounds="[0,%d][100,%d]"/>' % (s, 50 * i, 50 * i + 40)
+                   for i, s in enumerate(said))
+
+
+def _rows(*said):
+    """Rows that can be pressed and are named by the line of text inside them."""
+    return "".join('<node class="ViewGroup" clickable="true" text="" bounds="[0,%d][100,%d]"><node class="TextView" text="%s" '
+                   'bounds="[0,%d][100,%d]"/></node>' % (50 * i, 50 * i + 40, s, 50 * i, 50 * i + 40) for i, s in enumerate(said))
+
+
+@pytest.mark.parametrize("make", [_buttons, _rows], ids=["buttons", "rows"])
+@pytest.mark.parametrize("said, names", [
+    ((BEACH, HILLS), [BEACH, HILLS]),
+    ((HOMEWARD, WORKWARD), [HOMEWARD, WORKWARD]),
+    # A plain control already has the short name.
+    ((BEACH, "Delete photo"), [BEACH, "Delete photo"]),
+    ((BEACH, "delete  Photo"), [BEACH, "delete Photo"]),
+    # One name said twice is not made equal by dropping the tail.
+    ((BEACH,), ["Delete photo"]),
+    ((BEACH, BEACH), ["Delete photo", "Delete photo"]),
+    ((BEACH, "Remove note — note-row_7f3a9c2e1"), ["Delete photo", "Remove note"]),
+], ids=["two ids", "two words", "plain twin", "twin in other letters", "alone", "same twice", "different labels"])
+def test_a_tail_stays_when_dropping_it_would_make_two_names_alike(make, said, names):
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+    screen = "<hierarchy>%s</hierarchy>" % make(*said)
+    for whole in (False, True):
+        items, outline, _ = phone_steps.read_screen(screen, whole=whole)
+        assert [i["name"] for i in items] == names
+        if make is _buttons:
+            assert all('"%s"' % name in outline for name in names)
+
+
+def test_a_control_that_cannot_be_pressed_now_still_counts_as_a_twin():
+    """Both readings must name a control alike: a yes is asked with one and checked with the other."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+    screen = "<hierarchy>%s</hierarchy>" % _buttons(BEACH, HILLS).replace('text="%s"' % HILLS, 'text="%s" enabled="false"' % HILLS)
+    for whole in (False, True):
+        assert phone_steps.read_screen(screen, whole=whole)[0][0]["name"] == BEACH
 
 
 def test_the_words_of_a_press_that_cannot_be_taken_back():
@@ -850,3 +935,25 @@ def test_the_parity_file_for_the_phone_app_is_what_this_side_says():
             json.dump(parity(), handle, indent=1, ensure_ascii=False)
     with open(path, "r", encoding="utf-8") as handle:
         assert json.load(handle) == parity()
+
+
+def test_only_the_quoted_name_that_is_pressed_counts_as_a_press_of_a_button():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "back-cases.json"), encoding="utf-8") as fh:
+        shared = json.load(fh)
+    items = [{"id": f"e{n}", "name": name} for n, name in enumerate(shared["names"], 1)]
+    got = {case["step"]: (phone_steps.pointed_at(case["step"], items) or {}).get("name") for case in shared["cases"]}
+    assert got == {case["step"]: case["presses"] for case in shared["cases"]}
+
+
+def test_a_paragraph_cut_for_a_program_ends_in_a_mark():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import phone_steps
+
+    def read(size):
+        xml = f'<hierarchy><node class="android.widget.TextView" package="a.b" text="{"w" * size}" bounds="[0,0][900,90]"/></hierarchy>'
+        return phone_steps.read_screen(xml, whole=True)[1].split('"')[1]
+    assert read(2000) == "w" * 2000
+    assert read(2500) == "w" * 1999 + "…"

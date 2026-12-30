@@ -181,6 +181,55 @@ def test_jev_reads_of_a_mac_and_a_one_line_box_is_replaced(mac, monkeypatch):
     assert "phone" not in json.dumps(FakeJev.asked[1]["action"]["criteria"])
 
 
+NOTE = ('<node class="TextInput" text="Old line" content-desc="Note" editable="true" focused="%s" bounds="[100,100][500,400]"/>')
+
+
+def typing_after(mac, monkeypatch, *steps, focused="true"):
+    monkeypatch.setattr(mac.phone_steps, "Jev", FakeJev)
+    typed = {**answers(kind="type", target="e1"), "value": {"choice": "word"}}
+    FakeJev.script = [typed, answers(done=0.99)]
+    app = Page(NOTE % focused)
+    out = live(mac, app).run_job(job(*steps, "Type the word in the note", values={"word": "new"}, notes={"word": "a line"}, plain=["word"]), 1)
+    return out, app.did
+
+
+def test_after_select_all_the_new_text_takes_the_place_of_the_old(mac, monkeypatch):
+    out, did = typing_after(mac, monkeypatch, "Press the keys cmd+a")
+    assert out["status"] == "done"
+    assert did == [("keys", {"text": "cmd+a"}), ("type", {"text": "new", "replace": True})]  # no click: it would undo the choice
+
+
+def test_select_all_then_delete_empties_the_box(mac, monkeypatch):
+    out, did = typing_after(mac, monkeypatch, "Press the keys cmd+a", "Press the key Delete")
+    assert out["status"] == "done" and did[:2] == [("keys", {"text": "cmd+a"}), ("keys", {"text": "delete"})]
+
+
+@pytest.mark.parametrize("steps", [(), ("Press the keys cmd+down",), ("Press the keys cmd+a", "Touch 10,10: the empty side")])
+def test_without_a_choice_the_text_goes_after_what_is_there(mac, monkeypatch, steps):
+    _, did = typing_after(mac, monkeypatch, *steps)
+    assert did[-2:] == [("click", {"x": 300, "y": 250, "right": False}), ("type", {"text": "\nnew", "replace": False})]  # on its own line, as on the phone
+
+
+def test_a_choice_in_another_place_replaces_nothing(mac, monkeypatch):
+    _, did = typing_after(mac, monkeypatch, "Press the keys cmd+a", focused="false")
+    assert did[-1] == ("type", {"text": "\nnew", "replace": False})
+
+
+@pytest.mark.parametrize("held, page, sent", [("Old line ", "", "new"), ("", "", "new"), ("Old line", "https://web.whatsapp.com/", "new")])
+def test_an_added_line_gets_a_line_end_only_where_one_is_missing_and_never_in_a_chat(mac, monkeypatch, held, page, sent):
+    monkeypatch.setattr(mac.phone_steps, "Jev", FakeJev)
+    FakeJev.script = [{**answers(kind="type", target="e1"), "value": {"choice": "word"}}, answers(done=0.99)]
+    app = Page((NOTE % "true").replace("Old line", held))
+    app.page = page
+    live(mac, app).run_job(job("Type the word in the note", values={"word": "new"}, notes={"word": "a line"}, plain=["word"]), 1)
+    assert app.did[-1] == ("type", {"text": sent, "replace": False})
+
+
+def test_delete_alone_is_no_step(mac, monkeypatch):
+    out, did = typing_after(mac, monkeypatch, "Press the key Delete")
+    assert out["status"] == "handed_back" and did == []
+
+
 def test_words_about_the_job_stop_it_before_its_next_move(mac):
     app = FakeApp()
     one = live(mac, app)
@@ -212,12 +261,12 @@ def test_a_request_is_worked_through_to_its_answer(mac):
 def test_typed_words_are_sent_as_meant_for_it(mac):
     one, posted = live(mac), threading.Event()
     one.server.post = lambda path, body, wait=60: (one.server.sent.append((path, body)), posted.set(), {"ok": True, "route": "done", "show": "Done."})[-1]
-    one.take({"ev": "say", "text": "The game is already running; save at least 30 of them."})
+    one.take({"ev": "say", "text": "The oven is already warm; bake at least 12 of them."})
     threading.Thread(target=one.send_all, daemon=True).start()
     assert posted.wait(10)
     one.on = False
     path, body = one.server.sent[0]
-    assert path == "utterance" and body["typed"] is True and "agreed" not in body and body["text"].startswith("The game is already running")
+    assert path == "utterance" and body["typed"] is True and "agreed" not in body and body["text"].startswith("The oven is already warm")
 
 
 def test_a_search_opens_in_the_browser(mac):
@@ -322,7 +371,7 @@ def start(*approved, app="tickets.example"):
 
 
 # Every name a test's screens use: what a server that had judged the whole screen would send along.
-SEEN = ["Alarm code", "Book now", "Card", "Delete", "Delete Message", "Delete account", "Level", "Name", "Note", "Pay", "Pay now", "Promo code", "Send", "Slide to pay"]
+SEEN = ["Alarm code", "Book now", "Card", "Delete", "Delete account", "Delete note", "Level", "Name", "Note", "Pay", "Pay now", "Promo code", "Send", "Slide to pay"]
 
 
 NAV, TEXT, UNF = {"free": "nav"}, {"free": "text"}, {"unfocused": True}
@@ -377,7 +426,7 @@ def test_the_server_hears_of_quick_hands_only_with_full_access(mac):
     one.post("answer", {})
     sent = {(path, json.dumps(body.get("hands"))) for path, body in one.server.sent}
     assert one.server.sent[0][1].get("hands") is None
-    assert ("ready", '{"v": 1, "lacks": ["hold"]}') in sent and ("step", '{"v": 1, "lacks": []}') in sent and ("answer", "null") in sent
+    assert ("ready", '{"v": 1, "lacks": ["hold"], "nameless": true}') in sent and ("step", '{"v": 1, "lacks": [], "nameless": true}') in sent and ("answer", "null") in sent
 
 
 def test_an_approved_press_goes_once_and_is_then_spent(mac):
@@ -390,11 +439,22 @@ def test_an_approved_press_goes_once_and_is_then_spent(mac):
 
 
 def test_a_yes_covers_a_button_whose_name_ends_with_its_id(mac):
-    app = Page(node("Button", (100, 100, 200, 140), "Delete Message \u2014 delete-msg_851f1e4d97b09"))
-    _, server, _ = channel(mac, app, start(yes("Delete Message")), op("elements"), op("press", x=150, y=120, label="Delete Message"))
+    app = Page(node("Button", (100, 100, 200, 140), "Delete note \u2014 note-row_7f3a9c2e1"))
+    _, server, _ = channel(mac, app, start(yes("Delete note")), op("elements"), op("press", x=150, y=120, label="Delete note"))
     seen, pressed = server.answers()
-    assert seen["data"]["items"][0]["name"] == "Delete Message"
-    assert pressed["ok"] and pressed["data"] == {"label": "Delete Message", "spent": True} and len(clicks(app)) == 1
+    assert seen["data"]["items"][0]["name"] == "Delete note"
+    assert pressed["ok"] and pressed["data"] == {"label": "Delete note", "spent": True} and len(clicks(app)) == 1
+
+
+def test_two_buttons_that_differ_in_the_tail_keep_it_and_a_yes_covers_one(mac):
+    beach, hills = "Delete photo \u2014 photo_beach7x2k9", "Delete photo \u2014 photo_hills3m8q1"
+    app = Page(node("Button", (100, 100, 200, 140), beach), node("Button", (100, 200, 200, 240), hills))
+    _, server, _ = channel(mac, app, start(yes(beach)), op("elements"), op("press", x=150, y=220, label=hills, names=[beach, hills]),
+                           op("press", x=150, y=120, label=beach, names=[beach, hills]))
+    seen, other, meant = server.answers()
+    assert [i["name"] for i in seen["data"]["items"]] == [beach, hills]
+    assert other["refused"]["button"] == hills and meant["ok"] and meant["data"] == {"label": beach, "spent": True}
+    assert len(clicks(app)) == 1
 
 
 def test_a_press_nobody_said_yes_to_is_refused_and_a_free_one_goes(mac):
@@ -664,7 +724,11 @@ def test_the_items_say_their_label_apart_from_what_they_hold(mac):
     app = Page(*[node("TextView", (0, i, 100, i + 1), "word " * 30 + str(i)) for i in range(200)])
     _, server, _ = channel(mac, app, op("elements"))
     outline = server.answers()[0]["data"]["outline"]
-    assert len(outline) <= 14_000 and outline.endswith("\n(more: scroll or seek)")
+    assert 30_000 < len(outline) <= 60_000 and "(more: scroll or seek)" not in outline  # whole: the server shortens for the model
+    app = Page(*[node("TextView", (0, i, 100, i + 1), "\u0b85" * 190 + str(i)) for i in range(400)])
+    _, server, _ = channel(mac, app, op("elements"))
+    outline = server.answers()[0]["data"]["outline"]
+    assert 59_000 < len(outline) <= 60_000 and outline.endswith("\n(more: scroll or seek)")
 
 
 def test_a_big_picture_is_taken_again_smaller(mac):
@@ -907,7 +971,7 @@ def test_a_screen_too_big_to_be_read_whole_takes_no_press(mac, app):
 
 @pytest.mark.parametrize("name", [
     "Continue " + "with the seats of the evening show " * 6 + "and pay",   # the final word stands past the cut
-    "Continue \u2014 pay-order_12ab",                                       # it stands in the ending that looks like an id
+    "Continue \u2014 pay-order_12abcd9",                                       # it stands in the ending that looks like an id
     "P\u0430y now", "Pa\u200by now", "Check out", "Top-up", "Deposit 900", "Payment",
     # Not words of the ordinary steps' list: quick hands asks about these all the same.
     "McCall", "Payment methods", "Deposit", "Sell", "Renew",
@@ -1038,3 +1102,96 @@ def test_a_field_says_which_button_enter_presses(mac):
     app = Page(node("EditText", (100, 100, 600, 130), "", "Quantity", editable=True, sends="Place order"), node("EditText", (100, 200, 600, 230), "", "Note", editable=True))
     first, second = one_answer(mac, app, op("elements"))[0]["data"]["items"]
     assert first["sends"] == "Place order" and "sends" not in second
+
+
+@pytest.mark.parametrize("held", ["   ", "\u200b", "\ufeff", "\u200e\u200f"])
+def test_a_box_that_shows_nothing_is_empty_and_gets_no_line_end(mac, monkeypatch, held):
+    monkeypatch.setattr(mac.phone_steps, "Jev", FakeJev)
+    FakeJev.script = [{**answers(kind="type", target="e1"), "value": {"choice": "word"}}, answers(done=0.99)]
+    app = Page(NOTE.replace("Old line", held) % "false")
+    live(mac, app).run_job(job("Type the word in the note", values={"word": "new"}, notes={"word": "a line"}, plain=["word"]), 1)
+    assert app.did[-1] == ("type", {"text": "new", "replace": False})
+
+
+@pytest.mark.parametrize("label", ["Delete", "\u232b"])
+def test_delete_key_with_nothing_chosen_is_a_press_of_the_button_of_that_name(mac, monkeypatch, label):
+    monkeypatch.setattr(mac.phone_steps, "Jev", FakeJev)
+
+    def run(step):
+        FakeJev.script = [answers(target="e1"), {"chosen": {"noul": 0.9}}, answers(done=0.99)]
+        app = Page(node("Button", (100, 100, 300, 160), label))
+        out = live(mac, app).run_job(job(step), 1)
+        return out["status"], out.get("why"), app.did
+
+    assert run("Press the Delete key") == run("Press the button for Delete")
+    assert "chosen" not in (run("Press the Delete key")[1] or "")
+
+
+def test_back_steps_go_back_here_as_on_the_phone(mac):
+    with open(os.path.join(HERE, "fixtures", "back-cases.json"), encoding="utf-8") as fh:
+        cases = json.load(fh)["cases"]
+    assert {c["step"]: bool(mac.BACK.match(c["step"])) for c in cases} == {c["step"]: c["goes_back"] for c in cases}
+
+
+def knowing(*approved):
+    """The start of a server that sends "" for what it let through without a name."""
+    began = start(*approved)
+    began["start"]["nameless"] = True
+    return began
+
+
+BIN = node("Button", (100, 300, 200, 340))
+NOTED = node("EditText", (100, 100, 600, 200), "", "Note", editable=True, focused=True)
+
+
+@pytest.mark.parametrize("act", [
+    op("press", x=150, y=320, names=[]),
+    op("hold", what="mouse", down=True, x=150, y=320, names=[]),
+    op("type", x=150, y=320, text="a", replace=False, names=[]),
+    op("drag", x1=150, y1=150, x2=150, y2=320, names=["Note"]),
+])
+def test_what_came_without_a_name_after_the_servers_reading_is_not_touched(mac, act):
+    field = node("EditText", (100, 300, 200, 340), "", "", editable=True) if act["op"]["name"] == "type" else BIN
+    app = Page(NOTED, field)
+    _, server, _ = channel(mac, app, knowing(), act, lacks=())
+    one, = server.answers()
+    assert not one["ok"] and one["moved"] and app.did == []
+
+
+# A server that does not say it sends "" is one from before it: the names alone decide, as they did then.
+@pytest.mark.parametrize("says, names, goes", [(True, [], False), (True, ["Note"], False), (True, [""], True),
+                                               (False, [], True), (False, ["Note"], False), (False, [""], True)])
+def test_a_nameless_place_is_judged_by_what_the_server_says_it_sends(mac, says, names, goes):
+    app = Page(NOTED, BIN)
+    _, server, _ = channel(mac, app, knowing() if says else start(), op("press", x=150, y=320, names=names), lacks=())
+    assert server.answers()[0]["ok"] is goes and bool(app.did) is goes
+
+
+def test_a_field_without_a_name_that_the_server_saw_takes_the_cursor(mac):
+    field = node("EditText", (100, 300, 200, 340), "", "", editable=True)
+    _, server, _ = channel(mac, Page(field), knowing(), op("type", x=150, y=320, text="a", replace=False, names=[""]))
+    assert server.answers()[0]["ok"]
+
+
+def test_what_the_server_let_through_without_a_name_goes_again_and_again(mac):
+    app = Page(BIN)
+    _, server, _ = channel(mac, app, knowing(), *[op("press", x=150, y=320, names=[""]) for _ in range(10)])
+    assert [a["ok"] for a in server.answers()] == [True] * 10 and len(clicks(app)) == 10
+
+
+def test_a_drag_says_for_each_end_whether_something_nameless_was_let_through(mac):
+    near, far = node("Button", (100, 300, 200, 340)), node("Button", (400, 300, 500, 340))
+    drag = dict(x1=150, y1=320, x2=450, y2=320, names=[""])
+    app = Page(near, far)
+    _, server, _ = channel(mac, app, knowing(), op("drag", bare=[True, False], **drag), op("drag", bare=[True, True], **drag), lacks=())
+    first, second = server.answers()
+    assert first["moved"] and second["ok"] and [did for did, _ in app.did] == ["drag"]
+
+
+def test_very_many_long_texts_hide_no_line_from_the_server(mac):
+    long = [node("TextView", (0, i, 100, i + 1), "word " * 380 + str(i)) for i in range(45)]
+    app = Page(*long, node("TextView", (0, 60, 100, 61), "Press D to delete this article"))
+    _, server, _ = channel(mac, app, op("elements"))
+    outline = server.answers()[0]["data"]["outline"]
+    assert "Press D to delete this article" in outline and "(more: scroll or seek)" not in outline
+    assert outline.count('"word word') == 45 and max(map(len, outline.split("\n"))) < 260

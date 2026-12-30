@@ -7,7 +7,7 @@ import vm from 'node:vm';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createInterface } from 'node:readline';
 import { inflateSync } from 'node:zlib';
-import { HELPERS, PRELUDE, LINES } from './prelude.mjs';
+import { HELPERS, PRELUDE, LINE, LINES } from './prelude.mjs';
 
 // Second lock: should an object of this process ever reach a program, it does not lead to code running here.
 for (const f of [function () {}, async function () {}, function* () {}, async function* () {}]) Object.defineProperty(Object.getPrototypeOf(f), 'constructor', { value: undefined, writable: false, configurable: false });
@@ -17,7 +17,7 @@ for (const f of [function () {}, async function () {}, function* () {}, async fu
 for (const F of [Object, Function, Error, TypeError, RangeError, Promise]) { Object.freeze(F.prototype); Object.freeze(F); }
 
 const CALLS = new Set(['elements', 'picture', 'press', 'type', 'key', 'drag', 'scroll', 'hold', 'judge', 'choose']);
-const ALIVE_MS = 1000;
+const ALIVE_MS = 1000, TAIL_MS = 1000;
 // What one program may have open at the server: calls waiting at once, and the size of the arguments of one.
 const WAITING = 50, ARGS = 65_536;
 const LATE = 100; // refusals to code of a run that is over; after these its calls are never answered
@@ -52,7 +52,8 @@ function decode(buf) {
   return { width: w, height: h, data };
 }
 
-let job = null; // the run that gets answers; { run, lines, more, timers }
+// tail: how many of the newest lines the parent wants; one that asks for none gets the first lines and a count at the end.
+let job = null; // the run that gets answers; { run, lines, timers, tail, last, told, due }
 const pending = new Map(); // call id -> { job, name }
 const pictures = new Map(); // picture id -> pixels, the last 3
 let pictureNo = 0;
@@ -66,11 +67,26 @@ function finish(j) {
   if (job !== j) return;
   job = null;
   for (const t of j.timers) clearTimeout(t);
+  clearTimeout(j.due);
   pending.clear();
 }
 function note(text) {
   if (!job) return;
-  if (job.lines < LINES) { job.lines++; out({ log: text, run: job.run }); } else job.more++;
+  if (job.lines++ < LINES) out({ log: text, run: job.run });
+  if (!job.tail) return;
+  // A copy: a cut text would keep the whole one it came from.
+  job.last.push(JSON.parse(JSON.stringify(text.slice(0, LINE))));
+  if (job.last.length > job.tail) job.last.shift();
+  if (job.lines <= LINES) return;
+  const j = job, wait = j.told + TAIL_MS - Date.now();
+  if (wait <= 0) tell(j);
+  else j.due ??= setTimeout(() => tell(j), wait);
+}
+/** Past the first LINES the parent gets the newest lines together, and how many there were in all; at most once in TAIL_MS. */
+function tell(j) {
+  clearTimeout(j.due);
+  j.due = undefined; j.told = Date.now();
+  out({ tail: j.last, total: j.lines, run: j.run });
 }
 // Called from inside; it must never throw and gives back nothing but why a call was not taken.
 function ask(name, id, text) {
@@ -82,7 +98,7 @@ function ask(name, id, text) {
   if (name === 'end') {
     if (id !== j.run) return;
     const { ok, result } = JSON.parse(text);
-    if (j.more) out({ log: '(' + j.more + ' more lines)', run: j.run });
+    if (j.tail) { if (j.due) tell(j); } else if (j.lines > LINES) out({ log: '(' + (j.lines - LINES) + ' more lines)', run: j.run });
     out({ end: j.run, ok: !!ok, result: String(result) });
     return finish(j);
   }
@@ -136,7 +152,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (typeof m.stop === 'number') { if (job?.run === m.stop) finish(job); return; }
   if (typeof m.run !== 'number' || typeof m.program !== 'string') return;
   if (job) finish(job);
-  job = { run: m.run, lines: 0, more: 0, timers: new Set() };
+  job = { run: m.run, lines: 0, timers: new Set(), tail: Number.isInteger(m.tail) && m.tail > 0 ? Math.min(m.tail, LINES) : 0, last: [], told: 0, due: undefined };
   late = 0;
   running.run(m.run, () => inside.run(m.run, m.program, JSON.stringify(m.values ?? {}), JSON.stringify(m.lacks ?? []), typeof m.shown === 'string' ? m.shown : ''));
 }).on('close', () => process.exit(0));

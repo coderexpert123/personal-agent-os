@@ -4,6 +4,7 @@ import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -469,14 +470,17 @@ final class PhoneSteps {
     return s.trim().replaceAll("\\s+", " ");
   }
 
-  // "Delete Message — delete-msg_851f1e4d97b09": some pages end a control's spoken name with its technical id.
+  // "Remove note — note-row_7f3a9c2e1": some pages end a control's spoken name with its machine-made id.
   private static final Pattern TACKED_ON = Pattern.compile(
       "(?s)(.*?[^\\s\\p{Z}])[\\s\\p{Z}]+[\u2014\u2013][\\s\\p{Z}]+([a-z0-9]+(?:[-_][a-z0-9]+)+)[\\s\\p{Z}]*");
   private static final Pattern WORD = Pattern.compile("[a-z0-9]+");
   /** Words that widen what a press does are part of the name, unless the label says them itself. */
   private static final List<String> WIDER = java.util.Arrays.asList("all", "every", "everything", "everyone", "account", "forever");
 
-  /** The name without such an ending; anything that may mean something stays. The twin of without_id in phone_steps.py. */
+  /**
+   * The name without such an ending; anything that may mean something stays. The twin of without_id in phone_steps.py.
+   * Only the name by itself is judged here: readScreen keeps the ending where two names would become alike.
+   */
   static String withoutId(String name) {
     if (name.indexOf('\u2014') < 0 && name.indexOf('\u2013') < 0) return name;
     Matcher found = TACKED_ON.matcher(name);
@@ -485,13 +489,13 @@ final class PhoneSteps {
     List<String> said = new ArrayList<String>();
     Matcher word = WORD.matcher(label.toLowerCase(java.util.Locale.ROOT));
     while (word.find()) said.add(word.group());
-    boolean technical = token.indexOf('_') >= 0;
+    boolean mixed = false;
     for (String piece : token.split("[-_]")) {
       if (WIDER.contains(piece) && !said.contains(piece)) return name;
-      technical |= piece.length() >= 6 && piece.matches(".*[0-9].*") || said.contains(piece);
+      mixed |= piece.length() >= 6 && piece.matches(".*[0-9].*") && piece.matches(".*[a-z].*");
     }
     // An ending that says something final the label does not stays: it may be the only place that says so.
-    return technical && finalWords(label).containsAll(finalWords(apart(token.replace('-', ' ')))) ? label : name;
+    return token.indexOf('_') >= 0 && mixed && finalWords(label).containsAll(finalWords(apart(token.replace('-', ' ')))) ? label : name;
   }
 
   private static List<String> finalWords(String text) {
@@ -501,12 +505,47 @@ final class PhoneSteps {
     return out;
   }
 
+  /** Set on a control whose name keeps its ending: without it, it would be another control's name. */
+  private static final String KEEP_WHOLE = "keep-whole";
+
+  private static boolean canBeUsed(Element n) {
+    return is(n, "clickable") || is(n, "checkable") || is(n, "editable") || attr(n, "class").endsWith("EditText");
+  }
+
+  /** What a control is called: its own words, else those of the row. */
+  private static String nameOf(Element n) {
+    String own = own(n);
+    if (!own.isEmpty()) return own;
+    return is(n, KEEP_WHOLE) ? firstWords(n) : withoutId(firstWords(n));
+  }
+
+  /** Over every control, listed or not, so both kinds of reading name each one alike. */
+  private static void keepAlikeWhole(Element root) {
+    Map<String, Map<String, List<Element>>> alike = new HashMap<String, Map<String, List<Element>>>();
+    for (Element n : all(root)) {
+      if (!"node".equals(n.getTagName()) || !canBeUsed(n)) continue;
+      String whole = own(n, true);
+      if (whole.isEmpty()) whole = firstWords(n, true);
+      String name = nameOf(n).toLowerCase(java.util.Locale.ROOT);
+      if (!alike.containsKey(name)) alike.put(name, new HashMap<String, List<Element>>());
+      Map<String, List<Element>> names = alike.get(name);
+      whole = whole.toLowerCase(java.util.Locale.ROOT);
+      if (!names.containsKey(whole)) names.put(whole, new ArrayList<Element>());
+      names.get(whole).add(n);
+    }
+    // Marked only after all are named: a mark changes what a control is called.
+    for (Map<String, List<Element>> names : alike.values()) {
+      if (names.size() < 2) continue;
+      for (List<Element> same : names.values()) for (Element n : same) n.setAttribute(KEEP_WHOLE, "true");
+    }
+  }
+
   /** text, content-desc and hint. What can be used says its label without a tacked-on id; a value stays as it is. */
   private static String[] words(Element n) {
     String[] words = {attr(n, "text"), attr(n, "content-desc"), attr(n, "hint")};
     String cls = attr(n, "class");
     boolean field = is(n, "editable") || cls.endsWith("EditText");
-    if (!field && !is(n, "clickable") && !is(n, "checkable")) return words;
+    if (!canBeUsed(n) || is(n, KEEP_WHOLE)) return words;
     // A field's text, and the content-desc of a list or slider, are what it holds.
     int value = field ? 0 : cls.endsWith("Spinner") || cls.endsWith("SeekBar") ? 1 : -1;
     for (int i = 0; i < words.length; i++) if (i != value) words[i] = withoutId(words[i]);
@@ -629,6 +668,7 @@ final class PhoneSteps {
     }
     List<String> rows = new ArrayList<String>();
     screen.cut = whole && cut(root);
+    keepAlikeWhole(root);
     for (Entry e : outline(root, screen, whole, null, false)) lines(e, 0, rows);
     screen.outline = String.join("\n", rows);
     return screen;
@@ -663,11 +703,28 @@ final class PhoneSteps {
     for (Entry k : e.inner) lines(k, depth + 1, rows);
   }
 
+  static final int MOST_WORDS = 2000; // of one paragraph, for a program
+
+  /** The text, or its start and its end when it is longer than that. */
+  static String bothEnds(String text, int most) {
+    if (text.length() <= most) return text;
+    return text.substring(0, most / 2) + " \u2026 " + text.substring(text.length() - (most - most / 2 - 3));
+  }
+
   /** up: the item around this node. keys: the wrapper this node is one button with has the keys. */
   private static List<Entry> outline(Element node, Screen screen, boolean whole, String up, boolean keys) {
     if (attr(node, "text").contains(BANNER_TEXT)) return new ArrayList<Entry>();
     String line = "";
     String text = own(node);
+    String full = own(node, true);
+    if (full.length() > 200 && (is(node, "editable") || attr(node, "class").endsWith("EditText"))) {
+      // What was just added stands at the end: a box shows its start and its end.
+      text = bothEnds(full, whole ? MOST_WORDS : 200);
+    } else if (full.length() > 200 && !canBeUsed(node)) {
+      // A paragraph: a program gets it whole, the short reading says that it goes on.
+      text = !whole ? full.substring(0, 199) + "\u2026"
+          : full.length() <= MOST_WORDS ? full : full.substring(0, MOST_WORDS - 1) + "\u2026";
+    }
     boolean keep = false;
     String around = up; // what the children have around them
     boolean isNode = "node".equals(node.getTagName());
@@ -701,7 +758,7 @@ final class PhoneSteps {
         Element flip = flips.size() == 1 ? flips.get(0) : null;
         item = new Item();
         item.id = "e" + (screen.items.size() + 1);
-        item.name = text.isEmpty() ? withoutId(firstWords(node)) : text;
+        item.name = nameOf(node);
         if (whole) {
           item.said = words(node);
           item.disabled = "false".equals(attr(node, "enabled"));
@@ -968,6 +1025,28 @@ final class PhoneSteps {
     Map<String, Object> asked = new LinkedHashMap<String, Object>();
     asked.put("chosen", q);
     return asked;
+  }
+
+  /** The quoted name is what is pressed: nothing but these words stands between the verb and it. */
+  static final Pattern POINTS_AT = Pattern.compile(
+      "^\\s*(?:press|tap|click)\\s+(?:(?:on|the|button|\\[e\\d+\\])\\s+)*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+
+  private static String plainName(String name) {
+    return name == null ? "" : name.toLowerCase(java.util.Locale.ROOT).trim().replaceAll("\\s+", " ");
+  }
+
+  /** The one item the step presses by its whole name in quotes; null when there is none or more than one. */
+  static Item pointedAt(String step, List<Item> items) {
+    Matcher said = POINTS_AT.matcher(step);
+    if (!said.find()) return null;
+    String wanted = plainName(said.group(1));
+    Item one = null;
+    for (Item item : items) {
+      if (!wanted.equals(plainName(item.name))) continue;
+      if (one != null) return null;
+      one = item;
+    }
+    return one;
   }
 
   /** Why this answer cannot be acted on, or "" when it can. */
@@ -1519,6 +1598,11 @@ final class PhoneSteps {
           }
           Item item = chosenItem(answers, seen.items);
           List<String> near = nearest(answers, seen.items);
+          // A button called Back is not the back key: that one could leave the page.
+          if (("back".equals(kind) || "escape".equals(kind)) && pointedAt(step, seen.items) != null) {
+            kind = "tap";
+            item = pointedAt(step, seen.items);
+          }
           boolean touches = TOUCHES.contains(kind);
           String stuck = whyStuck(kind, answers, item);
           boolean toward = false;

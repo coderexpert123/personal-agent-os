@@ -157,6 +157,8 @@ public class LiveModeService extends Service {
     Map<String, Object> question;
     /** Something was playing when they called. */
     boolean media;
+    /** The assistant gesture opened it: no phrase was said, so none is looked for in the first words. */
+    boolean gesture;
   }
 
   private static volatile Call called;
@@ -287,6 +289,23 @@ public class LiveModeService extends Service {
   }
 
   /**
+   * The phone's assistant gesture: a hands-free session. One that is on already stays on.
+   */
+  static void assist(Context context, String session) {
+    if (running != null || waking()) return;
+    int cannot = cannotStartHandsFree(context);
+    if (cannot != 0) {
+      Log.w(TAG, "assist: no session: " + context.getString(cannot));
+      Toast.makeText(context, cannot, Toast.LENGTH_LONG).show();
+      return;
+    }
+    Call call = new Call();
+    call.session = session;
+    call.gesture = true;
+    summon(context, call);
+  }
+
+  /**
    * "Hey buddy" was heard: a hands-free session with the talk to go on with (or null), the open microphone (or null) and
    * what it heard before. True when the session takes them over. What stops it is said aloud.
    */
@@ -360,7 +379,7 @@ public class LiveModeService extends Service {
 
   /** Read aloud in a hands-free session: an answer, a question, why something failed. Never a progress line. */
   private void aloud(String words) {
-    if (handsFree && on) WakeService.say(this, words);
+    if (handsFree && on && !words.isEmpty()) WakeService.say(this, words);
   }
 
   /** Marks a reply that is the other assistant's news. */
@@ -368,9 +387,9 @@ public class LiveModeService extends Service {
 
   /** A reply's words aloud: the other assistant's news with the phone's own voice only. */
   private void aloud(Map<String, Object> reply) {
-    String words = LiveText.text(reply, "show");
+    String words = LiveText.aloud(reply);
     if (!Boolean.TRUE.equals(reply.get(OTHERS_NEWS))) aloud(words);
-    else if (handsFree && on) WakeService.sayOwn(this, words);
+    else if (handsFree && on && !words.isEmpty()) WakeService.sayOwn(this, words);
   }
 
   /** The person ended it: the voice stops too. */
@@ -520,7 +539,7 @@ public class LiveModeService extends Service {
       if (next != null && !on) {
         call = next;
         handsFree = true;
-        played = next.mic == null && next.question == null;
+        played = next.mic == null && next.question == null && !next.gesture;
         host = "";
         begin();
       } else {
@@ -1090,7 +1109,7 @@ public class LiveModeService extends Service {
     Iterator<short[]> ahead = from == null ? null : from.before.iterator();
     boolean handed = from != null && from.mic != null;
     // Only the first piece after the phrase says so.
-    boolean woke = from != null && from.question == null;
+    boolean woke = from != null && from.question == null && !from.gesture;
     boolean ended = false;
     long voiceAt = SystemClock.elapsedRealtime();
     try {
@@ -1671,6 +1690,8 @@ public class LiveModeService extends Service {
     List<Object> lacks = new ArrayList<Object>();
     Collections.addAll(lacks, "hold", "fast_picture", "fast_place");
     flag.put("lacks", lacks);
+    // HandsRules knows "" among the names of an operation.
+    flag.put("nameless", true);
     return flag;
   }
 
@@ -1710,7 +1731,7 @@ public class LiveModeService extends Service {
     if (!failed) usefulAt = SystemClock.elapsedRealtime();
     if ("busy".equals(route) || failed) {
       show(LiveText.text(reply, "show"));
-      aloud(LiveText.text(reply, "show"));
+      aloud(reply);
       return;
     }
     if ("next".equals(route)) {
@@ -2119,11 +2140,7 @@ public class LiveModeService extends Service {
       if (!more.isEmpty()) more.addAll(restOfIt(mine));
       if (over(mine)) return null;
       if (mission == null && more.isEmpty() && ("done".equals(status) || "opened".equals(status))) {
-        Map<String, Object> done = new LinkedHashMap<String, Object>();
-        done.put("route", "done");
-        done.put("heard", heard);
-        String after = LiveText.text(reply, "after");
-        done.put("show", after.isEmpty() ? "Done." : after);
+        Map<String, Object> done = LiveText.finished(heard, LiveText.text(reply, "after"));
         // Finished lists are the ones most worth timing, and no step is posted for them.
         if (job != null || !times.isEmpty()) timing(job, result, times);
         return done;

@@ -170,7 +170,7 @@ const WALK = OPTION => {
   };
   // clip: what a child is cut to; abs: the same for an absolutely placed one.
   const walk = (n, clip, abs) => {
-    if (n.nodeType === 3) { const t = sq(n.data); if (!t) return ''; const g = document.createRange(); g.selectNode(n); const r = g.getBoundingClientRect(), p = cut(r, clip); return under(r) || none(p) || getComputedStyle(n.parentElement).visibility !== 'visible' ? '' : '<node class="TextView" package="com.google.Chrome" text="' + esc(t) + '" content-desc="" bounds="' + box(p) + '" enabled="true"/>'; }
+    if (n.nodeType === 3) { const t = sq(n.data); if (!t) return ''; const g = document.createRange(); g.selectNode(n); const r = g.getBoundingClientRect(), p = cut(r, clip); return under(r) || none(p) || getComputedStyle(n.parentElement).visibility !== 'visible' ? '' : '<node class="TextView" package="com.google.Chrome" text="' + esc(t.length > 2000 ? t.slice(0, 1999) + '…' : t, 2000) + '" content-desc="" bounds="' + box(p) + '" enabled="true"/>'; }
     if (n.nodeType !== 1 || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|HEAD)$/.test(n.tagName)) return '';
     const s = getComputedStyle(n), r = n.getBoundingClientRect(); if (s.display === 'none' || +s.opacity === 0 && !/^(INPUT|SELECT|TEXTAREA)$/.test(n.tagName) || n.getAttribute('aria-hidden') === 'true' && !n.querySelector('canvas')) return '';
     if (n.tagName === 'IFRAME') { frames.push(1); return '<!--frame-->'; }
@@ -190,7 +190,7 @@ const WALK = OPTION => {
     const clicks = !edits && kind !== 'ImageView', checks = /checkbox|switch|radio/.test(k), on = n.checked || n.getAttribute('aria-checked') === 'true';
     const name = spoken(n, clicks), words = edits ? (secret ? '' : n.value ?? n.innerText) : k === 'select' ? name : name || (clicks ? sq(n.innerText || n.value) : ''), about = edits ? name : k === 'select' ? n.selectedOptions?.[0]?.text : k === 'slider' ? n.value : '';
     const enter = edits ? sends(n) : undefined;
-    const a = '<node class="' + (kind || 'ViewGroup') + '" package="com.google.Chrome" text="' + esc(words, edits ? 300 : undefined) + '" content-desc="' + esc(about) + '"' + (enter === undefined ? '' : ' sends="' + esc(enter) + '"') + ' hint="' + esc(n.placeholder) + '" bounds="' + box(p) + '" enabled="' + !(n.disabled || n.getAttribute('aria-disabled') === 'true') + '"' + (clicks ? ' clickable="true"' : '') + (checks ? ' checkable="true"' : '') + (on ? ' checked="true"' : '') + (edits ? ' editable="true"' : '') + (secret ? ' password="true"' : '') + (n === document.activeElement ? ' focused="true"' : '') + (n.getAttribute('aria-selected') === 'true' || n.getAttribute('aria-pressed') === 'true' ? ' selected="true"' : '') + '>';
+    const a = '<node class="' + (kind || 'ViewGroup') + '" package="com.google.Chrome" text="' + esc(edits && String(words || '').length > 2000 ? words.slice(0, 1000) + ' … ' + words.slice(-997) : words, edits ? 2000 : undefined) + '" content-desc="' + esc(about) + '"' + (enter === undefined ? '' : ' sends="' + esc(enter) + '"') + ' hint="' + esc(n.placeholder) + '" bounds="' + box(p) + '" enabled="' + !(n.disabled || n.getAttribute('aria-disabled') === 'true') + '"' + (clicks ? ' clickable="true"' : '') + (checks ? ' checkable="true"' : '') + (on ? ' checked="true"' : '') + (edits ? ' editable="true"' : '') + (secret ? ' password="true"' : '') + (n === document.activeElement ? ' focused="true"' : '') + (n.getAttribute('aria-selected') === 'true' || n.getAttribute('aria-pressed') === 'true' ? ' selected="true"' : '') + '>';
     return a + (edits || k === 'select' || clicks && words && kind !== 'Row' && kind || k === 'image' ? '' : kids()) + '</node>';
   };
   const list = opts.map(o => '<node class="MenuItem" package="com.google.Chrome" text="' + esc(o.text) + '" content-desc="" bounds="' + box(cut({ left: o.x1, top: o.y1, right: o.x2, bottom: o.y2 }, win)) + '" enabled="true" clickable="true"/>').join('');
@@ -217,7 +217,8 @@ async function readFrame(f, dx, dy, z = 1) {
   for (let i = 1; i < parts.length; i++) {
     const k = kids[i - 1];
     if (k) try {
-      const g = await (await k.frameElement()).evaluate(e => { const r = e.getBoundingClientRect(); const s = r.width / (e.offsetWidth || r.width) || 1; return { x: r.x + e.clientLeft * s, y: r.y + e.clientTop * s, w: r.width, h: r.height, k: s }; });
+      // The frame's page begins inside the border and the padding.
+      const g = await (await k.frameElement()).evaluate(e => { const r = e.getBoundingClientRect(), c = getComputedStyle(e), s = r.width / (e.offsetWidth || r.width) || 1; return { x: r.x + (e.clientLeft + parseFloat(c.paddingLeft)) * s, y: r.y + (e.clientTop + parseFloat(c.paddingTop)) * s, w: r.width, h: r.height, k: s }; });
       if (g.w > 1 && g.h > 1) { const inner = await readFrame(k, dx + g.x * z, dy + g.y * z, z * g.k); xml += inner.xml; got.pw ||= inner.pw; }
     } catch { /* it went away */ }
     xml += parts[i];
@@ -272,8 +273,8 @@ async function inFrame(frame, x, y) {
   if (!frame.parentFrame()) return [x, y];
   const around = await inFrame(frame.parentFrame(), x, y);
   return (await frame.frameElement()).evaluate((e, [x, y]) => {
-    const r = e.getBoundingClientRect(), s = r.width / (e.offsetWidth || r.width) || 1;
-    return [(x - r.x) / s - e.clientLeft, (y - r.y) / s - e.clientTop];
+    const r = e.getBoundingClientRect(), c = getComputedStyle(e), s = r.width / (e.offsetWidth || r.width) || 1;
+    return [(x - r.x) / s - e.clientLeft - parseFloat(c.paddingLeft), (y - r.y) / s - e.clientTop - parseFloat(c.paddingTop)];
   }, around);
 }
 async function wordsAt(frame, x, y) {
@@ -390,9 +391,12 @@ function pageOps(page, cdp) {
     type: async m => {
       // As the Mac app does: nothing is typed while a password box has the keyboard.
       if (await page.evaluate(() => { let e = document.activeElement; while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement; return e?.type === 'password'; })) throw Error('a password box has the keyboard');
+      // The rest as the Mac app does too: new text takes the place of the old, or goes after its end.
       if (m.replace) await page.keyboard.press('ControlOrMeta+A');
+      else if ((await keysAt(page.mainFrame())).field) await page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowDown' : 'Control+End');
       if (m.replace && m.text === '') await page.keyboard.press('Backspace');
-      await page.keyboard.type(m.text);
+      // A line end goes in with the text: as a key it would be Enter, which sends where a box sends on Enter.
+      await page.keyboard[/[\r\n]/.test(m.text) ? 'insertText' : 'type'](m.text);
     },
     open: async m => { if (m.text !== 'com.google.Chrome') throw Error('only this page may be used'); },
     go: async () => { throw Error('this page must stay open and no other one may be opened'); },
@@ -725,6 +729,7 @@ export function options(argv) {
   const args = [...argv], o = { settings: {} };
   const value = name => { const i = args.indexOf(name); if (i < 0) return undefined; const [, v] = args.splice(i, 2); if (v === undefined) throw new Usage(name + ' needs a value'); return v; };
   const flag = name => { const i = args.indexOf(name); if (i < 0) return false; args.splice(i, 1); return true; };
+  value('--first-model'); // taken by older commands; it sets nothing
   const port = value('--port'), taskFile = value('--task-file');
   Object.assign(o, { url: value('--url'), profile: value('--profile'), dist: value('--dist'), log: value('--log'), usageFile: value('--usage-file') });
   Object.assign(o.settings, { model: value('--model'), hands_model: value('--hands-model'), provider: value('--provider') });

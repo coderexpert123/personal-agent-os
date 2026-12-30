@@ -341,9 +341,9 @@ enum Eyes {
     return CGRect(origin: p, size: s)
   }
 
-  static func escaped(_ text: String) -> String {
+  static func escaped(_ text: String, most: Int = 300) -> String {
     var out = ""
-    for u in text.prefix(300).unicodeScalars {
+    for u in text.prefix(most).unicodeScalars {
       switch u {
       case "&": out += "&amp;"
       case "<": out += "&lt;"
@@ -435,7 +435,7 @@ enum Eyes {
       let selected = (got[10] as? NSNumber)?.boolValue ?? false
       func flag(_ name: String, _ v: Bool) -> String { v ? " \(name)=\"true\"" : "" }
       let place = shown.isNull ? CGRect.zero : shown.offsetBy(dx: -origin.x, dy: -origin.y)
-      xml += "<node class=\"\(kind)\" package=\"\(escaped(package))\" text=\"\(escaped(words))\" content-desc=\"\(escaped(about))\" hint=\"\(escaped(hint))\""
+      xml += "<node class=\"\(kind)\" package=\"\(escaped(package))\" text=\"\(escaped(words.count <= 2000 ? words : edits ? String(words.prefix(1000)) + " … " + String(words.suffix(997)) : kind == "TextView" && !clicks ? String(words.prefix(1999)) + "…" : words, most: edits || kind == "TextView" && !clicks ? 2000 : 300))\" content-desc=\"\(escaped(about))\" hint=\"\(escaped(hint))\""
         + " bounds=\"[\(Int(place.minX)),\(Int(place.minY))][\(Int(place.maxX)),\(Int(place.maxY))]\" enabled=\"\(enabled)\""
         + flag("clickable", clicks) + flag("checkable", checks) + flag("checked", on) + flag("editable", edits) + flag("password", secure)
         + flag("focused", focused && (edits || clicks)) + flag("selected", selected) + ">"

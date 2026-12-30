@@ -535,3 +535,55 @@ describe('hands-free: finding something out never ends in "I could not find that
     assert.deepEqual([third.route, held.sent.length], ['ask', 0]);
   });
 });
+
+describe('hands-free: what is only shown (30 Dec 2026)', () => {
+  const step = (thought: Record<string, unknown>) => {
+    const w = world({ thoughts: JSON.stringify(thought) });
+    return handleStep(ended({ handsFree: true, mission: { goal: 'play it', turns: 1, trail: [] } }), w.deps);
+  };
+
+  it('shows a bare confirmation without reading it, and reads answers, questions and failures', async () => {
+    const quiet = await step({ say: 'It is playing.', quiet: true });
+    assert.deepEqual([quiet.route, quiet.show, quiet.say], ['done', 'It is playing.', '']);
+    for (const thought of [{ say: 'It is 30 degrees.' }, { say: 'I could not find that chat.' }, { say: 'Which one?', quiet: true }, { say: 'Tell me the words', listen: true, quiet: true }]) {
+      const got = await step(thought);
+      assert.deepEqual([got.show, got.say], [thought.say, undefined], thought.say);
+    }
+  });
+
+  it('reads a question that still waits, also after a line it need not read', async () => {
+    const w = world({ answers: (purpose) => (purpose === 'live-confirm' ? { confirm: { choice: 'other', probabilities: { other: 0.95 } } } : who('question', 0.95)), thoughts: JSON.stringify({ say: 'It is open.', quiet: true }) });
+    const pending: LivePending = { kind: 'press', x: 1, y: 2, label: 'Send', say: 'Shall I press Send?', mission: { goal: 'send the note', turns: 1, trail: [] } };
+    const got = await handleUtterance(said('is it open', { handsFree: true, pending }), w.deps);
+    assert.match(got.show, /^It is open\. .*Send/);
+    assert.equal(got.say ?? got.show, got.show);
+  });
+
+  it('reads nothing for a job that ended as asked', async () => {
+    const w = world({ answers: { met: { type: 'noul', noul: 0.99 } } });
+    const got = await handleStep(ended({ handsFree: true, heard: 'open WhatsApp', status: 'opened' }), w.deps);
+    assert.deepEqual([got.show, got.say], ['Done: open WhatsApp', '']);
+  });
+
+  it('reads only what is worth it of two requests said in one breath', async () => {
+    const run = async (first: Record<string, unknown>, second: Record<string, unknown>) => {
+      const w = world({ answers: sorted(who('planner', 0.97)), thoughts: [{ say: 'Said while the job runs.' }, first, second].map((one) => JSON.stringify(one)) });
+      w.decision = { do: 'plan', text: '', brief: '', then: ['what is the time'], why: '', by: 'm', ms: 1 };
+      const session = fresh();
+      await handleUtterance(said('play it and then what is the time', { session, busy: true, handsFree: true }), w.deps);
+      w.decision = null;
+      const got = await handleStep(ended({ session, handsFree: true, mission: { goal: 'play it', turns: 1, trail: [] } }), w.deps);
+      return [got.show, got.say];
+    };
+    assert.deepEqual(await run({ say: 'It is playing.', quiet: true }, { say: 'It is noon.' }), ['It is playing. Next: It is noon.', 'It is noon.']);
+    assert.deepEqual(await run({ say: 'It is 30 degrees.' }, { say: 'It is open.', quiet: true }), ['It is 30 degrees. Next: It is open.', 'It is 30 degrees.']);
+  });
+
+  it('tells the planner so in a hands-free session only', async () => {
+    const w = world({ thoughts: say('Noon.') });
+    await handleStep(ended({ handsFree: true, mission: { goal: 'find it', turns: 1, trail: [] } }), w.deps);
+    await handleStep(ended({ mission: { goal: 'find it', turns: 1, trail: [] } }), w.deps);
+    assert.deepEqual(w.turns.map((turn) => turn.includes('put "quiet": true')), [true, false]);
+    assert.ok(!TALK_STABLE.includes('"quiet"'));
+  });
+});

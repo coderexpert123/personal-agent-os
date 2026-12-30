@@ -637,6 +637,17 @@ public final class PhoneStepsTest {
     check("a page that does not move any more is said, and tried once", "handed_back".equals(out.get("status"))
         && String.valueOf(out.get("why")).startsWith("after scrolling down the text is the same") && p.acts.size() == 1);
 
+    StringBuilder rules = new StringBuilder();
+    for (int i = 0; i < 9; i++) rules.append("The house rules are read by every guest. ");
+    rules.append("Doors close at ten.");
+    String paragraph = page("<node class=\"android.widget.TextView\" text=\"" + rules + "\" bounds=\"[0,0][100,40]\" />");
+    check("a program reads a long paragraph to its end", PhoneSteps.readScreen(paragraph, true).outline.contains("Doors close at ten."));
+    check("the short reading says that a paragraph goes on", PhoneSteps.readScreen(paragraph, false).outline.contains("\u2026\"") && !PhoneSteps.readScreen(paragraph, false).outline.contains("Doors close"));
+
+    String longBox = "<node class=\"android.widget.EditText\" editable=\"true\" text=\"" + rules + "%s\" bounds=\"[0,0][100,40]\" />";
+    check("a box with much text shows what was added at its end", PhoneSteps.readScreen(page(String.format(longBox, " Feed the cat")), false).outline.contains("Feed the cat")
+        && PhoneSteps.readScreen(page(String.format(longBox, " Feed the cat")), true).outline.contains("Feed the cat"));
+
     // Back is the phone's own key: no question, and it leaves a page without text too.
     String drawn = page("<node class=\"android.view.View\" clickable=\"true\" bounds=\"[0,300][1080,400]\" />");
     p = new Guided(drawn, tiles);
@@ -646,6 +657,10 @@ public final class PhoneStepsTest {
     p = new Guided(tiles, contacts);
     run(p, new Plan().add("action", "tap", "target", "e2"), "Press Back until History shows");
     check("a step that is more than one Back is worked out", !p.acts.contains("back"));
+
+    p = new Guided(tiles, contacts);
+    run(p, new Plan().add("action", "back", "target", "none").add("step_done", 0.9), "Tap the button \"History\"");
+    check("a button named in the step is pressed, not the key", p.acts.size() == 1 && !p.acts.contains("back"));
 
     // A payment app's tile: the app's own press does nothing, a finger does.
     p = new Guided(tiles, null);
@@ -751,7 +766,36 @@ public final class PhoneStepsTest {
   }
 
   @SuppressWarnings("unchecked")
+  /** The cases the Python twin and the Mac read too. */
+  private static void backCases() throws Exception {
+    Map<?, ?> shared = (Map<?, ?>) MiniJson.parse(new String(java.nio.file.Files.readAllBytes(
+        java.nio.file.Paths.get(System.getProperty("voiceinbox.pkg", ".."), "tests", "fixtures", "back-cases.json")), java.nio.charset.StandardCharsets.UTF_8));
+    List<PhoneSteps.Item> items = new ArrayList<PhoneSteps.Item>();
+    for (Object name : (List<?>) shared.get("names")) {
+      PhoneSteps.Item item = new PhoneSteps.Item();
+      item.name = (String) name;
+      items.add(item);
+    }
+    for (Object one : (List<?>) shared.get("cases")) {
+      String step = (String) ((Map<?, ?>) one).get("step");
+      PhoneSteps.Item got = PhoneSteps.pointedAt(step, items);
+      check("what " + step + " presses", java.util.Objects.equals(got == null ? null : got.name, ((Map<?, ?>) one).get("presses")));
+    }
+  }
+
+  /** A paragraph cut for a program says so. */
+  private static void longParagraph() {
+    for (int size : new int[]{2000, 2500}) {
+      String words = new String(new char[size]).replace('\0', 'w');
+      String said = PhoneSteps.readScreen("<hierarchy><node class=\"android.widget.TextView\" package=\"a.b\" text=\"" + words
+          + "\" bounds=\"[0,0][900,90]\"/></hierarchy>", true).outline.split("\"")[1];
+      check("a paragraph of " + size + " letters", said.equals(size == 2000 ? words : words.substring(0, 1999) + "\u2026"));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    backCases();
+    longParagraph();
     Map<String, Object> parity = (Map<String, Object>) MiniJson.parse(new String(Files.readAllBytes(
         Paths.get("test", "resources", "phone-steps-parity.json")), StandardCharsets.UTF_8));
     home = (String) parity.get("home");

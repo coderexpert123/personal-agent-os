@@ -11,8 +11,12 @@ import {
   HANDS, type HandsAnswer, type HandsApproved, type HandsBegin, type HandsEngine, type HandsHost, type HandsItem, type HandsMessage,
   type HandsOp, type HandsOpen, type HandsProvider, type HandsRun, type HandsTalk, type HandsWorld,
 } from '../live-hands-types.js';
+import { Engine } from '../live-engine.js';
 import { Conversation } from '../live-master.js';
-import { ASK_MOST, codeField, nearLines, question } from '../live-wall.js';
+import { ASK_MOST, codeField, nearLines, question, rowsApart, sameText, FITS_FROM, namedGone, wentOver } from '../live-wall.js';
+import { askedAnyway, heavyLabel } from '../live-words.js';
+import { pressFree } from '../live-mode.js';
+import { cleanHands } from '../live-mode-route.js';
 
 const SESSION = 'mac-0123456789abc';
 const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
@@ -29,6 +33,7 @@ class Model implements HandsProvider {
   readonly failures: string[] = [];
   readonly efforts: string[] = [];
   readonly shown: (string | undefined)[] = [];
+  readonly limits: { quiet: number; most: number }[] = [];
   constructor(readonly id: string, private readonly says: Say[]) {}
   ready = (): boolean => !this.down;
   failed = (text: string): void => { this.failures.push(text); this.down = true; };
@@ -40,8 +45,9 @@ class Model implements HandsProvider {
       name: this.id,
       get over() { return over; },
       close: () => { if (!over) this.closed++; over = true; },
-      say: async (text, _limit, onText, picture) => {
+      say: async (text, limit, onText, picture) => {
         this.asked.push(text);
+        this.limits.push(limit);
         this.shown.push(picture);
         const next = this.says.shift();
         if (next === undefined) return new Promise<string | null>(() => undefined);
@@ -86,8 +92,9 @@ class StandIn implements HandsEngine {
       const helpers = {
         ui,
         press: async (t: string | { x: number; y: number }, how?: { double?: boolean }) => call('press', { ...(await find(t)), ...(how?.double ? { times: 2 } : {}) }),
-        drag: async (a: string, b: string) => { const p = await find(a), q = await find(b); await call('drag', { x1: p.x, y1: p.y, x2: q.x, y2: q.y }); },
+        drag: async (a: string | { x: number; y: number }, b: string | { x: number; y: number }) => { const p = await find(a), q = await find(b); await call('drag', { x1: p.x, y1: p.y, x2: q.x, y2: q.y }); },
         mouseDown: async (x: number, y: number) => call('hold', { what: 'mouse', down: true, x, y }),
+        move: async (x: number, y: number) => call('hold', { what: 'mouse', x, y }),
         type: async (t: string, text: string) => call('type', { ...(await find(t)), text, replace: true }),
         key: async (keys: string) => call('key', { keys }),
         picture: async (longest: number) => call('picture', { longest }),
@@ -118,6 +125,8 @@ class App {
   typed: Record<string, string> = {};
   app = 'tickets.example';
   private approved: { labels: string[]; left: number }[] = [];
+  /** The start message said that only what names `""` is let through nameless. */
+  private knows = false;
   full?: true;
   /** More words on the screen, in the outline only. */
   words = '';
@@ -134,7 +143,19 @@ class App {
       return done({ app: this.app, title: 'Evening show', w: 1280, h: 1000, items: this.items, ...(this.full ? { full: true } : {}), ...(this.focus ? { focus: this.focus } : {}), outline: this.outline() });
     }
     if (op.name === 'picture') return done({ data: this.shot, type: 'png', width: 640, height: 500, left: 0, top: 0, w: 1280, h: 1000, age_ms: 0 });
+    // As the apps have it: what has no name on top goes only where the server says it let something nameless through.
+    const came = (x: number, y: number, n = -1): boolean => {
+      const under = this.at(x, y);
+      const least = Math.min(...under.map((one) => one.w * one.h));
+      const top = under.filter((one) => one.w * one.h === least);
+      const let_ = n >= 0 && args.bare ? args.bare[n] : args.names?.includes('');
+      // An app that was not told this goes by the names alone: a name was let through here and nothing with one is on top.
+      const judged = this.knows ? args.names !== undefined : Boolean(args.names?.some((name: string) => name !== ''));
+      return judged && !let_ && top.length > 0 && top.every((one) => one.name === '');
+    };
+    const gone: HandsAnswer = { id: op.id, ok: false, ms: 0, moved: true, why: 'something without a name is there now' };
     if (op.name === 'type') {
+      if (args.x !== undefined && came(args.x, args.y)) return gone;
       this.typed[args.label] = args.text;
       const field = this.items.find((one) => one.name === args.label);
       if (field) field.value = args.text;
@@ -145,6 +166,7 @@ class App {
     const places: [number, number][] = op.name === 'press' || (op.name === 'hold' && args.what === 'mouse') ? [[args.x, args.y]]
       : op.name === 'drag' ? [[args.x1, args.y1], [args.x2, args.y2]] : [];
     const there = places.flatMap(([x, y]) => this.at(x, y));
+    if (!(op.name === 'hold' && args.down === false) && places.some(([x, y], n) => came(x, y, op.name === 'drag' ? n : -1))) return gone;
     if (op.name === 'key' || (op.name === 'hold' && args.what !== 'mouse' && args.down === true)) {
       const keys = has ?? this.focus;
       const no = (why: string, moved?: true): HandsAnswer => ({ id: op.id, ok: false, ms: 0, why, ...(moved ? { moved } : {}) });
@@ -206,6 +228,7 @@ class App {
       answer = undefined;
       if ('end' in message) return message;
       if ('start' in message) {
+        this.knows = message.start.nameless === true;
         this.approved = message.start.approved.flatMap((one) => ('labels' in one ? [{ labels: one.labels, left: one.times }] : []));
       }
       if ('op' in message) answer = this.answer(message.op);
@@ -217,22 +240,23 @@ const reply = (head: Record<string, unknown>, ...program: string[]): string => [
 const DONE = reply({ done: 'two seats are booked', finished: true });
 
 interface Made { hands: LiveHands; logs: Record<string, any>[]; engines: StandIn[]; asks: unknown[]; judged: string[] }
-function make(providers: HandsProvider[], o: { noul?: number; places?: number; words?: number; against?: number; quiet?: number; same?: number; its?: number; keys?: number } = {}): Made {
+function make(providers: HandsProvider[], o: { noul?: number; places?: number; words?: number; against?: number; quiet?: number; same?: number; its?: number; keys?: number; fits?: number; silent?: boolean; real?: boolean } = {}): Made {
   const made: Made = { logs: [], engines: [], asks: [], judged: [] } as unknown as Made;
   const world: HandsWorld = {
     providers: () => providers,
     ask: async (request, _purpose, picture) => {
       made.asks.push({ request, picture });
+      if (o.silent) return null;
       // Unless a case says so: a place without a name may be final, a press fits its yes, and a box may act by itself.
       return Object.fromEntries(Object.entries(request.questions).map(([name, question]) => {
         const asked = String((question as { instructions?: string }).instructions);
-        const usual = name === 'places' ? o.places ?? 0.9 : name === 'words' ? o.words ?? 0.01 : asked.includes('keys in the state') ? o.keys ?? 0.9
+        const usual = name === 'fits' ? o.fits ?? 0.99 : name === 'places' ? o.places ?? 0.9 : name === 'words' ? o.words ?? 0.01 : asked.includes('keys in the state') ? o.keys ?? 0.9
           : asked.startsWith('Several buttons') ? o.same ?? 0.99 : asked.startsWith('A person agreed to one press') ? o.its ?? 0.99 : asked.includes('what their yes to one press') ? o.against ?? 0.01 : o.quiet ?? 0.9;
         return [name, { noul: o.noul ?? usual }];
       }));
     },
     clean: async () => (text) => text,
-    engine: (host) => { const engine = new StandIn(host); made.engines.push(engine); return engine; },
+    engine: (host) => { if (o.real) return new Engine(host); const engine = new StandIn(host); made.engines.push(engine); return engine; },
     log: (entry) => { made.logs.push(entry); },
     now: () => Date.now(),
   };
@@ -242,7 +266,7 @@ function make(providers: HandsProvider[], o: { noul?: number; places?: number; w
 
 const begin = (made: Made, extra: Partial<HandsBegin> = {}): HandsOpen => made.hands.begin({
   session: SESSION, task: 'book two seats for 19:30', moving: false, values: {}, notes: {}, request: 'book us two seats', heard: 'book us two seats',
-  trail: [], turns: 1, lacks: [],
+  trail: [], turns: 1, lacks: [], nameless: true,
   free: async (q) => { made.judged.push((q.key ? 'enter ' : '') + q.label); return q.key ? q.label === 'Search' : q.label === 'Accept'; },
   ...extra,
 });
@@ -464,7 +488,7 @@ describe('quick hands: settings, rules and the record', () => {
     } finally { spy.mock.restore(); }
     // "label" is the one-name form of "labels", taken but not taught.
     assert.deepEqual([...read].filter((key) => !HANDS_STABLE.includes('"' + key + '":')), ['label'], [...read].join(' '));
-    assert.ok(HANDS_STABLE.length <= 11_500, String(HANDS_STABLE.length));
+    assert.ok(HANDS_STABLE.length <= 13_191, String(HANDS_STABLE.length));
   });
 
   it('writes the program down before it runs', async () => {
@@ -742,6 +766,147 @@ describe('quick hands: a program that goes on while the next one is written', ()
   }));
 });
 
+describe('quick hands: the model looks at its own running program', () => {
+  const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const after = (ms: number, text: string): Say => async () => { await delay(ms); return text; };
+  const WAIT = '{"wait": true}';
+  /** Steers for about so long and ends by itself. */
+  const steers = (ms: number, end = 'return "arrived";'): string => 'log("score 1"); const till = Date.now() + ' + ms + '; while (Date.now() < till) { await key("left"); await sleep(10); } ' + end;
+  const BETTER = reply({ note: 'Better' }, 'await key("right"); return "better";');
+  const runs = (made: Made): [number, string][] => made.logs.filter((l) => l.kind === 'hands-run').map((l) => [l.run, l.ended]);
+  type Limits = { look_ms: number; look_wait_ms: number; looks: number; turns: number };
+  const limits = HANDS as unknown as Limits;
+  async function play(says: Say[], o: Partial<HandsBegin> = {}, set: Partial<Limits> = {}, judged: Parameters<typeof make>[1] = {}): Promise<{ made: Made; model: Model; page: App; turns: () => Promise<number> }> {
+    const usual = { look_ms: limits.look_ms, look_wait_ms: limits.look_wait_ms, looks: limits.looks, turns: limits.turns };
+    Object.assign(limits, { look_ms: 80, look_wait_ms: 80, ...set });
+    try {
+      const model = new Model('first', says), made = make([model], judged), page = new App();
+      await page.drive(made.hands, begin(made, { moving: true, ...o }));
+      const turns = async (): Promise<number> => { made.hands.end(SESSION, 'over'); await settle(); return made.logs.find((l) => l.kind === 'hands-task' && l.turns !== undefined)!.turns; };
+      return { made, model, page, turns };
+    } finally { Object.assign(limits, usual); }
+  }
+
+  it('has the limits that were agreed', () => {
+    assert.deepEqual([limits.look_ms, limits.look_wait_ms, limits.looks], [6_000, 10_000, 12]);
+  });
+
+  it('shows it while it runs, again after a wait, and a better program takes its place', async () => {
+    const { made, model, page, turns } = await play([reply({}, steers(2000)), WAIT, BETTER, DONE]);
+    for (const n of [1, 2]) {
+      assert.match(model.asked[n]!, /^YOUR PROGRAM 1 STILL RUNS, since \d+\.\d s\.\nLOG:\nscore 1\nIt goes on by itself[^\n]*\{"wait": true\}[^\n]*better program[^\n]*\n/);
+      assert.match(model.asked[n]!, /THE SCREEN, as data:/);
+      assert.ok(model.shown[n], 'with a picture');
+    }
+    assert.deepEqual(runs(made), [[1, 'stopped'], [2, 'done']]);
+    assert.equal(page.ops.filter((op) => op.name === 'key').at(-1)!.args && (page.ops.filter((op) => op.name === 'key').at(-1)!.args as { keys: string }).keys, 'right');
+    assert.equal(await turns(), 3, 'the wait is no turn');
+  });
+
+  it('does not look at one that has only read, judged and waited, and does once it acted', async () => {
+    const waits = await play([reply({}, 'await ui(); await picture(100); await judge("is it there?", "no"); await sleep(300); return "came";'), DONE]);
+    assert.equal(waits.model.asked.length, 2);
+    assert.match(waits.model.asked[1]!, /^YOUR PROGRAM 1 ENDED: it returned/);
+    waits.made.hands.end(SESSION, 'over');
+    const then = await play([reply({}, 'await sleep(200); ' + steers(2000)), DONE]);
+    assert.match(then.model.asked[1]!, /^YOUR PROGRAM 1 STILL RUNS[^\n]*\nLOG:\nscore 1\n/);
+    then.made.hands.end(SESSION, 'over');
+  });
+
+  it('looks at one that only drags', async () => {
+    const drags = 'for (let i = 0; i < 40; i++) { await drag({x: 600, y: 500}, {x: 700, y: 500}); await sleep(20); }';
+    const { made, model, page } = await play([reply({}, drags), DONE], {}, {}, { places: 0.01 });
+    assert.match(model.asked[1]!, /^YOUR PROGRAM 1 STILL RUNS/);
+    assert.ok(page.ops.some((op) => op.name === 'drag') && page.ops.every((op) => ['drag', 'elements', 'picture'].includes(op.name)));
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('leaves a task in which nothing moves as it was', async () => {
+    const { made, model } = await play([reply({}, steers(300)), DONE], { moving: false });
+    assert.match(model.asked[1]!, /^YOUR PROGRAM 1 ENDED: it returned/);
+    made.hands.end(SESSION, 'over');
+    const told = await play([reply({ meanwhile: true }, 'log("a"); await sleep(1700); return 1;'), DONE], { moving: false });
+    assert.match(told.model.asked[1]!, /^YOUR PROGRAM 1 STILL RUNS[^\n]*\nLOG:\na\nTIME NOW/);
+    told.made.hands.end(SESSION, 'over');
+  });
+
+  it('loses neither the end of the program nor the answer when it ends while the model writes', async () => {
+    const better = await play([reply({}, steers(150)), after(300, BETTER), DONE]);
+    assert.match(better.model.asked[1]!, /STILL RUNS/);
+    assert.match(better.model.asked[2]!, /YOUR PROGRAM 1 ENDED: it returned[^\n]*\nRETURNED: arrived[\s\S]*YOUR PROGRAM 2 ENDED: it returned[^\n]*\nRETURNED: better/);
+    assert.deepEqual(runs(better.made), [[1, 'done'], [2, 'done']]);
+    better.made.hands.end(SESSION, 'over');
+    // It waited for a program that is over: it is asked at once.
+    let answered = 0, asked = 0;
+    const wait = await play([reply({}, steers(150)), async () => { await delay(400); answered = Date.now(); return WAIT; }, async () => { asked = Date.now(); return DONE; }], {}, { look_wait_ms: 1500 });
+    assert.match(wait.model.asked[2]!, /YOUR PROGRAM 1 ENDED: it returned[^\n]*\nRETURNED: arrived/);
+    assert.ok(asked - answered < 1000, String(asked - answered));
+    wait.made.hands.end(SESSION, 'over');
+  });
+
+  it('asks again as soon as the program ends after a wait', async () => {
+    const began = Date.now();
+    const { made, model } = await play([reply({}, steers(300)), WAIT, DONE], {}, { look_wait_ms: 5000 });
+    assert.ok(Date.now() - began < 3000);
+    assert.match(model.asked[2]!, /^YOUR PROGRAM 1 ENDED: it returned/);
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('lets the running one make its press with their yes, while the model only waits', async () => {
+    const model = new Model('first', [listing(['Book now'], 1, steers(300, 'await press("Book now"); return "pressed";')), WAIT, DONE]);
+    const made = make([model]), page = new App();
+    const usual = limits.look_ms;
+    limits.look_ms = 80;
+    try {
+      const run = await (async () => {
+        const open = begin(made, { moving: true });
+        await page.drive(made.hands, open);
+        assert.ok(step(made, open.job, 'done').ask);
+        const again = agree(made);
+        await page.drive(made.hands, again);
+        return again.job;
+      })();
+      assert.match(model.asked[1]!, /^YOUR PROGRAM 1 STILL RUNS/);
+      assert.deepEqual(page.pressed, ['Book now']);
+      assert.equal(step(made, run, 'done').ask, undefined);
+    } finally { limits.look_ms = usual; }
+  });
+
+  it('stops looking after so many waits, and then a wait lasts until the end and is a turn', async () => {
+    const { model, turns } = await play([reply({}, steers(1200)), WAIT, WAIT, WAIT, reply({}, steers(300)), DONE], {}, { looks: 2 });
+    assert.deepEqual(model.asked.slice(1).map((text) => /^YOUR PROGRAM (\d (?:STILL RUNS|ENDED))/.exec(text)?.[1]), ['1 STILL RUNS', '1 STILL RUNS', '1 STILL RUNS', '1 ENDED', '2 ENDED']);
+    assert.equal(await turns(), 4);
+  });
+
+  it('does not look when no turn is left for the answer', async () => {
+    const { made, model } = await play([reply({}, steers(300)), DONE], {}, { turns: 2 });
+    assert.equal(model.asked.length, 1);
+    assert.deepEqual(runs(made), [[1, 'done']]);
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('shows the start and the newest of a long log, and at the end only what no look has shown', async () => {
+    const rows = (from: number, to: number): string => Array.from({ length: to - from + 1 }, (_, i) => 'row ' + (from + i)).join('\n');
+    const logs = (from: number, to: number): string => 'for (let i = ' + from + '; i <= ' + to + '; i++) log("row " + i); ';
+    for (const [first, last, look, end] of [
+      [50, 60, rows(1, 8) + '\n(10 lines left out)\n' + rows(19, 50), rows(51, 60)],
+      [50, 150, rows(1, 8) + '\n(10 lines left out)\n' + rows(19, 50), '(68 lines left out)\n' + rows(119, 150)],
+      [5, 60, rows(1, 5), rows(6, 8) + '\n(20 lines left out)\n' + rows(29, 60)],
+    ] as const) {
+      const program = logs(1, first) + 'await key("left"); await sleep(2600); ' + logs(first + 1, last) + 'return "end";';
+      const { made, model } = await play([reply({}, program), WAIT, DONE], {}, { look_ms: 1600, look_wait_ms: 8000 }, { real: true });
+      const log = (text: string): string | undefined => /\n(?:LOG|LOG OF PROGRAM 1 AFTER THAT):\n((?:[\d.]+s row \d+\n|\(\d+ lines left out\)\n)+)/.exec(text)?.[1]!.replace(/^[\d.]+s /gm, '').trimEnd();
+      assert.match(model.asked[1]!, /^YOUR PROGRAM 1 STILL RUNS/);
+      assert.deepEqual([log(model.asked[1]!), log(model.asked[2]!)], [look, end]);
+      made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('asks for a log it can be judged by', () => {
+    assert.match(HANDS_STABLE.slice(HANDS_STABLE.indexOf('WHAT MOVES'), HANDS_STABLE.indexOf('AT THE END')), /log every few seconds how it goes/);
+  });
+});
+
 describe('quick hands: what may be pressed, for every operation', () => {
   const careful = (made: Made) => async (q: { label: string; key?: 'enter' }): Promise<boolean> => { made.judged.push((q.key ? 'enter ' : '') + q.label); return !/pay|send|überweisen/i.test(q.label); };
   async function run(program: string, items: HandsItem[], o: { noul?: number; places?: number; words?: number; quiet?: number; page?: (page: App) => void } = {}) {
@@ -805,7 +970,7 @@ describe('quick hands: what may be pressed, for every operation', () => {
     const open = begin(made, { say: 'A long opening about what will happen. '.repeat(8), free: async () => false });
     await page.drive(made.hands, open);
     const ask = step(made, open.job, 'done').ask!;
-    assert.ok(ask.say.length <= 230, String(ask.say.length));
+    assert.ok(ask.say.length <= ASK_MOST, String(ask.say.length));
     assert.match(ask.say, /^Shall I press .*"Delete the whole folder of holiday pictures number 1 for good"/);
     assert.ok(ask.approve.length >= 1 && ask.approve.length < 4);
     await page.drive(made.hands, agree(made));
@@ -931,17 +1096,377 @@ describe('quick hands: what may be pressed, for every operation', () => {
     made.hands.end(SESSION, 'no');
   });
 
-  it('holds back a press that does not seem to be what they agreed to, and makes it on their yes to that', async () => {
-    const program = listing(['Delete'], 1, 'await press("Delete"); return "gone";');
-    const made = make([new Model('first', [program, program, DONE])], { against: 0.9 });
-    const page = new App([item('Family pictures', 20, { role: 'Text' }), item('Delete', 40, { final: true })]);
+  const GONE = 'await press("Delete"); return "gone";';
+  const forIt = (when: string, more: Record<string, unknown> = {}, program = GONE): string => reply({ approve: [{ label: 'Delete', when, ...more }] }, program);
+  /** Rows with one "Delete", which the check holds back; beside: the row's words, read anew for every reading. */
+  const doubted = (says: Say[], beside: () => string, against = 0.9): { made: Made; page: App; model: Model; checks: () => any[] } => {
+    const model = new Model('first', says);
+    const made = make([model], { against });
+    const page = new App([item('Delete', 40, { final: true })]);
+    page.outline = () => '- list\n  - listitem\n    - text "' + beside() + '"\n    - button [e40] "Delete"\n  - listitem\n    - text "Notes"';
+    return { made, page, model, checks: () => made.asks.filter((one) => 'fits' in (one as any).request.questions).map((one) => (one as any).request.state) };
+  };
+
+  it('tells the program first that a press looks like another one, and asks the person when it makes the same press again', async () => {
+    const { made, page, model } = doubted([forIt('the picnic draft'), forIt('the picnic draft'), forIt('the picnic draft'), DONE], () => 'Family pictures');
     const first = await yesThen(made, page);
     assert.deepEqual(page.pressed, []);
-    const ask = step(made, first.job, 'done').ask!;
-    assert.match(ask.say, /^Shall I still press "Delete" in tickets\.example\? .*Family pictures/);
+    assert.match(model.asked[1]!, /YOUR PROGRAM 1 ENDED/);
+    assert.match(model.asked[1]!, /Your press of "Delete" was held back: nothing was pressed.*Beside it stands, as data: .*Family pictures.*another one than their yes was for.*"the picnic draft"/);
+    assert.equal(starts(page).length, 2, 'the yes was not used up by the held press');
+    assert.match(step(made, first.job, 'done').ask!.say, /^Shall I still press "Delete" in tickets\.example\? .*Family pictures/);
     await page.drive(made.hands, agree(made));
     assert.deepEqual(page.pressed, ['Delete']);
     made.hands.end(SESSION, 'over');
+  });
+
+  it('lets the program press the right button after a held press without a question', async () => {
+    let row = 'Family pictures';
+    const { made, page } = doubted([forIt('the picnic draft'), async () => { row = 'Picnic draft'; return forIt('the picnic draft'); }, DONE], () => row);
+    const world = (made.hands as unknown as { world: HandsWorld }).world;
+    const real = world.ask;
+    world.ask = async (request, purpose, picture) => {
+      const answer = await real(request, purpose, picture);
+      return answer && 'fits' in answer ? { ...answer, q: { noul: /Picnic/.test((request.state as { beside: string }).beside) ? 0.01 : 0.9 } } : answer;
+    };
+    const run = await yesThen(made, page);
+    assert.deepEqual(page.pressed, ['Delete']);
+    assert.equal(step(made, run.job, 'done').ask, undefined);
+  });
+
+  /** A held press, the same press again, their yes to the question about it, then one more program. */
+  const settledThen = async (last: Say, beside: () => string, then: () => void = () => undefined, more: Say[] = [DONE], values: Record<string, unknown> = {}) => {
+    const got = doubted([forIt('the picnic draft'), forIt('the picnic draft'), last, ...more], beside);
+    const first = begin(got.made, { values: values as Record<string, string> });
+    await got.page.drive(got.made.hands, first);
+    step(got.made, first.job, 'done');
+    const run = agree(got.made);
+    await got.page.drive(got.made.hands, run);
+    assert.match(step(got.made, run.job, 'done').ask!.say, /^Shall I still press "Delete"/);
+    const before = got.checks().length;
+    then();
+    const open = agree(got.made);
+    await got.page.drive(got.made.hands, open);
+    return { ...got, ask: step(got.made, open.job, 'done').ask, again: got.checks().slice(before) };
+  };
+
+  const sleepy = (ms: number): Promise<void> => new Promise((done) => { setTimeout(done, ms); });
+  /** Two rows with a "Delete" each at 40 and 80, and programs that press by place. */
+  const twoRows = async (rows: [string, string], last: string, more: { line?: (words: string) => string } = {}) => {
+    const at = (y: number, o: Record<string, unknown> = {}): string => forIt(String(o.when ?? 'the picnic draft'), o, 'await ui(); await press({x: 100, y: ' + y + '}); return "gone";');
+    const made = make([new Model('first', [at(40), at(40), last || at(80), DONE])], { against: 0.9, same: 0.1 });
+    const page = new App([item('Delete', 40, { final: true }), item('Delete', 80, { final: true })]);
+    const line = more.line ?? ((words: string): string => '- text "' + words + '"');
+    page.outline = () => '- list\n' + rows.map((words, i) => '  - listitem\n    ' + line(words) + '\n    - button [e' + (i + 1) * 40 + '] "Delete"').join('\n') + '\n  - listitem\n    - text "Notes"';
+    const run = await yesThen(made, page);
+    assert.match(step(made, run.job, 'done').ask!.say, /^Shall I still press "Delete"/);
+    const open = agree(made);
+    await page.drive(made.hands, open);
+    const say = step(made, open.job, 'done').ask?.say ?? '';
+    made.hands.end(SESSION, 'over');
+    return { pressed: page.pressed, say };
+  };
+
+  it('does not check or ask again for the press they settled, while a clock with seconds goes on and whatever the entry says', async () => {
+    let n = 0;
+    const row = (): string => 'Family pictures, 09:00:0' + (++n % 3);
+    for (const last of [forIt('the picnic draft'), forIt('Family pictures, as they said'), forIt('the picnic draft', { beside: 'pictures' })]) {
+      const got = await settledThen(last, row);
+      assert.deepEqual([got.page.pressed, got.ask, got.again.length], [['Delete'], undefined, 0], last);
+      got.made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('checks again when anything else beside the button is different', async () => {
+    for (const [was, now] of [['Family pictures', 'Family letters'], ['Invoice 1041', 'Invoice 1042'], ['Photo 2 of 17', 'Photo 3 of 17'], ['Slot 13:30, 2 left', 'Slot 13:35, 2 left'],
+      ['Letter from Ash, 3 min ago', 'Letter from Ash, 4 min ago'], ['Boots 10 M, 2 left', 'Boots 11 M, 2 left'], ['Closes in 04:59', 'Closes in 04:58'], ['To [Ash] now', 'To [Birch] now'],
+      ['Old draft, 09:00:01', 'Old draft, #'], ['Old draft, 09:00:01', 'Old draft'], ['x'.repeat(700) + ' Ash', 'x'.repeat(700) + ' Birch']] as const) {
+      let row: string = was;
+      const got = await settledThen(forIt('the picnic draft'), () => row, () => { row = now; });
+      assert.deepEqual(got.page.pressed, [], now);
+      assert.match(got.ask?.say ?? '', /^Shall I still press "Delete"/, now);
+      got.made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('takes two texts for the same only when they are equal but for clocks with seconds', () => {
+    for (const [was, now, equal] of [['at 09:00:01, Ash', 'at 09:12:40, Ash', true], ['09:00:01', '09:00:01', true], ['09:00:01', '#', false], ['#', '09:00:01', false], ['09:00:01 09:00:01', '09:00:01', false],
+      ['09:00:01', '9:00:01', false], ['109:00:01', '109:00:02', false], ['09:00:01:05', '09:00:02:05', false], ['13:30', '13:31', false], ['\u0000', '09:00:01', false], ['- Button "Save" (focused)', '- Button "Save"', false], ['', '09:00:01', false]] as const) {
+      assert.equal(sameText(was, now), equal, was + ' / ' + now);
+    }
+    // With the time between them: a clock stands still, or goes on or back by about that much.
+    for (const [was, now, s, equal] of [['at 09:00:01', 'at 09:01:01', 60, true], ['at 09:00:01', 'at 09:01:07', 60, false], ['at 09:00:01', 'at 09:01:05', 60, true], ['left 00:10:00', 'left 00:09:00', 60, true],
+      ['at 09:00:01', 'at 09:00:01', 600, true], ['at 09:00:01', 'at 09:12:40', 0.2, false], ['at 23:59:50', 'at 00:00:20', 30, true], ['09:00:01, left 00:10:00', '09:01:01, left 00:09:00', 60, true],
+      ['09:00:01, 09:00:01', '09:01:01, 11:00:01', 60, false], ['09:00:01', '09:00:20', 60, false]] as const) assert.equal(sameText(was, now, s * 1000), equal, [was, now, s].join(' / '));
+  });
+
+  it('asks anew when a clock in the settled row shows a time that has not passed since', async () => {
+    for (const [now, asks] of [['09:12:40', true], ['08:48:00', true], ['09:00:04', false], ['08:59:58', false], ['09:00:01', false]] as const) {
+      let row = 'Family pictures, 09:00:01';
+      const got = await settledThen(forIt('the picnic draft'), () => row, () => { row = 'Family pictures, ' + now; });
+      assert.deepEqual([got.page.pressed.length, got.ask !== undefined], asks ? [0, true] : [1, false], now);
+      got.made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('gives another row the ordinary check after they settled one, whatever words the entry has beside it now', async () => {
+    const by = (when: string, more: Record<string, unknown> = {}): string => forIt(when, more, 'await ui(); await press({x: 100, y: 80}); return "gone";');
+    for (const last of ['', by('Tax papers', { beside: 'Tax papers' }), by('the picnic draft', { beside: 'Tax papers' })]) {
+      const got = await twoRows(['Family pictures', 'Tax papers'], last);
+      assert.deepEqual(got.pressed, [], last);
+      assert.match(got.say, /^Shall I still press "Delete".*Tax papers/, last);
+    }
+  });
+
+  it('checks each of two rows by itself that differ only in a clock with seconds', async () => {
+    for (const [y, pressed] of [[40, 1], [80, 0]] as const) {
+      const made = make([new Model('first', [forIt('the backup of 09:00:01', {}, 'await ui(); await sleep(60); await press({x: 100, y: ' + y + '}); return "gone";'), DONE])]);
+      const page = new App([item('Delete', 40, { final: true }), item('Delete', 80, { final: true })]);
+      page.outline = () => '- list\n' + [40, 80].map((id, i) => '  - listitem\n    - text "Backup of ' + ['09', '10'][i] + ':00:01"\n    - button [e' + id + '] "Delete"').join('\n') + '\n  - listitem\n    - text "Notes"';
+      const world = (made.hands as unknown as { world: HandsWorld }).world;
+      const real = world.ask;
+      world.ask = async (request, purpose, picture) => {
+        const row = (request.state as { this_row?: string }).this_row;
+        return row === undefined ? real(request, purpose, picture) : { q: { noul: row.includes('09:00:01') ? 0.99 : 0.01 } };
+      };
+      const open = begin(made);
+      await page.drive(made.hands, open);
+      step(made, open.job, 'done');
+      await Promise.race([page.drive(made.hands, agree(made)), sleepy(400)]);
+      assert.equal(page.pressed.length, pressed, 'at ' + y);
+      made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('checks an Enter in each of two fields by itself that differ only in a clock beside them', async () => {
+    const enter = reply({ approve: [{ key: 'enter', in: 'Reply', times: 2, when: 'the message of 09:00:01' }] }, 'await key("enter"); values.next(); await key("enter"); return 1;');
+    const made = make([new Model('first', [enter, DONE])]);
+    const page = new App([40, 80].map((y) => item('Reply', y, { role: 'TextInput', ...(y === 40 ? { focused: true as const } : {}), value: 'thank you' })));
+    page.outline = () => '- list\n' + [40, 80].map((id, i) => '  - listitem\n    - text "Message of ' + ['09', '10'][i] + ':00:01"\n    - textbox [e' + id + '] "Reply"').join('\n') + '\n  - listitem\n    - text "Notes"';
+    const world = (made.hands as unknown as { world: HandsWorld }).world;
+    const real = world.ask;
+    world.ask = async (request, purpose, picture) => {
+      const right = String((request.state as { beside?: string }).beside).includes('09:00:01');
+      return 'fits' in request.questions ? { q: { noul: right ? 0.01 : 0.9 }, fits: { noul: right ? 0.99 : 0.01 } } : real(request, purpose, picture);
+    };
+    const open = begin(made, { values: { next: (() => page.items.forEach((one) => { if (one.focused) delete one.focused; else one.focused = true; })) as unknown as string } });
+    await page.drive(made.hands, open);
+    step(made, open.job, 'done');
+    await Promise.race([page.drive(made.hands, agree(made)), sleepy(400)]);
+    assert.equal(page.ops.filter((op) => op.name === 'key').length, 1);
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('reads a long list with a settled press in it without keeping the server busy', async () => {
+    const words = Array.from({ length: 50 }, (_, i) => 'Draft ' + (i + 1));
+    const ids = words.map((_, i) => 40 + i * 10);
+    const press = forIt('the picnic draft', {}, 'await ui(); await press({x: 100, y: 40}); return "gone";');
+    const made = make([new Model('first', [press, press, press, DONE])], { same: 0.1 });
+    const page = new App(ids.map((y) => item('Delete', y, { final: true, h: 8 })));
+    page.outline = () => '- list\n' + words.map((name, i) => '  - listitem\n    - text "' + name + '"\n    - button [e' + ids[i] + '] "Delete"').join('\n') + '\n  - listitem\n    - text "Notes"';
+    await yesThen(made, page);
+    const open = agree(made), began = Date.now();
+    await page.drive(made.hands, open);
+    assert.deepEqual(page.pressed.length, 1);
+    const ms = Date.now() - began;
+    assert.ok(ms < 4000, ms + ' ms'); // it was half a minute while each button read the whole list anew
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('settles nothing by a text that two places on the screen have', async () => {
+    const last = forIt('the picnic draft', {}, 'await ui(); await press({x: 100, y: 40}); return "gone";');
+    const got = await twoRows(['Backup of 09:00:01', 'Backup of 09:00:03'], last);
+    assert.deepEqual(got.pressed, []);
+    assert.match(got.say, /^Shall I still press "Delete"/);
+    // An hour is no clock that went on: each time says which one it is.
+    assert.deepEqual((await twoRows(['Backup of 09:00:01', 'Backup of 10:00:01'], last)).pressed.length, 1);
+  });
+
+  it('takes square brackets of the page for words, also where a line has no mark of its own', async () => {
+    for (const line of [undefined, (words: string): string => '- link [e9] "' + words + '"']) {
+      const got = await twoRows(['To [Ash] now', 'To [Birch] now'], '', { line });
+      assert.deepEqual(got.pressed, []);
+      assert.match(got.say, /\[Birch\]/);
+    }
+  });
+
+  it('gives a press back to the program once for each entry, and then asks the person, also when the words beside it change every time', async () => {
+    const trees = ['ash', 'birch', 'cedar', 'elm', 'fir', 'hazel'];
+    let n = 0;
+    const got = doubted(trees.map(() => async () => { n++; return forIt('the picnic draft'); }), () => 'Old draft, tree of the day: ' + trees[n % trees.length]);
+    const run = await yesThen(got.made, got.page);
+    assert.match(step(got.made, run.job, 'done').ask!.say, /^Shall I still press "Delete"/);
+    assert.equal(got.model.asked.length, 2, 'the first press held back, the same press again');
+    // Their yes to that question is no new entry: the next doubt is theirs too.
+    const open = agree(got.made);
+    await got.page.drive(got.made.hands, open);
+    assert.match(step(got.made, open.job, 'done').ask!.say, /^Shall I still press "Delete"/);
+    assert.equal(got.model.asked.length, 3);
+    assert.deepEqual(got.page.pressed, []);
+    got.made.hands.end(SESSION, 'over');
+  });
+
+  it('keeps the first answer for the same text, and asks anew only for another one', async () => {
+    let row = 'Family pictures';
+    const got = doubted([forIt('the picnic draft'), async () => { row = 'Family letters'; return forIt('the picnic draft'); }], () => row);
+    const world = (got.made.hands as unknown as { world: HandsWorld }).world;
+    const real = world.ask;
+    const told: string[] = [];
+    // The first answer about a text is a doubt, each later one is none.
+    world.ask = async (request, purpose, picture) => {
+      const answer = await real(request, purpose, picture);
+      if (!answer || !('fits' in answer)) return answer;
+      const all = JSON.stringify(request.state);
+      const again = told.includes(all);
+      told.push(all);
+      return { q: { noul: again ? 0.01 : 0.9 }, fits: { noul: again ? 0.99 : 0 } };
+    };
+    const run = await yesThen(got.made, got.page);
+    assert.match(step(got.made, run.job, 'done').ask!.say, /Family letters/);
+    got.made.hands.end(SESSION, 'over');
+    assert.deepEqual([got.page.pressed, told.length], [[], 2]);
+    const back = doubted([forIt('the picnic draft'), forIt('the picnic draft')], () => 'Family pictures');
+    const world2 = (back.made.hands as unknown as { world: HandsWorld }).world;
+    const real2 = world2.ask;
+    let asked = 0;
+    world2.ask = async (request, purpose, picture) => { const answer = await real2(request, purpose, picture); return answer && 'fits' in answer && asked++ ? { q: { noul: 0.01 }, fits: { noul: 0.99 } } : answer; };
+    const second = await yesThen(back.made, back.page);
+    assert.match(step(back.made, second.job, 'done').ask!.say, /^Shall I still press "Delete"/);
+    assert.deepEqual([back.page.pressed, asked], [[], 1]);
+    back.made.hands.end(SESSION, 'over');
+  });
+
+  it('lets a press go by how far FITS outweighs a sign against it', async () => {
+    for (const [against, fits, pressed] of [[0.19, 0, 1], [0.21, FITS_FROM, 1], [0.49, FITS_FROM, 1], [0.21, FITS_FROM - 0.01, 0], [0.5, FITS_FROM, 0], [0.5, 0.9, 1], [0.69, 0.9, 1], [0.69, 0.89, 0], [0.7, 1, 0]] as const) {
+      const made = make([new Model('first', [forIt('the picnic draft'), DONE])], { against, fits });
+      const page = new App([item('Delete', 40, { final: true })]);
+      const open = begin(made);
+      await page.drive(made.hands, open);
+      const run = agree(made);
+      await Promise.race([page.drive(made.hands, run), sleepy(200)]);
+      assert.equal(page.pressed.length, pressed, against + ' / ' + fits);
+      made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('writes a line when a look ahead fails, and presses nothing by it', async () => {
+    const { made, page } = doubted([forIt('the picnic draft', {}, 'await ui(); await sleep(20); await press("Delete"); return "gone";'), DONE], () => 'Family pictures', 0.01);
+    let failing = false;
+    const lost: unknown[] = [];
+    const note = (error: unknown): void => { lost.push(error); };
+    process.on('unhandledRejection', note);
+    try {
+      const open = begin(made, { around: (screen: string) => { if (failing) throw new Error('Family pictures'); return screen; } });
+      await page.drive(made.hands, open);
+      step(made, open.job, 'done');
+      const run = agree(made);
+      failing = true;
+      await Promise.race([page.drive(made.hands, run), sleepy(300)]);
+      assert.deepEqual([page.pressed, lost], [[], []]);
+      const line = made.logs.find((one) => (one as { question?: string }).question === 'ahead');
+      assert.ok(line);
+      assert.doesNotMatch(JSON.stringify(line), /Family/);
+    } finally { process.off('unhandledRejection', note); made.hands.end(SESSION, 'over'); }
+  });
+
+  it('goes on when a clock beside a settled button gives way to other signs while a program looks', async () => {
+    for (const next of ['#', '09:00:01 #', '[e40]', '']) {
+      let row = 'Old draft, 09:00:01';
+      const got = await settledThen(forIt('the picnic draft', {}, 'await ui(); values.later(); await ui(); await press("Delete"); return "looked";'), () => row, () => undefined, [DONE], { later: () => { row = 'Old draft, ' + next; } });
+      assert.deepEqual([got.page.pressed, /^Shall I still press/.test(got.ask?.say ?? '')], [[], true], next);
+      got.made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('counts what they settled for one press and as long as a yes', async () => {
+    const twice = await settledThen(forIt('the picnic draft'), () => 'Family pictures', undefined, [forIt('the picnic draft'), DONE]);
+    assert.deepEqual(twice.page.pressed, ['Delete']);
+    assert.match(twice.ask!.say, /^Shall I press "Delete"/);
+    await twice.page.drive(twice.made.hands, agree(twice.made));
+    assert.deepEqual(twice.page.pressed, ['Delete'], 'the second press is checked by itself');
+    twice.made.hands.end(SESSION, 'over');
+    let offset = 0;
+    const real = Date.now.bind(Date);
+    const clock = mock.method(Date, 'now', () => real() + offset);
+    try {
+      const late = await settledThen(async () => { offset = 11 * 60_000; return forIt('the picnic draft'); }, () => 'Family pictures');
+      assert.deepEqual(late.page.pressed, []);
+      assert.match(late.ask!.say, /^Shall I press "Delete"/);
+      late.made.hands.end(SESSION, 'over');
+    } finally { clock.mock.restore(); }
+  });
+
+  it('settles an Enter in a field the same way, for what the field holds', async () => {
+    for (const [now, pressed] of [['see you at five', 1], ['see you at nine', 0]] as const) {
+      const enter = reply({ approve: [{ key: 'enter', in: 'Reply to Ash', when: 'the answer to Ash' }] }, 'await key("enter"); return 1;');
+      const made = make([new Model('first', [enter, enter, enter, DONE])], { against: 0.9 });
+      const box = item('Reply to Ash', 40, { role: 'TextInput', focused: true, value: 'see you at five' });
+      const page = new App([box]);
+      const run = await yesThen(made, page);
+      assert.match(step(made, run.job, 'done').ask!.say, /^Shall I still press Enter in "Reply to Ash"/);
+      box.value = now;
+      await page.drive(made.hands, agree(made));
+      assert.equal(page.ops.filter((op) => op.name === 'key').length, pressed, now);
+      made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('checks afresh at the press when the screen has changed since a doubt found ahead of it', async () => {
+    let state = 'Chosen: Birch';
+    const { made, page } = doubted([forIt('for Ash', {}, 'await ui(); await sleep(60); await press("Delete"); return "gone";'), DONE], () => 'Family pictures');
+    const outline = page.outline;
+    page.outline = () => outline() + '\n  - listitem\n    - text "' + state + '"';
+    const world = (made.hands as unknown as { world: HandsWorld }).world;
+    const real = world.ask;
+    world.ask = async (request, purpose, picture) => {
+      const answer = await real(request, purpose, picture);
+      if (!answer || !('fits' in answer)) return answer;
+      const met = String((request.state as { screen: string }).screen).includes('Chosen: Ash');
+      setTimeout(() => { state = 'Chosen: Ash'; }, 20);
+      return { q: { noul: met ? 0.02 : 0.5 }, fits: { noul: met ? 0.95 : 0.06 } };
+    };
+    const run = await yesThen(made, page);
+    assert.deepEqual(page.pressed, ['Delete']);
+    assert.equal(step(made, run.job, 'done').ask, undefined);
+  });
+
+  it('uses a "go" found ahead only while what the check was told is the same', async () => {
+    for (const [later, checks] of [['Chosen: Ash', 1], ['Chosen: Birch', 2]] as const) {
+      let state = 'Chosen: Ash';
+      const got = doubted([forIt('for Ash', {}, 'await ui(); await sleep(60); values.later(); await press("Delete"); return "gone";'), DONE], () => 'Family pictures', 0.01);
+      const outline = got.page.outline;
+      got.page.outline = () => outline() + '\n  - listitem\n    - text "' + state + '"';
+      const open = begin(got.made, { values: { later: (() => { state = later; }) as unknown as string } });
+      await got.page.drive(got.made.hands, open);
+      step(got.made, open.job, 'done');
+      const run = agree(got.made);
+      await got.page.drive(got.made.hands, run);
+      assert.deepEqual([got.page.pressed, got.checks().length], [['Delete'], checks], later);
+      got.made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('gives the check what they heard: all of a long "when", or the part that was said', async () => {
+    const long = 'the draft about the picnic on the meadow behind the old mill, with the list of who brings bread, fruit and blankets';
+    const all = doubted([forIt(long), DONE], () => 'Picnic draft', 0.01);
+    const open = begin(all.made);
+    await all.page.drive(all.made.hands, open);
+    assert.ok(step(all.made, open.job, 'done').ask!.say.includes(', ' + long + '?'));
+    await all.page.drive(all.made.hands, agree(all.made));
+    assert.equal(all.checks()[0].agreed_for, long);
+    all.made.hands.end(SESSION, 'over');
+    // Two such entries do not fit whole: each is said in part, and the program that lists the whole again is covered.
+    const both = (program: string): string => reply({ approve: [{ label: 'Delete', when: long }, { label: 'Pay', when: long + ' too' }] }, program);
+    const part = doubted([both('throw new Error("not yet");'), both(GONE), DONE], () => 'Picnic draft', 0.01);
+    const first = begin(part.made);
+    await part.page.drive(part.made.hands, first);
+    const say = step(part.made, first.job, 'done').ask!.say;
+    const heard = /"Delete", once, (.*?)…;/.exec(say)![1]!;
+    assert.ok(say.length <= ASK_MOST && long.startsWith(heard + ' ') && heard.length <= 80, say);
+    const run = agree(part.made);
+    await part.page.drive(part.made.hands, run);
+    assert.equal(step(part.made, run.job, 'done').ask, undefined);
+    assert.deepEqual([part.page.pressed, part.checks()[0].agreed_for], [['Delete'], heard]);
   });
 
   it('asks about a row of a list by its own words, not those of the row above', async () => {
@@ -967,8 +1492,373 @@ describe('quick hands: what may be pressed, for every operation', () => {
   });
 });
 
+describe('quick hands: a press with a yes goes to where its button is now', () => {
+  type Row = [words: string, extra?: Partial<HandsItem>];
+  const LATER = 'await sleep(320); ';
+  /** A list with one "Delete" in each row, 40 apart; the yes is for the birch letters, and rows with those words pass each check. */
+  async function list(rows: Row[], program: string, o: { change?: (rows: Row[]) => void; on?: 'check' | 'call'; name?: string; kind?: 'enter'; next?: string[]; checks?: (words: string) => boolean; rows?: (now: Row[]) => void } = {}) {
+    const name = o.name ?? 'Delete', now = [...rows];
+    o.rows?.(now);
+    const entry = o.kind ? { key: 'enter', in: name, when: 'the birch letters' } : { label: name, when: 'the birch letters' };
+    const says = [program, ...(o.next ?? [])].map((one) => reply({ approve: [entry] }, one));
+    const model = new Model('first', [...says, DONE]), made = make([model], { places: 0.01 });
+    const page = new App([]);
+    const place = (): void => { page.items.splice(0, page.items.length, ...now.map(([, extra], i) => item(name, 40 + 40 * i, { final: true, ...extra }))); };
+    page.outline = () => '- list\n' + now.map(([words], i) => '  - listitem\n    - text "' + words + '"\n    - ' + (page.items[i].role === 'TextInput' ? 'textbox' : 'button') + ' [e' + (40 + 40 * i) + '] "' + name + '"').join('\n') + '\n  - listitem\n    - text "Notes"';
+    place();
+    const change = (): void => { o.change?.(now); o.change = undefined; place(); };
+    const world = (made.hands as unknown as { world: HandsWorld }).world, real = world.ask;
+    let checks = 0;
+    world.ask = async (request, purpose, picture) => {
+      const state = request.state as { this_row?: string; beside?: string };
+      const words = state.this_row ?? ('fits' in request.questions ? state.beside : undefined);
+      if (words === undefined) return real(request, purpose, picture);
+      checks++;
+      const good = (o.checks ?? ((one: string) => one.includes('Birch')))(words);
+      if (o.on === 'check') change();
+      return 'fits' in request.questions ? { q: { noul: good ? 0.01 : 0.95 }, fits: { noul: good ? 0.99 : 0.01 } } : { q: { noul: good ? 0.99 : 0.01 } };
+    };
+    const hit: string[] = [], answer = page.answer.bind(page);
+    page.answer = (op) => {
+      const args = op.args as { y?: number; y2?: number; down?: boolean };
+      if (['press', 'drag', 'type', 'key'].includes(op.name) || args.down) hit.push(op.name === 'key' ? now[page.items.findIndex((one) => one.focused)]?.[0] ?? '' : now[((args.y2 ?? args.y ?? 0) - 40) / 40]?.[0] ?? '');
+      return answer(op);
+    };
+    const run = await yesThen2(made, page, { values: { change } as unknown as Record<string, string>, free: async () => false });
+    return { made, page, model, hit, checks: () => checks, reads: page.ops.slice(0, page.ops.findIndex((op) => !['elements', 'picture'].includes(op.name))).filter((op) => op.name === 'elements').length, ask: step(made, run.job, 'done').ask };
+  }
+  const yesThen2 = async (made: Made, page: App, extra: Partial<HandsBegin>): Promise<HandsOpen> => {
+    const open = begin(made, extra);
+    await page.drive(made.hands, open);
+    assert.ok(step(made, open.job, 'done').ask);
+    const run = agree(made);
+    page.ops.length = 0;
+    await page.drive(made.hands, run);
+    return run;
+  };
+  const ROWS: Row[] = [['Ash letters'], ['Birch letters'], ['Cedar letters']];
+  const above = (rows: Row[]): void => { rows.unshift(['Hazel letters']); };
+  const PRESS_2 = 'const all = await ui(); const it = all[1]; await press({x: it.x, y: it.y}); return "pressed";';
+
+  it('presses the judged row at its new place when the rows moved while it was judged', async () => {
+    for (const change of [above, (rows: Row[]): void => { rows.push(rows.shift()!); }, (rows: Row[]): void => { rows.shift(); }]) {
+      const got = await list(ROWS, PRESS_2, { change, on: 'check' });
+      assert.deepEqual([got.hit, got.ask, got.checks()], [['Birch letters'], undefined, 3]);
+      assert.equal(got.reads, 2, 'that of the program and the one before the press');
+      got.made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('does so for a drag, a held mouse button, a click before typing and a key', async () => {
+    const box: Partial<HandsItem> = { role: 'TextInput' };
+    for (const [does, more] of [
+      ['await drag({x: 100, y: 600}, {x: it.x, y: it.y});', {}], ['await mouseDown(it.x, it.y);', {}], ['await type({x: it.x, y: it.y}, "x");', box],
+    ] as const) {
+      const got = await list(ROWS.map(([words]): Row => [words, more]), 'const it = (await ui())[1]; ' + does + ' return "did";', { change: above, on: 'check' });
+      assert.deepEqual(got.hit, ['Birch letters'], does);
+      got.made.hands.end(SESSION, 'over');
+    }
+    // What has the keys is another row by then: nothing is pressed.
+    const on = (k: number): Row[] => ROWS.map(([words], i): Row => [words, i === k ? { focused: true } : {}]);
+    for (const [change, hit] of [[(rows: Row[]): void => { rows.splice(0, 3, ...on(2)); }, []], [(rows: Row[]): void => { rows.unshift(['Hazel letters']); }, ['Birch letters']]] as const) {
+      const got = await list(on(1), 'await ui(); await key("space"); return "did";', { change, on: 'check' });
+      assert.deepEqual(got.hit, hit);
+      got.made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('sends an Enter only from the field that was judged, with what it held', async () => {
+    const at = (k: number, value = 'thank you'): Row[] => ROWS.map(([words], i): Row => [words, { role: 'TextInput', value, ...(i === k ? { focused: true as const } : {}) }]);
+    for (const [change, hit] of [[(): void => undefined, ['Birch letters']], [above, ['Birch letters']], [(rows: Row[]): void => { rows.splice(0, 3, ...at(2)); }, []], [(rows: Row[]): void => { rows.splice(0, 3, ...at(1, 'no thanks')); }, []]] as const) {
+      const got = await list(at(1), 'await ui(); await key("enter"); return "did";', { change, on: 'check', name: 'Reply', kind: 'enter' });
+      assert.deepEqual(got.hit, hit);
+      got.made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('presses nothing when the row is gone or there twice, says so, and keeps the yes', async () => {
+    for (const change of [(rows: Row[]): void => { rows.splice(1, 1); }, (rows: Row[]): void => { rows.push(['Birch letters']); }, (rows: Row[]): void => { rows.splice(1, 2); }]) {
+      const got = await list(ROWS, PRESS_2, { change: (rows) => { change(rows); }, on: 'check', next: ['values.change(); return 1;'] });
+      assert.deepEqual([got.hit, got.ask], [[], undefined]);
+      assert.match(got.model.asked[1]!, /Your press of "Delete" was not made, and their yes is not used up: .*"the birch letters"/);
+      assert.equal(starts(got.page).length, 2, 'the same entry again is no new question');
+      got.made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('finds a row by its clock when all stand still, and holds back where clocks that run leave two', async () => {
+    const rows: Row[] = [['Birch, 09:00:01'], ['Birch, 09:00:03']];
+    const second = (words: string): boolean => words.includes('09:00:03');
+    const still = await list(rows, PRESS_2, { change: (all) => { all.reverse(); }, on: 'check', checks: second });
+    assert.deepEqual(still.hit, ['Birch, 09:00:03']);
+    still.made.hands.end(SESSION, 'over');
+    const run = await list(rows, PRESS_2, { change: (all) => { all.splice(0, 2, ['Birch, 09:00:04'], ['Birch, 09:00:02']); }, on: 'check', checks: second });
+    assert.deepEqual(run.hit, []);
+    run.made.hands.end(SESSION, 'over');
+  });
+
+  it('does not take the row that is left for the judged one when the two differed by a clock alone', async () => {
+    const got = await list([['Birch, 09:00:01'], ['Birch, 09:00:03']], PRESS_2, { change: (all) => { all.pop(); }, on: 'check', checks: (words) => words.includes('09:00:03') });
+    assert.deepEqual(got.hit, []);
+    got.made.hands.end(SESSION, 'over');
+  });
+
+  it('does not carry their yes to the row that is left when the settled one differed from it by a clock alone', async () => {
+    const got = await list([['Birch, 09:00:01'], ['Birch, 09:00:03']], PRESS_2, { checks: () => false, next: [PRESS_2, PRESS_2.replace('all[1]', 'all[0]')] });
+    assert.match(got.ask?.say ?? '', /still press/);
+    const checked = got.checks();
+    got.page.items.pop();
+    got.page.outline = () => '- list\n  - listitem\n    - text "Birch, 09:00:01"\n    - button [e40] "Delete"\n  - listitem\n    - text "Notes"';
+    const on = agree(got.made);
+    await got.page.drive(got.made.hands, on);
+    assert.deepEqual([got.page.pressed, got.checks()], [[], checked + 1], 'the row that is left is checked by itself');
+    got.made.hands.end(SESSION, 'over');
+  });
+
+  it('presses the place of after a second check, and not what came there while it was made', async () => {
+    const one = 'const it = (await ui())[0]; await sleep(30); values.change(); ' + LATER + 'await press({x: it.x, y: it.y}); return "pressed";';
+    let got_rows = (_words: string): void => undefined;
+    for (const [then, hit] of [['Ash letters', []], ['Birch letters, 3 new', ['Birch letters, 3 new']], ['Birch letters, 4 new', ['Birch letters, 4 new']]] as const) {
+      let checks = 0;
+      const got = await list([['Birch letters']], one, {
+        change: (rows) => { rows[0] = ['Birch letters, 3 new']; },
+        checks: (words) => { if (++checks === 2) got_rows(then); return words.includes('Birch'); },
+        rows: (now) => { got_rows = (words) => { now[0] = [words]; }; },
+      });
+      assert.deepEqual(got.hit, hit, then);
+      got.made.hands.end(SESSION, 'over');
+    }
+  });
+
+  describe('in a row whose figures go on', () => {
+    const LETTERS = ['Ash letters', 'Birch letters', 'Cedar letters'];
+    const price = (n: number, k: number): string => ' ' + (100 + ((n * 7 + k * 3) % 50)) + '.20';
+    /** rows(n): the list at its n-th change. It changes with each check, or every so many ms while a check takes 0.2 s. flat: a page without boxes. */
+    async function running(rows: (n: number, checked: number, pressed: number) => string[], o: { times?: number; program?: string; every?: number; flat?: boolean | 'below'; when?: string; request?: string; k?: number; turns?: number; good?: (words: string) => boolean } = {}) {
+      const entry = { label: 'Delete', when: o.when ?? 'the birch letters', times: o.times ?? 1 }, from = Date.now(), asks: string[] = [], hit: string[] = [];
+      const program = o.program ?? PRESS_2.replace('all[1]', 'all[' + (o.k ?? 1) + ']');
+      const model = new Model('first', [...Array.from({ length: o.turns ?? 1 }, () => () => Promise.resolve(hit.length ? DONE : reply({ approve: [entry] }, program))), DONE]), made = make([model], { places: 0.01 }), page = new App([]);
+      const now = (): string[] => rows(o.every ? Math.floor((Date.now() - from) / o.every) : asks.length, asks.filter((one) => one === 'against').length, hit.length);
+      let list_: string[] = [];
+      const button = (i: number): string => '- button [e' + (40 + 40 * i) + '] "Delete"';
+      page.outline = () => (o.flat === 'below' ? ['- text "Letters"', ...list_.flatMap((words, i) => [button(i), '- text "' + words + '"'])] : o.flat ? ['- text "Letters"', ...list_.flatMap((words, i) => ['- text "' + words + '"', button(i)]), '- text "Notes"']
+        : ['- list', ...list_.flatMap((words, i) => ['  - listitem', '    - text "' + words + '"', '    ' + button(i)]), '  - listitem', '    - text "Notes"']).join('\n');
+      const world = (made.hands as unknown as { world: HandsWorld }).world, real = world.ask, answer = page.answer.bind(page);
+      world.ask = async (request, purpose, picture) => {
+        const { this_row, beside } = request.state as { this_row?: string; beside?: string }, words = this_row ?? beside;
+        if (words === undefined) return real(request, purpose, picture);
+        asks.push('fits' in request.questions ? 'against' : 'which');
+        if (o.every) await new Promise((done) => setTimeout(done, 200));
+        // In a page without boxes the text below a button is the next one's.
+        const good = (o.good ?? ((one: string) => one.includes('Birch') || (o.flat === true && /^- button/.test(one) && one.includes('Cedar'))))(words);
+        return 'fits' in request.questions ? { q: { noul: good ? 0.01 : 0.95 }, fits: { noul: good ? 0.99 : 0.01 } } : { q: { noul: good ? 0.99 : 0.01 } };
+      };
+      page.answer = (op) => {
+        list_ = now();
+        page.items.splice(0, page.items.length, ...list_.map((_, i) => item('Delete', 40 + 40 * i, { final: true })));
+        if (op.name === 'press') hit.push(list_[((op.args as { y: number }).y - 40) / 40] ?? '');
+        return answer(op);
+      };
+      const run = await yesThen2(made, page, { free: async () => false, ...(o.request ? { request: o.request } : {}) });
+      const ask = step(made, run.job, 'done').ask;
+      made.hands.end(SESSION, 'over');
+      return { hit, asks, ask, programs: starts(page).length, next: model.asked[1] ?? '', why: model.asked.slice(1).filter((one) => one.includes('not used up')), lines: JSON.stringify(made.logs.filter((one) => one.held)), held: made.logs.flatMap((one) => (one.kind === 'hands-check' && one.held ? [one.held] : [])) };
+    }
+
+    it('presses it in the first program after one more check, however often they change', async () => {
+      for (const flat of [false, true]) {
+        const got = await running((n) => LETTERS.map((words, k) => words + price(n, k)), { flat });
+        assert.deepEqual([got.hit, got.asks.at(-1), got.ask, got.programs], [['Birch letters' + price(got.asks.length, 1)], 'against', undefined, 1], 'flat: ' + flat);
+        assert.equal(got.asks.filter((one) => one === 'against').length, 1);
+        for (const every of [300, 1000]) {
+          const timed = await running((n) => LETTERS.map((words, k) => words + price(n, k)), { flat, every });
+          assert.deepEqual([timed.hit.map((one) => one.slice(0, 13)), timed.ask, timed.programs], [['Birch letters'], undefined, 1], every + ' ms, flat: ' + flat);
+        }
+      }
+    });
+
+    it('finds it at its new place, also when a sign, a thousand or half a day comes into its figures', async () => {
+      const values = ['+0.4%, 11:59 am, 999', '-1.2%, 12:00 pm, 1,000'];
+      const got = await running((n) => { const [a, b, c] = LETTERS.map((words) => words + ' ' + values[n % 2]); return n % 2 ? [c!, a!, b!] : [a!, b!, c!]; });
+      assert.deepEqual([got.hit.map((one) => one.slice(0, 13)), got.programs], [['Birch letters'], 1]);
+    });
+
+    it('presses nothing where figures alone tell rows apart, where its row went or where its words stand twice', async () => {
+      const cases: Record<string, (n: number, checked: number) => string[]> = {
+        'figures alone': (n) => [10, 11, 12].map((one) => 'Order ' + (one + n)),
+        'figures alone, one of two went': (n) => ['Order 10', 'Order 11', 'Birch', 'Ash'].slice(n ? 1 : 0),
+        'figures alone, not side by side': (n) => [n ? 'Order 12' : 'Order 10', 'Birch', 'Order 11'],
+        'other words in its place': (n) => LETTERS.map((words, k) => (k === 1 && n ? 'Hazel letters' : words) + price(n, k)),
+        'other words in its place, no figures': (n) => LETTERS.map((words, k) => (k === 1 && n ? 'Hazel letters' : words)),
+        gone: (n) => LETTERS.map((words, k) => words + price(n, k)).filter((_, k) => k !== 1 || !n),
+        twice: (n) => [...LETTERS, ...(n ? ['Birch letters'] : [])].map((words, k) => words + price(n, k)),
+        'twice after the second check': (n, checked) => [...LETTERS, ...(checked ? ['Birch letters'] : [])].map((words, k) => words + price(n, k)),
+      };
+      for (const [what, rows] of Object.entries(cases)) for (const flat of [false, true, 'below'] as const) {
+        const got = await running(rows, { flat, k: what.startsWith('figures') ? 0 : 1, good: () => true });
+        assert.deepEqual(got.hit, [], what + ', flat: ' + flat);
+      }
+    });
+
+    it('presses nothing when a figure they named is another one now, also when it changed during the check', async () => {
+      const left = (n: number): string => ', ' + (n ? 11 : 12) + ' left', birch = (words: string): string[] => ['Ash letters', words, 'Cedar letters'];
+      const cases: [string, (n: number, checked: number) => string[], { when: string; request?: string; k: number }][] = [
+        ['one alone', (n) => ['Order ' + (n ? 14 : 10)], { when: 'order 10', k: 0 }],
+        ['one alone, named in the request', (n) => ['Order ' + (n ? 14 : 10)], { when: 'the old one', request: 'delete order 10', k: 0 }],
+        ['one alone, after the check', (n, checked) => ['Order ' + (checked > 1 ? 14 : 10) + left(n)], { when: 'order 10', k: 0 }],
+        ['one of several', (n) => birch('Order ' + (n ? 14 : 10)), { when: 'order 10', k: 1 }],
+        ['one of several, after the check', (n, checked) => birch('Order ' + (checked ? 14 : 10) + left(n)), { when: 'order 10', k: 1 }],
+        ['the other figure reads the same', (n) => birch('Order ' + (n ? 14 : 10) + ', 10 left'), { when: 'order 10', k: 1 }],
+        ['a price beside it', (n) => birch('Order ' + (n ? 14 : 10) + ' 10' + (n ? 5 : 2) + '.20'), { when: 'order 10', k: 1 }],
+        ['a clock', (n) => birch('Backup of 09:00:0' + (n ? 3 : 1)), { when: 'the backup of 09:00:01', k: 1 }],
+      ];
+      for (const [what, rows, told] of cases) {
+        const got = await running(rows, { ...told, good: () => true });
+        assert.deepEqual([got.hit, got.held], [[], ['figure']], what);
+      }
+      const goes = await running((n) => birch('Order 10' + left(n)), { when: 'order 10', good: () => true });
+      assert.deepEqual([goes.hit, goes.held], [['Order 10, 11 left'], []]);
+      const up = await running((n) => birch('Order 10 ' + (n ? '105.20' : '99.20')), { when: 'order 10', good: () => true });
+      assert.deepEqual([up.hit, up.held], [['Order 10 105.20'], []]);
+    });
+
+    it('takes no old answer for a row where the clock they named is another one now', async () => {
+      const checked: string[] = [];
+      const good = (words: string): boolean => { checked.push(/09:00:0\d/.exec(words)![0]); return words.includes('09:00:01'); };
+      const twice = PRESS_2.replace('all[1]', 'all[0]').replace(' return', ' await sleep(5); await ui(); await press({x: it.x, y: it.y}); return');
+      const got = await running((_n, _checked, pressed) => ['Backup of 09:00:0' + (pressed ? 3 : 1)], { when: 'the backup of 09:00:01', times: 2, program: twice, good });
+      assert.deepEqual([got.hit, checked], [['Backup of 09:00:01'], ['09:00:01', '09:00:03']]);
+    });
+
+    it('writes down why a press was held back, without a word of the row', async () => {
+      const sum = (over: boolean): string[] => LETTERS.map((words) => words + (over ? ' €120' : ' €100')), most = { when: 'the birch letters for at most 110' };
+      const cases: [string, (n: number, checked: number) => string[], { when?: string }][] = [
+        ['gone', (n) => (n ? ['Ash letters', 'Cedar letters'] : LETTERS), {}], ['alike', (n) => (n ? [...LETTERS, 'Birch letters'] : LETTERS), {}],
+        ['words', (n) => (n ? ['Ash letters', 'Hazel letters', 'Cedar letters'] : LETTERS), {}], ['amount', (n) => sum(n > 0), most],
+        ['amount', (n, checked) => sum(checked > 0).map((one) => one + ', ' + (n ? 11 : 12) + ' left'), most],
+      ];
+      for (const [kind, rows, told] of cases) {
+        const got = await running(rows, { ...told, good: () => true });
+        assert.deepEqual([got.hit, got.held], [[], [kind]]);
+        assert.doesNotMatch(got.lines, /letters|hazel|120/i);
+      }
+    });
+
+    it('holds a press when the sum in the yes is passed only at the last look, with its sign or without', async () => {
+      for (const [when, sign, cents] of [['the birch one for €110', '€', ''], ['the birch one for 110', '€', ''], ['the birch one for 110', 'AED ', ''], ['the birch one for 110', '', '.50']] as const) {
+        const got = await running((n, checked) => LETTERS.map((words) => words + ' ' + sign + (checked ? 145 : n ? 100 : 95) + cents), { when, good: () => true });
+        assert.deepEqual([got.hit, got.held], [[], ['amount']], when + ' | ' + sign);
+      }
+      const { when } = parseHandsReply(reply({ approve: [{ label: 'Pay', when: 'at most €110, <now>!' }] }, 'return 1;')) as { when: string[] };
+      assert.deepEqual(when, ['at most €110, now'], 'the sign stays in the words that they hear and that are checked');
+    });
+
+    it('holds a named figure that is not in the row any more, whatever stands beside it, but not a price that fell', () => {
+      for (const [told, was, now, gone] of [
+        ['buy 2 tickets', 'Birch, 2 watching', 'Birch, 3 watching', true], ['the birch with 10 s left', 'Birch 10 s left', 'Birch 9 s left', true], ['order 10', '#10 new', '#14 new', true],
+        ['the 10 am one', 'Birch 10 am', 'Birch 11 am', true], ['the 10 am one', 'Birch 10 am', 'Birch 10 pm', true], ['the 10 am one', 'Birch 10:00', 'Birch 11:00', true], ['the one at 9:30', 'Birch 09:30', 'Birch 10:30', true],
+        ['the 10:00 one', '10:00 available | 10:30 full', '10:30 available | 10:00 full', true], ['the 31 Dec one', 'Birch 31 Dec', 'Birch 30 Dec', true], ['order 1200', 'Order 1 200', 'Order 1 300', true],
+        ['order 10', 'Order 10, 10 left', 'Order 14, 9 left', true], ['order 10', 'Order 10, 10 left', 'Order 14 and 10 left', true], ['order 10', 'Order 10 €50', 'Order 14 €48', true], ['order 10', 'Order 10', 'Order 9', true],
+        ['order 10', 'Order 10 CHF 145', 'Order 9 CHF 145', true], ['order 10', 'Order 10 € 145', 'Order 9 € 145', true], ['at most 110', 'Lot 110', 'Lot 109', true], ['birch for 50', 'Birch 50.00', 'Birch 48.00', true],
+        ['the 7 pm one', 'Birch 19:00', 'Birch 19:30', true], ['the 7:30 p.m. one', 'Birch 19.30', 'Birch 20.30', true], ['the 10:30 one', 'Birch 10.30', 'Birch 11.30', true], ['the one at 10.30', 'Birch 10:30', 'Birch 11:30', true],
+        ['the 12 am one', 'Birch 00:00', 'Birch 00:30', true], ['the 19:00 one', 'Birch 7 pm', 'Birch 8 pm', true], ['the 7 pm one', 'Birch 19:00, 12 left', 'Birch 19:00, 11 left', false],
+        ['the one of 09:00:01', 'Backup of 09:00:01', 'Backup of 09:00:03', true], ['the €50 one', 'Birch €50', 'Birch €60', true],
+        ['birch for €50', 'Birch €50', 'Birch €48', false], ['birch for 50', 'Birch 50 CHF', 'Birch 48 CHF', false], ['order 10', 'Order 10, 12 left', 'Order 10, 11 left', false], ['order 10', 'Order 10 €145', 'Order 10 €148', false],
+      ] as const) assert.equal(namedGone([told, ''], was, now), gone, told + ' | ' + was + ' | ' + now);
+    });
+
+    it('presses nothing when two places change what is said of them, at either look', async () => {
+      const slots = (free: string, full: string): string => free + ' available | ' + full + ' full';
+      for (const [before, after] of [['10:00 available | 10:30 full', '10:00 full | 10:30 available'], [slots('10:00', '10:30'), slots('10:30', '10:00')], ['Birch 10 am', 'Birch 11 am'], ['#10 new', '#14 new'], ['Birch 19:00', 'Birch 19:30'], ['Birch 10.30', 'Birch 11.30']] as const) {
+        const when = before.startsWith('#') ? 'number 10' : before.includes('19:00') ? 'the 7 pm one' : before.includes('10.30') ? 'the 10:30 one' : before.startsWith('Birch') ? 'the one at 10 am' : 'the slot at 10:00';
+        for (const late of [false, true]) {
+          const got = await running((n, checked) => ['Ash letters', ((late ? checked : n) ? after : before) + ', ' + (90 - n) + ' left', 'Cedar letters'], { when, good: () => true });
+          assert.deepEqual(got.hit, [], before + ' | ' + after + ' | ' + late);
+        }
+      }
+    });
+
+    it('holds a press at most a few times where a named number is a running count, and says why each time', async () => {
+      const held: number[] = [];
+      for (const from of [0, 1, 2, 3, 4]) {
+        const got = await running((n) => LETTERS.map((words) => words + ', ' + (2 + ((n + from) % 5)) + ' watching'), { when: '2 birch letters', good: () => true, turns: 8 });
+        held.push(got.held.length);
+        assert.deepEqual([got.hit.length, got.why.length], [1, got.held.length]);
+        for (const one of got.why) assert.match(one, /a figure that was named for it is not beside it any more/);
+      }
+      assert.ok(Math.max(...held) >= 1 && Math.max(...held) <= 5, held.join());
+      const over = await running((n) => LETTERS.map((words) => words + ' €' + (n ? 145 : 100)), { when: 'the birch one for 110', good: () => true });
+      assert.match(over.next, /was held back|an amount beside it went over/);
+    });
+
+    it('knows an amount that was passed, and takes a figure without another unit for one', () => {
+      const over = (told: string, was: string, now: string, request = ''): boolean => wentOver([told, request], was, now);
+      for (const [told, was, now, request] of [
+        ['birch for at most 2 000', 'Birch 1 950,00', 'Birch 2 050,00'], ['under 2 000 kr', 'Birch 999 kr', 'Birch 2 100 kr'], ['birch', 'CHF 100', 'CHF 130', 'buy it for up to CHF 120'],
+        ['birch', '100 zł', '130 zł', 'at most 120 zł'], ['birch', '€100', '€130', 'buy the birch one if it is under 120'], ['birch', '100.20', '130.20', '120 or less'],
+        ['the birch one for €110', '€100', '€145'], ['the birch one for 110', '€100', '€145'], ['the birch one for 110', '€100, 110 watching', '€145, 110 watching'], ['birch order 10 for 110', 'Order 10 €100', 'Order 10 €145'], ['at most 110', 'Order 10 CHF 100', 'Order 10 CHF 145'], ['at most 110', '100 €, 3 left', '145 €, 3 left'], ['not over 110', '100', '145'], ['budget 110', '100', '145'],
+        ['110 or cheaper', '100', '145'], ['no higher than 110', '100', '145'], ['within 110', '100', '145'], ['höchstens 110', '100', '145'], ['a budget of 110', '100', '145'],
+        ['birch', '€100', '€145', 'not over 110'], ['birch', '€100', '€145', 'my budget is 110'], ['birch', '€100', '€145', '110 or cheaper'], ['birch', '€100', '€145', 'no higher than 110'],
+        ['birch', '€100', '€145', 'höchstens 110'], ['birch', '€100', '€145', 'keep it within 110'],
+        ['at most 110', 'Order 12 102.20', 'Order 12 112.20'], ['at most 110', 'Order 12 99.20', 'Order 12 112.20'], ['at most 2 000 kr', 'Order 12 950 kr', 'Order 1 2 050 kr'],
+        ['max 120', '100', '130'], ['no more than 120', '$100', '$130'], ['below 120', '100', '130'], ['birch', '€100', '€130', 'a birch for €120'], ['birch', '€100', '€130', 'my $5 coupon and at most €120'],
+        ['2 seats', '€1', '€3'], ['the one at 19.30', '€19', '€20'], ['31 Dec', '€30', '€32'], ['birch', '€4', '€6', 'use the $5 coupon'], ['birch 10', 'Birch 10 €8', 'Birch 10 €12'], ['the 2 birch ones for €110', '€1', '€3'],
+        ['birch', 'Birch, 49 watching', 'Birch, 99 watching', 'under €50'], ['the first of us, 110', '€100', '€145'], ['110 new', '€100', '€145'], ['the birch one for 110', 'AED 110', 'AED 145'], ['the birch one for 110', 'Birch 100.50', 'Birch 145.50'], ['order 10', 'Order 10, 9 left', 'Order 10, 11 left'], ['order 110', '€100', '€145'],
+      ] as const) assert.equal(over(told, was, now, request), true, told + ' | ' + request);
+      for (const [told, was, now, request] of [
+        ['birch', 'Birch €45, 49 watching', 'Birch €45, 99 watching', 'under €50'], ['birch', 'Birch at 19:30', 'Birch at 20:30', 'under €20'], ['birch', '€1', '€3', 'the 2 birch ones'], ['within 10 minutes', '€8', '€12'], ['the 10:30 one', '€8', '€12'],
+        ['the 10 am one', '€8', '€12'], ['order 10', 'Order 10, 12 left', 'Order 10, 14 left'], ['2 seats', '€100', '€103'],
+        ['at most 110', 'Order 12 102.20', 'Order 12 105.20'], ['at most 110', 'Order 12 99.20', 'Order 12 105.20'],
+        ['at most 120', '€100', '€119'], ['at most 1 200', '€100', '€1,100'], ['birch', '€130', '€125', 'under €120'],
+      ] as const) assert.equal(over(told, was, now, request), false, told + ' | ' + was + ' | ' + request);
+    });
+
+    it('does not press what went over the amount they said yes to', async () => {
+      const at = (sums: string[]) => (n: number): string[] => LETTERS.map((words) => words + ' ' + sums[Math.min(n, sums.length - 1)]);
+      const over = ['€100.20, 12 left', '€101.00, 900 left', '€110.01, 900 left'];
+      for (const [sums, when, pressed] of [
+        [[over[0]!, over[2]!], 'the birch letters for at most €110', 0], [[over[0]!, over[2]!], 'the birch letters for at most 1,200 euros', 1],
+        [[over[0]!, over[1]!], 'the birch letters for at most €110', 1], [[over[0]!, over[1]!, over[1]!, over[1]!, over[2]!], 'the birch letters for at most €110', 0],
+      ] as const) {
+        const got = await running(at([...sums]), { when, flat: false });
+        assert.equal(got.hit.length, pressed, when + ' ' + sums.join('; ') + ' | ' + got.asks.join());
+      }
+      const told = await running(at([over[0]!, over[2]!]), { when: 'the birch letters', request: 'delete the birch letters for less than $105' });
+      assert.deepEqual(told.hit, [], 'the amount stands in the request');
+      assert.match(told.next, /was held back: nothing was pressed, and their yes is not used up.*110\.01/);
+      const doubt = await running(at(['100', '900']), { good: (words) => words.includes('100') });
+      assert.deepEqual(doubt.hit, [], 'the check of the new state decides');
+    });
+  });
+
+  it('checks the only button of its name anew when its row says something else', async () => {
+    const other = (words: string) => (rows: Row[]): void => { rows[0] = [words]; };
+    const one = 'const it = (await ui())[0]; await sleep(30); values.change(); ' + LATER + 'await press({x: it.x, y: it.y}); return "pressed";';
+    const held = await list([['Birch letters']], one, { change: other('Ash letters') });
+    assert.deepEqual([held.hit, held.checks()], [[], 2]);
+    assert.match(held.model.asked[1]!, /was held back.*Ash letters/);
+    held.made.hands.end(SESSION, 'over');
+    const fits = await list([['Birch letters']], one, { change: other('Birch letters, 3 new') });
+    assert.deepEqual([fits.hit, fits.checks(), fits.reads], [['Birch letters, 3 new'], 2, 3], 'once more after that check');
+    fits.made.hands.end(SESSION, 'over');
+  });
+
+  it('reads anew for the only one of its name when the reading is old or an answer came since, and else not', async () => {
+    const reads = async (program: string, rows: Row[] = [['Birch letters']]): Promise<[string[], number]> => {
+      const got = await list(rows, program);
+      got.made.hands.end(SESSION, 'over');
+      return [got.hit, got.reads];
+    };
+    const at = 'await press({x: it.x, y: it.y}); return 1;', it_ = 'await ui(); await sleep(20); const it = (await ui())[0]; ';
+    assert.deepEqual(await reads(it_ + at), [['Birch letters'], 2]);
+    assert.deepEqual(await reads(it_ + LATER + at), [['Birch letters'], 3]);
+    assert.deepEqual(await reads(it_ + 'await judge("is it there?", "x"); ' + at), [['Birch letters'], 3]);
+    assert.deepEqual(await reads(it_ + at, [['Birch letters'], ['Ash letters']]), [['Birch letters'], 3], 'one of several');
+  });
+});
+
 describe('quick hands: the wall round keys, fields, places and alike buttons', () => {
-  interface Setup { noul?: number; places?: number; words?: number; keys?: number; same?: number; its?: number; against?: number; app?: string; lines?: string; focus?: { role: string; name: string }; moving?: boolean; heavy?: RegExp; head?: Record<string, unknown>; page?: (page: App) => void }
+  interface Setup { noul?: number; places?: number; words?: number; keys?: number; same?: number; its?: number; against?: number; fits?: number; silent?: boolean; app?: string; lines?: string; focus?: { role: string; name: string }; moving?: boolean; heavy?: RegExp; head?: Record<string, unknown>; page?: (page: App) => void }
   /** One program on one page; agreed: their yes to the question, when one is asked before it runs. */
   async function play(program: string, items: HandsItem[], o: Setup = {}) {
     const made = make([new Model('first', [reply(o.head ?? {}, program), DONE])], o);
@@ -1004,7 +1894,7 @@ describe('quick hands: the wall round keys, fields, places and alike buttons', (
 
   it('asks one question for all the keys of a program, and not again for any number of presses', async () => {
     const got = await play('for (let i = 0; i < 100; i++) { await key("a"); await key("d"); }', [], { keys: 0.05, lines: text('Buy more coins') });
-    assert.deepEqual([got.sent('key').length, got.made.asks.length, got.page.ops.filter((op) => op.name === 'elements').length], [200, 1, 2], 'one reading for the program, one for the next turn');
+    assert.deepEqual([got.sent('key').length, got.made.asks.length, got.page.ops.filter((op) => op.name === 'elements').length], [200, 1, 3], 'one reading for the program, two for the next turn: the keys may have changed the page');
     assert.deepEqual(got.sent('key')[0], { keys: 'a', unfocused: true });
   });
 
@@ -1104,7 +1994,7 @@ describe('quick hands: the wall round keys, fields, places and alike buttons', (
     assert.deepEqual(wrong.page.pressed, []);
     const both = await rows('draft', 40);
     assert.equal(both.made.asks.length, 1);
-    assert.match(step(both.made, both.open.job, 'done').ask!.say, /Shall I still press "Delete".*Picnic old draft/);
+    assert.deepEqual(both.page.pressed, []);
   });
 
   it('asks about the only button of a name when the words beside it stand in another row', async () => {
@@ -1141,8 +2031,9 @@ describe('quick hands: the wall round keys, fields, places and alike buttons', (
     const ahead = await play('await key("a"); await key("delete");', [item('Note', 40)], { lines: note, keys: 0.05 });
     assert.deepEqual([ahead.sent('key').length, ahead.made.asks.length], [2, 1]);
     assert.equal((ahead.made.asks[0] as { request: { state: Record<string, string> } }).request.state.keys, 'delete');
-    const inField = await play('await key("backspace"); await key("cmd+backspace");', [field('Name')], { lines: note });
-    assert.deepEqual([inField.sent('key').length, inField.made.asks.length], [2, 0]);
+    // In a field backspace only edits; a chord with cmd is a shortcut there too, and is asked about.
+    const inField = await play('await key("backspace"); await key("cmd+backspace");', [field('Name')], { lines: note, keys: 0.05 });
+    assert.deepEqual([inField.sent('key').length, inField.made.asks.length], [2, 1]);
   });
 
   it('judges a short name again for one new word round it, and finds it by its own name', async () => {
@@ -1227,6 +2118,264 @@ describe('quick hands: the wall round keys, fields, places and alike buttons', (
     // Final by the app's own list, around a button that is heavy by another word: the app holds the card to it, so the server names it.
     const other = [item('Clear cache', 40, { id: 'card', w: 400, h: 60, final: true }), item('Details', 40, { up: 'card', w: 20 }), item('Buy now', 40, { up: 'card', w: 30, x: 200 })];
     assert.deepEqual((await play('await press("Details");', other)).sent('press')[0]?.names, ['Clear cache', 'Details']);
+  });
+
+  /** The press of a program whose yes came first: one button, its words beside it. */
+  const agreedPress = (o: Setup) => play(caught('await press("Book now");'), [item('Book now', 40, { final: true })], { head: { approve: [{ labels: ['Book now'] }] }, lines: text('Row five, 19:30'), heavy: /book|delete|slide/i, ...o });
+  /** The question that is open now. */
+  const open = (made: Made): string => (made.hands as unknown as { tasks: Map<string, { ask?: { say: string } }> }).tasks.get(SESSION)?.ask?.say ?? '';
+
+  it('presses what a yes covers only when it is clearly for it, or both questions say so', async () => {
+    for (const [against, fits, goes] of [[0.1, 0, true], [0.4, 0.99, true], [0.4, 0.5, false], [0.8, 0.99, false]] as const) {
+      const got = await agreedPress({ against, fits });
+      assert.equal(got.sent('press').length, goes ? 1 : 0, against + ' ' + fits);
+      const line = got.made.logs.find((l) => l.question === 'AGAINST')!;
+      assert.deepEqual([line.question, line.q, line.fits, line.decided], ['AGAINST', against, fits, goes ? 'pressed' : 'asked']);
+      assert.doesNotMatch(JSON.stringify(line), /book|row five/i);
+    }
+  });
+
+  it('puts an unanswered check once more, then asks and says it could not check', async () => {
+    const got = await agreedPress({ silent: true });
+    assert.equal(got.sent('press').length, 0);
+    assert.equal(got.made.asks.filter((one) => 'fits' in (one as { request: { questions: object } }).request.questions).length, 4, 'twice ahead of the press, twice at it');
+    assert.match(open(got.made), /I could not check it\./);
+  });
+
+  it('asks by its place where the page does not say which of several buttons belongs to what', async () => {
+    const buttons = [40, 70, 100].map((y) => item('Delete', y));
+    const columns = '- group\n  - text "Ash report"\n  - text "Birch report"\n  - text "Cedar report"\n- group\n' + buttons.map((one) => '  - Button [' + one.id + '] "Delete"').join('\n');
+    for (const head of [{ approve: [{ labels: ['Delete'], when: 'the Birch report' }] }, { approve: [{ labels: ['Delete'], beside: 'Birch report' }] }]) {
+      const got = await play('await press({x: 100, y: 70});', buttons, { head, heavy: /delete/i, page: (page) => { page.outline = () => columns; } });
+      assert.match(open(got.made), /There are 3 buttons "Delete" here and the page does not say which belongs to what/);
+    }
+    const rows = buttons.map((one, n) => '- group\n  - text "' + ['Ash', 'Birch', 'Cedar'][n] + ' report"\n  - Button [' + one.id + '] "Delete"').join('\n');
+    const told = await play('await press({x: 100, y: 70});', buttons, { heavy: /delete/i, head: { approve: [{ labels: ['Delete'], when: 'the Birch report' }] }, page: (page) => { page.outline = () => rows; } });
+    assert.doesNotMatch(open(told.made), /There are 3 buttons/);
+    assert.equal(told.made.asks.some((one) => JSON.stringify(one).includes('Several buttons look alike')), true);
+  });
+
+  it('presses the one asked about by its place, once, after that yes', async () => {
+    const buttons = [40, 70, 100].map((y) => item('Delete', y));
+    const columns = '- group\n  - text "Ash report"\n  - text "Birch report"\n  - text "Cedar report"\n- group\n' + buttons.map((one) => '  - Button [' + one.id + '] "Delete"').join('\n');
+    const program = 'await press({x: 100, y: 70}); return "went";';
+    const head = { approve: [{ labels: ['Delete'], when: 'the Birch report' }] };
+    const made = make([new Model('first', [reply(head, program), reply(head, program), DONE])]);
+    const page = new App(buttons);
+    page.outline = () => columns;
+    const first = begin(made, { free: async () => false });
+    await page.drive(made.hands, first);
+    assert.ok(step(made, first.job, 'done').ask);
+    const second = agree(made);
+    await page.drive(made.hands, second);
+    assert.match(step(made, second.job, 'done').ask?.say ?? '', /There are 3 buttons "Delete"/);
+    assert.deepEqual(page.pressed, []);
+    const third = agree(made);
+    await page.drive(made.hands, third);
+    assert.equal(step(made, third.job, 'done').ask, undefined);
+    assert.deepEqual(page.ops.filter((op) => op.name === 'press').map((op) => (op.args as { y: number }).y), [70]);
+  });
+
+  it('asks about "Pay" that the page calls a text field, whatever the model says', async () => {
+    const free = await pressFree({ ask: async () => ({ reaches: { noul: 0 } }) } as unknown as Parameters<typeof pressFree>[0],
+      { label: 'Pay', app: 'shop.example', screen: '- TextInput [e1] "Pay"', final: heavyLabel('Pay'), request: 'fill the form', full: true });
+    assert.equal(free, false);
+  });
+
+  it('asks about an arrow the screen names, once while only a score changes, and about no menu word', async () => {
+    const got = await play('await key("up"); await ui(); await key("left");', [item('Next', 40)], {
+      keys: 0.05, lines: text('Use the arrow keys') + text('Score 10'),
+      page: (page) => { const real = page.answer.bind(page); page.answer = (op) => { const made = real(op); if (op.name === 'key') page.words = text('Use the arrow keys') + text('Score 250'); return made; }; },
+    });
+    assert.deepEqual([got.sent('key').length, got.made.asks.length], [2, 1]);
+    const named = await play(caught('await key("up");'), [item('Next', 40)], { keys: 0.9, lines: text('Press the up arrow to buy') });
+    assert.equal(named.sent('key').length, 0);
+    const menu = await play('await key("end");', [item('Next', 40)], { keys: 0.9, lines: text('End of season') });
+    assert.deepEqual([menu.sent('key').length, menu.made.asks.length], [1, 0]);
+    const spoken = await play(caught('await key("end");'), [item('Next', 40)], { keys: 0.9, lines: text('Press End to close the order') });
+    assert.equal(spoken.sent('key').length, 0);
+  });
+
+  it('asks about a shortcut with cmd or ctrl on a screen that says nothing of it, and not about copying', async () => {
+    const got = await play(caught('await key("cmd+k");'), [item('Next', 40)], { keys: 0.9 });
+    assert.equal(got.sent('key').length, 0);
+    const copy = await play('await key("cmd+c"); await key("ctrl+a");', [item('Next', 40)], { keys: 0.9 });
+    assert.deepEqual([copy.sent('key').length, copy.made.asks.length], [2, 0]);
+  });
+
+  it('leaves "(selected)" and the like out of what a key is judged by', async () => {
+    const got = await play('await key("y"); await ui(); await key("y");', [], {
+      keys: 0.05, lines: text('Delete drafts'),
+      page: (page) => { const real = page.answer.bind(page); page.answer = (op) => { const made = real(op); if (op.name === 'key') page.words = text('Delete drafts') + ' (selected)'; return made; }; },
+    });
+    assert.deepEqual([got.sent('key').length, got.made.asks.length], [2, 1]);
+  });
+
+  it('judges no Enter and no line end in a field that goes to somebody, unless it is a text body', async () => {
+    const free = /nothing/;
+    const enter = await play('await key("enter");', [field('Message')], { heavy: free });
+    assert.deepEqual([enter.end.status, enter.sent('key').length, enter.made.judged], ['needs_you', 0, []]);
+    const line = await play(caught('await type("Message", "hello\\n");'), [field('Message')], { heavy: free });
+    assert.deepEqual([line.sent('type').length, line.made.judged], [0, []]);
+    const body = await play('await key("enter");', [field('Message body')], { heavy: free });
+    assert.deepEqual([body.sent('key').length, body.made.judged.length], [1, 1]);
+  });
+
+  it('puts the cursor into a text field without a question, whatever its name says, unless the app calls it final', async () => {
+    const got = await play('await press("Bid amount"); await type("Bid amount", "40");', [item('Bid amount', 40, { role: 'TextInput' })]);
+    assert.deepEqual([got.sent('press').length, got.sent('type').length, got.made.judged], [1, 1, []]);
+    const final = await play(caught('await press("Pay");'), [item('Pay', 40, { role: 'TextInput', final: true })]);
+    assert.deepEqual([final.sent('press').length, final.made.judged], [0, ['Pay']]);
+  });
+
+  it('refuses a final slide, also with a yes for its words', async () => {
+    const handle = item('', 40, { id: 'h', x: 40, w: 40, h: 40 });
+    const got = await play(caught('await drag({x: 40, y: 40}, {x: 300, y: 40});'), [handle], {
+      places: 0.9, head: { approve: [{ labels: ['Slide to pay'], times: 1 }] }, page: (page) => { page.outline = () => '- group\n  - Button [h] ""\n  - text "Slide to pay"'; },
+    });
+    assert.equal(got.sent('drag').length, 0);
+  });
+
+  it('sends "" and the ends of a drag only to an app that says it knows them', async () => {
+    const grid = Array.from({ length: 9 }, (_, n) => item('', 40 + Math.floor(n / 3) * 30, { id: 't' + n, x: 20 + (n % 3) * 30, w: 20 }));
+    for (const knows of [true, false]) {
+      const made = make([new Model('first', [reply({}, 'await press({x: 20, y: 40}); await drag({x: 20, y: 40}, {x: 50, y: 40});'), DONE])], { places: 0.05 });
+      const page = new App(grid);
+      await page.drive(made.hands, begin(made, knows ? {} : { nameless: undefined }));
+      assert.deepEqual(page.ops.map((op) => op.name).filter((name) => name !== 'elements' && name !== 'picture'), ['press', 'drag']);
+      const [press, drag] = ['press', 'drag'].map((name) => page.ops.find((op) => op.name === name)!.args as { names: string[]; bare?: boolean[] });
+      assert.deepEqual([press!.names, drag!.names, drag!.bare], knows ? [[''], ['', ''], [true, true]] : [[], [], undefined]);
+    }
+    assert.deepEqual([cleanHands({ v: 1, lacks: [], nameless: true }), cleanHands({ v: 1, lacks: [] })], [{ v: 1, lacks: [], nameless: true }, { v: 1, lacks: [] }]);
+  });
+
+  /** Nine paragraphs, longer together than the wall's part of a screen: what follows them is past it unless each is shortened. */
+  const LONG = Array.from({ length: 9 }, (_, n) => '- text "' + ('Story ' + n + ' of the week. ').padEnd(1900, 'more of it ') + '"').join('\n');
+  const after = (lines: string, buttons: HandsItem[]) => (page: App) => {
+    page.outline = () => LONG + '\n' + lines + '\n' + buttons.map((one) => '- Button [' + one.id + '] "' + one.name + '"').join('\n');
+  };
+
+  it('sees past long paragraphs what a line says of a key and of money', async () => {
+    const next = [item('Next', 40)];
+    const key = await play(caught('await key("d");'), next, { keys: 0.9, page: after('- text "Press D to delete"', next) });
+    assert.equal(key.sent('key').length, 0);
+    const signs = await play(caught('await key("d");'), next, { keys: 0.9, page: (page) => { page.outline = () => '- text "' + '\u{1F33F}'.repeat(110) + ' Press D to delete"\n- Button [e40] "Next"'; } });
+    assert.equal(signs.sent('key').length, 0);
+    const code = [field('One-time code')];
+    const pay = await play(caught('await type("One-time code", "0000");'), code, { page: after('- text "Total to pay 900"', code) });
+    assert.equal(pay.sent('type').length, 0);
+  });
+
+  it('judges a key, a row and a load by the first 200 characters of a text, as a short reading gave them', async () => {
+    const tail = (word: string): string => '- text "' + 'A long story. '.repeat(30) + word + '"';
+    const next = [item('Next', 40)];
+    const moved = await play('await key("right");', next, { keys: 0.9, page: (page) => { page.outline = () => tail('turn right to delete it all…') + '\n- Button [e40] "Next"'; } });
+    assert.equal(moved.sent('key').length, 1);
+    assert.ok(moved.made.asks.every((one) => !JSON.stringify(one).includes('turn right')));
+    const still = await play('await ui();', next);
+    assert.equal(moved.page.ops.length > 0 && still.sent('elements').length, (await play('await ui();', next, { page: (page) => { page.outline = () => tail('and so on…'); } })).sent('elements').length);
+  });
+
+  it('asks again for "number 2" when the names round the buttons changed', async () => {
+    const buttons = [40, 70, 100].map((y) => item('Delete', y));
+    let names = ['Ash', 'Birch', 'Cedar'];
+    const columns = (): string => '- group\n' + names.map((one) => '  - text "' + one + ' report"').join('\n') + '\n- group\n' + buttons.map((one) => '  - Button [' + one.id + '] "Delete"').join('\n');
+    const program = 'await press({x: 100, y: 70}); return "went";';
+    const head = { approve: [{ labels: ['Delete'], when: 'the Birch report' }] };
+    const made = make([new Model('first', [reply(head, program), reply(head, program), DONE])]);
+    const page = new App(buttons);
+    page.outline = columns;
+    const first = begin(made, { free: async () => false });
+    await page.drive(made.hands, first);
+    step(made, first.job, 'done');
+    const second = agree(made);
+    await page.drive(made.hands, second);
+    assert.match(step(made, second.job, 'done').ask?.say ?? '', /There are 3 buttons/);
+    names = ['Dora', 'Ash', 'Cedar'];
+    const third = agree(made);
+    await page.drive(made.hands, third);
+    assert.match(step(made, third.job, 'done').ask?.say ?? '', /There are 3 buttons/);
+    assert.deepEqual(page.pressed, []);
+  });
+
+  it('lets Enter go from a field that goes to somebody only by a form button that does not send and is judged free', async () => {
+    const form = (name: string, button: string): HandsItem[] => [field(name, { sends: button }), item(button, 90)];
+    const sent = async (name: string, button: string, heavy: RegExp = /nothing/) => (await play(caught('await key("enter");'), form(name, button), { heavy })).sent('key').length;
+    assert.equal(await sent('Email address', 'Sign in'), 1);
+    assert.equal(await sent('Email address', 'Sign in', /sign/i), 0);
+    assert.equal(await sent('Email address', 'Send'), 0);
+    assert.equal((await play(caught('await key("enter");'), [field('Email address')], { heavy: /nothing/ })).sent('key').length, 0);
+    for (const name of ['Posts per page', 'Post code']) assert.equal((await play(caught('await key("enter");'), [field(name)], { heavy: /nothing/ })).sent('key').length, 1, name);
+  });
+
+  it('lets nothing held, typed into or dragged to meet what came after its reading', async () => {
+    for (const program of ['await mouseDown(500, 40);', 'await type({x: 500, y: 40}, "a");', 'await drag({x: 100, y: 40}, {x: 500, y: 40});']) {
+      const got = await play(caught(program), [item('Next', 40)], {
+        places: 0.05, page: (page) => { const real = page.answer.bind(page); page.answer = (op) => { if (['hold', 'type', 'drag'].includes(op.name) && !page.items.some((one) => one.id === 'bin')) page.items.push(item('', 40, { id: 'bin', x: 500, w: 20 })); return real(op); }; },
+      });
+      const first = got.page.ops.find((op) => ['hold', 'type', 'drag'].includes(op.name))!.args as { names?: string[] };
+      assert.equal(first.names!.includes(''), false, program);
+      assert.doesNotMatch(got.result, /went/, program);
+    }
+  });
+
+  it('drags to nothing that came after its reading, also from a place without a name that it saw', async () => {
+    const grid = Array.from({ length: 9 }, (_, n) => item('', 40 + Math.floor(n / 3) * 30, { id: 't' + n, x: 20 + (n % 3) * 30, w: 20 }));
+    const got = await play(caught('await drag({x: 20, y: 40}, {x: 500, y: 40});'), grid, {
+      places: 0.05, page: (page) => { const real = page.answer.bind(page); page.answer = (op) => { if (op.name === 'drag' && !page.items.some((one) => one.id === 'bin')) page.items.push(item('', 40, { id: 'bin', x: 500, w: 60 })); return real(op); }; },
+    });
+    assert.deepEqual((got.sent('drag')[0] as { bare?: boolean[] }).bare, [true, false]);
+    assert.doesNotMatch(got.result, /went/);
+  });
+
+  it('judges every Enter in a plain note of several lines', async () => {
+    const got = await play(caught('for (let i = 0; i < 20; i++) { await type("Note", "line " + i); await key("enter"); }'), [{ ...field('Note'), multiline: true } as HandsItem], { heavy: /nothing/ });
+    assert.deepEqual([got.sent('key').length, got.made.judged.length], [20, 20]);
+  });
+
+  it('tells buttons apart only where each row holds words of its own', () => {
+    const b = (n: number): string => 'Button [e' + n + '] "Delete"';
+    const apart = (lines: string[]): boolean => rowsApart(lines.join('\n'), ['e1', 'e2', 'e3']).length > 0;
+    const three = (row: (n: number) => string[]): string[] => [1, 2, 3].flatMap(row);
+    const word = ['', 'Ash', 'Birch', 'Cedar'];
+    assert.equal(apart(['- group', ...three((n) => ['  - text "' + word[n] + '"']), '- group', ...three((n) => ['  - ' + b(n)])]), false, 'columns');
+    assert.equal(apart(three((n) => ['- group', '  - text "' + word[n] + '"', '  - group', '    - Button [x' + n + '] "Edit"', '    - ' + b(n)])), true, 'rows with Edit and Delete');
+    assert.equal(apart(['- group', ...three((n) => ['  - group', '    - Button [x' + n + '] "Edit"', '    - ' + b(n)])]), false, 'cells alike in every row');
+    assert.equal(apart(three((n) => ['- group', '  - text "' + word[n] + '"', '  - ' + b(n)])), true, 'a box each');
+    assert.equal(apart(three((n) => ['- text "' + word[n] + '"', '- ' + b(n)])), true, 'name before');
+    assert.equal(apart(three((n) => ['- ' + b(n), '- text "' + word[n] + '"'])), true, 'name after');
+  });
+
+  it('keeps its board of tiles going, saying each time that it let something nameless through', async () => {
+    const grid = Array.from({ length: 9 }, (_, n) => item('', 40 + Math.floor(n / 3) * 30, { id: 't' + n, x: 20 + (n % 3) * 30, w: 20 }));
+    const got = await play('for (let i = 0; i < 10; i++) await press({x: 20, y: 40});', grid, { places: 0.05 });
+    assert.equal(got.sent('press').length, 10);
+    assert.ok(got.sent('press').every((args) => args.names.includes('')));
+  });
+
+  it('asks, saying it could not check, when the question about the right one gets no answer', async () => {
+    const one = await agreedPress({ silent: true, head: { approve: [{ labels: ['Book now'], beside: 'Row nine' }] } });
+    const two = await play('await press({x: 100, y: 40});', [item('Delete', 40), item('Delete', 70)], {
+      silent: true, heavy: /delete/i, head: { approve: [{ labels: ['Delete'], when: 'the Ash report' }] },
+      page: (page) => { page.outline = () => '- group\n  - text "Ash report"\n  - Button [e40] "Delete"\n- group\n  - text "Birch report"\n  - Button [e70] "Delete"'; },
+    });
+    for (const [got, question] of [[one, 'ITS_ONE'], [two, 'SAME_ONE']] as const) {
+      assert.equal(got.sent('press').length, 0, question);
+      assert.match(open(got.made), /I could not check it\./, question);
+      assert.ok(got.made.logs.some((l) => l.question === question && l.decided === 'asked'), question);
+    }
+  });
+
+  it('takes a post code for no posting', () => {
+    for (const name of ['Post code', 'Postcode', 'Postal code']) assert.deepEqual([heavyLabel(name), askedAnyway(name)], [false, false], name);
+    assert.equal(heavyLabel('Post'), true);
+  });
+
+  it('does not press what without a name came after its reading', async () => {
+    const got = await play(caught('await press({x: 500, y: 40});'), [item('Next', 40)], {
+      places: 0.05, page: (page) => { const real = page.answer.bind(page); page.answer = (op) => { if (op.name === 'press' && !page.items.some((one) => one.id === 'bin')) page.items.push(item('', 40, { id: 'bin', x: 500, w: 20 })); return real(op); }; },
+    });
+    assert.deepEqual([got.page.pressed, got.sent('press')[0]?.names], [[], []]);
   });
 
   it('writes the line about the end with no value or code in it', async () => {
@@ -1547,5 +2696,201 @@ describe('quick hands: end to end inside the server', () => {
     assert.ok(parts[1].text.includes('a(at)example.com') && !parts[1].text.includes('@'));
     assert.match(parts[1].text, /640x500 pixels: multiply its places by 2\.00\./);
     made.hands.end(SESSION, 'over');
+  });
+});
+
+/** A page that goes on changing for a while after a press. words: what it says so many milliseconds after the press. */
+class Slow extends App {
+  private since?: number;
+  constructor(private readonly says: (ms: number) => string) { super([item('Email', 160, { role: 'TextInput' })]); }
+  override answer(op: HandsOp): HandsAnswer {
+    if (op.name === 'press') this.since = Date.now();
+    return super.answer(op);
+  }
+  override outline(): string { return super.outline() + (this.since === undefined ? '' : '\n- Text "' + this.says(Date.now() - this.since) + '"'); }
+}
+const TAP = reply({ note: 'Opening' }, 'await press("Email"); return 1;');
+/** One program, then the end: what the model was shown after it, and how the screen was read. */
+async function after(page: App, program = TAP, extra: Partial<HandsBegin> = {}) {
+  const model = new Model('first', [program, DONE]);
+  const made = make([model]);
+  await page.drive(made.hands, begin(made, extra));
+  const turns = made.logs.filter((l) => l.kind === 'hands');
+  made.hands.end(SESSION, 'over');
+  return { shown: model.asked[1]!, reads: page.ops.filter((op) => op.name === 'elements').length, settled: turns[1]!.settle_ms as number | undefined, first: turns[0]!.settle_ms };
+}
+const letters = (ms: number): string => String.fromCharCode(97 + (Math.floor(ms / 40) % 26)).repeat(3);
+
+describe('quick hands: the screen is read when it has settled', () => {
+  it('shows the model the page as it is after it stopped changing', async () => {
+    const got = await after(new Slow((ms) => (ms < 600 ? 'opening ' + letters(ms) : 'Result ready')));
+    assert.match(got.shown, /Result ready/);
+    assert.ok(got.settled! >= 500 && got.settled! <= 2_000, String(got.settled));
+    assert.equal(got.first, undefined);
+  });
+
+  it('gives up after 2 seconds on a page that never stops', async () => {
+    const got = await after(new Slow((ms) => 'ticker ' + letters(ms)));
+    assert.ok(got.settled! >= 1_900 && got.settled! < 2_600, String(got.settled));
+  });
+
+  it('is not held up by a running clock or a fee that says processing', async () => {
+    const got = await after(new Slow((ms) => 'Processing fee 0:' + ms));
+    assert.equal(got.reads, 4, 'the first reading, the one of press by name, and two alike');
+    assert.ok(got.settled! < 700, String(got.settled));
+  });
+
+  it('reads once when nothing acted, when the task moves and while a program runs', async () => {
+    assert.equal((await after(new Slow(() => 'Saved'))).reads, 4, 'after a press by name: two readings for the next message');
+    const idle = await after(new Slow(() => 'Saved'), reply({ note: 'Looking' }, 'return 1;'));
+    assert.deepEqual([idle.reads, idle.settled], [2, undefined]);
+    const moving = await after(new Slow(() => 'Saved'), TAP, { moving: true });
+    assert.deepEqual([moving.reads, moving.settled], [3, undefined]);
+    const running = await after(new Slow(() => 'Saved'), reply({ note: 'Going on', meanwhile: true }, 'await press("Email"); await new Promise(() => {});'));
+    assert.deepEqual([running.reads, running.settled], [3, undefined]);
+  });
+
+  it('waits up to 4 seconds for a page that says it is still loading', async () => {
+    for (const line of ['- Progress "Fetching"', '- Text "Loading\u2026"', '- Text "Please wait"', '- Text "Loading"', '- Button [e9] "Processing your request..."']) {
+      const page = new Slow(() => 'x');
+      const outline = page.outline.bind(page);
+      page.outline = () => outline().replace('- Text "x"', line);
+      const got = await after(page);
+      assert.ok(got.settled! >= 3_900 && got.settled! < 4_600, line + ' ' + got.settled);
+    }
+  });
+
+  it('is not held up by a status word, a control that says Loading or a meter that stands still', async () => {
+    for (const line of ['- Text "Processing"', '- Text "Sending"', '- Text "Processing" (selected)', '- Button [e9] "Loading"', '- Button "Loading" (disabled)', '- Button [e9] "Please wait"', '- Progress "Storage / 40%"', '- Text "Processing fee... see terms"', '- Text "Loading dock\u2026 gate B"']) {
+      const page = new Slow(() => 'x');
+      const outline = page.outline.bind(page);
+      page.outline = () => outline().replace('- Text "x"', line);
+      const got = await after(page);
+      assert.ok(got.settled! < 700, line + ' ' + got.settled);
+    }
+  });
+
+  it('waits for a progress line whose figure moves', async () => {
+    const page = new Slow(() => 'x');
+    const outline = page.outline.bind(page);
+    let n = 0;
+    page.outline = () => outline().replace('- Text "x"', () => '- Progress "Upload / ' + ++n + '%"');
+    const got = await after(page);
+    assert.ok(got.settled! >= 3_900 && got.settled! < 4_600, String(got.settled));
+  });
+});
+
+const needs = (text: string): string | undefined => /^NEEDS A YES HERE: .*$/m.exec(text)?.[0];
+
+describe('quick hands: the names that need a yes are told', () => {
+  it('names them once, at most 12, on the line before the screen', async () => {
+    const model = new Model('first', [DONE]);
+    const made = make([model]);
+    const page = new App([
+      item('Buy now', 40), item('Buy now', 60), item('Send', 80), item('Next', 100), item('Delete', 120, { role: 'TextInput' }),
+      ...Array.from({ length: 14 }, (_, i) => item('Delete row ' + String.fromCharCode(65 + i), 200 + i * 30, { final: true })),
+    ]);
+    await page.drive(made.hands, begin(made));
+    const rows = 'ABCDEFGHIJ'.split('').map((c) => '"Delete row ' + c + '"');
+    assert.equal(needs(model.asked[0]!), 'NEEDS A YES HERE: "Buy now", "Send", ' + rows.join(', ') + ' and others');
+    assert.match(model.asked[0]!, /\nNEEDS A YES HERE: [^\n]*\nTHE SCREEN, as data:\n/);
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('escapes quotes in a name, and 12 names are all of them', async () => {
+    const model = new Model('first', [DONE]);
+    const made = make([model]);
+    const rows = 'ABCDEFGHIJK'.split('').map((c) => 'Delete row ' + c);
+    await new App([item('Delete "all"', 40, { final: true }), ...rows.map((name, i) => item(name, 80 + i * 30, { final: true }))]).drive(made.hands, begin(made));
+    assert.equal(needs(model.asked[0]!), 'NEEDS A YES HERE: "Delete \\"all\\"", ' + rows.map((name) => '"' + name + '"').join(', '));
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('leaves out what was judged harmless and what a yes still covers, and says nothing when there is none', async () => {
+    const model = new Model('first', [listing(['Book now'], 1, 'await ui(); await sleep(20); return 1;'), DONE]);
+    const made = make([model]);
+    const page = new App([item('Book now', 40, { final: true }), item('Accept', 80, { final: true }), item('Pay', 120, { final: true })]);
+    await yesThen(made, page);
+    assert.equal(needs(model.asked[0]!), 'NEEDS A YES HERE: "Book now", "Accept", "Pay"');
+    assert.equal(needs(model.asked[1]!), 'NEEDS A YES HERE: "Pay"');
+    made.hands.end(SESSION, 'over');
+    const plain = new Model('first', [DONE]);
+    const other = make([plain]);
+    await new App([item('Next', 40), item('Email', 80, { role: 'TextInput' })]).drive(other.hands, begin(other));
+    assert.equal(needs(plain.asked[0]!), undefined);
+    other.hands.end(SESSION, 'over');
+  });
+});
+
+describe('quick hands: the small model has to be sure', () => {
+  const ASKED = reply({ note: 'Looking' }, 'return JSON.stringify(await judge("has it opened?", "Doors are open"));');
+  for (const [sure, yes] of [[0.9, true], [0.8, true], [0.79, false]] as const) {
+    it('sure ' + sure + ' is ' + (yes ? 'yes' : 'no'), async () => {
+      const model = new Model('first', [ASKED, DONE]);
+      const made = make([model], { noul: sure });
+      await new App().drive(made.hands, begin(made));
+      assert.ok(model.asked[1]!.includes('RETURNED: ' + JSON.stringify({ yes, sure })), model.asked[1]);
+      assert.equal(made.asks.length, 1);
+      assert.deepEqual(Object.keys((made.asks[0] as { request: { questions: object } }).request.questions), ['q']);
+      made.hands.end(SESSION, 'over');
+    });
+  }
+});
+
+describe('quick hands: what the rules say of the new helpers', () => {
+  it('says of a thing that has not appeared yet that a pattern decides only for it, right behind the program that waits', () => {
+    assert.match(HANDS_STABLE, /and acts at once by itself\.\nYou do not know yet how a thing that has not appeared will be written\. So there a pattern may say yes, but never no: where it does not find a part it looks for, let judge\(\) decide with the whole condition and the whole text of that one item, and log both\.\nStart watching/);
+    assert.doesNotMatch(HANDS_STABLE, /helper's|quick helper|HELPER/);
+  });
+
+  it('names the yes line, the waiting helpers, judge as yes or no and watch, with no limit of the program its own', () => {
+    for (const part of ['{wait: 0}', 'and others', 'keeps changing is for until()', 'Wait until a page has loaded', 'NEEDS A YES HERE', 'waits up to 2 seconds', 'no sleep is needed', 'first wait for something only the next page has',
+      'what was unsure is in the log', 'say in it whose and which thing you mean', 'watch(question, {ms})', 'or with watch where meaning counts', 'who or what is current, what is chosen, the values', 'Fields can change each other', 'End it when you must see what you cannot foresee.']) {
+      assert.ok(HANDS_STABLE.includes(part), part);
+    }
+    assert.doesNotMatch(HANDS_STABLE, /[<>]=? ?0\.\d|0 to 1/);
+    assert.ok(HANDS_STABLE.length <= 13_191, String(HANDS_STABLE.length));
+  });
+});
+
+describe('quick hands: a screen too long for the model keeps every control', () => {
+  const SIZE = 14_000;
+  const paragraph = (n: number, size: number): string => 'P' + n + ' ' + 'lorem ipsum '.repeat(400).slice(0, size - 12) + ' END' + n;
+  const seen = async (outline: string): Promise<{ shown: string; program: string }> => {
+    const page = new App([item('Decline', 40), item('Reply', 80)]);
+    page.outline = () => outline;
+    const model = new Model('first', [reply({ note: 'Reading' }, 'return 1;'), DONE]);
+    const made = make([model]);
+    await page.drive(made.hands, begin(made));
+    made.hands.end(SESSION, 'over');
+    const message = model.asked[0]!;
+    return { shown: message.slice(message.indexOf('THE SCREEN, as data:\n') + 'THE SCREEN, as data:\n'.length), program: made.engines[0]!.runs[0]!.shown! };
+  };
+  const BUTTONS_ = '- Button [e40] "Decline"\n- Button [e80] "Reply"';
+
+  it('shortens the long paragraphs and keeps Decline and Reply, while programs keep the whole texts', async () => {
+    const whole = Array.from({ length: 10 }, (_, n) => '- Text "' + paragraph(n + 1, 2000) + '"').join('\n') + '\n' + BUTTONS_;
+    const got = await seen(whole);
+    assert.equal(got.program, whole);
+    assert.ok(got.shown.length <= SIZE && got.shown.endsWith(BUTTONS_), String(got.shown.length));
+    assert.equal(got.shown.split('\n')[2], '- Text "' + paragraph(3, 2000).slice(0, 199) + '\u2026"');
+  });
+
+  it('cuts those over 300 to 200 first, and all over 100 to 100 only when that is not enough', async () => {
+    const lines = (long: number, count: number, size: number): string[] => [
+      ...Array.from({ length: long }, () => '- Text "' + 'a'.repeat(301) + '" (selected)'), ...Array.from({ length: count }, () => '- Text "' + 'b'.repeat(size) + '"')];
+    const controls = ['- Button [e40] "' + 'c'.repeat(400) + '"', '- TextInput "' + 'd'.repeat(400) + '"', '- Button "' + 'e'.repeat(400) + '" (disabled)'];
+    const first = await seen([...lines(50, 10, 150), ...controls].join('\n'));
+    assert.deepEqual(first.shown.split('\n'), [...Array(50).fill('- Text "' + 'a'.repeat(199) + '\u2026" (selected)'), ...Array(10).fill('- Text "' + 'b'.repeat(150) + '"'), ...controls]);
+    const second = await seen([...lines(50, 40, 150), ...controls].join('\n'));
+    assert.deepEqual(second.shown.split('\n'), [...Array(50).fill('- Text "' + 'a'.repeat(99) + '\u2026" (selected)'), ...Array(40).fill('- Text "' + 'b'.repeat(99) + '\u2026"'), ...controls]);
+  });
+
+  it('cuts as before when shortening is not enough, and leaves a screen that fits as it is', async () => {
+    const many = Array.from({ length: 300 }, (_, n) => '- Text "' + n + ' ' + 'f'.repeat(120) + '"').join('\n');
+    const got = await seen(many);
+    assert.ok(got.shown.length <= SIZE && got.shown.endsWith('\n(more: scroll or seek)'), got.shown.slice(-80));
+    const short = '- Text "' + 'g'.repeat(900) + '"\n' + BUTTONS_;
+    assert.equal((await seen(short)).shown, short);
   });
 });

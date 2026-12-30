@@ -250,10 +250,10 @@ function assistantsOf(raw: unknown): { assistants?: LiveAssistants } {
  */
 /** The app can run quick hands; anything else is no flag. */
 export function cleanHands(raw: unknown): HandsFlag | undefined {
-  const flag = raw as { v?: unknown; lacks?: unknown } | null | undefined;
+  const flag = raw as { v?: unknown; lacks?: unknown; nameless?: unknown } | null | undefined;
   if (!flag || typeof flag !== 'object' || flag.v !== 1) return undefined;
   const lacks = Array.isArray(flag.lacks) ? flag.lacks : [];
-  return { v: 1, lacks: HANDS_LACKS.filter((one) => lacks.includes(one)) };
+  return { v: 1, lacks: HANDS_LACKS.filter((one) => lacks.includes(one)), ...(flag.nameless === true ? { nameless: true as const } : {}) };
 }
 
 export async function handleVoiceLiveRoute(
@@ -1326,8 +1326,10 @@ export async function exaSearch(query: string, fetchFn: typeof fetch = fetch, on
   } catch { return null; }
 }
 
-/** Exa's no-key endpoint is left alone for this long after a rate-limit refusal (HTTP 429/403 or a rate-limit error). */
+/** Exa's no-key endpoint is left alone for this long after it refuses outright (HTTP 403). */
 const EXA_REST_MS = 10 * 60_000;
+/** And for this long after a 429 or a rate-limit error: a burst limit, gone in seconds (30 Dec 2026: retry-after 1, once still refused after 5 s). */
+const EXA_BUSY_MS = 15_000;
 let exaDownUntil = 0;
 /** Says when Exa is next asked; for tests. */
 export function exaNextAsk(now = Date.now()): number {
@@ -1458,7 +1460,7 @@ export async function searchWeb(query: string, place: string, key: string | unde
     if (found) return found;
   }
   if (now >= exaDownUntil) {
-    const found = await exaSearch(query, fetchFn, (status) => { if (status === 429 || status === 403) exaDownUntil = now + EXA_REST_MS; });
+    const found = await exaSearch(query, fetchFn, (status) => { if (status === 429) exaDownUntil = now + EXA_BUSY_MS; else if (status === 403) exaDownUntil = now + EXA_REST_MS; });
     if (found) return found;
   }
   return newsDigest(query, fetchFn, now);

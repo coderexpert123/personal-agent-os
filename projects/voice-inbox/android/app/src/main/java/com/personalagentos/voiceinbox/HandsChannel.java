@@ -18,7 +18,7 @@ import java.util.Set;
  */
 final class HandsChannel {
 
-  private static final int OUTLINE_MOST = 14_000, PICTURE_MOST = 800_000, BUTTON_MOST = 60;
+  private static final int OUTLINE_MOST = 60_000, PICTURE_MOST = 800_000, BUTTON_MOST = 60;
   private static final int LONGEST_MOST = 1280, LONGEST_LEAST = 64;
   /** A screen between two pages has no window for a moment. */
   private static final int READ_TRIES = 5;
@@ -363,7 +363,7 @@ final class HandsChannel {
         fail(answer, "a drag needs two places");
         return;
       }
-      HandsRules.Verdict v = rules.drag(screen, c, x1, y1, x2, y2);
+      HandsRules.Verdict v = rules.drag(screen, c.ends(args.get("bare")), x1, y1, x2, y2);
       if (!v.go) judged(answer, v);
       else moved(answer, phone.drag(x1, y1, x2, y2), spent(v));
     } else if ("scroll".equals(name)) {

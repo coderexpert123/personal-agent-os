@@ -215,26 +215,34 @@ ROLES = {"TextView": "Text", "EditText": "TextInput", "ImageView": "Image", "Che
          "Spinner": "Select", "RecyclerView": "List", "ListView": "List"}
 GROUPS = re.compile(r"(Layout|ViewGroup|^View|^Group|ScrollView|Pager\d*)$")
 MAX_TREE = 12000
+MOST_WORDS = 2000  # of one paragraph, for a program
 
 
-# "Delete Message — delete-msg_851f1e4d97b09": some pages end a control's spoken name with its technical id.
+# "Remove note — note-row_7f3a9c2e1": some pages end a control's spoken name with its machine-made id.
 TACKED_ON = re.compile(r"^(.*?\S)\s+[\u2014\u2013]\s+([a-z0-9]+(?:[-_][a-z0-9]+)+)\s*$", re.S)
 # Words that widen what a press does are part of the name, unless the label says them itself.
 WIDER = {"all", "every", "everything", "everyone", "account", "forever"}
 
 
 def without_id(name: str) -> str:
-    """The name without such an ending; anything that may mean something stays."""
+    """The name without such an ending; anything that may mean something stays.
+
+    Only the name by itself is judged here: read_screen keeps the ending where two names would become alike."""
     found = TACKED_ON.match(name)
     if not found:
         return name
     label, token = found.groups()
     said, pieces = set(re.findall(r"[a-z0-9]+", label.lower())), re.split(r"[-_]", token)
-    technical = "_" in token or any(len(p) >= 6 and re.search(r"\d", p) or p in said for p in pieces)
+    technical = "_" in token and any(len(p) >= 6 and re.search(r"\d", p) and re.search(r"[a-z]", p) for p in pieces)
     # An ending that says something final the label does not stays: it may be the only place that says so.
     hidden = {w.lower() for w in FINAL_HANDS.findall(apart(plain(" ".join(pieces))))} - {w.lower() for w in FINAL_HANDS.findall(plain(label))}
     technical = technical and not hidden
     return label if technical and not any(p in WIDER and p not in said for p in pieces) else name
+
+
+def both_ends(text: str, most: int) -> str:
+    """The text, or its start and its end when it is longer than that."""
+    return text if len(text) <= most else text[:most // 2] + " … " + text[-(most - most // 2 - 3):]
 
 
 def read_screen(xml: str, most: int = MAX_ELEMENTS, whole: bool = False) -> tuple[list[dict], str, set[str]]:
@@ -254,14 +262,19 @@ def read_screen(xml: str, most: int = MAX_ELEMENTS, whole: bool = False) -> tupl
         return [], "", set()
     elements: list[dict] = []
     apps: set[str] = set()
+    # Controls whose name keeps its ending: without it, it would be another control's name.
+    keep_whole: set = set()
 
     def is_field(node) -> bool:
         return node.get("editable") == "true" or (node.get("class") or "").endswith("EditText")
 
+    def can_be_used(node) -> bool:
+        return node.get("clickable") == "true" or node.get("checkable") == "true" or is_field(node)
+
     def words_of(node) -> list[str]:
         """text, content-desc and hint. What can be used says its label without a tacked-on id; a value stays as it is."""
         words = [node.get("text") or "", node.get("content-desc") or "", node.get("hint") or ""]
-        if node.get("clickable") != "true" and node.get("checkable") != "true" and not is_field(node):
+        if not can_be_used(node) or node in keep_whole:
             return words
         # A field's text, and the content-desc of a list or slider, are what it holds.
         value = 0 if is_field(node) else 1 if (node.get("class") or "").endswith(("Spinner", "SeekBar")) else None
@@ -290,6 +303,9 @@ def read_screen(xml: str, most: int = MAX_ELEMENTS, whole: bool = False) -> tupl
                     yield from plain(child)
         return next((w for w in plain(node) if w), "") or next((own(n, raw) for n in node.iter("node") if own(n)), "")
 
+    def name_of(node) -> str:
+        return own(node) or (first_words(node) if node in keep_whole else without_id(first_words(node)))
+
     def same_button(node) -> bool:
         """A clickable wrapper that holds one clickable thing and nothing else is that thing."""
         inner = [n for n in node.iter("node") if n is not node and (own(n) or n.get("clickable") == "true")]
@@ -300,6 +316,13 @@ def read_screen(xml: str, most: int = MAX_ELEMENTS, whole: bool = False) -> tupl
         if BANNER_TEXT in (node.get("text") or ""):
             return []
         line, text, flip = "", own(node), None
+        full = own(node, True)
+        if len(full) > 200 and is_field(node):
+            # What was just added stands at the end: a box shows its start and its end.
+            text = both_ends(full, MOST_WORDS if whole else 200)
+        elif len(full) > 200 and not can_be_used(node):
+            # A paragraph: a program gets it whole, the short reading says that it goes on.
+            text = (full if len(full) <= MOST_WORDS else full[:MOST_WORDS - 1] + "…") if whole else full[:199] + "…"
         secret = node.get("password") == "true"
         if node.tag == "node":
             if node.get("package") and node.get("package") != "com.android.systemui":
@@ -315,7 +338,7 @@ def read_screen(xml: str, most: int = MAX_ELEMENTS, whole: bool = False) -> tupl
             if usable:
                 flips = [n for n in node.iter("node") if n.get("checkable") == "true"]
                 flip = flips[0] if len(flips) == 1 else None
-                item = {"id": f"e{len(elements) + 1}", "name": text or without_id(first_words(node)), "role": role,
+                item = {"id": f"e{len(elements) + 1}", "name": name_of(node), "role": role,
                         "x": (x1 + x2) // 2, "y": (y1 + y2) // 2, "box": (x1, y1, x2, y2), "field": field}
                 if field:
                     item.update(focused=node.get("focused") == "true", password=node.get("password") == "true",
@@ -354,6 +377,14 @@ def read_screen(xml: str, most: int = MAX_ELEMENTS, whole: bool = False) -> tupl
     def lines(entries: list, depth: int = 0) -> list[str]:
         return [row for line, inner in entries
                 for row in ["  " * depth + "- " + line, *lines(inner, depth + 1)]]
+
+    # Over every control, listed or not, so both kinds of reading name each one alike.
+    alike: dict[str, dict] = {}
+    for node in root.iter("node"):
+        if can_be_used(node):
+            whole_name = own(node, True) or first_words(node, True)
+            alike.setdefault(name_of(node).lower(), {}).setdefault(whole_name.lower(), []).append(node)
+    keep_whole.update(node for names in alike.values() if len(names) > 1 for nodes in names.values() for node in nodes)
 
     return elements, "\n".join(lines(outline(root))), apps
 
@@ -584,6 +615,20 @@ def earlier_summary(older: list[dict]) -> dict:
             "used": list(dict.fromkeys(h["item"] for h in older if h["item"]))[:10]}
 
 
+# The quoted name is what is pressed: nothing but these words stands between the verb and it.
+POINTS_AT = re.compile(r'^\s*(?:press|tap|click)\s+(?:(?:on|the|button|\[e\d+\])\s+)*"([^"]+)"', re.I)
+
+
+def pointed_at(step: str, elements: list[dict]) -> dict | None:
+    """The one element the step presses by its whole name in quotes; None when there is none or more than one."""
+    said = POINTS_AT.match(step)
+    if not said:
+        return None
+    wanted = " ".join(said.group(1).lower().split())
+    fit = [item for item in elements if " ".join(item["name"].lower().split()) == wanted]
+    return fit[0] if len(fit) == 1 else None
+
+
 def why_stuck(kind: str, answers: dict, item: dict | None) -> str:
     """Why this answer cannot be acted on, or "" when it can."""
     if kind == "none":
@@ -754,6 +799,9 @@ def run_steps(home: str, goal: str, steps: list[str], values: dict, look, act, p
                 return back("handed_back", "going in circles: the last actions got no closer to the goal", step=step)
             item = best(answers["target"], elements)
             near = nearest(answers, elements)
+            # A button called Back is not the back key: that one could leave the page.
+            if kind in ("back", "escape") and pointed_at(step, elements):
+                kind, item = "tap", pointed_at(step, elements)
             stuck = why_stuck(kind, answers, item)
             toward = False
             if stuck:

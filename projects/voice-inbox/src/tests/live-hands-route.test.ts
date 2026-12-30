@@ -3,7 +3,8 @@ import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { cleanHands, defaultLiveDeps, handleVoiceLiveRoute, handsWorld, liveModelSetting, liveProviderCommand, masterFallback } from '../live-mode-route.js';
 import { REACHES, aroundLabel, pressFree, type LiveAnswers, type LiveDeps, type LiveReply } from '../live-mode.js';
 import { askedAnyway, chatPlace, heavyLine, moneyName } from '../live-words.js';
@@ -67,7 +68,9 @@ function rig(o: { think?: string[]; hands?: string[]; sort?: Record<string, unkn
     }),
   };
   const log = (entry: Record<string, unknown>): void => { logs.push(entry); };
-  const world: HandsWorld = { providers: () => [provider], ask: async () => null, clean: async () => (text) => text, engine, log, now: Date.now };
+  const world: HandsWorld = { providers: () => [provider],
+    // The small model finds that a press with a yes fits it; the other questions of the wall get no answer.
+    ask: async (request) => ('fits' in request.questions ? { q: { noul: 0.01 }, fits: { noul: 0.99 } } : null), clean: async () => (text) => text, engine, log, now: Date.now };
   const hands = new LiveHands(world);
   const deps: LiveDeps = {
     transcribe: async () => null,
@@ -124,6 +127,23 @@ describe('quick hands through the live-mode route', () => {
     assert.deepEqual(cleanHands({ v: 1, lacks: ['hold', 'wings', 'fast_place'] }), { v: 1, lacks: ['hold', 'fast_place'] });
     assert.deepEqual(cleanHands({ v: 1 }), { v: 1, lacks: [] });
     for (const raw of [undefined, null, true, { v: 2, lacks: [] }, []]) assert.equal(cleanHands(raw), undefined);
+  });
+
+  it('says in the start that "" is sent only to an app whose flag says it knows it', async () => {
+    for (const knows of [true, false]) {
+      const hands = knows ? { ...FLAG, nameless: true } : FLAG;
+      const r = rig({ think: [MARKER], hands: [BOOK, DONE] });
+      const first = await r.said('book two seats', { hands });
+      await r.drive(first.hands!.job);
+      const ask = await r.step(first.mission, { status: 'done', hands_job: first.hands!.job, hands });
+      const reply = await r.said('Yes.', { pending: ask.pending, doing: 'book two seats', hands });
+      for (;;) {
+        const got = await r.post(reply.hands!.job, { hands });
+        if ('start' in got) { assert.equal(got.start.nameless, knows ? true : undefined); break; }
+        assert.ok(!('end' in got));
+      }
+      r.hands.end(r.session, 'test over');
+    }
   });
 
   it('(a) offers quick hands with the flag and full access, and hands the task over', async () => {
@@ -264,7 +284,7 @@ describe('quick hands through the live-mode route', () => {
     try {
       await deps.think({ stable: 'rules', turn: 'turn' });
       assert.ok(calls > 0, 'without a pin the backups answer');
-      writeFileSync(pin, '{"provider": "plan", "model": "test-model-1", "hands_model": "no such model!"}');
+      writeFileSync(pin, '{"provider": "plan", "model": "test-model-1", "hands_model": "no such model!", "first_model": "test-model-3"}');
       assert.deepEqual(liveModelSetting(), { provider: 'plan', model: 'test-model-1' });
       calls = 0;
       assert.equal(await deps.think({ stable: 'rules', turn: 'turn' }), null);
@@ -275,6 +295,12 @@ describe('quick hands through the live-mode route', () => {
       rmSync(pin, { force: true });
       delete process.env.GROQ_API_KEY;
     }
+  });
+
+  it('takes a page command that still names a first model, and sets nothing by it', async () => {
+    const { options } = await import(pathToFileURL(resolve('scripts/live-page.mjs')).href) as { options: (argv: string[]) => { task: string; settings: Record<string, unknown> } };
+    const got = options(['--first-model', 'off', '--model', 'test-model-1', 'open', 'the', 'notes']);
+    assert.deepEqual([got.task, got.settings.model, Object.keys(got.settings).sort()], ['open the notes', 'test-model-1', ['hands_model', 'model', 'provider']]);
   });
 
   it('sends a picture to the small model as an asset the state points to', async () => {

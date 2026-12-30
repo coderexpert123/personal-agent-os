@@ -359,6 +359,11 @@ public class WakeService extends Service {
     return LiveModeService.wake(this, sameTalk(), mic, new ArrayList<short[]>(before));
   }
 
+  /** The assistant gesture: the same talk without the phrase, also while "Hey buddy" is switched off. */
+  static void assist(Context context) {
+    LiveModeService.assist(context, sameTalk());
+  }
+
   private void fed(WakeWord word, WakeGate gate, List<short[]> ring, List<short[]> frames) {
     for (int i = 0; i < frames.size() && alive; i++) {
       if (!heard(word, gate, ring, frames.get(i))) continue;
@@ -534,7 +539,7 @@ public class WakeService extends Service {
   /** A question opens a session with it as the first one (true); words are said. What is left is asked for after it. */
   private boolean tell(DictationApiClient client, String session, Map<String, Object> reply, boolean other) {
     LiveVoice.about(session);
-    String show = LiveText.text(reply, "show");
+    String words = LiveText.aloud(reply);
     if (other) {
       reply.put(LiveModeService.OTHERS_NEWS, true);
       Map<String, Object> open = LiveText.map(reply, "pending");
@@ -542,8 +547,8 @@ public class WakeService extends Service {
     }
     if (LiveText.asks(reply)) {
       if (!LiveModeService.ask(this, session, reply)) {
-        if (other) sayOwn(this, show);
-        else say(this, show);
+        if (other) sayOwn(this, words);
+        else say(this, words);
       }
       return true;
     }
@@ -552,9 +557,9 @@ public class WakeService extends Service {
     if (panel != null || what != null) {
       LivePanelDeck.get(this).apply(panel, what, session, other ? client.otherKey() : client.openKey());
     }
-    if (!show.isEmpty()) {
-      if (other) sayOwn(this, show);
-      else say(this, show);
+    if (!words.isEmpty()) {
+      if (other) sayOwn(this, words);
+      else say(this, words);
     }
     return false;
   }

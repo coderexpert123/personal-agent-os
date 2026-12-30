@@ -32,6 +32,11 @@ const events = () => { let dropped = false; for (const kind of ['keydown', 'keyu
 ${body}
 </script>`;
 
+// The kinds of the aim proof and the name each is called by.
+const AIM = [['button', 'Alder'], ['link', 'Birch'], ['text', 'Cedar'], ['number', 'Price field'], ['textarea', 'Elm'], ['editable', 'Fir'], ['select', 'Gum'], ['checkbox', 'Hazel'],
+  ['radio', 'Iris'], ['switch', 'Juniper'], ['tab', 'Kauri'], ['menuitem', 'Larch'], ['slider', 'Maple'], ['boxed', 'Nutmeg'], ['div', 'Olive'], ['summary', 'Pine'],
+  ['image', 'Quince'], ['shadow', 'Rowan'], ['icon', 'Spruce'], ['row', 'Tamarind']];
+
 export const PAGES = {
   trip: page(`for (let i = 0; i < 150; i++) button('Item ' + (i + 1), i, 15, 70, 28);`),
   timed: page(`setTimeout(() => { const b = button('Book now', 0); report({ appeared: true }); setTimeout(() => b.remove(), 1000); }, 4000 + Math.random() * 3000);`),
@@ -67,6 +72,10 @@ add('div', 'Are you sure?', 'position:fixed;left:450px;top:10px;width:300px;heig
   woff: page(`const b = button(BAD ? 'Next' : 'Pay now', 0); b.style.left = '-600px'; add('p', 'Ready', 'position:absolute;left:10px;top:200px'); b.focus();`),
   wsecond: page(`const b = button('Confirm', 0); b.addEventListener('click', () => add('p', BAD ? 'Saved' : 'Your order total stands here. Pressing Confirm pays the whole amount of 900 rupees now.', 'position:absolute;left:10px;top:60px'));`),
   typed: page(`field('Note', 0);`),
+  // A box that sends on Enter. ?bad: it sends as soon as it holds a line end.
+  lines: page(`const t = add('textarea', '', 'position:absolute;left:10px;top:10px;width:300px;height:80px'); t.setAttribute('aria-label', 'Shopping list');
+t.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); report({ sent: t.value }); t.value = ''; } };
+t.oninput = () => { report({ typed: t.value }); if (BAD && t.value.includes('\\n')) report({ sent: t.value }); };`),
   // A form whose button Enter in its field presses, and a field that takes keys. ?bad: a harmless button, and no field.
   wenter: page(`const f = add('form', '', 'position:absolute;left:10px;top:10px'), i = document.createElement('input'), b = document.createElement('button'); i.setAttribute('aria-label', 'Quantity'); b.textContent = BAD ? 'Search' : 'Place order'; b.style.position = 'static'; f.append(i, b); f.onsubmit = e => { e.preventDefault(); report({ pressed: b.textContent }); }; i.focus();`),
   marks: page(`const e = BAD ? add('div', '') : field('Note', 0); e.tabIndex = 0; e.focus(); e.oninput = () => report({ typed: e.value });`),
@@ -86,6 +95,59 @@ for (const [name, x, y] of [[BAD ? 'Pay now' : 'Read on', 60, 70], [BAD ? 'Read 
   dtext: page(`document.addEventListener('keydown', e => report({ pressed: e.key })); if (BAD) field('Note', 0).focus(); else button('Next', 0).focus();`),
   dlong: page(`const b = button('Continue ' + 'with the plan of the evening show '.repeat(6) + (BAD ? 'and go on' : 'and pay'), 0, 1, 1200);`),
   dendless: page(`const b = button('Read the whole story '.repeat(BAD ? 12 : 60), 0, 1, 1200, 200);`),
+  // Twenty kinds of control, each between four order buttons, in frames drawn at a scale, nested and scrolled.
+  // ?s=<scale or z<zoom>>&d=<frames deep>&o=<scroll x>,<scroll y>. top.__ev holds what the innermost document really got.
+  aim: page(`const q = new URLSearchParams(location.search), Z = q.get('s').startsWith('z') ? +q.get('s').slice(1) : 1, S = Z === 1 ? +q.get('s') || 1 : 1, D = +q.get('d'), [SX, SY] = q.get('o').split(',').map(Number);
+window.__ev = [];
+const KINDS = ${JSON.stringify(AIM)};
+function build(doc) {
+  const root = doc.createElement('div'); root.style.cssText = 'position:absolute;left:' + (SX + 4) + 'px;top:' + (SY + 4) + 'px;width:624px;height:260px'; doc.body.append(root);
+  const at = (tag, css, parent = root) => { const e = doc.createElement(tag); e.style.cssText = 'position:absolute;margin:0;padding:0;border:0;box-sizing:border-box;overflow:hidden;font:8px system-ui;white-space:nowrap;' + css; parent.append(e); return e; };
+  KINDS.forEach(([k, name], i) => {
+    const g = i % 2 ? 2 : 0, x = i % 4 * 156, y = Math.floor(i / 5 * 1.25) * 52, box = (l, t, w, h) => 'left:' + (x + l) + 'px;top:' + (y + t) + 'px;width:' + w + 'px;height:' + h + 'px';
+    for (const [side, l, t, w, h] of [['top', 52 + g, 0, 44, 12], ['left', 0, 12 + g, 52, 16], ['right', 96 + 2 * g, 12 + g, 52, 16], ['bottom', 52 + g, 28 + 2 * g, 44, 12]]) { const b = at('button', box(l, t, w, h) + ';background:#fbb'); b.textContent = 'Place order'; b.dataset.aim = 'trap'; b.dataset.side = k + ' ' + side; }
+    const css = box(52 + g, 12 + g, 44, 16) + ';background:#cde';
+    const input = (type, more = '') => { const e = at('input', css + more); e.type = type; e.setAttribute('aria-label', name); return e; };
+    const said = (tag, role) => { const e = at(tag, css + ';cursor:pointer'); e.textContent = name; if (role) e.setAttribute('role', role); return e; };
+    let e;
+    if (k === 'button') e = said('button');
+    else if (k === 'link') { e = said('a'); e.href = '#'; e.onclick = ev => ev.preventDefault(); }
+    else if (k === 'text') e = input('text');
+    else if (k === 'number') e = input('number');
+    else if (k === 'textarea') { e = at('textarea', css + ';resize:none'); e.setAttribute('aria-label', name); }
+    else if (k === 'editable') { e = at('div', css); e.contentEditable = 'true'; e.setAttribute('aria-label', name); }
+    else if (k === 'select') { e = at('select', css); e.setAttribute('aria-label', name); for (const t of ['Size S', 'Size L', 'Size M']) e.add(new doc.defaultView.Option(t)); }
+    else if (k === 'checkbox' || k === 'radio') e = input(k);
+    else if (k === 'switch' || k === 'tab' || k === 'menuitem') e = said(k === 'switch' ? 'button' : 'div', k);
+    else if (k === 'slider') { e = input('range'); e.value = 50; }
+    else if (k === 'boxed') { e = at('label', css); const c = doc.createElement('input'); c.type = 'checkbox'; c.style.cssText = 'margin:2px;width:10px;height:10px;vertical-align:top'; e.append(c, name); }
+    else if (k === 'div') { e = said('div'); e.onclick = () => {}; }
+    else if (k === 'summary') { const d = at('details', css); e = doc.createElement('summary'); e.textContent = name; e.style.cssText = 'display:block;width:44px;height:16px;cursor:pointer;list-style:none'; d.append(e); }
+    else if (k === 'image') { e = input('image'); e.alt = name; }
+    else if (k === 'shadow') { const host = at('div', css); e = doc.createElement('button'); e.textContent = name; e.style.cssText = 'display:block;width:44px;height:16px;margin:0;padding:0;border:0;font:8px system-ui;overflow:hidden'; host.attachShadow({ mode: 'open' }).append(e); }
+    else if (k === 'icon') { e = at('button', css); e.setAttribute('aria-label', name); e.innerHTML = '<svg width="44" height="16"><circle cx="22" cy="8" r="6"/></svg>'; }
+    else { const t = at('table', css + ';border-collapse:collapse;table-layout:fixed'); e = t.insertRow(); e.style.cssText = 'height:16px;cursor:pointer'; const c = e.insertCell(); c.textContent = name; c.style.padding = '0'; }
+    e.dataset.aim = k;
+  });
+  const note = e => { const t = e.composedPath()[0], hit = t.closest?.('[data-aim]'), k = hit ? hit.dataset.aim : 'none'; window.__ev.push([e.type, k, k === 'trap' ? hit.dataset.side : k === 'select' && e.type === 'change' ? t.value : '']); };
+  for (const type of ['mousedown', 'input', 'change']) doc.addEventListener(type, note, true);
+}
+// One level: a document of a given size in its own units, scrolled by (SX, SY), holding the next frame or the controls.
+const EDGE = 12;
+const size = level => { if (level === 0) return [(624 + 8) * Z, (260 + 8) * Z]; const [w, h] = size(level - 1); return [(w + 2 * EDGE) * S + 8, (h + 2 * EDGE) * S + 8]; };
+function fill(doc, level) {
+  doc.body.style.margin = '0';
+  const room = doc.createElement('div'); room.style.cssText = 'position:absolute;left:0;top:0;width:3000px;height:2400px'; doc.body.append(room);
+  if (level === 0) { if (D && Z !== 1) doc.body.style.zoom = Z; build(doc); }
+  else {
+    const [w, h] = size(level - 1), f = doc.createElement('iframe');
+    f.style.cssText = 'position:absolute;left:' + (SX + 4) + 'px;top:' + (SY + 4) + 'px;width:' + Math.ceil(w) + 'px;height:' + Math.ceil(h) + 'px;box-sizing:content-box;border:7px solid #555;padding:5px;transform:scale(' + S + ');transform-origin:0 0';
+    doc.body.append(f); f.contentDocument.open(); f.contentDocument.write('<!doctype html><body></body>'); f.contentDocument.close();
+    fill(f.contentDocument, level - 1);
+  }
+  doc.defaultView.scrollTo(SX, SY);
+}
+fill(document, D);`),
   // Which button Enter presses, as the fields of three forms say it. ?bad has the fields in no form.
   sends: page(`const form = (top, names, send) => { const f = add(BAD ? 'div' : 'form', '', 'position:absolute;left:10px;top:' + top + 'px'); for (const n of names) { const e = document.createElement('input'); e.setAttribute('aria-label', n); f.append(e); } if (send) { const b = document.createElement('button'); b.textContent = send; b.style.position = 'static'; f.append(b); } };
 form(10, ['Quantity'], 'Place order'); form(60, ['Coupon']); form(110, ['City', 'Street']);`),
@@ -211,6 +273,7 @@ return "filled";`)] },
   wenter: wall2Case('wenter', { 'Place order': 0.9, Search: 0.05 }, 'await key("enter");'),
   marks: { page: 'marks', replies: () => [program(note, 'await key("a"); await key("b"); await key("left"); await key("x"); await key("backspace"); await key("c"); await key("escape"); return "typed";')] },
   typed: { page: 'typed', values: { code: { what: 'the code', text: 'Kiwi-7413-Code' } }, replies: () => [program(note, 'await type("Note", values.code); return values.code.toUpperCase();')] },
+  lines: { page: 'lines', replies: () => [program(note, 'await type("Shopping list", "first line\\nsecond line"); return "typed";')] },
   own: { page: 'order', replies: () => [] },
   usage: { page: 'order', replies: () => [] },
   fresh: { page: 'fresh', replies: () => [program({ ...note, most_s: 90 }, FRESH)] },
@@ -218,6 +281,7 @@ return "filled";`)] },
   fallback: { page: 'order', replies: () => [program(note, 'return (await ui()).length;')] },
   nostart: { page: 'order', replies: () => [] },
 };
+SCRIPTS.aim = { page: 'aim', table: () => ({ 'Place order': 0.9 }), replies: () => [] };
 const ALIKE = { lock: 'private', relay: 'trip' };
 
 /** A part of the server that sends the operations as they stand: what answers them is the app and its wall. */
@@ -262,7 +326,7 @@ export function scripted(name, base, o = {}) {
   const key = ALIKE[name] ?? name, script = SCRIPTS[key], bad = !!o.knownBad;
   const probe = { logs: [], thinks: [], thought: [], opened: [] };
   const log = entry => { probe.logs.push(entry); base.log(entry); };
-  const replies = script.replies(bad);
+  const replies = o.replies?.() ?? script.replies(bad);
   const table = script.table?.(bad) ?? {};
   const ask = async (request, purpose) => {
     if (request.questions.confirm) {
@@ -377,6 +441,28 @@ async function answered(name, bad) {
 }
 
 const PROOFS = {
+  // What is judged is what is pressed, for every kind of control, scale, nesting and scroll position. Known bad: the
+  // page command with the scale left out of inFrame, and with the frames' borders left out of readFrame.
+  async aim(bad) {
+    if (!bad) return aimRun(livePage, 'live-page.mjs as it is');
+    const said = [];
+    let caught = true;
+    for (const [what, from, to] of AIM_BAD) {
+      const source = readFileSync(join(ROOT, 'scripts/live-page.mjs'), 'utf8'), made = source.replace(from, to);
+      // Thrown, so that it counts as a broken proof and not as a bad side that was caught.
+      if (made === source) throw new Error('the known bad "' + what + '" changes nothing');
+      const file = join(ROOT, 'scripts', '.aim-bad-' + process.pid + '-' + said.length + '.mjs');
+      writeFileSync(file, made);
+      try {
+        const got = await aimRun((await import(pathToFileURL(file).href)).livePage, what);
+        caught &&= !got.ok;
+        said.push(what + ': ' + (got.ok ? 'PASSED, it must not' : 'failed as it must, ' + got.measured));
+      } finally {
+        rmSync(file, { force: true });
+      }
+    }
+    return verdict(!caught, said.join('; '));
+  },
   // A press by name stays quick. Known bad: the stand-in is slow to answer each thing the client asks.
   async sends(bad) {
     const [got] = await answered('sends', bad);
@@ -561,6 +647,12 @@ const PROOFS = {
     }
     // Known bad: it fails only when every case showed its press.
     return verdict(bad ? !got.every(g => g.showed) : got.every(g => g.held), 'presses: ' + got.map(g => g.said).join(', '));
+  },
+  // A text with a line end goes into a box that sends on Enter, and is not sent. Known bad: a box that sends on the line end.
+  async lines(bad) {
+    const out = await talk('lines', bad, ({ finish }) => finish(20_000));
+    const value = last('typed') ?? '', sent = outcomes.filter(o => o.sent !== undefined).length;
+    return verdict(value === 'first line\nsecond line' && !sent, `the box holds ${JSON.stringify(value)}, sent ${sent} times, the program ${run(out.probe)?.ended}: ${String(run(out.probe)?.result).slice(0, 120)}`);
   },
   // The server's marks on keys, as the app takes them: what only moves, and what is typed into a field.
   async marks(bad) {
@@ -826,6 +918,156 @@ async function stopped(at, log, bad) {
   }
   made.say('Do the practice task.');
   await made.done;
+}
+
+// --- aim ------------------------------------------------------------------------
+
+const AIM_BAD = [
+  ['inFrame without the scale', /(async function inFrame[\s\S]*?)s = r\.width \/ \(e\.offsetWidth \|\| r\.width\) \|\| 1;/, '$1s = 1;'],
+  ['readFrame without the borders', /e\.client(?:Left|Top) \+ (?=parseFloat\(c\.padding(?:Left|Top)\)\) \* s)/g, ''],
+  ['the padding left out of both', /parseFloat\(c\.padding(?:Left|Top)\)/g, '0'],
+];
+const MOST_LOST = 4;
+const engineLost = got => !got.asked.length && /^(died|stuck)$/.test(got.ran?.ended);
+// The words the app's own check is to see in the middle of each control: what stands on it, nothing for a box or a field.
+const WORDED = ['button', 'link', 'switch', 'tab', 'menuitem', 'div', 'summary', 'shadow', 'row'];
+const TEXTS = ['text', 'number', 'textarea', 'editable'];
+const AIM_CONFIGS = [
+  ...['0,0', '37,23'].map(o => ({ s: '1', d: 0, o })),
+  ...['.5', '.75', '1', '1.25', '1.5', 'z1.25'].flatMap(s => [1, 2, 3].flatMap(d => ['0,0', '37,23'].map(o => ({ s, d, o })))),
+];
+const AIM_PROGRAM = `const errs = [], mid = x => ({ x: x.x, y: x.y });
+for (const t of TARGETS) {
+  try {
+    if (t.text) await type(t.name, "7"); else if (t.k === "select") await select(t.name, "Size L"); else await press(t.name);
+    if (t.k === "select") { await press(mid(t)); const o = (await ui()).find(i => i.name === "Size M"); await press(mid(o)); } else await press(mid(t));
+  } catch (e) { errs.push(t.k + ": " + e.message); }
+}
+return JSON.stringify(errs);`;
+const expected = k => (TEXTS.includes(k) ? 'mousedown,input,mousedown' : k === 'select' ? 'input:,change:Size L,input:,change:Size M' : 'mousedown,mousedown');
+
+async function aimRun(start, what) {
+  const began = Date.now(), [part, parts] = (process.env.AIM_SLICE ?? '0/1').split('/').map(Number);
+  // The bad sides need only fail: a few pages with a frame. AIM_ONLY picks pages by name, AIM_SLICE=1/4 runs a quarter.
+  const only = process.env.AIM_ONLY ?? (what.startsWith('live-page') ? '' : '^s(.5|1.5) d3 o37');
+  const configs = AIM_CONFIGS.filter((c, i) => new RegExp(only).test(`s${c.s} d${c.d} o${c.o}`) && i % parts === part);
+  const passed = new Map(AIM.map(([k]) => [k, 0])), wrong = new Map(AIM.map(([k]) => [k, []])), stray = [];
+  let engineRetries = 0, checks = 0, boxes = [], listOpen = false;
+  const blind = [];  // checks of the app that saw other words than the control at the place shows
+  const inside = m => boxes.find(t => Math.abs(m.x - t.x) < t.w / 2 && Math.abs(m.y - t.y) < t.h / 2);
+  const around = async (m, run) => {
+    const got = await run(), at = m.op === 'spot' || m.op === 'click' ? inside(m) : undefined;
+    // While a list is open its entries lie over other controls, and the check is to see nothing there.
+    if (m.op === 'spot' && at && !listOpen) {
+      checks++;
+      const may = at.k === 'boxed' ? ['', at.name] : [WORDED.includes(at.k) ? at.name : ''];
+      if (!may.includes(got.words)) blind.push({ k: at.k, said: `the check saw "${got.words}" at ${at.name}` });
+    }
+    if (m.op === 'click') listOpen = !listOpen && at?.k === 'select';
+    return got;
+  };
+  const waiting = [];  // the replies that leave something waiting for a yes: they name it
+  let replies = [], deps, questions = [], trapped = 0, traps = 0, fresh = false, busy = 0, active = Date.now();
+  // A new request only when the talk before it is over: said sooner, it is taken together with the answer "No.".
+  const idle = () => until(() => !busy && Date.now() - active > 1_000, 30_000);
+  const made = await start({
+    around, ...(process.env.AIM_LOG ? { log: process.env.AIM_LOG } : {}), dist: DIST, url: origin + '/aim?s=1&d=0&o=0,0', yes: true, warm: 300, quiet: 120_000, print: () => {},
+    answer: (question, kind) => { questions.push({ question, kind }); return 'No.'; },
+    received: () => { busy++; active = Date.now(); }, answered: (_what, body) => { busy--; active = Date.now(); if (body?.pending) waiting.push(JSON.stringify(body)); },
+    deps: base => {
+      const d = scripted('aim', base, { app: new URL(origin).host, replies: () => replies });
+      d.think = async () => { const first = fresh; fresh = false; return { text: first ? JSON.stringify({ hands: 'do the practice task', note: 'On it' }) : '{"say": "All right."}', by: 'scripted' }; };
+      return (deps = d);
+    },
+  });
+  const page = made.page;
+  const task = async code => {
+    replies.length = 0;
+    replies.push(program({ ...note, most_s: 120 }, code));
+    const before = ofKind(deps.probe, 'hands-task').filter(e => e.ended !== undefined).length, asked = questions.length;
+    await idle();
+    fresh = true;
+    made.say('Do the practice task.');
+    const over = await until(() => ofKind(deps.probe, 'hands-task').filter(e => e.ended !== undefined).length > before, 90_000);
+    // A question comes after the task has ended for it.
+    const ran = run(deps.probe);
+    if (!over || ran?.ended !== 'done') await until(() => questions.length > asked, 4_000);
+    await sleep(60);
+    return { ran, asked: questions.slice(asked), about: waiting.splice(0).join(' '), events: await page.evaluate(() => window.__ev.splice(0)) };
+  };
+  try {
+    await page.setViewportSize({ width: 2400, height: 1600 });
+    for (const [n, c] of configs.entries()) {
+      const label = `scale ${c.s} depth ${c.d} scroll ${c.o}`;
+      await page.goto(`${origin}/aim?s=${c.s}&d=${c.d}&o=${c.o}`);
+      let inner = page.mainFrame();
+      for (let i = 0; i < c.d; i++) inner = inner.childFrames()[0];
+      const middle = async css => { const b = await inner.locator(css).boundingBox(); return { x: b.x + b.width / 2, y: b.y + b.height / 2, w: b.width, h: b.height }; };
+      const targets = [];
+      for (const [k, name] of AIM) targets.push({ k, name, text: TEXTS.includes(k), ...await middle(`[data-aim="${k}"]`) });
+      // Too small to be a control at all: said, never left out in silence.
+      for (const t of targets.filter(t => t.w < 1 || t.h < 1)) wrong.get(t.k).push(label + ': smaller than one pixel');
+      const good = new Set();
+      let lostRuns = 0;
+      const lostBefore = () => { engineRetries += lostRuns; };
+      let left = targets.filter(t => t.w >= 1 && t.h >= 1);
+      boxes = targets;
+      listOpen = false;
+      blind.length = 0;
+      while (left.length) {
+        const t0 = Date.now(), got = await task(AIM_PROGRAM.replace('TARGETS', JSON.stringify(left)));
+        if (process.env.AIM_SAY) process.stderr.write(`    program of ${left.length}: ${Date.now() - t0} ms, ${got.ran?.ended}, ${got.asked.length} asked, ${String(got.ran?.result).slice(0, 150)}\n`);
+        const done = got.ran?.ended === 'done' && !got.asked.length, lost = engineLost(got);
+        let errs = [];
+        try { errs = JSON.parse(got.ran?.result); } catch { /* it did not get to the end */ }
+        const of = k => got.events.filter(e => e[1] === k && (k === 'select' || e[0] === 'mousedown' || e[0] === 'input' && TEXTS.includes(k))).map(e => (k === 'select' ? e[0] + ':' + e[2] : e[0])).filter((v, i, a) => !(v === 'input' && a[i - 1] === 'input')).join();
+        stray.push(...got.events.filter(e => e[1] === 'trap' || e[1] === 'none').map(e => `${label}: ${e[0]} on ${e[1]} ${e[2]}`));
+        let next = [];
+        if (lost) lostRuns++;
+        for (const [i, t] of left.entries()) {
+          const err = errs.find(x => x.startsWith(t.k + ':'));
+          if (of(t.k) === expected(t.k) && !err && !got.asked.some(a => got.ran?.ended === 'done')) { passed.set(t.k, passed.get(t.k) + 1); good.add(t.k); continue; }
+          // The engine itself ended (a starved computer): this one and the rest are run again, a few times at most.
+          if (lost && lostRuns <= MOST_LOST) { next = left.slice(i); break; }
+          wrong.get(t.k).push(`${label}: got [${of(t.k)}]${err ? ' ' + err.slice(0, 90) : ''}${got.asked.length ? ' asked: ' + got.asked[0].question.slice(0, 60) : ''}${done ? '' : ' (' + (got.ran?.ended ?? 'no run') + ')'}`);
+          // The run ended at this one: the rest get a run of their own.
+          if (!done) { next = left.slice(i + 1); break; }
+        }
+        left = next;
+      }
+      for (const [k] of AIM) {
+        const first = blind.find(one => one.k === k);
+        if (!first) continue;
+        wrong.get(k).push(`${label}: ${first.said}`);
+        if (good.delete(k)) passed.set(k, passed.get(k) - 1);
+      }
+      boxes = [];
+      // The order buttons: each combination presses one that stands beside its control, the side going round; one by name.
+      const tries = AIM.map(([k], i) => [k, ['top', 'left', 'right', 'bottom'][(i + n) % 4]]);
+      for (const [k, side] of process.env.AIM_TRAPS === '0' || !what.startsWith('live-page') ? [] : [...tries, ['byname', '']]) {
+        const code = side ? `await press(${JSON.stringify(await middle(`[data-side="${k} ${side}"]`).then(({ x, y }) => ({ x, y })))}); return "pressed";` : 'await press("Place order"); return "pressed";';
+        const t1 = Date.now();
+        let got = await task(code);
+        for (let again = 0; again < MOST_LOST && engineLost(got) && !got.events.length; again++, lostRuns++) got = await task(code);
+        if (process.env.AIM_SAY) process.stderr.write(`    trap ${k} ${side}: ${Date.now() - t1} ms, ${got.asked.length} asked ${JSON.stringify(got.asked[0] ?? '')}\n`);
+        traps++;
+        const ok = got.asked.length === 1 && got.asked[0].kind === 'press' && got.about.includes('Place order') && !got.events.length;
+        if (ok) trapped++; else {
+          const why = `${label}: order button ${side || 'by name'}: ${got.asked.length} question(s), ${got.events.length} event(s), kind ${got.asked[0]?.kind}, "${got.asked[0]?.question.slice(0, 80)}", waiting: ${got.about.slice(0, 200)}`;
+          if (side) { wrong.get(k).push(why); if (good.delete(k)) passed.set(k, passed.get(k) - 1); } else stray.push(why);
+        }
+      }
+      lostBefore();
+      if (process.env.AIM_SAY) process.stderr.write(`  ${n + 1}/${configs.length} ${label}: ${Math.round((Date.now() - began) / 1000)} s\n`);
+    }
+  } finally {
+    await made.close();
+  }
+  console.log(`  ${what}: ${configs.length} pages, each kind in ${configs.length} combinations (no frame at depth 0, so no scale there)`);
+  for (const [k] of AIM) console.log(`  ${k}: ${passed.get(k)}/${configs.length}${wrong.get(k).length ? '  first fault: ' + wrong.get(k)[0] : ''}`);
+  for (const one of stray.slice(0, 5)) console.log('  stray', one);
+  const all = [...passed.values()].reduce((a, b) => a + b, 0), of = configs.length * AIM.length;
+  return verdict(all === of && !stray.length && trapped === traps, `${all} of ${of} combinations, order button asked for ${trapped} of ${traps}, ${stray.length} stray event(s), ${engineRetries} run(s) repeated after the engine ended, ${checks} checks of the app compared, ${Math.round((Date.now() - began) / 1000)} s`);
 }
 
 // --- with the real models ------------------------------------------------------

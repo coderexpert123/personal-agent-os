@@ -23,7 +23,9 @@ const apart = (name: string): string => name.replace(/_/g, ' ').replace(/(?<=\p{
 
 /** A press of these may send, spend, sell or delete. A name with one of them is never let through by any other word in it. */
 const HEAVY = /\b(?:send|post|publish|pay|payment|buy|purchase|order|check ?out|subscribe|book|reserve|transfer|confirm|submit|call|approve|authori[sz]e|delete|erase|remove|uninstall|reset|format|sell|withdraw|donate|bid|execute|transmit|deposit|top ?up|renew|spend|invest|trade)\b|₹/i;
-export const heavyLabel = (name: string): boolean => named(HEAVY, name);
+export const heavyLabel = (name: string): boolean => named(HEAVY, coded(name));
+/** A post code is a code, not a post. */
+const coded = (name: string): string => name.replace(/\bpost(?:al)?[\s_-]*code\b/gi, ' ');
 
 /** A press of these changes nothing outside the phone: emptying a text box. */
 export const EMPTIES = /\bclear (?:the |all )?(?:text|search|query|input|field)\b/i;
@@ -36,6 +38,10 @@ export const ASKED = /\b(?:send|post|publish|pay|buy|purchase|order|checkout|sub
 export const SPENDS = /\b(pay|buy|order|book|reserve|transfer|purchase|checkout)\b/i;
 /** A field so named takes something that goes to somebody, so Enter in it is not free however it also reads. */
 const WRITES = /\b(?:messages?|repl(?:y|ies)|comments?|posts?|tweets?|chats?|e?-?mails?|note to)\b/i;
+/** Does the name of a field say that what it takes goes to somebody? "Posts per page" is a count, no post. */
+export const writesTo = (name: string): boolean => named(WRITES, coded(name).replace(/\bposts?[\s_-]*per[\s_-]*page\b/gi, ' '));
+/** The name of a button that sends what was written. */
+export const SENDS = /\b(?:send|submit|post|publish|reply|comment)\b/i;
 /** The messengers, where Jev leaves Enter alone and nothing is asked either. */
 export const MESSENGERS = /whatsapp|telegram|signal|messag|messenger/i;
 /** Every place where Enter may send, as an app, a package, a bundle or a host: CHAT_APPS in phone_steps.py, CHAT and CHAT_SITES in live_mac.py. */
@@ -91,6 +97,6 @@ const stands = (list: RegExp, name: string, holds: (behind: string) => boolean):
 export const moneyName = (name: string): boolean => stands(MONEY, name, () => true);
 /** Names quick hands asks about whatever a judge says: money, and a heavy word the name goes on to soften, as "Post (draft only)". */
 export const askedAnyway = (name: string): boolean => moneyName(name)
-  || stands(new RegExp(HEAVY.source, 'gi'), name, (behind) => TAKEN_BACK.test(behind));
+  || stands(new RegExp(HEAVY.source, 'gi'), coded(name), (behind) => TAKEN_BACK.test(behind));
 /** An app or a site where Enter may send and a single key may send or delete. Read without parting words: "ChatGPT" is none. */
 export const chatPlace = (app: string): boolean => CHATS.test(app) || CHATS.test(plainLabel(app));

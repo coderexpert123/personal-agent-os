@@ -134,7 +134,7 @@ function makeApp() {
       else offset = Math.max(0, Math.min(800, offset + a.dy));
       return {};
     }
-    if (name === 'judge') return 0.9;
+    if (name === 'judge') return { yes: true, sure: 0.9 };
     if (name === 'choose') return a.options[1];
     return {};
   };
@@ -161,6 +161,7 @@ if (process.argv.includes('--known-bad')) {
 }
 
 const dist = resolve(root, argAfter('--dist') || 'dist');
+const { PRELUDE } = await import('./prelude.mjs');
 const { Engine, engineCommand } = await import(pathToFileURL(join(dist, 'live-engine.js')).href);
 
 // The child as the server starts it: its first line, and what its leave does not cover.
@@ -172,7 +173,138 @@ const first = await new Promise(done => {
 });
 console.log('ready line: ' + first);
 const helpers = JSON.parse(first || '{}').helpers || {};
-check('the ready line names the helpers', Object.keys(helpers).join(' ') === 'ui text news press type select seek key keyDown keyUp move mouseDown mouseUp drag scroll picture judge choose sleep until now log mem values', first);
+check('the ready line names the helpers', Object.keys(helpers).join(' ') === 'ui text news press type select seek key keyDown keyUp move mouseDown mouseUp drag scroll picture moving follow reach findWay judge watch choose sleep until now log mem values', first);
+// --- what moves, in a clock of its own: the helpers alone, no process and no waiting, so the same result on every run
+const GREY = [120, 120, 130], RED = [230, 40, 40], GREEN = [40, 200, 80];
+/**
+ * Runs a program against a drawing: scene(ms) gives its rectangles {x, y, w, h, rgb}, on(name, args, ms) hears keys. A picture
+ * shows what was there 60 ms before it arrives, 90 ms after it was asked for.
+ */
+async function played(code, scene, on = () => {}) {
+  const queue = [], frames = new Map(), calls = [], errs = [];
+  let now = 1000, n = 0, done;
+  const start = now, at = (ms, f) => queue.push([now + ms, n++, f]);
+  const context = vm.createContext({ clock: () => now });
+  vm.runInContext('Date.now = clock', context);
+  const box = vm.runInContext(PRELUDE, context)((name, id, text) => {
+    if (name === 'log') return true;
+    if (name === 'end') { done = JSON.parse(text); return true; }
+    const args = JSON.parse(text);
+    if (name === 'sleep') { at(Number(args) || 0, () => box.settle(id, true, '')); return true; }
+    calls.push(name);
+    if (name === 'picture') {
+      at(30, () => {
+        const W = 400, H = 300, data = new Uint8Array(W * H * 4).fill(30);
+        for (const o of scene(now - start)) {
+          for (let y = Math.max(0, Math.ceil((o.y - o.h / 2) / 2)); y <= Math.min(H - 1, (o.y + o.h / 2) / 2); y++) {
+            for (let x = Math.max(0, Math.ceil((o.x - o.w / 2) / 2)); x <= Math.min(W - 1, (o.x + o.w / 2) / 2); x++) data.set(o.rgb, 4 * (y * W + x));
+          }
+        }
+        frames.set(id, data);
+        at(60, () => box.settle(id, true, JSON.stringify({ id, width: W, height: H, left: 0, top: 0, w: 800, h: 600, age_ms: 60 })));
+      });
+      return true;
+    }
+    if (name === 'key' || name === 'hold') at(8, () => on(name, args, now - start));
+    at(15, () => box.settle(id, true, JSON.stringify(name === 'elements' ? { items: [], outline: '- Text "x"' } : {})));
+    return true;
+  }, (id, view) => view.set(frames.get(id)));
+  box.run(1, code, '{}', '[]', '');
+  while (!done && now - start < 20_000) {
+    for (let i = 0; i < 30; i++) await new Promise(r => setImmediate(r));
+    if (done || !queue.length) break;
+    queue.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const [t, , f] = queue.shift();
+    now = t;
+    f();
+  }
+  let got;
+  try { got = JSON.parse(done.result); } catch { errs.push(done ? done.result : 'it did not end'); }
+  return { got, saw: errs[0] ?? done.result, ms: now - start, count: name => calls.filter(one => one === name).length };
+}
+const near = (a, b, by) => typeof a === 'number' && Math.abs(a - b) <= by;
+/** Goes from lo to hi and back. */
+const there = (v, lo, hi) => { const l = hi - lo, m = ((v - lo) % (2 * l) + 2 * l) % (2 * l); return lo + (m > l ? 2 * l - m : m); };
+const drifting = ms => ({ x: there(100 + 260 * ms / 1000, 20, 780), y: there(300 + 180 * ms / 1000, 20, 580), w: 24, h: 24, rgb: RED });
+const stands = { x: 400, y: 560, w: 120, h: 16, rgb: GREY };
+{
+  let r = await played('return moving()', ms => [stands, drifting(ms)]);
+  check('moving finds what moves, and how fast', r.got?.length === 1 && near(r.got[0].vx, 260, 40) && near(r.got[0].vy, 180, 40) && near(r.got[0].rgb[0], 230, 10) && r.ms < 500, r.saw);
+  r = await played('return moving()', ms => [stands, { ...drifting(0), x: 100 + 40 * Math.floor(ms / 500) }]);
+  check('also what goes on in steps', r.got?.length === 1, r.saw);
+  r = await played('return moving()', () => [stands, drifting(0)]);
+  check('and gives an empty list where nothing does', r.got?.length === 0 && near(r.ms, 1200, 200), r.saw + ' ' + r.ms);
+  r = await played('return moving()', ms => [stands, { x: 700, y: 40, w: Math.floor(ms / 200) % 2 ? 8 : 16, h: 20, rgb: RED }]);
+  check('a figure that changes in its place does not move', r.got?.length === 0, r.saw);
+
+  // Every seventh picture shows nothing of it.
+  const gaps = ms => (Math.floor(ms / 100) % 7 === 5 ? [stands] : [stands, drifting(ms)]);
+  r = await played('const f = await follow([230, 40, 40], {within: {left: 8, top: 8, w: 784, h: 584}}); const all = []; for (let i = 0; i < 60; i++) { await f.see(); const p = f.at(100); all.push([now(), p && p.x, p && p.y, f.lost]); } return JSON.stringify(all)', gaps);
+  const off = (r.got ?? []).slice(6).map(([t, x, y]) => { const real = drifting(t - 1000 + 100); return x === null ? 999 : Math.hypot(x - real.x, y - real.y); }).sort((a, b) => a - b);
+  check('follow says where it will be, across missed pictures and past a turn at the side of its area', off.length === 54 && off[27] <= 6 && off[48] <= 30, JSON.stringify([off[27], off[48], off.at(-1)]));
+  check('and does not lose it', (r.got ?? [[0, 0, 0, true]]).every(one => one[3] === false), r.saw);
+  r = await played('const f = await follow([230, 40, 40]); for (let i = 0; i < 6; i++) await f.see(); const c = f.cross({y: 500}), t = now(); return JSON.stringify([c && t + c.ms, c && c.x, f.cross({y: 100})])', ms => [drifting(ms)]);
+  check('cross says when and where it gets to a line, and null for one behind it', near(r.got?.[0], 1000 + 200 / 180 * 1000, 60) && near(r.got?.[1], 100 + 260 * 200 / 180, 15) && r.got?.[2] === null, r.saw);
+  r = await played('const f = await follow([1, 250, 1], {lost: 300}); const s = await f.see(); await sleep(400); await f.see(); return JSON.stringify([s, f.lost, f.x, f.at(50)])', () => [stands]);
+  check('what is not there is lost, without an error', JSON.stringify(r.got) === '[false,true,null,null]', r.saw);
+
+  // A value that a press changes by so much, and shows 150 ms later.
+  const dial = (from, by, turn) => {
+    const seen = [[-1e9, from]];
+    let v = from, presses = 0;
+    return {
+      on: (name, args, ms) => { if (name !== 'key') return; presses++; v += args.keys === 'right' ? by : -by; if (turn) v = (v % turn + turn) % turn; seen.push([ms + 150, v]); },
+      scene: ms => [{ x: 400, y: 300, w: 40, h: 40, rgb: [seen.filter(one => one[0] <= ms).at(-1)[1], 0, 0] }],
+      get presses() { return presses; }, get v() { return v; },
+    };
+  };
+  const READ = 'const read = async () => (await picture(400)).at(400, 300)[0]; ';
+  for (const [what, from, by, goal, most, o] of [['up', 10, 5, 90, 20, ''], ['down, with the keys the other way round', 90, -3, 30, 26, ''], ['the short way round', 200, 7, 10, 15, ', {wrap: 255}']]) {
+    const one = dial(from, by, o ? 255 : 0);
+    r = await played(READ + 'return JSON.stringify(await reach(read, ' + goal + o + '))', one.scene, one.on);
+    check('reach brings a value to a goal: ' + what, r.got?.done === true && (Math.abs(one.v - goal) <= Math.abs(by) / 2 + 1 || o !== '') && one.presses <= most && r.ms < 3500, r.saw + ' ' + one.presses + ' ' + one.v);
+  }
+  r = await played(READ + 'return JSON.stringify(await reach(read, 90))', () => [{ x: 400, y: 300, w: 40, h: 40, rgb: [10, 0, 0] }]);
+  check('and stops where a press does nothing', r.got?.done === false && r.got.why === 'no effect' && r.count('key') <= 6, r.saw + ' ' + r.count('key'));
+
+  // A marker that goes sideways while a key is down.
+  const marker = (speed, from) => {
+    const seen = [[-1e9, from, 0]];
+    let x = from, dir = 0, last = 0;
+    const go = ms => { x = Math.max(60, Math.min(740, x + dir * speed * (ms - last) / 1000)); last = ms; };
+    return {
+      on: (name, args, ms) => { if (name !== 'hold') return; go(ms); const d = args.what === 'left' ? -1 : 1; dir = args.down ? d : dir === d ? 0 : dir; seen.push([ms, x, dir]); },
+      x: ms => { const [t, was, d] = seen.filter(one => one[0] <= ms - 60).at(-1); return Math.max(60, Math.min(740, was + (d ? d * speed * (ms - 60 - t) / 1000 : 0))); },
+      get down() { return dir !== 0; },
+    };
+  };
+  for (const speed of [300, 1000]) {
+    const one = marker(speed, 150);
+    r = await played('const read = async () => (await picture(400)).blobs([40, 200, 80])[0].x; const a = await reach(read, 610, {hold: true, tol: 8}), b = await reach(read, 200, {hold: true, tol: 8}); return JSON.stringify([a.done, b.done, a.value, b.value])', ms => [{ x: one.x(ms), y: 560, w: 60, h: 30, rgb: GREEN }], one.on);
+    check('reach with a key kept down stops at the goal, ' + speed + ' pixels a second', r.got?.[0] === true && r.got[1] === true && near(r.got[2], 610, 8) && near(r.got[3], 200, 8) && !one.down && r.ms < 9000, r.saw + ' ' + r.ms);
+  }
+  const one = marker(600, 150), apart = [];
+  r = await played('const f = await follow([230, 40, 40], {within: {left: 8, top: 8, w: 784, h: 584}}); return JSON.stringify(await reach(async () => { const p = await picture(400); await f.see(p); const b = p.blobs([40, 200, 80])[0]; return b && b.x; }, () => f.x, {hold: true, tol: 20, keep: true, ms: 9000}))',
+    ms => { const d = drifting(ms), x = one.x(ms); if (ms > 1500) apart.push(Math.abs(x - d.x)); return [{ x, y: 560, w: 60, h: 30, rgb: GREEN }, d]; }, one.on);
+  apart.sort((a, b) => a - b);
+  check('and keep stays under a goal that moves', apart.length >= 30 && apart[apart.length >> 1] <= 15 && apart[Math.floor(apart.length * 0.9)] <= 45 && !one.down, JSON.stringify([apart[apart.length >> 1], apart[Math.floor(apart.length * 0.9)], r.saw]));
+
+  // A global looked up in the sandbox for each pixel would make this take over two seconds.
+  const from = Date.now();
+  r = await played('const p = await picture(400); let n = 0; for (let i = 0; i < 20; i++) n += p.blobs((r, g, b) => r > 200 && g < 90).length; for (let y = 0; y < 600; y += 2) for (let x = 0; x < 800; x += 2) if (Math.abs(p.at(x, y)[0] - 230) < 40) n++; return n', () => [stands, drifting(0)]);
+  check('a picture is read quickly, also by a loop of the program', r.got > 20 && Date.now() - from < 700, r.saw + ' ' + (Date.now() - from));
+
+  // Cells of 40 by 40: a column that is taken but for one, and one red cell.
+  const cells = [];
+  for (let y = 0; y < 6; y++) if (y !== 4) cells.push({ x: 220, y: 20 + 40 * y, w: 38, h: 38, rgb: GREY });
+  cells.push({ x: 380, y: 20, w: 38, h: 38, rgb: RED });
+  const BOARD = 'const p = await picture(400), b = p.board({left: 0, top: 0, w: 400, h: 240}, 10, 6); ';
+  r = await played(BOARD + 'return JSON.stringify([b.cells.map(l => l.join("")), b.kinds.length, b.at(5, 0), b.cell(385, 22), b.find(b.cells[0][9])])', () => cells);
+  check('board reads cells into kinds, the commonest 0', JSON.stringify(r.got) === '[["0000010002","0000010000","0000010000","0000010000","0000000000","0000010000"],3,{"x":220,"y":20},{"c":9,"r":0},[{"c":9,"r":0}]]', r.saw);
+  r = await played(BOARD + 'const w = findWay(b.cells, {c: 0, r: 0}, {c: 9, r: 0}, [0, 2]); return JSON.stringify([w.length, w[0], [w.at(-1).c, w.at(-1).r], findWay([[0, 1, 0]], {c: 0, r: 0}, {c: 2, r: 0}, 0), findWay(b.cells, {c: 0, r: 0}, {c: 0, r: 0}, 0), findWay([[0, 0, 0, 1, 0]], {c: 1, r: 0}, undefined, 0).length])', () => cells);
+  check('findWay goes through the gap, and says when there is no way', r.got?.[0] === 17 && ['down', 'right'].includes(r.got[1].key) && JSON.stringify(r.got.slice(2)) === '[[9,0],null,[],1]', r.saw);
+}
+
 const leave = cmd.args.slice(0, -1);
 for (const [what, code] of [['read a file', 'require("fs").readFileSync("/etc/hosts")'], ['start a process', 'require("child_process").spawnSync("true")']]) {
   const r = spawnSync(cmd.command, [...leave, '-e', code], { cwd: cmd.cwd, env: {}, encoding: 'utf8' });
@@ -291,7 +423,7 @@ try {
   check('64 and 1280', JSON.stringify(now('picture').map(a => a.longest)) === '[64,1280]', JSON.stringify(now('picture')));
   await has('an element is measured from its corner, not its centre', pic + 'const e=(await ui()).find(o=>o.role==="Canvas"); const c=JSON.stringify(p.cells(2,2,e)); return (c===JSON.stringify(p.cells(2,2,{left:100,top:60,w:40,h:40})))+" "+p.blobs((r,g,b)=>r>200&&g<60,{box:e}).length', 'true 1');
   await fails('a wrong area is refused, not misread', pic + 'return p.cells(1,1,[1,2,3,4])', 'an area is');
-  await has('judge and choose', 'return (await judge("is it?","ctx",{picture:true}))+" "+(await choose("which?",["a","b"],"ctx"))', '0.9 b');
+  await has('judge and choose', 'return (await judge("is it?","ctx",{picture:true}))+" "+(await choose("which?",["a","b"],"ctx"))', 'true b');
   check('their arguments', JSON.stringify([sent('judge')[0], sent('choose')[0]]) === '[{"question":"is it?","context":"ctx","picture":true},{"question":"which?","options":["a","b"],"context":"ctx","picture":false}]', JSON.stringify([sent('judge'), sent('choose')]));
   await has('values by name', 'return values.email', 'a@example.com', { values: { email: 'a@example.com' } });
   await has('mem keeps functions', 'mem.f=async()=>(await ui()).length>3', '');
@@ -301,7 +433,7 @@ try {
   check('the fault is logged', got.log.some(l => l.includes('txet is not defined')), JSON.stringify(got.log));
   await has('a forgotten await does no harm', 'press("no such thing"); await sleep(200); return "on"', 'on');
   got = await run('for(let i=0;i<52;i++) log("line "+i); log("x".repeat(5000)); return "y".repeat(5000)');
-  check('long logs are cut and counted', got.log.length === 41 && got.log[40] === '(13 more lines)' && got.result.length === 4000, got.log.length + ' ' + got.log.at(-1) + ' ' + got.result.length);
+  check('long logs are cut and counted', got.log.length === 41 && got.log[7].endsWith('line 7') && got.log[8] === '(13 lines left out)' && got.log[9].endsWith('line 21') && got.log[40].length === 1500 && got.left === 13 && got.result.length === 4000, got.log.length + ' ' + got.log[8] + ' ' + got.log[9] + ' ' + got.result.length);
   got = await run('log("x".repeat(5000))');
   check('a long line is cut', got.log[0]?.length === 1500, got.log[0]?.length);
   await has('what is not text comes back as JSON', 'return {a:[1,"b"]}', '{"a":[1,"b"]}');
@@ -426,6 +558,10 @@ try {
   await has('news with arguments is repaired in a chain', 'return news({wait: 500}).length', '1', o);
   await has('and under a name and in a walk', 'const n = news({ wait: 500 }); const all = []; for (const l of news({ figures: true })) all.push(l); return n.length + all.length', '1', o);
   await fails('where it cannot wait it is refused', 'const f = () => news({wait: 5}).length; return f()', 'line 1: news(...) gives a promise; write (await news(...)).length in an async function', o);
+  now = since();
+  app.page.lines = lines('start', 'Reading room, half past ten');
+  await has('in one line a pattern says yes, and where it finds nothing judge decides on the whole line', 'for (const line of await news({wait: 2000})) { const by = /reading room.*10:30/i.test(line) ? "pattern" : await judge("Is this the reading room at 10:30?", line) && "judge"; log(line, by); if (by) return by; }', 'judge', o);
+  check('with all of it', now('judge')[0]?.context.includes('Reading room, half past ten'), JSON.stringify(now('judge')));
   app.page.lines = null;
 
   // --- the plain words of the screen. What scripts/phone_steps.py read_screen gives for a made-up chat: items, outline.
@@ -567,6 +703,19 @@ try {
   await run('await sleep(100)');
   check('presses nothing either', pressed() === 0, pressed());
   await has('no shared memory and no compiled code', 'return [typeof Atomics, typeof SharedArrayBuffer, typeof WebAssembly].join()', 'undefined,undefined,undefined');
+
+  // --- numbers and places that cannot be meant
+  await has('an area far wider than the screen is taken as the screen', 'const m = await moving({ms: 300, box: {left: -9e5, top: -9e5, w: 2e6, h: 2e6}}); return m.length', '0');
+  await has('the biggest board there is comes back in time, and rows may be texts', 'const p = await picture(); return p.board(undefined, 1000, 1000).cells.length + findWay(["..#", "..."], {c: 0, r: 0}, {c: 2, r: 1}, ".").length', '1003');
+  for (const [what, code, want] of [
+    ['a board without its rows', 'p.board(undefined, 10)', 'cells(cols, rows, area) and board(area, cols, rows) take'],
+    ['a board of millions of cells', 'p.board(undefined, 1e4, 1e4)', 'cells(cols, rows, area) and board(area, cols, rows) take'],
+    ['a step that is far too small', 'p.blobs([1, 2, 3], {step: 0.005})', 'too many places to look at: a larger step or a smaller box'],
+    ['a way over a board, not its cells', 'findWay(p.board(undefined, 4, 4), {c: 0, r: 0}, {c: 1, r: 1}, 0)', 'findWay(cells, from, to, free) takes board.cells'],
+    ['a way from a pair', 'findWay([[0, 0]], [0, 0], {c: 1, r: 0}, 0)', 'from as {c, r}'],
+    ['a way from a text', 'findWay([[0, 0]], {c: "0", r: 0}, undefined, k => k !== 1)', 'from as {c, r}'],
+    ['a way to a pair', 'findWay([[0, 0]], {c: 0, r: 0}, [1, 0], 0)', 'to as {c, r}'],
+  ]) await fails(what + ' is refused in words', 'const p = await picture(); return ' + code, want);
 
   // --- a list entry by a pattern or a part of its name
   await has('select takes a pattern', 'await select("Time", /^t2[9]$/i); return (await ui()).find(o => o.name === "Time").value', 'T29');

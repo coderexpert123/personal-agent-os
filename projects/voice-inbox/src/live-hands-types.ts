@@ -10,8 +10,9 @@ export const HANDS = {
   /** Turns of the program-writing model in one task; each is a turn of the mission too. */
   turns: 40,
   /** Characters. */
-  task: 600, program: 8_000, result: 4_000, line: 1_500, outline: 14_000, trail: 4_000, when: 80, note: 80, done: 600,
-  lines: 40,
+  task: 600, program: 8_000, result: 4_000, line: 1_500, outline: 14_000, trail: 4_000, when: 160, beside: 80, note: 80, done: 600,
+  /** Of a program's log: so many lines, the first lines_first and the newest; between them stands how many were left out. */
+  lines: 40, lines_first: 8,
   approvals: 12, labels: 4, times: 50,
   most_s: 600,
   /** The engine is killed after this long without a sign of life. */
@@ -30,13 +31,23 @@ export const HANDS = {
   moving_effort: 'low' as HandsEffort,
   /** So long a yes stays good in its task, for what it has not been used for. */
   yes_ms: 600_000,
+  /** A press with a yes goes by a reading of the screen that is no older. */
+  fresh_ms: 300,
   /** Waiting for the model: a first word, and all of it. */
   quiet_ms: 25_000, whole_ms: 180_000,
   /** A program that may run on gets so long alone before the model is asked again; after {"wait": true} at most wait_ms. */
   meanwhile_ms: 1_500, wait_ms: 20_000,
+  /**
+   * In a task that moves the model is asked about its own program once that has run look_ms and acted. After a wait it is
+   * asked again within look_wait_ms. So many waits of a task are no turns; then nobody looks any more.
+   */
+  look_ms: 6_000, look_wait_ms: 10_000, looks: 12,
+  /** A program that took so many pictures and steered: something moves here. */
+  moves_pictures: 5,
 } as const;
 
-export interface HandsFlag { v: 1; lacks: HandsLack[] }
+/** nameless: the app knows "" among the names of an operation. */
+export interface HandsFlag { v: 1; lacks: HandsLack[]; nameless?: true }
 
 /**
  * One yes: any of the labels, times in all, with "beside" the words that stand in the row it is meant for. Or Enter in the named
@@ -83,7 +94,7 @@ export interface HandsArgs {
   /** Without x and y: into the field that has the keys. replace: in place of what the field holds. */
   type: { x?: number; y?: number; label?: string; text: string; replace: boolean; names?: string[] };
   key: { keys: string; names?: string[] } & HandsKeys;
-  drag: { x1: number; y1: number; x2: number; y2: number; names?: string[] };
+  drag: { x1: number; y1: number; x2: number; y2: number; names?: string[]; /** For each end: something nameless lay on top there and was let through. */ bare?: [boolean, boolean] };
   /** dy in screen pixels; above 0 shows what is further down. */
   scroll: { dy: number; x?: number; y?: number };
   /** what: 'mouse' or a key. Without down the pointer only moves to x,y. */
@@ -106,7 +117,8 @@ export interface HandsRefusal { kind: 'final' | 'spent'; button: string; x?: num
 /** moved: something the server has not judged lies there now; nothing was done. */
 export interface HandsAnswer { id: number; ok: boolean; ms: number; data?: unknown; why?: string; refused?: HandsRefusal; moved?: true }
 
-export interface HandsStart { run: number; app: string; approved: HandsApproved[]; show?: string }
+/** nameless: this server sends "" among the names; said only to an app that knows it. */
+export interface HandsStart { run: number; app: string; approved: HandsApproved[]; show?: string; nameless?: true }
 export interface HandsEnd { status: 'done' | 'handed_back' | 'needs_you'; why?: string; button?: string; x?: number; y?: number; key?: 'enter' }
 export type HandsMessage = { start: HandsStart } | { op: HandsOp } | { wait: true; show?: string } | { end: HandsEnd };
 /** One post of the channel. */
@@ -116,15 +128,18 @@ export interface HandsOpen { job: string; beat_s: number; silence_s: number }
 
 // --- Inside the server ---
 
-export interface HandsRun { ended: 'done' | 'error' | 'stopped' | 'time' | 'stuck' | 'died'; result: string; log: string[]; ms: number }
+export interface HandsRun { ended: 'done' | 'error' | 'stopped' | 'time' | 'stuck' | 'died'; result: string; log: string[]; ms: number; /** Lines of the log left out behind the first HANDS.lines_first. */ left?: number }
 export type HandsCall = HandsOpName | 'judge' | 'choose';
+/** What the call 'judge' answers. yes: by the server's limits; sure: the small model's 0..1 that the answer is yes. */
+export interface HandsJudged { yes: boolean; sure: number }
 export interface HandsEngine {
   /** Has the child ready. */
   start(): void;
   /** One program at a time; a second one stops the first. Never rejects. */
   run(program: string, o: { values: Record<string, string>; lacks: HandsLack[]; most_ms: number; shown?: string }): Promise<HandsRun>;
-  /** The log of the running program so far. */
+  /** The log of the running program so far, and how many of its lines were left out. */
   sofar?(): string[];
+  left?(): number;
   /** The running program gets no further answer and its run() ends 'stopped'. Memory is kept. */
   stop(): void;
   /** Kills the child. */
@@ -161,7 +176,7 @@ export interface HandsWorld {
 }
 
 /** May this be pressed without a question? The rules of the final-press branch (pressFree in live-mode.ts). */
-export type HandsJudge = (o: { label: string; app: string; screen: string; final: boolean; /** Enter in the field called label. */ key?: 'enter'; /** What that field holds now. */ holds?: string }) => Promise<boolean>;
+export type HandsJudge = (o: { label: string; app: string; screen: string; final: boolean; /** Enter in the field called label. */ key?: 'enter'; /** What that field holds now. */ holds?: string; /** Told the number behind the answer. */ seen?: (number: number | undefined) => void }) => Promise<boolean>;
 export interface HandsBegin {
   session: string;
   /** The deciding model's one line, and whether something moves. */
@@ -175,6 +190,8 @@ export interface HandsBegin {
   /** Mission turns used before this task. */
   turns: number;
   lacks: HandsLack[];
+  /** The app's flag says that it knows "" among the names. */
+  nameless?: true;
   free: HandsJudge;
   /** The part of a screen a judgement of this label looks at (aroundLabel); without it the whole screen counts. */
   around?: (screen: string, label: string) => string;

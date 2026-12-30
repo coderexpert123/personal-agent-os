@@ -85,15 +85,27 @@ final class HandsRules {
     final String app;
     private final List<?> free;
     private final Set<String> names = new HashSet<String>();
+    /** The server sent names, if only an empty list. */
+    private final boolean named;
+    /** A drag says for each end whether something nameless was let through there; null: "" among the names says it. */
+    private Object ends;
+
+    Clearing ends(Object bare) {
+      ends = bare;
+      return this;
+    }
 
     Clearing(String app, Object free, Object names) {
       this.app = app;
       this.free = free instanceof List ? (List<?>) free : Collections.emptyList();
+      this.named = names instanceof List;
       if (names instanceof List) for (Object name : (List<?>) names) this.names.add(fold(String.valueOf(name)));
     }
   }
 
   private String app = "";
+  /** The server of this job sends "" among the names: said at the start of a run. */
+  private boolean knows;
   private final List<Yes> approved = new ArrayList<Yes>();
 
   static String fold(String text) {
@@ -105,6 +117,7 @@ final class HandsRules {
   /** A new run: its yeses replace the earlier ones. */
   HandsRules start(Map<?, ?> start) {
     app = text(start, "app");
+    knows = Boolean.TRUE.equals(start.get("nameless"));
     approved.clear();
     Object entries = start.get("approved");
     if (entries instanceof List) {
@@ -198,8 +211,13 @@ final class HandsRules {
    * is drawn over what came before, and a thing over what holds it. A nameless part of a named item goes by that item,
    * which then has to be one the server cleared.
    */
-  private static Verdict nameless(PhoneSteps.Screen screen, Clearing c, int x, int y) {
-    if (c.names.isEmpty()) return null;
+  private Verdict nameless(PhoneSteps.Screen screen, Clearing c, int x, int y) {
+    return nameless(screen, c, x, y, c.names.contains(""));
+  }
+
+  private Verdict nameless(PhoneSteps.Screen screen, Clearing c, int x, int y, boolean let) {
+    // From a server that does not send "", only a name that was cleared here says that nothing nameless lay on top.
+    if (knows ? !c.named : c.names.isEmpty()) return null;
     Map<String, PhoneSteps.Item> byId = new HashMap<String, PhoneSteps.Item>();
     for (PhoneSteps.Item item : screen.items) byId.put(item.id, item);
     PhoneSteps.Item top = null;
@@ -210,8 +228,9 @@ final class HandsRules {
     Set<String> seen = new HashSet<String>();
     PhoneSteps.Item by = top;
     while (by != null && name(by).isEmpty() && seen.add(by.id)) by = byId.get(by.up);
-    // One with its own name is judged by name already.
-    if (top == null || !name(top).isEmpty() || by != null && c.names.contains(fold(name(by)))) return null;
+    // One with its own name is judged by name already. "": something nameless was let through here; without it, what
+    // lies on top now came after the last reading.
+    if (top == null || !name(top).isEmpty() || knows && let || by != null && c.names.contains(fold(name(by)))) return null;
     Verdict v = Verdict.error("something without a name is there now");
     v.moved = true;
     return v;
@@ -361,8 +380,9 @@ final class HandsRules {
     List<PhoneSteps.Item> here = at(screen.items, x1, y1);
     for (PhoneSteps.Item item : at(screen.items, x2, y2)) if (!here.contains(item)) here.add(item);
     Verdict v = judged(screen, c, here);
-    if (v == null) v = nameless(screen, c, x1, y1);
-    if (v == null) v = nameless(screen, c, x2, y2);
+    List<?> ends = c.ends instanceof List && ((List<?>) c.ends).size() == 2 ? (List<?>) c.ends : null;
+    if (v == null) v = nameless(screen, c, x1, y1, ends != null ? Boolean.TRUE.equals(ends.get(0)) : c.names.contains(""));
+    if (v == null) v = nameless(screen, c, x2, y2, ends != null ? Boolean.TRUE.equals(ends.get(1)) : c.names.contains(""));
     return v != null ? v : settle(c, here, x2, y2);
   }
 
