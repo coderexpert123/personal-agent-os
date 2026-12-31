@@ -265,6 +265,15 @@
         }
       ]
     },
+    "pa/src/lib/maintenance/jobs/condition-resume-watch.ts": {
+      "sites": [
+        {
+          "fn": "defaultRunner",
+          "class": "F",
+          "why": "runs projects/reminders/condition_resume.py"
+        }
+      ]
+    },
     "pa/src/lib/maintenance/jobs/daily-recon.ts": {
       "sites": [
         {

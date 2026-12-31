@@ -45,7 +45,8 @@ describe('pa browser fill', { skip: chromePath ? false : 'no Chrome on this mach
   before(async () => {
     for (const d of ['pa', 'home', 'chrome']) mkdirSync(join(root, d));
     // The interpreter itself: `python3` may be a wrapper that finds it through HOME.
-    const python = execFileSync(resolvePythonCommand(), ['-c', 'import sys;print(sys.executable)'], { encoding: 'utf8' }).trim();
+    // The gate names its interpreter in PA_PYTHON; the first python3 on PATH may lack `cryptography`.
+    const python = execFileSync(process.env.PA_PYTHON?.trim() || resolvePythonCommand(), ['-c', 'import sys;print(sys.executable)'], { encoding: 'utf8' }).trim();
     const site = execFileSync(python, ['-c', 'import cryptography,os;print(os.path.dirname(os.path.dirname(cryptography.__file__)))'], { encoding: 'utf8' }).trim();
     env = {
       PATH: process.env.PATH ?? '',
