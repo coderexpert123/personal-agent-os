@@ -962,6 +962,34 @@ export function voiceInboxConversationIdle(conversationId: string): boolean {
   }
 }
 
+/** The dispatches working in the conversation now. Empty while one of its tasks
+ *  waits for the operator's answer, and on any read failure: the caller then
+ *  leaves the conversation alone. */
+export function voiceInboxRunningDispatches(conversationId: string): string[] {
+  if (!VALID_TASK_ID_RE.test(conversationId)) return [];
+  let db: Database.Database | undefined;
+  try {
+    db = openSqliteDb(voiceInboxLedgerPath(), { readonly: true, fileMustExist: true });
+    db.pragma('busy_timeout = 3000');
+    const rows = db
+      .prepare("SELECT state, worker_dispatch_id AS dispatch FROM tasks WHERE conversation_id = ? AND state IN ('running', 'awaiting_input')")
+      .all(conversationId) as Array<{ state: string; dispatch: string | null }>;
+    if (rows.some((r) => r.state === 'awaiting_input')) return [];
+    return [...new Set(rows.map((r) => r.dispatch).filter((d): d is string => !!d))];
+  } catch (err) {
+    logger.warn('voice-inbox-ledger', 'failed to read which runs work in the conversation; treating it as none', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return [];
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* already closed or never successfully opened */
+    }
+  }
+}
+
 /** created_at of the newest operator-authored task of the conversation: source IN ('voice','text')
  *  and its task.received payload_json has no "origin" key (parsed in JS, never json_extract; a
  *  malformed payload counts as machine-authored). null when none or on any failure. */

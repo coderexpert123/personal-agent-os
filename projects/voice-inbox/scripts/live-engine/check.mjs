@@ -354,6 +354,18 @@ try {
   await has('a double and a long press on a point', 'await press({x:5,y:6},{double:true,long:true})', '');
   check('a point goes without a name', JSON.stringify(now('press')) === '[{"x":5,"y":6,"times":2,"long":true}]', JSON.stringify(now('press')));
   now = since();
+  await has('a long press with held ms', 'await press({x:5,y:6},{long:600})', '');
+  check('held 600 is sent', JSON.stringify(now('press')) === '[{"x":5,"y":6,"long":true,"held":600}]', JSON.stringify(now('press')));
+  now = since();
+  await has('long true sends no held', 'await press({x:5,y:6},{long:true})', '');
+  check('long true has no held', JSON.stringify(now('press')) === '[{"x":5,"y":6,"long":true}]', JSON.stringify(now('press')));
+  now = since();
+  await has('long 0 is as if long was not given', 'await press({x:5,y:6},{long:0})', '');
+  check('long 0 has no long', JSON.stringify(now('press')) === '[{"x":5,"y":6}]', JSON.stringify(now('press')));
+  now = since();
+  await has('long NaN is as if long was not given', 'await press({x:5,y:6},{long:NaN})', '');
+  check('long NaN has no long', JSON.stringify(now('press')) === '[{"x":5,"y":6}]', JSON.stringify(now('press')));
+  now = since();
   await has('a moved name is read once more', 'await press("Moving")', '');
   check('and pressed at its new place', now('press').length === 2 && now('press')[1].y === 130, JSON.stringify(now('press')));
   await has('an item and a pattern', 'const b=(await ui()).find(o=>o.name==="Buy"); await press(b); await press(/^bu/gi); return "ok"', 'ok');

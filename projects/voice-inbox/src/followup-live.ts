@@ -33,6 +33,12 @@ export interface FollowupLiveDeps {
   contract: (taskIds: readonly string[]) => string;
 }
 
+/** Goes with a sent message: the helper may have written its closing command
+ *  already, and task_complete.py refuses a close that does not name it. */
+export function liveCloseLine(taskId: string): string {
+  return `This arrived while you were working: the command that closes the turn must name it with --covers ${taskId}, also when you wrote that command before.`;
+}
+
 export function parseLive(raw: string | null | undefined): LiveDelivery | null {
   if (!raw) return null;
   try {

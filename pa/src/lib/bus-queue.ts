@@ -44,6 +44,10 @@ export const BUS_CARD_READER = 'pa:card';
 export const BUS_TURN_READER = 'pa:turn';
 /** Receipt: the operator was told this turn envelope is held. */
 export const BUS_HELD_READER = 'pa:held';
+/** Receipt: the run at work in the conversation got it as a message, so its hooks
+ *  do not count it (`counts`, scripts/hooks/_bus_common.py). It stays unread for
+ *  the address: a command of that run may be waiting for it. */
+export const BUS_LIVE_READER = 'pa:live';
 /** Repo slug used when no git root is found for the session's directory. */
 export const BUS_NEUTRAL_REPO = 'no-repo';
 /** How many ids the cursor's `notified` ring keeps. */

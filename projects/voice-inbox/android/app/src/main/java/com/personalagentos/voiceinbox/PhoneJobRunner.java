@@ -458,7 +458,15 @@ final class PhoneJobRunner {
 
     @Override
     public String tap(int x, int y, String label) throws PhoneSteps.Stopped {
-      String made = phone.pressAt(x, y, label, 0);
+      // A nameless press is a real finger first: pressAt() clicks any clickable view under the spot and says "done",
+      // so a keyboard, game or map got nothing. "unsure" counts as landed: never press twice.
+      // Not over the keyboard: the wall read the app's window, and a finger would type a key.
+      if ((label == null || label.isEmpty()) && !PhoneScreenReader.keyboardArea(phone.service).contains(x, y)) {
+        phone.alive();
+        phone.still();
+        if (landed(phone.byFinger("tap", x, y, x, y, 0))) return "done";
+      }
+      String made = phone.pressAt(x, y, label == null ? "" : label, 0);
       if ("done".equals(made)) return made;
       if (!"nothing-there".equals(made)) return "the press did not go through";
       // A drawing, a game or a map has nothing to press there.
@@ -466,10 +474,10 @@ final class PhoneJobRunner {
     }
 
     @Override
-    public String longPress(int x, int y) throws PhoneSteps.Stopped {
+    public String longPress(int x, int y, int ms) throws PhoneSteps.Stopped {
       phone.alive();
       phone.still();
-      if (landed(phone.byFinger("hold", x, y, x, y, OnPhone.HOLD_MS))) return "done";
+      if (landed(phone.byFinger("hold", x, y, x, y, ms > 0 ? ms : OnPhone.HOLD_MS))) return "done";
       for (AccessibilityNodeInfo n : phone.under(x, y)) {
         AccessibilityNodeInfo at = n;
         while (at != null && !at.isLongClickable()) at = at.getParent();

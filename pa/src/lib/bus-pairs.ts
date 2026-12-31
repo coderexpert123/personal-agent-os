@@ -91,8 +91,9 @@ function prune(p: BusPairs, nowMs: number): void {
   p.rows = p.rows.filter((r) => nowMs - Date.parse(r.lastActive) <= BUS_PAIRS_IDLE_MS);
   p.events = p.events.filter((e) => nowMs - Date.parse(e.at) <= BUS_PAIRS_EVENT_TTL_MS);
   const linked = new Set(p.rows.map((r) => r.local));
-  for (const key of Object.keys(p.convs)) {
-    if (!linked.has(key)) delete p.convs[key];
+  // A conversation that only takes mail from this install has no row, but its count holds too.
+  for (const [key, conv] of Object.entries(p.convs)) {
+    if (!linked.has(key) && nowMs - Date.parse(conv.since) > BUS_PAIRS_IDLE_MS) delete p.convs[key];
   }
 }
 

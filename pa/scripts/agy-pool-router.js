@@ -39,6 +39,10 @@
  * heartbeat line keeps pa's first-output deadline and idle timer satisfied
  * while it runs, and the winner's bytes are replayed verbatim. Attempt 2 is
  * passed through live.
+ *
+ * Messages sent while the worker runs (pa/src/lib/live-inbox.ts): when pa offers
+ * a mailbox, this script opens it and gives agy one more folder, agy-live,
+ * whose hooks fetch the messages. A second attempt gets again what the first read.
  */
 'use strict';
 
@@ -105,6 +109,26 @@ const SIGNIN_SUSPECT_LINE = 'agy-pool-router: AGY_SIGNIN_SUSPECT — every model
 const TAIL_BYTES = 8 * 1024;
 // A grandchild can hold the pipes open after the shim itself has ended.
 const PIPE_DRAIN_MS = 2000;
+const LIVE_DIR = path.join(__dirname, 'agy-live');
+let mailbox;
+
+/** The mailbox functions when this run has one, else undefined. */
+function openMailbox() {
+  const offered = process.env.PA_WORKER_LIVE;
+  delete process.env.PA_WORKER_LIVE; // not for what agy itself starts
+  if (offered !== '1') return undefined;
+  try {
+    const live = require('../dist/src/lib/live-inbox.js');
+    return live.openPull(process.env.PA_WORKER_DISPATCH_ID, offered) ? live : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The model has answered: it works on the messages it has read. */
+function noteWork() {
+  try { mailbox?.noteAllActed(process.env.PA_WORKER_DISPATCH_ID); } catch { /* the hook notes it at the next step */ }
+}
 
 function poolOf(model) {
   if (typeof model !== 'string' || model === '') return undefined;
@@ -433,6 +457,7 @@ function runAttempt(args, { live }) {
       const s = d.toString();
       text += s;
       if (text.length > TAIL_BYTES) { text = text.slice(-TAIL_BYTES); truncated = true; }
+      if (stream === 'out' && s.includes('"agent_response"')) noteWork();
       if (live) process[stream === 'out' ? 'stdout' : 'stderr'].write(d);
       else if (stream === 'err') err += s;
       else {
@@ -495,7 +520,11 @@ function looksLikeQuota(result) {
 
 (async () => {
   const nowMs = Date.now();
-  const { args, pin } = stripModel(process.argv.slice(2));
+  const { args: argv, pin } = stripModel(process.argv.slice(2));
+  mailbox = openMailbox();
+  // --no-server: a shared agy server runs the hooks with the environment of
+  // whoever started it, and would take the messages of another run.
+  const args = mailbox ? ['--no-server', '--add-dir', LIVE_DIR, ...argv] : argv;
   const health = readHealth();
   const quota = quotaPools(nowMs);
   const live = livePools();
@@ -577,6 +606,7 @@ function looksLikeQuota(result) {
     replay(first);
     return exitFlushed(1);
   }
+  mailbox?.pullAgain(process.env.PA_WORKER_DISPATCH_ID);
   const second = await runAttempt(withModel(args, targetModel), { live: true });
   if (second.code === 0) {
     markAlive(health, targetPool);

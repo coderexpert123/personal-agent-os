@@ -461,6 +461,8 @@ public final class LiveModeTest {
         && service.indexOf("if (!fullAccess(this)) return body;") < service.indexOf("body.put(\"picture\"") && occurrences(service, "PhoneJobRunner.see(") == 1);
     check("a finger only with full access, and one touch for a yes", runner.contains("run.finger = run.fullAccess ? finger : null;")
         && service.contains("if (full) return said(PhoneJobRunner.press(sid, finger, x, y));"));
+    check("a nameless press sends no finger onto the keyboard", runner.contains(
+        "if ((label == null || label.isEmpty()) && !PhoneScreenReader.keyboardArea(phone.service).contains(x, y)) {"));
     check("a PIN is kept in memory, used once and never logged", service.contains("all.remove();") && occurrences(service, "secrets.clear();") == 1
         && occurrences(service, "forget();") == 3 && service.contains("Log.i(TAG, \"live mode PIN: \" + made);") && !service.contains("putString("));
     check("what was said for one kind of page goes into no other", runner.contains("!gate.kind.equals(kind) || !gate.takes(value)")

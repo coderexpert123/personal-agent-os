@@ -2081,6 +2081,8 @@ public class LiveModeService extends Service {
     List<Object> lacks = new ArrayList<Object>();
     Collections.addAll(lacks, "hold", "fast_picture", "fast_place");
     flag.put("lacks", lacks);
+    // It can keep a finger down for a chosen time.
+    flag.put("holds", true);
     // HandsRules knows "" among the names of an operation.
     flag.put("nameless", true);
     return flag;
@@ -3047,12 +3049,11 @@ public class LiveModeService extends Service {
           Log.i(TAG, "live mode backup touch kind=" + kind + " result=" + result);
           return result;
         }
-        return made instanceof String ? (String) made : "no-link";
-      } catch (java.net.SocketTimeoutException e) {
-        return "unsure"; // it may have landed, so it is not made again
+        // No answer at all: nobody is signed in, so nothing was sent.
+        return made instanceof String ? (String) made : answer == null ? "no-link" : "unsure";
       } catch (Exception e) {
         Log.w(TAG, "live mode finger: " + e.getClass().getSimpleName() + " " + e.getMessage());
-        return "no-link";
+        return TouchBackupPolicy.fingerFailed(e); // "unsure": it may have landed, so it is not made again
       }
     }
   };

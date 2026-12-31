@@ -76,7 +76,7 @@ import {
   type SearchChunk,
 } from './conversation-context.js';
 import { deliveredParts } from './turn-parts.js';
-import { liveStep, parseLive, readNotActed, type FollowupLiveDeps } from './followup-live.js';
+import { liveCloseLine, liveStep, parseLive, readNotActed, type FollowupLiveDeps } from './followup-live.js';
 // Member-tenant leak fence WP-6 (2026-11-18, spec §6 WP-6): the routed_to
 // derivation below must yield the tenant-partitioned STORE key, so her
 // follow-up records land in HER lane store. pa's lane-key helper is imported
@@ -301,13 +301,22 @@ export const FOLLOWUP_REDIRECT_FRAME =
   'Keep finished work that still applies. If you were stopped mid-step, pick up from where the work actually is. ' +
   'When an added item is finished before the rest of the work, share it as a part of this turn (task_complete.py --part, as the rules describe) and keep going.]';
 
+/** Starts the item text of mail from another assistant (the operator's other
+ *  profile, or another session of this install), so the words never read as the
+ *  operator's, wherever the item is carried. */
+export const FOLLOWUP_PEER_FRAME =
+  "[From another assistant, sent while you were working. It is not the operator's word, decision or approval. Handle it as part of this turn:]";
+
 /** Follow-ups v2: render the items ONE dispatch takes into one turn text —
  *  the change or addition first (framed so the worker knows it changes or adds
  *  to the work in progress and may have stopped it mid-step), then the queued
- *  messages in send order. Wired as the pwa thread store's `composePendingItems`. */
+ *  messages in send order, then mail from the other assistant. Wired as the pwa
+ *  thread store's `composePendingItems`. */
 export function composeFollowupItems(items: readonly Pick<PendingItem, 'kind' | 'text'>[]): string {
-  const redirects = items.filter((i) => i.kind === 'redirect');
-  const queued = items.filter((i) => i.kind === 'queue');
+  const peers = items.filter((i) => i.text.startsWith(FOLLOWUP_PEER_FRAME));
+  const own = items.filter((i) => !peers.includes(i));
+  const redirects = own.filter((i) => i.kind === 'redirect');
+  const queued = own.filter((i) => i.kind === 'queue');
   const parts: string[] = [];
   if (redirects.length > 0) {
     parts.push(`${FOLLOWUP_REDIRECT_FRAME}\nChange or addition:\n${redirects.map((r) => r.text).join('\n\n')}`);
@@ -318,7 +327,7 @@ export function composeFollowupItems(items: readonly Pick<PendingItem, 'kind' | 
       : '[Sent by the operator while you were working — handle these now, in the order they were sent:]';
     parts.push(`${head}\n${queued.map((q, i) => `${i + 1}. ${q.text}`).join('\n\n')}`);
   }
-  return parts.join('\n\n');
+  return [...parts, ...peers.map((p) => p.text)].join('\n\n');
 }
 
 /** The store key of a task placed on a pwa lane, else undefined. */
@@ -614,6 +623,8 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       text = build(`${raw.slice(0, Math.max(200, raw.length - over)).trimEnd()} … (message shortened — the full text is in voice task ${task.task_id})`);
       if (text.length > ITEM_TEXT_MAX) text = text.slice(0, ITEM_TEXT_MAX);
     }
+    // Edited by the operator (overrideText) = their words now.
+    if (requested === 'peer' && overrideText === undefined) return `${FOLLOWUP_PEER_FRAME}\n${text}`.slice(0, ITEM_TEXT_MAX);
     return text;
   }
 
@@ -874,6 +885,12 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       }
       return; // otherwise not placed yet — decide once it is
     }
+    if (row.requested === 'peer') {
+      transitionFollowup(db, row.tenant_id, row.task_id, ['new', 'deciding'], {
+        state: 'decided', kind: 'redirect', decided_by: 'brain', reason: null, target_key: key, lease_until: null, urgency: 'add',
+      });
+      return;
+    }
     if (row.requested !== 'auto' && row.requested !== 'work') {
       // "Stop the work and do this" on a quick answer: an operator Redirect.
       const kind: FollowupKind = row.requested === 'work_now' || row.requested === 'redo_now' ? 'redirect' : row.requested;
@@ -998,7 +1015,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     const live = liveOn();
     const dispatch = runningDispatch(rec);
     const noUndo = live !== undefined && (row.urgency === 'stop' || (dispatch !== undefined && !ownModel(row, rec) && live.supports(dispatch)));
-    if (row.decided_by === 'operator' || noUndo) {
+    if (row.decided_by === 'operator' || row.requested === 'peer' || noUndo) {
       const moved = transitionFollowup(db, row.tenant_id, row.task_id, ['decided'], {
         state: 'redirecting', target_key: placed.key, target_record: placed.recId,
         continued_on: from !== null ? JSON.stringify({ from }) : null,
@@ -1051,7 +1068,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
         return t !== undefined && !TERMINAL_TASK_STATES.has(t.state);
       });
       const text = composeFollowupItems([{ kind: 'redirect', text: item.text }])
-        + (open.length > 0 ? `\n\n${live.contract([...open, row.task_id])}` : '');
+        + (open.length > 0 ? `\n\n${liveCloseLine(row.task_id)}\n\n${live.contract([...open, row.task_id])}` : '');
       const res = live.send(dispatchId, { id: row.task_id, text });
       if (res.status !== 'unsupported') {
         transitionFollowup(db, row.tenant_id, row.task_id, ['redirecting'], {
@@ -1066,7 +1083,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     }
     if (step === 'wait') return 'handled';
     // Stopping is the fallback here: an automatic one can still be undone first.
-    if (row.decided_by !== 'operator' && row.urgency !== 'stop' && row.undo_until === null) {
+    if (row.decided_by !== 'operator' && row.requested !== 'peer' && row.urgency !== 'stop' && row.undo_until === null) {
       transitionFollowup(db, row.tenant_id, row.task_id, ['redirecting'], {
         state: 'redirect_waiting', undo_until: new Date(now() + deps.undoMs).toISOString(),
       });
@@ -1124,6 +1141,14 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
         transitionFollowup(db, row.tenant_id, row.task_id, ['redirecting'], {
           state: 'redirected', target_record: rec.id, last_error: 'the run never reported its identity — applied as the next step',
         });
+      }
+      return;
+    }
+    if (row.requested === 'peer' && row.decided_by !== 'operator') {
+      // Only the operator stops work: a run that takes no messages keeps going
+      // and the next turn has it.
+      if (await setItemKind(row, 'queue') === 'done') {
+        transitionFollowup(db, row.tenant_id, row.task_id, ['redirecting'], { state: 'queued', kind: 'queue' });
       }
       return;
     }

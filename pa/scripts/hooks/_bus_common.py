@@ -148,6 +148,12 @@ def is_unread(env: dict, reader: str) -> bool:
     return not (isinstance(read_by, list) and reader in read_by)
 
 
+def counts(env: dict, pinned: str) -> bool:
+    """Whether a worker turn's hook counts it: not read, and not handed to the
+    run as a message (`BUS_LIVE_READER`, bus-queue.ts)."""
+    return is_unread(env, pinned) and is_unread(env, 'pa:live')
+
+
 def origin_label(env: dict) -> str:
     """` (machine <m>, profile <p>)` when the envelope carries `origin`, else ''."""
     origin = shown_envelope(env).get('origin') if isinstance(env, dict) else None

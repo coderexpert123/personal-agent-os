@@ -45,7 +45,7 @@ It is the body of an async function. Write await before every helper call, ui(),
 ui({words}) - the items now, only what can be pressed or typed into: [{id, role, name, value, on, disabled, focused, x, y, w, h}], x, y the middle; with words: true also plain words, in reading order, as {role, name} without id or place
 text() - the screen now as text
 news({wait, figures}) - the lines that came onto the screen since the screen you were shown, also while you wrote, or since the last news(); a clock or counter that only runs on is left out unless figures is true. With wait it waits up to that many milliseconds for something
-press(t, {double, long, wait}) - presses; waits up to 2 seconds until the thing is there and can be pressed; type and select wait too, so no sleep is needed before them. {wait: 0} when you try one thing or another. When the next page has a button of the same name, first wait for something only the next page has. Never double on a final button
+press(t, {double, long, wait}) - presses; waits up to 2 seconds until the thing is there and can be pressed; type and select wait too, so no sleep is needed before them. {wait: 0} when you try one thing or another. When the next page has a button of the same name, first wait for something only the next page has. Never double on a final button. long may be the ms to hold, 50-3000
 type(t, text, {add, enter}) - puts the text into the field in place of what it holds, with add behind it, and throws when the field did not take it; enter presses Enter afterwards
 select(t, option) - opens a list or menu, scrolls it when needed, and presses the entry
 seek(t, most) - scrolls until t is on the screen, returns it or null
@@ -339,6 +339,7 @@ const LACKS = {
   hold: 'keep a key or the mouse button down, or move the pointer freely; those helpers are not there',
   fast_picture: 'give a picture quickly: one takes about a second, so do not steer by pictures',
   fast_place: 'press a place without a name quickly: it takes about half a second; press by name where you can',
+  held: 'keep a finger down for a chosen time: a long press there always lasts about a second',
 } as const;
 /** So much longer than it was told a program may run: a wait as long as its limit still returns. */
 const GRACE_MS = 3_000;
@@ -1949,8 +1950,10 @@ export class LiveHands implements HandsDeps {
       if (!counted) run.presses++;
       counted = true;
       task.pointer = cleared.spot;
+      // The time of a chosen hold (prelude.mjs), for an app that can; without it the press is a long one of the usual time.
+      const held = args.long === true && Number.isInteger(args.held) && num(args.held) >= 50 && num(args.held) <= 3000 && !task.o.lacks.includes('held') ? num(args.held) : undefined;
       return {
-        args: { ...cleared.spot, ...(label !== undefined ? { label } : {}), ...(args.times === 2 ? { times: 2 as const } : {}), ...(args.long === true ? { long: true as const } : {}), names: cleared.names },
+        args: { ...cleared.spot, ...(label !== undefined ? { label } : {}), ...(args.times === 2 ? { times: 2 as const } : {}), ...(args.long === true ? { long: true as const } : {}), ...(held !== undefined ? { held } : {}), names: cleared.names },
         free: cleared.free, at: cleared.button !== undefined ? { button: cleared.button } : {},
       };
     });

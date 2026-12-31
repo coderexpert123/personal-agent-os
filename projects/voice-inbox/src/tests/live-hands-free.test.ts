@@ -802,6 +802,77 @@ describe('hands-free: unlocking on their word (31 Dec 2026)', () => {
     assert.deepEqual([t.tried.times, yes.route, yes.mission?.goal], [1, 'open_app', request]);
   });
 
+  /** What the planner really answered on 31 Dec 2026, 22:11: it has no step for the lock. */
+  const ONLY_SAYS = JSON.stringify({ request: 'Unlock the phone.', note: 'Unlocking the phone now.', app: '', search: '', steps: [], values: {}, finished: true });
+
+  it('unlocks at once on "for me" and after "it\'s locked" (operator, 1 Jan 2027)', async () => {
+    for (const text of ['Unlock for me', 'Unlock for me.', 'Can you unlock for me?', "It's locked, can you unlock it?", "Now it's locked. Now can you unlock it?",
+      'It is locked unlock it', 'The phone is locked, unlock it', "My phone's locked again. Unlock it please."]) {
+      assert.equal(unlockOrder(text), '', text);
+    }
+    assert.equal(unlockOrder("It's locked, unlock it and open WhatsApp", APPS), 'open WhatsApp');
+    const t = phone({ answers: sorted(who('adjust', 0.45)), thoughts: ONLY_SAYS });
+    const got = await tell(t, "Now it's locked. Now can you unlock it?");
+    assert.deepEqual([t.tried.times, got.route, got.show], [1, 'done', 'Your phone is unlocked.']);
+  });
+
+  it('still takes no other subject, question, condition or later time as an order (1 Jan 2027)', () => {
+    for (const text of ['My car is locked. Unlock it.', 'The door is locked, unlock it', "It's locked", 'Is it locked? Unlock it', "If it's locked, unlock it",
+      "When it's locked, unlock it", "He said it's locked, unlock it", "It's locked. Don't unlock it", "It's not locked, unlock it", "It's locked, unlock it later",
+      "It's locked, how do I unlock it?", 'Unlock for me the door', 'Unlock for me tomorrow', 'Unlock for Meera', "Don't unlock for me", 'Unlock']) {
+      assert.equal(unlockOrder(text, APPS), undefined, text);
+    }
+  });
+
+  it('asks whether to unlock when they ask for it in other words, and only the yes does it', async () => {
+    const t = phone({ answers: answered('yes', who('adjust', 0.45)), thoughts: ONLY_SAYS });
+    const session = fresh();
+    const got = await tell(t, "Get the lock off for me, will you", {}, session);
+    assert.deepEqual([got.route, got.show, got.pending?.kind, t.tried.times], ['ask', 'Your phone is locked. Shall I unlock it?', 'unlock', 0]);
+    const yes = await tell(t, 'yes', { pending: carried(got) }, session);
+    assert.deepEqual([t.tried.times, yes.route, yes.show, yes.mission], [1, 'done', 'Your phone is unlocked.', undefined]);
+  });
+
+  it('does not ask to unlock where it cannot, or for what waited its turn', async () => {
+    const cannot = phone({ can: false, answers: sorted(who('adjust', 0.45)), thoughts: ONLY_SAYS });
+    const got = await tell(cannot, "Get the lock off for me, will you");
+    assert.notEqual(got.pending?.kind, 'unlock');
+    const waited = phone({ answers: sorted(who('adjust', 0.45)), thoughts: ONLY_SAYS });
+    const later = await handleUtterance(said("Get the lock off for me, will you", { handsFree: true, locked: true, full: true, queued: true }), waited.w.deps);
+    assert.notEqual(later.pending?.kind, 'unlock');
+    assert.deepEqual([cannot.tried.times, waited.tried.times], [0, 0]);
+  });
+
+  it('keeps the request that waits for the unlock when they ask for the unlock again in other words', async () => {
+    const pending: LivePending = { ...waiting, kind: 'unlock', say: 'Your phone is locked. Shall I unlock it and open WhatsApp?', launch: 'com.whatsapp' };
+    const t = phone({ answers: answered('other', who('adjust', 0.45)), thoughts: ONLY_SAYS });
+    const got = await tell(t, "Get the lock off for me, will you", { pending });
+    assert.deepEqual([got.route, got.show, got.pending?.kind === 'unlock' && got.pending.launch, t.tried.times], ['ask', pending.say, 'com.whatsapp', 0]);
+  });
+
+  it('does not ask about the lock for words that were set aside as room talk', async () => {
+    const t = phone({ answers: sorted(who('planner', 0.9)) });
+    t.w.decision = { do: 'plan', text: '', brief: '', then: [], apart: true, why: '', by: 'm', ms: 1 };
+    let free: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => { free = resolve; });
+    let joined = 0;
+    const locked = { handsFree: true, locked: true, full: true };
+    // The first piece is still being worked out when the second one comes; planned again without it, no plan comes at all.
+    t.w.deps.think = async (parts) => {
+      if (!/The person just said: "[^"]*unlock it/.test(parts.turn)) { if (joined === 0) await held; return null; }
+      joined++;
+      return { text: ONLY_SAYS, by: 'model' };
+    };
+    const session = fresh();
+    const first = handleUtterance(said('what is the weather', { ...locked, session, seq: 1, since: 1 }), t.w.deps);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const got = await handleUtterance(said('it is locked, unlock it', { ...locked, session, seq: 2, since: 1 }), t.w.deps);
+    free();
+    await first;
+    assert.ok(joined > 0 && t.w.logged.some((entry) => entry.kind === 'aside'), 'it was set aside');
+    assert.deepEqual([got.heard, got.pending?.kind === 'unlock', t.tried.times], ['what is the weather', false, 0]);
+  });
+
   it('takes a yes only when every word of it says yes', async () => {
     const pending: LivePending = { ...waiting, kind: 'unlock', say: 'Your phone is locked. Shall I unlock it and open WhatsApp?', launch: 'com.whatsapp' };
     for (const [times, texts] of [
@@ -1152,6 +1223,18 @@ describe('hands-free: finding something out never ends in "I could not find that
     const pay = world({ answers: sorted(who('planner', 0.95, { money: { type: 'noul', noul: 0.9 } })), thoughts: '{"computer":true,"find":true,"why":"booking"}' });
     const paid = await handleUtterance(said('find the cheapest flight and book it', { handsFree: true, full: true }), pay.deps);
     assert.deepEqual([paid.route, pay.sent.length], ['ask', 0]);
+  });
+
+  it('out of searches, it is told to look on in the background, not in the browser, when it may (1 Jan 2027: fixtures opened on their screen)', async () => {
+    const three = ['{"web":"a"}', '{"web":"b"}', '{"web":"c"}', speak('Done.')];
+    const free = searching(three).w;
+    await handleUtterance(said('when are the next matches', { handsFree: true }), free.deps);
+    assert.match(free.turns.at(-1)!, /look it up in the background: "computer" with "find"\. Not in the browser/);
+    assert.doesNotMatch(free.turns.at(-1)!, /open the right page in the phone's browser/);
+    // Nothing goes to the assistant unasked then, so the browser is still offered.
+    const held = searching(three).w;
+    await handleUtterance(said('when are the next matches'), held.deps);
+    assert.match(held.turns.at(-1)!, /open the right page in the phone's browser/);
   });
 
   it('a search after a look at their notes is read too', async () => {

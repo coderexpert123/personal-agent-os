@@ -182,7 +182,9 @@ Every operator correction is stored as a labelled example: Undo, Redirect now, "
 
 ### 4.2 Redirect
 
-A CLI in headless mode can't take new input mid-run, so "correct the current turn" means: **stop it, then immediately resume the same thread with a prompt that explicitly calls out the correction.** The thread keeps everything it already did.
+> **Since 31 Dec 2026 this is the fallback.** With `voice_inbox.live_delivery` on, the message first goes into the running helper (Claude, Antigravity, OpenCode), and the run is stopped only when a correction stays unread for 30 s, or is read and followed by no work for 3 minutes. "Stop the work and do this" stops at once. Contract: `CONTRACTS.md` "Live delivery".
+
+A helper that takes no messages mid-run (Codex, Devin, or the switch off) has to be stopped, so "correct the current turn" means: **stop it, then immediately resume the same thread with a prompt that explicitly calls out the correction.** The thread keeps everything it already did.
 
 1. **Undo window: 10 s**, for automatic decisions only. The status shows "Redirecting in 10 s · Undo · Redirect now". An explicit Redirect pick acts immediately.
 2. **Stop:** kill only with proof of identity — the record's own dispatch id and run number (§9). If the run has already finished, there's nothing to stop: the correction becomes the next turn. There is no "couldn't interrupt" state.

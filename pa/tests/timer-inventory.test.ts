@@ -80,6 +80,8 @@ export const TIMER_ALLOWLIST: TimerAllowlistEntry[] = [
     reason: 'Natural voice keep-warm (2026-12-28): in-flight only. It nudges the one open connection to the speech service so the next sentence starts sooner, and clears itself when the warm time is over. It writes no durable state.' },
   { file: 'projects/voice-inbox/src/live-voice.ts', pattern: 'due-check', count: 2,
     reason: 'Not a schedule: the two "is the warm time over" checks of the natural voice keep-warm (warmVoice), one before the first nudge and one inside the interval allowlisted above, which stops itself through coolVoice. Memory only, no durable state.' },
+  { file: 'pa/src/lib/live-inbox.ts', pattern: 'setInterval', count: 1,
+    reason: 'In-flight only (2026-12-31): once a second it reads which messages ONE running agy or OpenCode helper took in, for the message status in the app. Unref\'d, cleared when the run ends or its files are gone; it writes nothing itself.' },
   { file: 'pa/src/lib/model-concurrency.ts', pattern: 'setInterval', count: 1,
     reason: 'Slot-claim heartbeat (per-model concurrency governor, stuck-threads wave 10f2d2e): ONE interval per held slot dir (stale-check/4, min 100 ms, unref\'d), cleared by stopSlotHeartbeat on release — refreshes the claim\'s ts file so a live claim is not reclaimed as stale after PA_MODEL_CAP_STALE_SLOT_MS. In-flight only, scoped to the lifetime of one slot claim; writes no durable state beyond that refresh.' },
   { file: 'projects/voice-inbox/src/system-status.ts', pattern: 'setInterval', count: 1,

@@ -38,7 +38,8 @@ process.env.PYTHONDONTWRITEBYTECODE = '1';
 
 const { openLedger, createTask, getTask, transitionTask, upsertTenant } = await import('../ledger.js');
 const { getFollowup } = await import('../followups.js');
-const { createFollowupEngine } = await import('../followup-engine.js');
+const { createFollowupEngine, FOLLOWUP_PEER_FRAME, FOLLOWUP_REDIRECT_FRAME } = await import('../followup-engine.js');
+const { liveCloseLine } = await import('../followup-live.js');
 const { followupEngineDeps, followupStoreHooks } = await import('../followup-wiring.js');
 const { firePwaRecords, pumpPwaThreads, _waitForPwaFiresForTest } = await import('../pwa-thread-adapter.js');
 const store = await import('../../../../pa/dist/src/lib/lane-engine/thread-store.js');
@@ -128,14 +129,35 @@ const markers = (id: string): string[][] =>
   (db.prepare("SELECT payload_json FROM events WHERE task_id = ? AND kind = 'task.progress'").all(id) as Array<{ payload_json: string | null }>)
     .map((r) => (JSON.parse(r.payload_json ?? '{}') as { turn_tasks?: string[] }).turn_tasks ?? []).filter((t) => t.length > 0);
 
-/** The helper closing its turn with the real script. */
-function complete(args: string[], dispatchId: string): { status: number | null; out: string } {
+function script(name: string, args: string[], extra: Record<string, string> = {}): { status: number | null; out: string } {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith('PA_WORKER_') && !k.startsWith('PA_ROUTING_')) env[k] = v;
-  const r = spawnSync(resolvePythonCommand(), [join(REPO, 'projects/voice-inbox/scripts/task_complete.py'), ...args], {
-    env: { ...env, PA_WORKER_DISPATCH_ID: dispatchId, PA_ATTENTION_LOG: join(DIR, 'attention.jsonl') }, encoding: 'utf8',
-  });
+  const r = spawnSync(resolvePythonCommand(), [join(REPO, 'projects/voice-inbox/scripts', name), ...args], { env: { ...env, ...extra }, encoding: 'utf8' });
   return { status: r.status, out: r.stdout + r.stderr };
+}
+
+/** The helper closing its turn with the real script. */
+const complete = (args: string[], dispatchId: string) =>
+  script('task_complete.py', args, { PA_WORKER_DISPATCH_ID: dispatchId, PA_ATTENTION_LOG: join(DIR, 'attention.jsonl') });
+
+/** Mail from the operator's other assistant, as pa's bus-peer-turn hands it over. */
+const PEER_TEXT = 'Message bus-0123456789ab from your work assistant on desk, sender verified.';
+function sendPeer(conv: string): string {
+  const r = script('create_conversation_task.py', ['--conversation-id', conv, '--text', PEER_TEXT, '--trigger-summary', 'Your work assistant asks: when?', '--followup', 'peer']);
+  assert.equal(r.status, 0, r.out);
+  return (JSON.parse(r.out) as { task_id: string }).task_id;
+}
+
+function writeConfig(live: boolean): void {
+  // JSON is valid YAML.
+  writeFileSync(join(HOME, 'config.yaml'), JSON.stringify({
+    workers: [{
+      name: 'aclaude', command: 'node', args: [join(HOME, 'cli.js'), 'aclaude'], check: 'echo ok', check_timeout: 5, priority: 1,
+      rate_limit_patterns: [], input_mode: 'stdin-json', output_format: 'stream-json', state_dir: join(HOME, 'sessions'),
+    }],
+    voice_inbox: { live_delivery: live },
+  }));
+  routingConfig._resetLiveDeliveryCacheForTest();
 }
 
 async function startWork(): Promise<string> {
@@ -172,15 +194,7 @@ describe('a message sent while a helper works, end to end', { skip: process.plat
     clockOffsetMs = 0;
     writeFileSync(join(HOME, 'cli.js'), FAKE_LIVE_CLI);
     writeFileSync(join(HOME, 'secrets.env'), '');
-    // JSON is valid YAML.
-    writeFileSync(join(HOME, 'config.yaml'), JSON.stringify({
-      workers: [{
-        name: 'aclaude', command: 'node', args: [join(HOME, 'cli.js'), 'aclaude'], check: 'echo ok', check_timeout: 5, priority: 1,
-        rate_limit_patterns: [], input_mode: 'stdin-json', output_format: 'stream-json', state_dir: join(HOME, 'sessions'),
-      }],
-      voice_inbox: { live_delivery: true },
-    }));
-    routingConfig._resetLiveDeliveryCacheForTest();
+    writeConfig(true);
     db = openLedger(join(HOME, 'voice-inbox', 'ledger.sqlite'));
     tenantId = upsertTenant(db, { telegramUserId: 1, telegramChatId: 0 }).tenant_id;
     const voiceInboxTaskStates = (ids: readonly string[]) => new Map(ids.map((id) => [id, { state: task(id).state, routedTo: task(id).routed_to }]));
@@ -233,10 +247,15 @@ describe('a message sent while a helper works, end to end', { skip: process.plat
     const dispatch = (await rec()).runState!.dispatchId!;
     assert.deepEqual([task(added).state, task(added).worker_dispatch_id], ['running', dispatch]);
     assert.ok(taken()[1].text.includes('and the March numbers') && taken()[1].text.includes(steerCompose.oneTurnContract([conv, added])), taken()[1].text);
+    assert.ok(taken()[1].text.includes(liveCloseLine(added)), taken()[1].text);
 
+    // A close written before the message came, and a note on the message since.
+    const note = script('task_telemetry.py', ['progress', '--task', added, '--step', 'The March numbers go at the end of the report'], { PA_WORKER_DISPATCH_ID: dispatch });
+    assert.equal(note.status, 0, note.out);
     const alone = complete(['--task', conv, '--summary', 'The February report is ready.', '--short', 'Report ready.'], dispatch);
     assert.notEqual(alone.status, 0, alone.out);
-    assert.ok(alone.out.includes(added), alone.out);
+    assert.ok(alone.out.includes(`--covers ${added}`), alone.out);
+    assert.deepEqual([task(conv).state, task(added).state], ['running', 'running'], 'nothing was written');
     const both = complete(['--task', conv, '--summary', 'The February report and the March numbers are ready.', '--short', 'Both ready.', '--covers', added], dispatch);
     assert.equal(both.status, 0, both.out);
     say('finish');
@@ -310,5 +329,63 @@ describe('a message sent while a helper works, end to end', { skip: process.plat
     await engine._waitForThreadExecutionsForTest();
     assert.ok(TERMINAL.includes(task(fix).state), task(fix).state);
     assert.equal(taken().length, 2, 'delivered once');
+  });
+
+  it("E5 mail from the operator's other assistant joins the running turn, marked as not the operator's word", async () => {
+    const conv = await startWork();
+    const peer = sendPeer(conv);
+    await fu.tick();
+    await waitFor('the helper to take it', () => taken().length === 2);
+    const { text } = taken()[1];
+    assert.ok(text.startsWith(FOLLOWUP_PEER_FRAME) && text.includes(PEER_TEXT), text);
+    assert.ok(!text.includes(FOLLOWUP_REDIRECT_FRAME) && text.includes(steerCompose.oneTurnContract([conv, peer])), text);
+    await waitFor('the work after it', async () => (await rec()).pendingItems?.[0]?.liveActed);
+    await fu.tick();
+    assert.equal(followup(peer).state, 'picked_up');
+    const both = complete(['--task', conv, '--summary', 'The report is ready and the work assistant has its answer.', '--short', 'Both done.', '--covers', peer], (await rec()).runState!.dispatchId!);
+    assert.equal(both.status, 0, both.out);
+    say('finish');
+    await engine._waitForThreadExecutionsForTest();
+    assert.deepEqual([task(conv).state, task(peer).state], ['done', 'done']);
+    assert.equal(new Set(taken().map((t) => t.pid)).size, 1, 'nothing was stopped or started again');
+  });
+
+  for (const [name, live] of [['E6 a helper that does not read it', true], ['E7 a helper that takes no messages', false]] as const) {
+    it(`${name} is never stopped for it: the next turn has it`, async () => {
+      writeConfig(live); // read when the helper starts
+      say('deaf');
+      const conv = await startWork();
+      writeConfig(true);
+      const peer = sendPeer(conv);
+      await fu.tick();
+      assert.equal(followup(peer).state, live ? 'redirecting' : 'queued');
+      for (const ms of [31_000, 45_000, 600_000]) {
+        clockOffsetMs = ms;
+        await fu.tick();
+      }
+      assert.equal(followup(peer).state, live ? 'redirecting' : 'queued');
+      assert.equal(followup(peer).undo_until, null);
+      assert.equal(taken().length, 1);
+      process.kill(taken()[0].pid, 0); // still at work
+      complete(['--task', conv, '--summary', 'The February report is ready.', '--short', 'Report ready.'], (await rec()).runState!.dispatchId!);
+      say('finish');
+      await waitFor('the next turn', () => taken().some((t) => t.text.includes(PEER_TEXT)));
+      const next = taken().find((t) => t.text.includes(PEER_TEXT))!;
+      assert.ok(next.text.includes(FOLLOWUP_PEER_FRAME) && !next.text.includes(FOLLOWUP_REDIRECT_FRAME), next.text);
+      await engine._waitForThreadExecutionsForTest();
+      assert.equal(taken().filter((t) => t.text.includes(PEER_TEXT)).length, 1, 'delivered once');
+      assert.equal(task(conv).state, 'done');
+    });
+  }
+
+  it('E8 the work ended before the engine looked at it: it is an ordinary next turn', async () => {
+    const conv = await startWork();
+    complete(['--task', conv, '--summary', 'The February report is ready.', '--short', 'Report ready.'], (await rec()).runState!.dispatchId!);
+    say('finish');
+    await engine._waitForThreadExecutionsForTest();
+    const peer = sendPeer(conv);
+    await fu.tick();
+    assert.equal(followup(peer).state, 'released');
+    assert.ok(readFileSync(join(HOME, 'voice-inbox', 'route-queue-pwa.jsonl'), 'utf8').includes(peer));
   });
 });

@@ -46,6 +46,7 @@ public final class HandsRulesTest {
     keyMarks();
     keyboardWords();
     longScreen();
+    held();
     System.out.println((failures == 0 ? "PASS" : "FAIL") + " - " + checks + " checks, " + failures + " failed");
     if (failures > 0) System.exit(1);
   }
@@ -131,6 +132,18 @@ public final class HandsRulesTest {
     bench = new Bench(screen(button("Delete", 0, 0, 400, 100, "")), yes(1, "Delete"));
     bench.starts.add(start(APP, yes(1, "Send")));
     check("a new run's lists replace the old", "final".equals(kind(bench.run(press(10, 10, "", names("Delete"))))));
+  }
+
+  /** The time of a hold reaches the phone's long press; 0 says the usual time. */
+  private static void held() {
+    String shop = screen(button("Details", 0, 0, 400, 100, ""));
+    Object[][] cases = {{600, 600}, {null, 0}, {10, 50}, {9000, 3000}};
+    for (Object[] one : cases) {
+      Bench bench = new Bench(shop, none());
+      bench.run(one[0] == null ? press(900, 900, "", names(), "long", true)
+          : press(900, 900, "", names(), "long", true, "held", one[0]));
+      check("held " + one[0] + " reaches longPress as " + one[1], bench.moves.equals(Arrays.asList("long 900 900 " + one[1])));
+    }
   }
 
   private static void enter() {
@@ -726,7 +739,7 @@ public final class HandsRulesTest {
     @Override public boolean offLimits() { return false; }
     @Override public LivePin gate(PhoneSteps.Screen screen) { return null; }
     @Override public String tap(int x, int y, String name) { return made("tap " + x + " " + y); }
-    @Override public String longPress(int x, int y) { return made("long " + x + " " + y); }
+    @Override public String longPress(int x, int y, int ms) { return made("long " + x + " " + y + " " + ms); }
     @Override public String doubleTap(int x, int y) { return made("double " + x + " " + y); }
     @Override public String type(int x, int y, String text, boolean replace) { made("type " + text); return text; }
     @Override public String key(String name) { return made("key " + name); }

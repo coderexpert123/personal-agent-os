@@ -2830,6 +2830,8 @@ def run_create(args: argparse.Namespace) -> None:
 # dispatch) and system resume/queue/switch notes are NOT coverage — see
 # SYSTEM_PROGRESS_STEPS; otherwise a member counts as answered the moment its
 # worker starts and an unanswered question is closed with the anchor's answer.
+# 2026-12-31: for a member that was sent to the running helper (live delivery) no
+# step counts at all, only a declaration: the close can be older than the message.
 # ---------------------------------------------------------------------------
 def newest_turn_marker(conn, task_id: str) -> dict | None:
     """The task's newest turn-group marker payload (a `task.progress` event
@@ -2890,11 +2892,13 @@ SYSTEM_PROGRESS_RETRY_RE = re.compile(
 SYSTEM_PROGRESS_KEYS = ("turn_group", "steer_outcome", "landed", "worker_switch")
 
 
-def member_covered(conn, member_id: str, floor_ts: str | None) -> bool:
+def member_covered(conn, member_id: str, floor_ts: str | None,
+                   declared_only: bool = False) -> bool:
     """Return True iff the member has at least one worker-authored
     `task.progress` event (payload is a JSON object with NONE of the system
     marker keys `turn_group`, `steer_outcome`, `landed`) whose ts is strictly
-    newer than `floor_ts`. The ts comparison is done as ISO strings in the
+    newer than `floor_ts`; with `declared_only` it must be a coverage
+    declaration. The ts comparison is done as ISO strings in the
     ledger's `now_iso()` format (microsecond `+00:00` → `Z`), which is safe
     for lexical comparison because all writers use the same format."""
     if floor_ts is None:
@@ -2916,6 +2920,8 @@ def member_covered(conn, member_id: str, floor_ts: str | None) -> bool:
             continue
         # Skip system marker rows
         if any(k in payload for k in SYSTEM_PROGRESS_KEYS):
+            continue
+        if declared_only and "coverage_declared_by" not in payload:
             continue
         # Skip system lifecycle/resume steps (2026-11-08): not worker answers
         step = payload.get("step")
@@ -2949,9 +2955,12 @@ def record_coverage_declaration(conn, member_id: str, caller_id: str,
                     ensure_ascii=False), now_iso()))
 
 
-def uncovered_refusal(conn, caller_id: str, members: list[str]) -> str:
+def uncovered_refusal(conn, caller_id: str, members: list[str], late: list[str],
+                      declared_only: bool = False, by_name: bool = False) -> str:
     """The refusal naming every still-live member the reply does not cover,
-    with an excerpt of its request, and the exits (declare it or leave it)."""
+    with an excerpt of its request, and the exits (declare it or leave it).
+    `late`: those of them that were sent while the work ran. `declared_only`: a
+    note is a way out for none of them. `by_name`: --covers-all is none either."""
     lines = []
     for member in members:
         text = conn.execute("SELECT request_text FROM tasks WHERE task_id = ?",
@@ -2964,9 +2973,13 @@ def uncovered_refusal(conn, caller_id: str, members: list[str]) -> str:
     return ("batched turn: this reply closes the whole batch, but these messages are "
             f"not covered by it - {'; '.join(lines)}. Nothing was written. Resolve each "
             "one and run task_complete.py again: if your reply answers it, add "
-            f"{ids} (or --covers-all for every message of the batch); if it does NOT, "
-            "add --uncovered <id> so it stays open for its own answer, or answer it "
-            "first with its own task_telemetry.py --step note")
+            f"{ids}{'' if by_name else ' (or --covers-all for every message of the batch)'}; "
+            "if it does NOT, add --uncovered <id> so it stays open for its own answer"
+            + (", or answer it first with its own task_telemetry.py --step note"
+               if len(late) < len(members) and not declared_only else "")
+            + (f". Sent while you were working: {', '.join(late)}. This reply may be older "
+               "than that: check that it takes it in, and write it again if it does not. "
+               "A --step note is not enough there" if late else ""))
 
 
 PARKED_FOLLOWUP_STATES = ("new", "deciding", "decided", "queued", "redirect_waiting")
@@ -2984,6 +2997,21 @@ def _sent_live(conn, tenant_id: str, task_id: str) -> bool:
     except sqlite3.OperationalError:  # a ledger from before v39
         return False
     return row is not None and bool(row[0])
+
+
+def _sent_live_to(conn, tenant_id: str, task_id: str, dispatch_id: str | None) -> bool:
+    """It was sent to this very run while it worked. In a later run it stands in
+    the prompt from the start, so that run's close knows of it."""
+    if dispatch_id is None or not _sent_live(conn, tenant_id, task_id):
+        return False
+    raw = conn.execute(
+        "SELECT live_json FROM followups WHERE tenant_id = ? AND task_id = ?",
+        (tenant_id, task_id),
+    ).fetchone()[0]
+    try:
+        return json.loads(raw).get("dispatch") == dispatch_id
+    except (ValueError, AttributeError):
+        return False
 
 
 def _has_followups_table(conn) -> bool:
@@ -3133,7 +3161,8 @@ def close_turn_members(conn, caller_id: str, covers: list[str] | None = None,
     Coverage (2026-11-09, "it should fail during the reply itself"): a member
     is covered when the worker declared it (`covers` / `covers_all` -> a
     worker-authored coverage marker written here) or already posted a worker
-    step after the turn marker (`member_covered`). A still-live (routed|running)
+    step after the turn marker (`member_covered`); a step does not count for a
+    message sent while the work ran (`_sent_live`). A still-live (routed|running)
     member that is neither covered nor declared in `uncovered_ids` makes the
     WHOLE close fail() - the caller's transaction rolls back, nothing is
     written, and the message names each such member and both exits. A member
@@ -3192,8 +3221,8 @@ def close_turn_members(conn, caller_id: str, covers: list[str] | None = None,
     caller_marker_ts = newest_turn_marker_ts(conn, caller_id)
 
     answered = conn.execute(
-        "SELECT result_summary, result_short, result_structured, suggested_items"
-        " FROM tasks WHERE task_id = ?", (caller_id,)).fetchone()
+        "SELECT result_summary, result_short, result_structured, suggested_items, tenant_id,"
+        " worker_dispatch_id FROM tasks WHERE task_id = ?", (caller_id,)).fetchone()
     if answered is None:
         print(f"DEBUG close_turn_members({caller_id}): no answered row", file=sys.stderr)
         return [], []
@@ -3206,10 +3235,19 @@ def close_turn_members(conn, caller_id: str, covers: list[str] | None = None,
     ]
     members = [m for m in ids if m != caller_id]
     states: dict[str, str] = {}
+    late: set[str] = set()
+    by_name: set[str] = set()  # --covers-all may have been written before these came
+    # The closing message itself came while the work ran: its answer says nothing
+    # about the work, so a step on that work is no coverage either.
+    late_caller = _sent_live(conn, answered["tenant_id"], caller_id)
     for member in members:
-        row = conn.execute("SELECT state FROM tasks WHERE task_id = ?",
+        row = conn.execute("SELECT state, tenant_id FROM tasks WHERE task_id = ?",
                            (member,)).fetchone()
         states[member] = row[0] if row is not None else "missing"
+        if row is not None and _sent_live(conn, row[1], member):
+            late.add(member)
+            if _sent_live_to(conn, row[1], member, answered["worker_dispatch_id"]):
+                by_name.add(member)
 
     # A message another live run works on is that run's to answer: its fresh
     # progress steps are its own work, not coverage by this reply.
@@ -3229,7 +3267,7 @@ def close_turn_members(conn, caller_id: str, covers: list[str] | None = None,
         if (member in declared_uncovered or member in held
                 or states[member] not in ("routed", "running", "failed")):
             continue
-        if member in declared_covers or covers_all:
+        if member in declared_covers or (covers_all and member not in by_name):
             record_coverage_declaration(conn, member, caller_id)
 
     # Phase 2 - decide BEFORE any member write: a live member without coverage
@@ -3240,12 +3278,15 @@ def close_turn_members(conn, caller_id: str, covers: list[str] | None = None,
         member_marker_ts = newest_turn_marker_ts(conn, member)
         floor_ts = member_marker_ts if member_marker_ts is not None else caller_marker_ts
         covered_by_member[member] = (member not in declared_uncovered and member not in held
-                                     and member_covered(conn, member, floor_ts))
+                                     and member_covered(conn, member, floor_ts,
+                                                        declared_only=late_caller or member in late))
         if (states[member] in ("routed", "running") and member not in declared_uncovered
                 and member not in held and not covered_by_member[member]):
             refused.append(member)
     if refused:
-        fail(uncovered_refusal(conn, caller_id, refused))
+        fail(uncovered_refusal(conn, caller_id, refused, [m for m in refused if m in late],
+                               declared_only=late_caller,
+                               by_name=any(m in by_name for m in refused)))
 
     # Phase 3 - writes.
     closed: list[str] = []
@@ -4118,7 +4159,8 @@ def main(argv: list[str] | None = None) -> None:
                              "every message the reply answers")
     parser.add_argument("--covers-all", action="store_true", default=False,
                         help="batched turn only: --covers for EVERY other message of "
-                             "the batch (except those named with --uncovered)")
+                             "the batch, except those named with --uncovered and those "
+                             "sent while you worked: name these with --covers")
     parser.add_argument("--uncovered", action="append", default=None, metavar="TASK_ID",
                         help="batched turn only (repeatable): this reply does NOT answer "
                              "the named message - it is left open, untouched, for its "

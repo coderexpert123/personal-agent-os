@@ -255,6 +255,14 @@ describe('bus wake hooks (SPEC P2) — real spawned scripts', () => {
       assert.equal(existsSync(join(paHome, 'queues', 'registry.json')), false);
     });
 
+    it('mail that the run got as a message (pa:live) is not counted', async () => {
+      const handed = { ...JSON.parse(await readFile(convQueue, 'utf8')), readBy: ['pa:card', 'pa:turn', 'pa:live'] };
+      await writeFile(convQueue, JSON.stringify(handed) + '\n', 'utf8');
+      const later = await runHook(SESSION_START, paHome, { hook_event_name: 'SessionStart', source: 'startup', session_id: 's', cwd: repo }, workerEnv);
+      const step = await runHook(INJECT, paHome, { hook_event_name: 'PostToolUse', session_id: 's', cwd: repo }, { ...workerEnv, PA_HOOK_EVENT: 'PostToolUse' });
+      assert.deepEqual([later.code, later.stdout.trim(), step.code, step.stdout.trim()], [0, '', 0, '']);
+    });
+
     it('a worker without a pin, or with a non-pinned address, is a full no-op', async () => {
       const a = await runHook(SESSION_START, paHome, { hook_event_name: 'SessionStart', session_id: 's', cwd: repo }, { PA_WORKER_DISPATCH_ID: 'd-1' });
       assert.equal(a.stdout.trim(), '');

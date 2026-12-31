@@ -10,7 +10,7 @@ injected into whatever topic the conversation last happened to be routed to
 (topic_resume's mechanism, which has no concept of a voice-inbox
 conversation id at all).
 
-    python create_conversation_task.py --conversation-id vi-x --text "<prompt>" [--origin operator --origin-topic=<chatId>_<threadId>] [--decision-json '<json>'] [--trigger-summary '<plain human sentence>']
+    python create_conversation_task.py --conversation-id vi-x --text "<prompt>" [--origin operator --origin-topic=<chatId>_<threadId>] [--decision-json '<json>'] [--trigger-summary '<plain human sentence>'] [--followup peer]
 
 The INSERT shape mirrors createTask (projects/voice-inbox/src/ledger.ts) —
 never hand-built beyond that mirror — reusing route_task.py's own shared
@@ -19,6 +19,10 @@ it. The new task is routed immediately to the conversation's last-known topic
 via route_task.py itself (a subprocess call, same script the deterministic
 fallback's handleReceived shells out to for a stuck 'received' task), so the
 resumed turn does not sit waiting for the next inbox-topic worker sweep.
+
+With --followup peer (mail from the operator's other assistant while this
+conversation works) it is not routed: it becomes a follow-up, and the server's
+follow-up engine hands it to the working helper or makes it the next turn.
 
 The `orchestration` origin was RETIRED 2026-10-28 (the detached free stack
 waterfall is an internal construct of the operator turn; the user sees ONE
@@ -76,13 +80,15 @@ def mint_task_id() -> str:
 
 def create_conversation_task(conversation_id: str, text: str | None, origin: str = "system",
                              origin_topic: str | None = None, decision_json: str | None = None,
-                             trigger_summary: str | None = None) -> dict:
+                             trigger_summary: str | None = None, followup: str | None = None) -> dict:
     if not CONVERSATION_ID_RE.match(conversation_id):
         return {"ok": False, "error": "conversation_id must match vi-<12 hex>"}
     if origin not in ("operator", "system"):
         return {"ok": False, "error": "origin must be operator or system"}
     if trigger_summary and origin != "system":
         return {"ok": False, "error": "--trigger-summary applies only to --origin system"}
+    if followup is not None and (followup != "peer" or origin != "system"):
+        return {"ok": False, "error": "--followup takes only peer, with --origin system"}
     if origin_topic is not None and origin != "operator":
         return {"ok": False, "error": "--origin-topic requires --origin operator"}
     if origin_topic is not None and (not TOPIC_KEY_RE.match(origin_topic) or origin_topic.startswith("0_")):
@@ -173,6 +179,17 @@ def create_conversation_task(conversation_id: str, text: str | None, origin: str
                 " VALUES (?, ?, ?, 'task.received', NULL, ?, ?)",
                 (tenant_id, task_id, make_ref_id(), json.dumps(received_payload), ts),
             )
+            # Mirrors createFollowup (src/followups.ts). In this transaction: a
+            # task without its row would be placed as an ordinary turn.
+            if followup is not None:
+                conn.execute(
+                    "INSERT INTO followups (task_id, tenant_id, conversation_id, seq, requested, state,"
+                    " version, attempts, created_at, updated_at)"
+                    " SELECT ?, ?, ?, COALESCE(MAX(seq), 0) + 1, ?, 'new', 1, 0, ?, ?"
+                    " FROM followups WHERE tenant_id = ? AND conversation_id = ?",
+                    (task_id, tenant_id, conversation_id, followup, ts, ts, tenant_id, conversation_id),
+                )
+                return {"ok": True, "task_id": task_id, "routed_to": None, "followup": followup}
     finally:
         conn.close()
 
@@ -234,10 +251,14 @@ def main(argv: list[str] | None = None) -> None:
                              "request area while --text stays the worker-facing machine prompt. "
                              "Derive it from the arm's --title/--short/--label, never the raw "
                              "prompt (WP-L, 2026-11-06)")
+    parser.add_argument("--followup", choices=("peer",),
+                        help="with --origin system: leave the message to the follow-up engine "
+                             "instead of routing it. 'peer' = mail from the operator's other "
+                             "assistant; it never stops the work it arrives in")
     args = parser.parse_args(argv)
 
     result = create_conversation_task(args.conversation_id, args.text, args.origin, args.origin_topic,
-                                      args.decision_json, args.trigger_summary)
+                                      args.decision_json, args.trigger_summary, args.followup)
     print(json.dumps(result))
     sys.exit(0 if result.get("ok") else 1)
 

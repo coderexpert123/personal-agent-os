@@ -364,6 +364,9 @@ def _touch_testlock_beat(data: dict, self_addr: str) -> None:
 
 
 def _emit(hook_event: str, context: str, limit: int = MAX_CONTEXT_CHARS) -> None:
+    if hook_event == 'PreInvocation':  # agy: before every model call
+        print(json.dumps({'injectSteps': [{'systemMessage': {'systemMessage': context[:limit]}}]}))
+        return
     print(json.dumps({
         'hookSpecificOutput': {
             'hookEventName': hook_event,
@@ -397,16 +400,16 @@ def _observe(data: dict, self_addr: str) -> None:
 
 def _worker_turn_count(data: dict) -> None:
     """A PA worker turn pinned to a conversation/lane queue hears its unread
-    count at tool boundaries only (UserPromptSubmit, PostToolUse). Unread means
-    readBy lacks the pinned address. No registration, no cursor, no observation,
-    and Stop does nothing — workers never arm the wake."""
+    count at tool boundaries only (UserPromptSubmit, PostToolUse, agy's
+    PreInvocation). Unread means readBy lacks the pinned address. No
+    registration, no cursor, no observation, and Stop does nothing — workers never arm the wake."""
     pinned = bc.pinned_turn_address()
     if not pinned:
         return
     hook_event = os.environ.get('PA_HOOK_EVENT') or data.get('hook_event_name', '')
-    if hook_event not in ('UserPromptSubmit', 'PostToolUse'):
+    if hook_event not in ('UserPromptSubmit', 'PostToolUse', 'PreInvocation'):
         return
-    n = sum(1 for e in bc.read_queue(pinned) if bc.is_unread(e, pinned))
+    n = sum(1 for e in bc.read_queue(pinned) if bc.counts(e, pinned))
     if n:
         _emit(hook_event, f'[pa bus] {n} pending message(s) for {pinned}. Use bus_inbox (MCP) or `pa bus inbox {pinned}` (CLI) to read. Protocol: bus.md.')
 

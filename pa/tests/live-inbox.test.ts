@@ -327,6 +327,15 @@ describe('the lane record knows what a running helper read', () => {
     assert.deepEqual(joined, [T2]);
   });
 
+  it('L15 a lock that cannot be removed: the sender gives up instead of waiting for ever', () => {
+    const base = join(home, 'worker-runs', 'locked');
+    mkdirSync(join(home, 'worker-runs'), { recursive: true });
+    writeFileSync(base + '.inbox', '');
+    writeFileSync(base + '.inbox.lock', ''); // a file: rmdir fails
+    const code = 'console.log(require(' + JSON.stringify(join(__dirname, '..', 'src', 'lib', 'live-inbox.js')) + ").sendLiveMessage('locked', { id: 'm', text: 't' }).status)";
+    assert.equal(execFileSync(process.execPath, ['-e', code], { encoding: 'utf8', timeout: 20_000 }).trim(), 'unsupported');
+  });
+
   it('L13 with the switch off no run listens', async () => {
     let listens: unknown = 'unset';
     await drive(false, async (_p, o) => { listens = o.onLiveReceipt; return { success: true, output: 'ok' }; });

@@ -1,5 +1,9 @@
 package com.personalagentos.voiceinbox;
 
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.util.Locale;
 
 /**
@@ -18,6 +22,21 @@ public final class TouchBackupPolicy {
   };
 
   private TouchBackupPolicy() {}
+
+  /**
+   * What a finger request that failed means: "no-link" only when it certainly never left (no connection, no address).
+   * Anything else may have reached the computer, so it is "unsure" and the press is not made again.
+   */
+  public static String fingerFailed(Exception e) {
+    if (e instanceof ConnectException || e instanceof UnknownHostException || e instanceof NoRouteToHostException) return "no-link";
+    String said = e.getMessage() == null ? "" : e.getMessage().toLowerCase(Locale.ROOT);
+    // Connecting and reading time out with the same class; only the words tell them apart.
+    if (e instanceof SocketTimeoutException && (said.contains("failed to connect") || said.contains("connect timed out"))) return "no-link";
+    if (e instanceof IllegalStateException && said.contains("has no origin")) return "no-link";
+    // The computer refused the request itself, so it sent the phone nothing.
+    if (said.matches("http 4\\d\\d")) return "no-link";
+    return "unsure";
+  }
 
   /** Whether the front screen is one the backup touch may act on. */
   public static boolean allowed(String frontPackage) {

@@ -163,7 +163,10 @@ export async function resumeVoiceInboxConversation(
   conversationId: string,
   prompt: string,
   deps?: ReminderResumeDrainDeps,
-  triggerSummary?: string
+  triggerSummary?: string,
+  /** 'peer': the conversation is at work; its helper gets the message, or the
+   *  next turn does (the script's --followup). */
+  followup?: 'peer'
 ): Promise<boolean> {
   const repoRoot = await repoRootFromModule(__filename);
   const script =
@@ -182,6 +185,7 @@ export async function resumeVoiceInboxConversation(
       // summary rides to the writer, which stamps it on the task.received
       // payload — the machine prompt stays the worker-facing request text.
       ...(triggerSummary ? ['--trigger-summary', triggerSummary] : []),
+      ...(followup !== undefined ? ['--followup', followup] : []),
     ], { cwd: repoRoot, timeout: CREATE_CONVERSATION_TASK_TIMEOUT_MS, windowsHide: true, encoding: 'utf8' });
     const result = tryParseScriptResult(stdout);
     if (!result || result.ok !== true || typeof result.task_id !== 'string') {

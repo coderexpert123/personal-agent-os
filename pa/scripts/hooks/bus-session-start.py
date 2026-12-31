@@ -396,7 +396,7 @@ def main() -> None:
         # pinned to a conversation/lane queue only hears its unread count.
         pinned = bc.pinned_turn_address()
         if pinned:
-            n = sum(1 for e in bc.read_queue(pinned) if bc.is_unread(e, pinned))
+            n = sum(1 for e in bc.read_queue(pinned) if bc.counts(e, pinned))
             if n > 0:
                 print(json.dumps({
                     'hookSpecificOutput': {

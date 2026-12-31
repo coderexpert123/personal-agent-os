@@ -17,8 +17,10 @@ import { parseLive } from './followup-live.js';
  *  answer: "Work on this instead" (the message should have been work) and
  *  "Not happy with the answer" (the answer fell short). No brain pick: the
  *  running work is redirected at once (operator-decided, no undo window), each
- *  with its own framing; with nothing running it is the next turn. */
-export type FollowupRequested = 'auto' | 'queue' | 'redirect' | 'ask' | 'answer' | 'work' | 'work_now' | 'redo_now';
+ *  with its own framing; with nothing running it is the next turn.
+ *  `peer` (2026-12-31) is mail from another assistant, written by
+ *  create_conversation_task.py: added to the running work, never a stop. */
+export type FollowupRequested = 'auto' | 'queue' | 'redirect' | 'ask' | 'answer' | 'work' | 'work_now' | 'redo_now' | 'peer';
 export type FollowupKind = 'queue' | 'redirect' | 'ask' | 'answer';
 /** What a redirect asks of the running work (live delivery, 2026-12-31). NULL =
  *  not known, handled as 'change'. */

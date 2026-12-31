@@ -36,6 +36,8 @@ export interface FollowUpInput {
   triggerSummary?: string;
   mode: FollowUpMode;
   quiet?: boolean;
+  /** Mail for a conversation that is at work (`run` with `originTask` only). */
+  followup?: 'peer';
 }
 
 export type FollowUpResult =
@@ -48,7 +50,7 @@ export type FollowUpResult =
 
 export interface FollowUpDeps {
   deliverFn?: (input: DeliverOpts) => Promise<DeliveryResult>;
-  resumeFn?: (conversationId: string, prompt: string, deps?: undefined, triggerSummary?: string) => Promise<boolean>;
+  resumeFn?: (conversationId: string, prompt: string, deps?: undefined, triggerSummary?: string, followup?: 'peer') => Promise<boolean>;
 }
 
 /** Stable per-content dedup key: the same follow-up for the same lane inside
@@ -93,7 +95,8 @@ export async function deliverFollowUp(input: FollowUpInput, deps?: FollowUpDeps)
     const dedupKey = followUpDedupKey(input.key, input.title, input.prompt);
 
     if (input.mode === 'run' && input.originTask !== undefined) {
-      const ok = await resumeFn(input.originTask, input.prompt, undefined, input.triggerSummary ?? input.title);
+      const atWork = input.followup !== undefined ? [input.followup] as const : [];
+      const ok = await resumeFn(input.originTask, input.prompt, undefined, input.triggerSummary ?? input.title, ...atWork);
       return ok
         ? { status: 'started', conversationId: input.originTask }
         : { status: 'turn-failed', conversationId: input.originTask };

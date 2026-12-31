@@ -20,7 +20,10 @@ import { defaultLiveDeps, handleVoiceLiveRoute } from '../live-mode-route.js';
 import { aboutNotes, captionLine, cardBody, claimsUndone, joinDos, keepPanel, panelSays, parsePanel, parsePanelDos, PANEL_MARK, titleOf, type LiveCard, type LivePanelOpen } from '../live-panels.js';
 import { cleanSvg, flowLayout, pictureOf, tableLayout, textWidth, wrap, type FlowLayout } from '../live-visual.js';
 import { MASTER_STABLE } from '../live-master.js';
-import { openLedger, upsertTenant } from '../ledger.js';
+import { openLedger, transitionTask, upsertTenant } from '../ledger.js';
+import { createRouter, type RouteDeps } from '../routes.js';
+import { createSession } from '../identity.js';
+import { noteLines } from '../live-panels.js';
 
 const APPS = [{ label: 'WhatsApp', package: 'com.whatsapp' }];
 const LONG = 'The three cheapest cabs right now are Uber at 240 rupees, Ola at 265 rupees and Rapido at 190 rupees for the same trip to the airport.';
@@ -758,5 +761,107 @@ describe('floating notes: the weather of the place that was asked', () => {
   });
   it('the planner is told to name a town', () => {
     assert.match(TALK_STABLE, /"place": "<only for weather: the town, for a state or region its main town \(Panjim for Goa\)>"/);
+  });
+});
+
+describe('floating notes: a stored answer shows no raw markdown', () => {
+  const MD = '### Manchester United\n\n| Date | Match | UK |\n|---|---|---|\n| Sat 2 Jan | **Brighton v Man Utd** | 12:30 |';
+  const PLAIN = '**Manchester United**\n\n**Date / Match / UK**\n- Sat 2 Jan, **Brighton v Man Utd**, 12:30';
+  const gives = (from: string, to: string): void => assert.equal(noteLines(from), to, JSON.stringify(from));
+
+  it('turns a heading and a table into bold lines and a list', () => gives(MD, PLAIN));
+
+  it('takes a heading of 1 to 6 marks, without the bold already in it', () => {
+    for (let n = 1; n <= 6; n++) gives('#'.repeat(n) + ' Title', '**Title**');
+    gives('### **Hello** [world](https://a.example)', '**Hello world**');
+    gives('#hashtag and #', '#hashtag and #');
+  });
+
+  it('knows a table by the line of dashes directly under it, with as many cells', () => {
+    gives('| A | B |\n| --- | :---: |\n| 1 | 2 |', '**A / B**\n- 1, 2');
+    gives('A | B\n--|--\n1 | 2\n\nafter', '**A / B**\n- 1, 2\n\nafter');
+    gives('| A | | C |\n|---|---|---|\n| 1 |  | 3 |\n| | | |', '**A / C**\n- 1, –, 3');
+    gives('| Bill | Due | Paid |\n|---|---|---|\n| Gas |  | 900 |', '**Bill / Due / Paid**\n- Gas, –, 900');
+    gives('| a | b |\n\n|---|---|', '| a | b |\n\n|---|---|');
+    gives('| a | b |\n|---|', '| a | b |\n|---|');
+    gives('| a | b |\n|c | d |', '| a | b |\n|c | d |');
+  });
+
+  it('keeps a written bar, bold in a cell, and a backslash that is no bar', () => {
+    gives('| A | B |\n|---|---|\n| a \\| b | c\\dir |\n| **x | **y** |', '**A / B**\n- a | b, c\\dir\n- x, **y**');
+  });
+
+  it('cleans cells, headings and quotes as other lines', () => {
+    gives('| [A](u) | B |\n|---|---|\n| `one` | [two](https://a.example/x) |', '**A / B**\n- one, two');
+    gives('## The `x` call', '**The x call**');
+    gives('> see [here](u)\n>> * ## no\n> ## Head', 'see here\n- ## no\n**Head**');
+  });
+
+  it('keeps the words of a link, a picture and a code span', () => {
+    gives('see [the page](https://en.wikipedia.org/wiki/Mercury_(planet)) now', 'see the page now');
+    gives('![a map](https://a.example/m.png)', 'a map');
+    gives('[`npm`](u) and `[not](a-link)`', 'npm and [not](a-link)');
+  });
+
+  it('makes list marks a dash, and takes bold at the start for no list', () => {
+    gives('* one\n+ two\n  * three', '- one\n- two\n  - three');
+    gives('**bold** first\n* **bold** item', '**bold** first\n- **bold** item');
+  });
+
+  it('drops a rule written with blanks between its signs', () => {
+    gives('a\n* * *\n- - -\n  _ _ _\nb', 'a\nb');
+  });
+
+  it('keeps leading blanks, drops a rule of dashes, and leaves the rest', () => {
+    gives('   indented words\n---\n***\n___\n- a\n1. b', '   indented words\n***\n___\n- a\n1. b');
+  });
+
+  it('keeps fenced lines as they are, without the fences', () => {
+    gives('```js\n# no\n| a | b |\n|---|---|\n* x\n```\n# yes', '# no\n| a | b |\n|---|---|\n* x\n**yes**');
+    gives('~~~\n```\n~~~', '```');
+  });
+
+  it('takes no time on long runs of signs', () => {
+    // Large enough that reading to the end once for each sign takes many seconds.
+    const many = 1_000_000;
+    for (const text of ['|'.repeat(many), '['.repeat(many), '`'.repeat(many), '[a]('.repeat(many / 4), '['.repeat(many / 2) + '](', '#'.repeat(many) + ' x', ' '.repeat(many) + 'x\u2028',
+      '>'.repeat(many), '|'.repeat(many) + '\n' + '|'.repeat(many), '**'.repeat(many / 2), '`'.repeat(many) + '\nx']) {
+      const began = Date.now();
+      noteLines(text);
+      assert.ok(Date.now() - began < 2_000, text.slice(0, 8) + ' took ' + (Date.now() - began) + ' ms');
+    }
+  });
+
+  it('the router gives the app the cleaned text for its note, and the short text as it is', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vi-note-lines-'));
+    const db = openLedger(join(dir, 'ledger.sqlite'));
+    try {
+      const deps: RouteDeps = {
+        db, config: { port: 8787, inboxTopic: '-1001234567890_1040', sessionTtlHours: 168, pairingTtlMinutes: 10 }, repoRoot: '/repo',
+        pairingCodesPath: join(dir, 'pairing-codes.json'), routeQueuePath: join(dir, 'route-queue.jsonl'),
+        topicNamesPath: join(dir, 'topic-names.json'), answersDir: join(dir, 'answers'), filesDir: join(dir, 'files'),
+      };
+      const tenant = upsertTenant(db, { telegramUserId: 515151, telegramChatId: -1001234567890, displayName: 'Op' }).tenant_id;
+      db.prepare("UPDATE tenants SET role = 'operator' WHERE tenant_id = ?").run(tenant);
+      const { token } = createSession(db, tenant, 168);
+      const handle = createRouter(deps);
+      const post = async (path: string, body: unknown) => (await handle({
+        method: 'POST', pathname: '/api/v1/voice-live/' + path, query: new URLSearchParams(),
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(body)),
+      })).body as Record<string, any>;
+      const session = fresh();
+      await post('give', { session, goal: 'list the matches', text: 'list the matches' });
+      const { task_id: id } = db.prepare('SELECT task_id FROM tasks WHERE tenant_id = ?').get(tenant) as { task_id: string };
+      transitionTask(db, tenant, id, 'routed', { eventKind: 'task.routed', routedTo: '0_5' });
+      transitionTask(db, tenant, id, 'running', { eventKind: 'task.progress', eventSummary: 'working' });
+      transitionTask(db, tenant, id, 'done', { eventKind: 'task.completed', eventPayload: {}, resultSummary: MD });
+      // With the profile's name the route only looks for news: no model is started or kept warm for it.
+      const got = await post('news', { session, named: 'Personal', panels: true, panels_open: [] });
+      assert.equal(got.panel?.text, PLAIN, JSON.stringify(got));
+      assert.match(got.show, /\| Date \|/);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

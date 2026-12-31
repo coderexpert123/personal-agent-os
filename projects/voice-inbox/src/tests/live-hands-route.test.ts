@@ -124,7 +124,8 @@ function rig(o: { think?: string[]; hands?: string[]; sort?: Record<string, unkn
 
 describe('quick hands through the live-mode route', () => {
   it('cleans the flag', () => {
-    assert.deepEqual(cleanHands({ v: 1, lacks: ['hold', 'wings', 'fast_place'] }), { v: 1, lacks: ['hold', 'fast_place'] });
+    // 'held' is added for a phone that does not say holds: true.
+    assert.deepEqual(cleanHands({ v: 1, lacks: ['hold', 'wings', 'fast_place'] }), { v: 1, lacks: ['hold', 'fast_place', 'held'] });
     assert.deepEqual(cleanHands({ v: 1 }), { v: 1, lacks: [] });
     for (const raw of [undefined, null, true, { v: 2, lacks: [] }, []]) assert.equal(cleanHands(raw), undefined);
   });

@@ -1,7 +1,7 @@
 /** Quick hands: what crosses between an app, this server and the engine. The apps' sides are mac/live_mac.py and HandsChannel.java. */
 
 /** What an app may say it cannot do: keep a key or button down, give a picture quickly, touch a free point quickly. */
-export const HANDS_LACKS = ['hold', 'fast_picture', 'fast_place'] as const;
+export const HANDS_LACKS = ['hold', 'fast_picture', 'fast_place', 'held'] as const;
 export type HandsLack = (typeof HANDS_LACKS)[number];
 
 export const HANDS = {
@@ -92,8 +92,8 @@ export interface HandsArgs {
   elements: Record<string, never>;
   /** box: only this part, in screen pixels; the answer's left, top, w and h say what was taken, wide and high how large the picture is. */
   picture: { longest: number; png: boolean; box?: HandsBox };
-  /** label: only when an item so named is at this place now. */
-  press: { x: number; y: number; label?: string; times?: 1 | 2; long?: true; names?: string[] };
+  /** label: only when an item so named is at this place now. held: only with long, the milliseconds the finger stays down (50..3000) instead of the usual time. */
+  press: { x: number; y: number; label?: string; times?: 1 | 2; long?: true; held?: number; names?: string[] };
   /** Without x and y: into the field that has the keys. replace: in place of what the field holds. */
   type: { x?: number; y?: number; label?: string; text: string; replace: boolean; names?: string[] };
   key: { keys: string; names?: string[] } & HandsKeys;

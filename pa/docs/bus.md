@@ -216,7 +216,7 @@ Each address has a primary arm. The remaining arms are fallbacks, checked in a f
 | **drain, forward** | Base mail while sessions are live | Base-queue envelopes are re-appended to every live `base#n` child and acked |
 | **drain, spawn** | `other`-kind addresses registered with the `spawn` capability | A worker is started with the mailbox as its prompt. No other address ever spawns |
 | **ACP** | Live bus-launched session | `session/prompt` steers and `session/cancel` aborts |
-| **hooks, other CLIs** | Human-started headed TUI | Devin injects on `PreToolUse` and `Stop`. agy is wired but its binary never dispatches the hooks (see the wiring list). Gemini CLI is deprecated |
+| **hooks, other CLIs** | Human-started headed TUI | Devin injects on `PreToolUse` and `Stop`. agy workers pa starts get the count before each model call; agy sessions a person starts run no bus hook (see the wiring list). Gemini CLI is deprecated |
 | **inject** | Registered opencode session with a live local server | The bus-deliver job POSTs to `/session/{id}/prompt_async`, then stamps `readBy` and delivered |
 | **bus_wait** | Session expecting a reply | `fs.watch` on the queue file inside the MCP process wakes it instantly |
 | **toast** | Idle headed session, human present | The existing `attention.ts` toast. It is an attention signal, not a second transport |
@@ -278,6 +278,8 @@ The id is also ring-recorded in the cursor's `delivered` list as backup dedup ag
 
 The `bus-deliver` job delivers each unread envelope of a `conversation` or `lane` queue as one card, at most 3 per address per sweep. The card body is the message text up to `BUS_CARD_BODY_CHARS` (2000) characters, then the message id, the sender and `pa bus inbox <addr>`. After a confirmed delivery the job stamps `pa:card` (`BUS_CARD_READER`) into `readBy`. The arm never spawns a worker. It starts a turn only for mail from the operator's other profile (see Messaging the other profile).
 
+With `voice_inbox.live_delivery` on, a message that another session of this install sent with `pa bus send` also goes, right after its card, into the run at work in that conversation, if the run takes messages (`joinLocalRun`). This is decided once per message, within the streak, hourly (all local mail together) and repeat bounds of a turn, and any other message stays a card. The stamp `pa:live` keeps it out of the hooks' count; it stays unread for the address, so a run that waits for it on the bus still gets it.
+
 Mail from a peer that is not a turn peer is another person's mail. It is carded under the skill `pa-bus-member`, which the card writer keeps, and it starts no turn. The subject is `Message from <Profile>'s assistant`, and the body is the message text and `(Ref <id>)`, with no sender address and no command. When that card is refused while the card door still works, a fixed held notice with none of the message text is carded in its place and the envelope is stamped, so it does not block later mail.
 
 ## Scripts, the daemon and the ownership boundary
@@ -299,7 +301,9 @@ The command uses the one unseen-mail definition (`unseenBusMessages`, shared wit
 ### The `bus-deliver` daemon
 
 A declared maintenance job (`pa/src/lib/maintenance/jobs/bus-deliver.ts`;
-`everyMs` 30 000 — the effective cadence is the catchup lane tick, ~60 s)
+`everyMs` 30 000 — the effective cadence is the catchup lane tick, ~60 s;
+with live delivery on it also runs right after mail for a local conversation,
+or from a personal or work peer, lands, see The fence)
 that injects queued mail into registry rows carrying `inject` +
 `nativeSessionId` + worker `opencode` via `POST
 /session/{id}/prompt_async` (preamble + body), stamping readBy +
@@ -504,7 +508,7 @@ The receiver `pa/scripts/bus-receiver.sh` is the forced command on the peer's au
 
 ### The fence
 
-The ingest gate runs the `bus-ingest` maintenance job every 30 s when the maintenance service is running. For each spooled file it applies these checks in order. The first failure refuses the envelope, quarantines it under `<PA_HOME>/bus/quarantine/` and queues a refused receipt. Quarantined files are never shown to a session.
+The ingest gate runs the `bus-ingest` maintenance job every 30 s when the maintenance service is running (in practice every 60 s, the job loop's own turn). With `voice_inbox.live_delivery` on, mail from a personal or work peer does not wait for that. The job loop watches those spool folders and runs `bus-ingest`, then `bus-deliver`, as soon as a file lands (`pa/src/lib/bus-arrival.ts`). It watches the queue folder in the same way for new `conv:` mail. The receiving install needs the switch, the sender needs nothing. For each spooled file it applies these checks in order. The first failure refuses the envelope, quarantines it under `<PA_HOME>/bus/quarantine/` and queues a refused receipt. Quarantined files are never shown to a session.
 
 Quarantine writes are capped at 60 files per peer per rolling hour. Past the cap a refusal is still recorded in the ledger, answered with a receipt and paged, and only the stored copy is dropped. From a family profile the refusal itself is then dropped too, unrecorded and unanswered, with one error in the log. One pass takes at most 500 files from a peer. An id that another peer already used is refused as `bad-shape`.
 
@@ -723,9 +727,9 @@ The send codes of the Sending table apply too.
 | `version` | `1` |
 | `rows[]` | One link: `peer` (machine), `local` (conversation id), `remote` (the peer's address, empty while pending), `openedBy`, `lastIn`, `recentOut` (the last 8 ids sent), `lastActive` |
 | `convs{}` | Per conversation: `streak` (automatic turns) and `since` (when counting started) |
-| `events[]` | Turns started and conversations opened in the last hour: `at`, `peer`, `local`, `kind` (`turn` or `mint`), `key` |
+| `events[]` | Turns started and conversations opened in the last hour: `at`, `peer` (`(local)` for mail of this install), `local`, `kind` (`turn` or `mint`), `key` |
 
-Every write prunes rows idle for 30 days, events older than an hour, and `convs` entries that no longer have a row. A missing file reads as empty. A file that does not parse is renamed to `pairs.json.corrupt-<ms>` and the record starts empty, so conversation mail is refused until pairings form again.
+Every write prunes rows idle for 30 days, events older than an hour, and `convs` entries without a row whose count began over 30 days ago. A missing file reads as empty. A file that does not parse is renamed to `pairs.json.corrupt-<ms>` and the record starts empty, so conversation mail is refused until pairings form again.
 
 ### The gate's pairing check
 
@@ -743,10 +747,12 @@ Lane mail without `fresh` goes straight to the conversation already paired with 
 1. For lane mail, it first checks the hourly caps. Over a cap, the message waits in the lane without a card.
 2. It delivers the card and stamps `pa:card`.
 3. For lane mail, the card opens a new conversation. The arm records the pairing and the opening. A card that reports no conversation gets no turn.
-4. It checks the bounds below. A conversation also has to be idle. No task may be in `received`, `transcribing`, `routed` or `running` with a change in the last 24 hours, and no task may wait in `awaiting_input` at all.
+4. It checks the bounds below. A conversation also has to be idle. No task may be in `received`, `transcribing`, `routed` or `running` with a change in the last 24 hours, and no task may wait in `awaiting_input` at all. With `voice_inbox.live_delivery` on there is one exception: a conversation at work, no question open, whose running helper takes messages.
 5. It stamps `pa:turn`, then starts the turn through `deliverFollowUp`. A turn therefore starts at most once, and a failed start pages the operator.
 
 At most one turn starts per conversation per sweep, oldest message first. The idle rule keeps a peer message from cancelling a question the conversation is waiting on its operator to answer.
+
+In the exception, the message becomes part of the running turn, marked as not the operator's word (`create_conversation_task.py --followup peer`). It never stops the work: if the helper cannot take it after all, it is the next turn. It counts against every bound below like a turn.
 
 | Bound | Value | When reached |
 |---|---|---|
@@ -860,29 +866,10 @@ PA_HOOK_EVENT/PA_WORKER stamps, dispatch/MCP/brain parity, smoke test) is
 `docs/cli-onboarding.md`.
 
 - Claude Code — user-level `~/.claude/settings.json` through the launcher (table above). Claude stamps `hook_event_name` in every payload, so event detection needs no env stamp. The same `PostToolUse` fire appends an awareness observation for edit tools (`docs/awareness-publication.md`). Installed this way, the checkout's project settings carry no bus entry, so each hook fires once. Where the install has not run, only the older project-level wiring in the checkout applies.
-- Antigravity CLI (agy) — `~/.gemini/antigravity-cli/hooks.json`:
-  `SessionStart` → `bus-session-start.py`; `PostToolUse` (matcher
-  `run_command|write_file|edit_file|replace`) + `Stop` (turn end) +
-  `SessionEnd` (session close) → `bus-inject-claude.py`. Commands stamp
-  `PA_WORKER=agy` + `PA_HOOK_EVENT=<event>` explicitly — agy payloads do
-  NOT carry `hook_event_name` (absent from the agy.exe 1.2.4 binary).
+- Antigravity CLI (agy), workers pa starts: `pa/scripts/agy-live/.agents/hooks.json`, which `agy-pool-router.js` adds to one run with `--add-dir` while live delivery is on. `PreInvocation` (before every model call) → `bus-inject-claude.py` through `pa-hook.sh`. agy ignores `additionalContext`; it reads `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}`.
+- Antigravity CLI (agy), sessions a person starts: no bus hook runs (checked 2026-12-31, agy 1.6.7), so delivery is the drain and `bus_wait`. `~/.gemini/antigravity-cli/hooks.json` is loaded (`loaded N named hooks` with `--log-file`), but no turn runs it.
 
-  **KNOWN GAP (verified 2026-09-17, agy 1.2.4):** the binary loads
-  hooks.json (`loaded N named hooks` in `--log-file` output) but no
-  command hook was ever observed dispatching — SessionStart, PreToolUse,
-  PostToolUse, Stop, and SessionEnd all stayed inert across four live
-  sessions including a real model turn and a clean shutdown (probe hooks
-  writing marker files never fired). Likely experiment-gated or wired to
-  a dispatch path the CLI doesn't exercise (the enum exists:
-  HOOK_STOP/HOOK_ON_SESSION_*/HOOK_PRE/POST_TOOL). Keep the wiring —
-  delivery falls back to drain/`bus_wait` until agy dispatch activates.
-
-  agy's `PostToolUse` entry carries NO matcher (match-all) on purpose —
-  agy's real tool names are unverified, and a guessed matcher would
-  silently miss once dispatch activates. Real host image exists
-  (`agy.exe`, now in `HOST_IMAGES`). The same `PostToolUse` fire would append
-  an awareness observation for edit tools (`docs/awareness-publication.md`) —
-  inert today for the same reason the rest of agy's dispatch is.
+  Turns read `~/.gemini/config/hooks.json` and the `.agents/hooks.json` of each workspace folder. There `SessionStart`, `PreInvocation` and `Stop` list the handlers directly; only tool events wrap them in `hooks`. One wrong entry makes agy drop the whole file (`Failed to parse hooks file`). The payload is camelCase and names its event (`hookEventName`).
 - kgzclaude / kgqclaude (and the manual kgclaude) — share Claude Code's
   `.claude/settings.json` wiring verbatim (each IS claude.exe under a
   wrapper; no separate hook install). Provider identity comes from the

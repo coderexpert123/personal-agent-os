@@ -257,6 +257,79 @@ export function panelLines(open: LivePanelOpen[]): string {
   ].filter((line) => line !== '').join('\n');
 }
 
+// --- Turning a stored answer into note lines -------------------------------------------------
+
+// A code span, or a link or picture: its words, then an address that may hold one pair of brackets. Each part ends at the next
+// bracket, backtick or blank, so no start reads far ahead a second time.
+const INLINE = /`([^`]*)`|!?\[([^[\]]*)\]\((?:[^()\s]|\([^()\s]*\))*\)/g;
+const inline = (text: string): string => text.replace(INLINE, (_all: string, code: string | undefined, words: string) => code ?? inline(words));
+
+/** The cells of one line of a pipe table; \| is a bar in the words. */
+function rowCells(row: string): string[] {
+  const cells = row.trim().split(/(?<!\\)\|/);
+  if (cells.length > 1 && cells[0] === '') cells.shift();
+  if (cells.length > 1 && cells[cells.length - 1] === '') cells.pop();
+  return cells.map((one) => one.replaceAll('\\|', '|').trim());
+}
+
+/** A cell's words; a ** without a partner would make its neighbours bold, so it goes. */
+function cellWords(cell: string): string {
+  const words = inline(cell), last = words.lastIndexOf('**');
+  return (words.split('**').length - 1) % 2 ? words.slice(0, last) + words.slice(last + 2) : words;
+}
+
+/** A line that is no part of a table or a fence. */
+function plainLine(body: string): string {
+  const heading = /^#{1,6}[ \t]+/.exec(body);
+  if (heading) {
+    const words = inline(body.slice(heading[0].length)).replaceAll('**', '').trim();
+    return words ? '**' + words + '**' : '';
+  }
+  const bullet = /^[*+][ \t]+/.exec(body);
+  return bullet ? '- ' + inline(body.slice(bullet[0].length)) : inline(body);
+}
+
+/** A stored markdown answer as the app's note can show it: it draws only "- ", "1. " and **bold**. Linear; never throws. */
+export function noteLines(markdown: string): string {
+  const lines = markdown.split('\n');
+  const out: string[] = [];
+  let fence = '';
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!, body = line.trimStart(), lead = line.slice(0, line.length - body.length);
+    if (fence) {
+      const end = body.trimEnd();
+      if (end.length >= fence.length && end === fence[0]!.repeat(end.length)) fence = '';
+      else out.push(line);
+      continue;
+    }
+    const opens = /^(?:(`{3,})[^`]*$|(~{3,}))/.exec(body.trimEnd());
+    if (opens) { fence = opens[1] ?? opens[2]!; continue; }
+    if (/^(?:---|\* \* \*|- - -|_ _ _)$/.test(body.trimEnd())) continue;
+    if (body.startsWith('>')) { out.push(lead + plainLine(body.replace(/^(?:>[ \t]*)+/, ''))); continue; }
+    // A table: a line with a bar, directly over a line of dashes with as many cells.
+    const under = lines[i + 1];
+    if (body.includes('|') && under?.includes('|')) {
+      const head = rowCells(body), rule = rowCells(under);
+      if (rule.length === head.length && rule.every((one) => /^:?-+:?$/.test(one))) {
+        const names = head.map((one) => cellWords(one).replaceAll('**', '')).filter(Boolean);
+        if (names.length) out.push(lead + '**' + names.join(' / ') + '**');
+        const barred = body.startsWith('|');
+        for (i += 2; i < lines.length; i++) {
+          const row = lines[i]!.trim();
+          if (barred ? !row.startsWith('|') : !row.includes('|')) break;
+          const cells = rowCells(row).map(cellWords);
+          // An empty cell keeps its place, so that a column is still told from the next one.
+          if (cells.some(Boolean)) out.push(lead + '- ' + cells.map((one) => one || '–').join(', '));
+        }
+        i--;
+        continue;
+      }
+    }
+    out.push(lead + plainLine(body));
+  }
+  return out.join('\n');
+}
+
 // --- Keeping ----------------------------------------------------------------------------------
 
 /** Makes one card in the inbox; origin: the card it joins. null when none was made. */

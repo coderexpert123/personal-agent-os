@@ -1062,7 +1062,7 @@ serial.
 anything else is `400`, and `intent` without `continues` is `400`. Absent: a legacy `steer`
 field maps `queue → queue`, `interrupt → redirect`, else `auto`.
 
-**Tables (ONE writer, `src/followups.ts`).** `followups` — one row per follow-up task
+**Tables (ONE writer, `src/followups.ts`; `create_conversation_task.py --followup peer` inserts its one row).** `followups` — one row per follow-up task
 (`task_id` PK): `seq` (send order in the conversation), `requested` (the pick), `kind`
 (`queue | redirect | ask | answer`), `decided_by` (`operator | brain | fallback`), `rung`,
 `confidence` (recorded, never thresholded), `reason` (≤ 4 plain words), `state`, `version`,
@@ -1133,7 +1133,9 @@ not wired does the engine refire one itself, after 15 s with no executor. A disp
 | `change` | the brain; a Redirect pick or tap; NULL | sent; stopped when unread for 30 s, or read and followed by no work for 3 minutes. An automatic one gets the undo window first |
 | `stop` | the brain; "Stop the work and do this" | stops at once, no undo window |
 
-A helper that takes no messages, a message that picks another model than the running turn has, or the switch off, means the stop above. A run that was already finishing takes nothing: the row stays `redirecting`, `followup.finishing` is true, and the message is the next turn. Read = the item is taken by this run (`liveRead` on the lane item, `liveActed` once work followed), its task is stamped running and one turn marker joins it to the turn (`onLiveRead` in the pwa adapter), so the turn closes with it or refuses. If the helper then stops, the next one gets the message in its hand-over text. Once sent, a message cannot be edited, removed or made an Ask (409 `already sent to the running work`), and Undo only drops the stop. Decisions: `src/followup-live.ts`.
+A helper that takes no messages, a message that picks another model than the running turn has, or the switch off, means the stop above. A run that was already finishing takes nothing: the row stays `redirecting`, `followup.finishing` is true, and the message is the next turn. Read = the item is taken by this run (`liveRead` on the lane item, `liveActed` once work followed), its task is stamped running and one turn marker joins it to the turn (`onLiveRead` in the pwa adapter), so the turn closes with it or refuses (only `--covers` counts for it, never a step; the sent text says so, `liveCloseLine`). If the helper then stops, the next one gets the message in its hand-over text. Once sent, a message cannot be edited, removed or made an Ask (409 `already sent to the running work`), and Undo only drops the stop. Decisions: `src/followup-live.ts`.
+
+**Mail from another assistant: the operator's other profile, or another session of this install (`requested: peer`, 2026-12-31).** pa's `bus-peer-turn.ts` creates the message with `create_conversation_task.py --followup peer` while the conversation's run takes messages. No brain pick: it is an `add`, `decided_by: brain`, no undo window. It never stops the run; only the operator's own Redirect now does. A run that takes no messages leaves it `queued` for the next turn. Its item text starts with `FOLLOWUP_PEER_FRAME`, so it never reads as the operator's word, wherever the item is carried; words the operator edits are theirs and lose the frame.
 
 **Continuation (lane-executor).** Each CLI resumes its OWN newest session (per-CLI
 `lineage` on the record); a CLI with no session of its own starts fresh. Both prompts carry
@@ -1538,6 +1540,9 @@ classified BEFORE any member write:
   on the member, inside the same transaction - no `turn_group`/system key, so `member_covered` counts it)
   OR the member already carries a worker `task.progress` step newer than its turn marker
   (system rows never count - `SYSTEM_PROGRESS_STEPS`/`SYSTEM_PROGRESS_KEYS`).
+  A message sent to the running helper (`followups.live_json`, Live delivery) is covered ONLY when declared (2026-12-31):
+  a step on it says it was read, while the close can have been written before it came. For one sent to the closing run
+  itself only `--covers <id>` declares it: `--covers-all` can have been written before it came too.
 - **declared uncovered** = `--uncovered <id>`: left exactly as it is (no event, no transition) for its own answer; it is listed in the caller's `turn_uncovered`. An explicit `--uncovered` beats any coverage.
 - **held by another live run** (AI-615) = the member's `worker_dispatch_id` is set, differs from the caller's
   `PA_WORKER_DISPATCH_ID`, and a `<PA_HOME>/worker-pids/*.json` row with that `dispatchId` has a running `pid`

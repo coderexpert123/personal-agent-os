@@ -1,0 +1,15 @@
+{
+  "pa-live": {
+    "PreInvocation": [
+      { "type": "command", "command": "node ../../hooks/live-inbox-agy.js", "timeout": 15 }
+    ],
+    "Stop": [
+      { "type": "command", "command": "node ../../hooks/live-inbox-agy.js", "timeout": 15 }
+    ]
+  },
+  "pa-bus": {
+    "PreInvocation": [
+      { "type": "command", "command": "sh ../../hooks/pa-hook.sh bus-inject-claude.py PreInvocation", "timeout": 15 }
+    ]
+  }
+}

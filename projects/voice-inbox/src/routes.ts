@@ -47,6 +47,7 @@ import {
 } from './contracts.js';
 import { deriveStatusDetail, laneStatusFor } from './lane-status.js';
 import { edgeFactsOf } from './edge-trust.js';
+import { noteLines } from './live-panels.js';
 import {
   PASS_BOOT_SEC,
   createGoogleKeySource,
@@ -1966,7 +1967,7 @@ export function createRouter(deps: RouteDeps): Router {
         if (last.state === 'cancelled') return null;
         if (last.state === 'failed') return { state: 'failed', conversation, text: '' };
         return last.state === 'done' && turns.every((t) => ['done', 'failed', 'cancelled'].includes(t.state))
-          ? { state: 'done', conversation, text: last.result_short ?? last.result_summary ?? '', more: last.result_summary ?? '' } : { state: 'working', conversation, text: '' };
+          ? { state: 'done', conversation, text: last.result_short ?? last.result_summary ?? '', more: noteLines(last.result_summary ?? '') } : { state: 'working', conversation, text: '' };
       };
       const dir = liveDir(deps.db), assistant = { toAssistant, cancel, outcome };
       return handleVoiceLiveRoute(req, method, rest, tenant.role, liveDepsFor(req.headers, defaultLiveDeps(dir, assistant)), () => defaultLiveDeps(dir, assistant, undefined, undefined, 'mac'));

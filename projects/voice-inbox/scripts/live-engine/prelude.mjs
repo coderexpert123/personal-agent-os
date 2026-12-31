@@ -162,7 +162,10 @@ function sandbox(ask, fill, K) {
   const spot = o => !o.point && o.name ? { x: o.x, y: o.y, label: o.name } : { x: o.x, y: o.y };
 
   // --- doing
-  const push = (o, how) => act('press', Object.assign(spot(o), how.double ? { times: 2 } : null, how.long ? { long: true } : null));
+  // long: true holds the usual time; a number is the milliseconds the finger stays down, and 0 or less, or NaN, is no long press.
+  const lasting = long => !long || (typeof long === 'number' && !(long > 0)) ? null
+    : Number.isFinite(long) ? { long: true, held: Math.round(Math.min(3000, Math.max(50, long))) } : { long: true };
+  const push = (o, how) => act('press', Object.assign(spot(o), how.double ? { times: 2 } : null, lasting(how.long)));
   const press = async (t, how = {}) => {
     const o = await target(t, how);
     try { await push(o, how); } catch (e) {

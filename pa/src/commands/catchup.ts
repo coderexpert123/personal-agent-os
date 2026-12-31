@@ -10,6 +10,9 @@ import { loadConfig } from '../config.js';
 import { paHome } from '../paths.js';
 import { runDueJobs } from '../lib/maintenance/runner.js';
 import { jobsForHost } from '../lib/maintenance/registry.js';
+import { IN_FLIGHT } from '../lib/maintenance/in-flight.js';
+import type { MaintenanceOverrides } from '../lib/maintenance/types.js';
+import { watchBusArrivals } from '../lib/bus-arrival.js';
 import { workerSlotCount } from '../worker-exec.js';
 import type { RunMeta } from '../types.js';
 import { getLastSuccessfulRun } from '../logger.js';
@@ -757,6 +760,48 @@ export async function runMaintenanceTick(onProgress?: LaneProgressFn): Promise<v
   }
 }
 
+/** How long mail that has landed waits for the maintenance lane. After that the
+ *  scheduled bus jobs have it. */
+const BUS_ARRIVAL_PATIENCE_MS = 60_000;
+
+/** One maintenance job, now. False: the maintenance lane is starting its jobs, or
+ *  this job still runs from there (the lane does not wait for the jobs it
+ *  starts), so no job ever runs twice at once. The lane's lock is held only until
+ *  the job counts as in flight: a slow job must not keep the others waiting. */
+async function runJobNow(name: string, overrides: MaintenanceOverrides | undefined): Promise<boolean> {
+  const contextId = randomUUID();
+  const agent = 'bus-arrival';
+  if (!await blackboard.acquireLock(CATCHUP_MAINTENANCE_LOCK, agent, process.pid, 5000, contextId)) return false;
+  const renewal = startLockRenewal(CATCHUP_MAINTENANCE_LOCK, agent, contextId);
+  let run: Promise<unknown> | undefined;
+  try {
+    if (IN_FLIGHT.has(name)) return false;
+    await new Promise<void>((claimed) => {
+      run = runDueJobs('pa', jobsForHost('pa'), { overrides, onlyJob: name, force: true, onJobDecision: () => claimed() });
+      run.then(() => claimed(), () => claimed());
+    });
+  } finally {
+    renewal.stop();
+    await blackboard.releaseLock(CATCHUP_MAINTENANCE_LOCK, agent, contextId, { pid: process.pid }).catch(() => {});
+  }
+  await run;
+  return true;
+}
+
+/** Mail from the operator's other install has landed (lib/bus-arrival.ts): take
+ *  it in, then deliver it. A job switched off in config.yaml stays off. */
+async function busArrivalPass(stopped: () => boolean): Promise<void> {
+  const overrides = (await loadConfig()).maintenance;
+  const until = Date.now() + BUS_ARRIVAL_PATIENCE_MS;
+  for (const name of ['bus-ingest', 'bus-deliver']) {
+    if (overrides?.[name]?.enabled === false) return;
+    while (!await runJobNow(name, overrides)) {
+      if (stopped() || Date.now() > until) return;
+      await new Promise<void>((resolve) => { setTimeout(resolve, 500); });
+    }
+  }
+}
+
 export type CatchupLoopExit = 'not-acquired' | 'signal' | 'lock-lost-purged' | 'lock-lost-expired' | 'store-stall' | 'pid-split-brain';
 
 export interface CatchupLoopDeps {
@@ -1082,7 +1127,7 @@ export async function startCatchupLoop(deps: CatchupLoopDeps = {}): Promise<Catc
     signals.off('SIGTERM', onSigterm);
     signals.off('SIGBREAK', onSigbreak);
 
-    const pending = [...lanePromises.values()];
+    const pending = [...lanePromises.values(), arrivals.close()];
     await Promise.race([
       Promise.allSettled(pending),
       new Promise<void>((resolve) => { setTimeout(resolve, 30_000); }),
@@ -1133,6 +1178,7 @@ export async function startCatchupLoop(deps: CatchupLoopDeps = {}): Promise<Catc
     signals.off('SIGINT', onSigint);
     signals.off('SIGTERM', onSigterm);
     signals.off('SIGBREAK', onSigbreak);
+    void arrivals.close();
     log('error', 'catchup', 'catchup loop: store stall, exiting for relaunch', {
       store: record.store, target: record.target, waitedMs: record.waitedMs,
       refId: record.refId, exitCode: CATCHUP_STALL_EXIT_CODE,
@@ -1150,6 +1196,7 @@ export async function startCatchupLoop(deps: CatchupLoopDeps = {}): Promise<Catc
     loopExit(CATCHUP_STALL_EXIT_CODE);
   };
 
+  const arrivals = watchBusArrivals(busArrivalPass);
   renewalHandle = startLockRenewal(CATCHUP_LOOP_LOCK, CATCHUP_LOOP_AGENT, contextId, { maxMs, client, onLost });
   offStall = onStall((record) => { void stallShutdown(record); });
 

@@ -17,7 +17,8 @@
  * the platform has one, else paged to the operator once. Conversation and
  * lane queues have no session: the card arm delivers each envelope as a pwa
  * card through the operator-output door, then starts a turn for mail from the
- * operator's other profile (bus-peer-turn.ts).
+ * operator's other profile and hands local mail to a run at work
+ * (bus-peer-turn.ts).
  *
  * Declared as the `bus-deliver` maintenance job
  * (`./maintenance/jobs/bus-deliver.ts`); runs on the catchup lane tick.
@@ -63,7 +64,7 @@ import { notifyUser } from './notify.js';
 import { deliverOperatorOutput } from './operator-output.js';
 import { busAddressKind } from './bus-addresses.js';
 import { isTurnProfile } from './bus-pairs.js';
-import { conversationTurnStep, laneMintGate, peerTurnTitle, startLaneTurn, type PeerTurnDeps } from './bus-peer-turn.js';
+import { conversationTurnStep, joinLocalRun, laneMintGate, peerTurnTitle, startLaneTurn, type PeerTurnDeps } from './bus-peer-turn.js';
 import { peerExcerpt, readPeerBody } from './bus-peer-text.js';
 import { ownerRulesBlock, shownBody, shownEnvelope } from './bus-owner-rules.js';
 import type { BusDeliveryConfig, PaConfig } from '../types.js';
@@ -410,6 +411,7 @@ async function deliverCardsForAddress(
     if (memberMail && !result.taskId) {
       log('warn', MODULE, `bus-deliver: the card for member mail ${env.id} reported no conversation (${result.reason})`);
     }
+    if (kind === 'conversation' && !env.origin) touched += await joinLocalRun(env, address, turnDeps);
     if (!opensTurn) continue;
     if (!result.taskId) {
       log('warn', MODULE, `bus-deliver: the card for ${env.id} reported no conversation (${result.reason}) — no turn`);

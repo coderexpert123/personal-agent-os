@@ -1389,6 +1389,40 @@ describe('live voice control: what it keeps its hands off', () => {
       assert.equal(brainNotes(join(home, 'none'), () => ''), '');
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
+
+  it('returns a brain past 200,000 but under 320,000 whole, and logs nothing', () => {
+    const home = mkdtempSync(join(tmpdir(), 'live-brain-cut-'));
+    const logged: Array<Record<string, unknown>> = [];
+    try {
+      mkdirSync(join(home, 'topic-brains', '0_0'), { recursive: true });
+      mkdirSync(join(home, 'memory'), { recursive: true });
+      writeFileSync(join(home, 'memory', 'MEMORY.md'), 'remembered');
+      const body = 'a'.repeat(249_988);
+      writeFileSync(join(home, 'topic-brains', '0_0', 'BRAIN.md'), body);
+      const joined = 'remembered\n\n' + body;
+      const got = brainNotes(home, () => join(home, 'memory'), (entry) => logged.push(entry));
+      assert.equal(got, joined);
+      assert.equal(got.length, 250_000);
+      assert.deepEqual(logged, []);
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it('cuts a brain over 320,000 to exactly 320,000 and logs one brain-cut entry', () => {
+    const home = mkdtempSync(join(tmpdir(), 'live-brain-cut-'));
+    const logged: Array<Record<string, unknown>> = [];
+    try {
+      mkdirSync(join(home, 'topic-brains', '0_0'), { recursive: true });
+      mkdirSync(join(home, 'memory'), { recursive: true });
+      writeFileSync(join(home, 'memory', 'MEMORY.md'), 'remembered');
+      const body = 'b'.repeat(349_988);
+      writeFileSync(join(home, 'topic-brains', '0_0', 'BRAIN.md'), body);
+      const joined = 'remembered\n\n' + body;
+      const got = brainNotes(home, () => join(home, 'memory'), (entry) => logged.push(entry));
+      assert.equal(got.length, 320_000);
+      assert.equal(got, joined.slice(0, 320_000));
+      assert.deepEqual(logged, [{ kind: 'brain-cut', chars: 350_000, kept: 320_000 }]);
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
 });
 
 describe('live voice control: the real world behind it', () => {

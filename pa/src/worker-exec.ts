@@ -445,6 +445,10 @@ export async function isStateFreshForKillDecision(
   return isMtimeFresh(await getLatestStateMtime(stateDir, statePattern), nowMs, windowMs);
 }
 
+/** Helpers whose pa wrapper fetches the messages sent to a running worker
+ *  (agy-pool-router.js, opencode-free-models.js; lib/live-inbox.ts). */
+const LIVE_PULL_WORKERS: ReadonlySet<string> = new Set(['agy', 'opencode']);
+
 // every worker in this set is the SAME binary (agy.exe via the gemini-shim)
 // emitting the SAME stream-json dialect — `event.event` as discriminator,
 // response in result events, text_delta on step_update. Gating dialect parsing
@@ -1510,6 +1514,11 @@ export async function executeWorker(
     const wantLive = reattach === undefined && useStdinJson && worker.output_format === 'stream-json'
       && options.outliveHost === true && options.onLiveReceipt !== undefined && process.platform !== 'win32';
     if (wantLive) args = [...args, '--replay-user-messages'];
+    // agy and OpenCode have no such input: pa's wrapper around them opens the
+    // mailbox itself, once it can really hand messages on.
+    const livePull = LIVE_PULL_WORKERS.has(worker.name) && worker.output_format === 'stream-json';
+    const offerLive = livePull && reattach === undefined
+      && options.outliveHost === true && options.onLiveReceipt !== undefined && process.platform !== 'win32';
 
     // shell:true runs on all platforms — quote args that contain spaces or
     // shell metacharacters so they aren't word-split by cmd.exe / sh.
@@ -1561,6 +1570,8 @@ export async function executeWorker(
       PA_BOT_PID: String(process.pid),
       PA_WORKER_RESOURCE: options.resource ?? '',
       PA_WORKER_DISPATCH_ID: dispatchId,
+      // Always present: a run started from inside another must not inherit it.
+      PA_WORKER_LIVE: offerLive ? '1' : '',
       // Outlives the registry row, which is removed when pa stops a run.
       PA_WORKER_STARTED_AT: new Date().toISOString(),
     } as NodeJS.ProcessEnv;
@@ -3118,7 +3129,7 @@ export async function executeWorker(
       // until the rest arrives; the close handler flushes any remainder.
       // The tee still writes the raw Buffer — byte-exact, unaffected.
       const liveRun = reattach?.durable ?? durable;
-      const liveRx = liveRun !== undefined ? createLiveReceiver(liveRun, options.onLiveReceipt) : undefined;
+      const liveRx = liveRun !== undefined ? createLiveReceiver(liveRun, options.onLiveReceipt, livePull) : undefined;
       const stdoutDecoder = new StringDecoder('utf8');
       const stderrDecoder = new StringDecoder('utf8');
 
@@ -3555,6 +3566,7 @@ export async function executeWorker(
           const trimmed = stdout.slice(lastToolBoundary);
           if (trimmed.trim()) stdout = trimmed;
         }
+        if (livePull) stdout = liveRx?.finalText(stdout) ?? stdout;
 
         // WP-B natural-exit descendant sweep (plans/2026-10-19-open-items-closeout.md).
         // A NATURAL exit never tree-killed its descendants — the AI-112 tree

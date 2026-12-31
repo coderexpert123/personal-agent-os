@@ -499,7 +499,7 @@ describe('quick hands: settings, rules and the record', () => {
     } finally { spy.mock.restore(); }
     // "label" is the one-name form of "labels", taken but not taught.
     assert.deepEqual([...read].filter((key) => !HANDS_STABLE.includes('"' + key + '":')), ['label'], [...read].join(' '));
-    assert.ok(HANDS_STABLE.length <= 13_191, String(HANDS_STABLE.length));
+    assert.ok(HANDS_STABLE.length <= 13_228, String(HANDS_STABLE.length));
   });
 
   it('writes the program down before it runs', async () => {
@@ -616,6 +616,45 @@ describe('quick hands: what the engine is given', () => {
       assert.deepEqual(runs.map((one) => one.most_ms), [63_000, 63_000], '60 s when most_s is left out, and 3 s more');
       made.hands.end(SESSION, 'over');
     } finally { settings.outline = usual; }
+  });
+});
+
+describe('quick hands: a long press holds for a chosen time', () => {
+  /** What Android's LiveModeService.quickFlag() sends; holds came with app 2.1.86. A Mac's is mac/live_mac.py's. */
+  const OLD = { v: 1, lacks: ['hold', 'fast_picture', 'fast_place'], nameless: true };
+  const NEW = { ...OLD, holds: true };
+  const MAC = { v: 1, lacks: ['hold'], nameless: true };
+
+  /** [long, held] of each press the app gets, from a program that the real engine runs. */
+  const presses = async (flag: Record<string, unknown>): Promise<unknown[]> => {
+    const program = 'for (const long of [600, true, 9000, 10, 0, -5, NaN]) await press("Continue", {long}); return 1;';
+    const made = make([new Model('first', [reply({ note: 'Playing' }, program), DONE])], { places: 0.1, real: true });
+    const page = new App([item('Continue', 40)]);
+    // The presses are harmless here: what the wall says of them is other tests' matter.
+    await page.drive(made.hands, begin(made, { lacks: cleanHands(flag)!.lacks, free: async () => true }));
+    made.hands.end(SESSION, 'over');
+    return page.ops.filter((op) => op.name === 'press').map((op) => { const args = op.args as { long?: true; held?: number }; return [args.long, args.held]; });
+  };
+  const plain = [undefined, undefined], usual = [true, undefined];
+
+  it('sends the time to an app that can keep a finger down that long', async () => {
+    const held = [[true, 600], usual, [true, 3000], [true, 50], plain, plain, plain];
+    assert.deepEqual(await presses(NEW), held);
+    assert.deepEqual(await presses(MAC), held);
+  });
+
+  it('presses long for the usual time, never a tap, on a phone that cannot', async () => {
+    assert.deepEqual(await presses(OLD), [usual, usual, usual, usual, plain, plain, plain]);
+  });
+
+  it('reads from the flag who can, and leaves a Mac as it is', () => {
+    const lacks = (flag: Record<string, unknown>): string[] => cleanHands(flag)!.lacks;
+    assert.deepEqual(lacks(NEW), ['hold', 'fast_picture', 'fast_place']);
+    assert.deepEqual(lacks(OLD), ['hold', 'fast_picture', 'fast_place', 'held']);
+    assert.deepEqual(lacks({ ...OLD, holds: 'yes' }), ['hold', 'fast_picture', 'fast_place', 'held']);
+    assert.deepEqual(lacks({ v: 1, lacks: ['held', 'fast_place', 'held'] }), ['fast_place', 'held']);
+    assert.deepEqual(lacks(MAC), ['hold']);
+    assert.deepEqual(lacks({ v: 1, lacks: [] }), []);
   });
 });
 
@@ -2861,7 +2900,7 @@ describe('quick hands: what the rules say of the new helpers', () => {
       assert.ok(HANDS_STABLE.includes(part), part);
     }
     assert.doesNotMatch(HANDS_STABLE, /[<>]=? ?0\.\d|0 to 1/);
-    assert.ok(HANDS_STABLE.length <= 13_191, String(HANDS_STABLE.length));
+    assert.ok(HANDS_STABLE.length <= 13_228, String(HANDS_STABLE.length));
   });
 });
 

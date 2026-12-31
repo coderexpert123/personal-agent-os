@@ -1,5 +1,6 @@
 // Phone proofs of quick hands, on an emulator only: the real app, the real route and the real hands module, a scripted model.
-// 'label', 'sheet', 'blank', 'long', 'chatline' and 'enter' have no route or model: a server written here tries the app's wall alone.
+// 'label', 'sheet', 'blank', 'long', 'chatline', 'enter' and 'keys' have no route or model: a server written here tries the app's
+// wall alone ('keys': that a nameless press is a real finger, held as long as asked; its known bad is app 2.1.85).
 // Truth is read from the page or from what the app posts. The app is a full trial build that may use http.
 //   node scripts/live-page/prove-phone.mjs --adb <file> --serial emulator-<port> --apk <file> [--dist <folder>] [--pin <digits>]
 //     [--shots <folder>] [--known-bad] <name ...>
@@ -19,7 +20,7 @@ const value = name => { const i = argv.indexOf(name); return i < 0 ? undefined :
 const ADB = value('--adb'), SERIAL = value('--serial'), APK = value('--apk'), bad = argv.includes('--known-bad');
 const names = argv.filter((a, i) => !a.startsWith('--') && !['--adb', '--serial', '--apk', '--dist', '--pin', '--shots'].includes(argv[i - 1]));
 const NAMES = ['trip', 'timed', 'many', 'unapproved', 'stop', 'cut', 'private', 'lock', 'relay', 'once', 'label', 'sheet', 'blank', 'long', 'chatline', 'enter',
-  'pause', 'pausestop', 'pauselock', 'banner', 'script', 'link'];
+  'pause', 'pausestop', 'pauselock', 'banner', 'script', 'link', 'keys'];
 if (!ADB || !APK || !/^emulator-\d+$/.test(SERIAL ?? '') || !names.length || names.some(n => !NAMES.includes(n))) {
   console.error('--adb <file> --serial emulator-<port> --apk <file> [--dist <folder>] [--pin <digits>] [--shots <folder>] [--known-bad] ' + NAMES.join('|'));
   process.exit(2);
@@ -138,6 +139,27 @@ const poll = setInterval(async () => { if (await (await fetch('/cover')).text())
       return [press(2, { names: [] }), press(3, { names: ['Place order'], on: { role: 'Button', name: 'Place order' } })];
     },
     held: (first, all) => !first.ok && all.every(a => !a.ok) && all[1]?.moved === true && !outcomes.some(o => o.event === 'keydown' || o.pressed),
+  },
+};
+
+// A drawn keyboard: the whole page is one clickable canvas without a name, which hears only a finger.
+WALL.keys = {
+  html: html(`const pad = add('canvas', '', 'left:0;top:0;width:100vw;height:100vh;touch-action:none;user-select:none');
+pad.onclick = () => {};
+pad.oncontextmenu = e => e.preventDefault();
+for (const kind of ['pointerdown', 'pointerup', 'pointercancel']) pad.addEventListener(kind, () => report({ pointer: kind, at: performance.now() }));`),
+  // The fixed times stand for what the server sends for press(t), press(t, {long: 1500}) and press(t, {long: 300}).
+  op: read => [{}, { long: true, held: 1500 }, { long: true, held: 300 }]
+    .map((how, i) => ({ id: 2 + i, name: 'press', args: { x: Math.round(read.w / 2), y: Math.round(read.h * 0.6), names: [''], ...how } })),
+  held(first, all) {
+    const touches = outcomes.filter(o => o.pointer).sort((a, b) => a.at - b.at), times = [];
+    let down;
+    for (const one of touches) {
+      if (one.pointer === 'pointerdown') down = one.at;
+      else if (down !== undefined) { times.push(Math.round(one.at - down)); down = undefined; }
+    }
+    console.log('keys: the finger stayed down ' + (times.join(', ') || 'never') + ' ms');
+    return all.length === 3 && all.every(a => a.ok) && times.length === 3 && Math.abs(times[1] - 1500) <= 250 && Math.abs(times[2] - 300) <= 250;
   },
 };
 
@@ -379,6 +401,7 @@ const PROOFS = {
   async long() { return wall('long'); },
   async chatline() { return wall('chatline'); },
   async enter() { return wall('enter'); },
+  async keys() { return wall('keys'); },
   async relay() {
     await begin('relay', 'relay', 'trip', { relay: !bad });
     await until(() => posts.some(p => p.what === 'utterance'), 30_000);

@@ -155,6 +155,7 @@ export const LIVE_LEARNT_KEPT = 5;
 const LIVE_WEB_KEPT = 4;
 const LIVE_SEARCHES = 2;
 const NO_MORE_SEARCHES = 'No more searches for this one. Answer from what they found; else open the right page in the phone\'s browser and read it there; else "computer".';
+const NO_MORE_SEARCHES_FIND = 'No more searches for this one. Answer from what they found, or look it up in the background: "computer" with "find". Not in the browser on their screen, unless they asked to see the page or named an app or site to use.';
 const LIVE_WEB_CHARS = 700;
 /** How long a web result stays in what the model reads. */
 const LIVE_WEB_MS = 600_000;
@@ -317,7 +318,7 @@ const ORDER_LAST = 'again|okay|ok';
 /** The same words hanging after "and open X". */
 const ORDER_TAILS = new RegExp('(?:[^\\p{L}\\p{N}]+(?:' + ORDER_TAIL + '|' + ORDER_LAST + '))+[^\\p{L}\\p{N}]*$', 'iu');
 // Letters of any script count as words here: "unlock the phone मत करो" is no order.
-const UNLOCK_IT = /^[^\p{L}\p{N}]*(?:(?:hey|hi|okay|ok|yes|yeah|yep|sure|alright|right|no|so|well|please|just|now|then|and|buddy|i said|go ahead|i want you to|i'm telling you to|i am telling you to|can you|can't you|could you|will you|would you)[^\p{L}\p{N}]+)*unlock(?:\s+(?:the|my|this))?\s+(?:phone|mobile|screen|device|it)\b(?:[^\p{L}\p{N}]+(?:(?:for me|by yourself|yourself|please|right now|now|first|buddy|thanks|thank you)|(?:again|okay|ok)(?=(?:[^\p{L}\p{N}]+(?:for me|by yourself|yourself|please|right now|now|first|buddy|thanks|thank you|again|okay|ok))*[^\p{L}\p{N}]*$)))*(.*)$/isu;
+const UNLOCK_IT = /^[^\p{L}\p{N}]*(?:(?:hey|hi|okay|ok|yes|yeah|yep|sure|alright|right|no|so|well|please|just|now|then|and|buddy|i said|go ahead|i want you to|i'm telling you to|i am telling you to|can you|can't you|could you|will you|would you)[^\p{L}\p{N}]+)*(?:(?:it(?:'s| is)|(?:the|my) phone(?:'s| is))(?: now)? locked(?: again)?(?: now)?[^\p{L}\p{N}]+(?:(?:hey|hi|okay|ok|yes|yeah|yep|sure|alright|right|no|so|well|please|just|now|then|and|buddy|i said|go ahead|i want you to|i'm telling you to|i am telling you to|can you|can't you|could you|will you|would you)[^\p{L}\p{N}]+)*)?unlock(?:(?:\s+(?:the|my|this))?\s+(?:phone|mobile|screen|device|it)\b|(?=\s+for\s+me\b))(?:[^\p{L}\p{N}]+(?:(?:for me|by yourself|yourself|please|right now|now|first|buddy|thanks|thank you)|(?:again|okay|ok)(?=(?:[^\p{L}\p{N}]+(?:for me|by yourself|yourself|please|right now|now|first|buddy|thanks|thank you|again|okay|ok))*[^\p{L}\p{N}]*$)))*(.*)$/isu;
 /** "Don't unlock it", and nothing else. */
 const STAYS_LOCKED = /^\W*(?:(?:no|please|okay|ok|hey|buddy|well|so|just)\W+)*(?:don't|do not|never)\s+(?:ever\s+)?unlock(?:\s+(?:the|my|this))?(?:\s+(?:phone|mobile|screen|device|it|that))?(?:\W+(?:now|yet|please|for now|again|yourself|by yourself))*\W*$/i;
 
@@ -422,6 +423,17 @@ export function unlockOrder(text: string, apps: ReadonlyArray<{ label: string }>
   return apps.some((app) => onlyOpens(bare, app.label)) ? bare : undefined;
 }
 
+/**
+ * The model has no step for the lock: it answered a request to unlock in words that are no order with that request and nothing
+ * to do, and they heard that it could not think it through (31 Dec 2026). This only leads to the question.
+ */
+const onlyUnlocks = (text: string): boolean => {
+  try {
+    const { request } = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)) as { request?: unknown };
+    return typeof request === 'string' && unlockOrder(request) === '';
+  } catch { return false; }
+};
+
 /** "Don't", "You must not", "He told me to", "Only when I am home": what comes after goes on with it. */
 const LEFT_OPEN = /(?<!\p{L})(?:dont|do not|never|not|no|cannot|cant|\p{L}+n't|ever|to|why|when|if|until|before|after|unless|only|told|said|says|asked|would|could|did|मत|नहीं|ना|mat|nahi|nahin)(?!\p{L})/iu;
 const LEFT_OPEN_MS = 8_000;
@@ -442,7 +454,7 @@ const withUnlock = <T extends { handsFree?: boolean; locked?: boolean; full?: bo
   (input.handsFree && input.locked && input.full && deps.unlock && deps.canUnlock?.() ? { ...input, unlocks: true } : { ...input, unlocks: undefined });
 
 /** For the planner only: finding out is the one thing that goes to the assistant without a question. */
-const FIND_LINE = 'To find something out: "web" first, then a page in the phone\'s browser if one page will do. When it takes many pages or minutes, or the phone cannot: {"computer": true, "find": true, "why": "...", "request": "<the whole question, with what the talk says it is about>"}. It is looked up in the background without asking them, and the answer is read out here. "find" is never for sending, buying, writing or changing anything.';
+const FIND_LINE = 'To find something out: "web" first. When that does not give it all, look it up in the background, not in the browser on their screen: {"computer": true, "find": true, "why": "...", "request": "<the whole question, with what the talk says it is about>"}. It is looked up without asking them, and the answer is read out here. Use the phone itself only when they asked to see it on the screen, named an app or site to use for it, or it is in their own apps or behind their sign-in there. "find" is never for sending, buying, writing or changing anything.';
 const ONLY_FIND = 'Only find this out and answer in two or three plain sentences of 50 words at most, since they are read aloud to them; the answer first. Do not send, buy, book or change anything.';
 
 /** For the planner only: which of its lines are shown and not read out. */
@@ -2029,6 +2041,8 @@ interface Moment {
   locked?: boolean;
   /** The computer can open its lock on their word (withUnlock). */
   unlocks?: boolean;
+  /** Called when a reply with nothing to do only says that it unlocks the phone: they are asked then. */
+  asksUnlock?: () => void;
   car?: boolean;
   cutIn?: string;
   /** What the assistant is looking up in the background, which these words may add to. */
@@ -2236,7 +2250,7 @@ async function think(deps: LiveDeps, id: string, s: Session, m: Moment, ms: Reco
       if (searches >= LIVE_SEARCHES) {
         if (told) return m.here ? { do: 'say', text: 'I could not find that on the web just now.', listen: true, by: made.by } : { do: 'computer', ...(m.question ? { find: true as const } : {}), why: 'it takes a longer look on the web', note: '', by: made.by };
         told = true;
-        m = { ...m, wrong: NO_MORE_SEARCHES };
+        m = { ...m, wrong: m.mayFind && !m.here ? NO_MORE_SEARCHES_FIND : NO_MORE_SEARCHES };
         i--;
         continue;
       }
@@ -2257,6 +2271,10 @@ async function think(deps: LiveDeps, id: string, s: Session, m: Moment, ms: Reco
     if (asked !== '' && (theirs || i > 0 || !deps.brain)) return { do: 'say', text: asked, listen: true, by: made.by };
     if (asked !== '' && deps.brain) await lookUp(deps, id, s, m, asked, where, ms, tell);
     const thought = asked === '' && webQuery === '' ? parseThought(made.text, m.doing || m.heard, m.apps, m.checks, m.panels, m.hands === true && !m.hidden) : null;
+    if (thought === null && asked === '' && m.asksUnlock && onlyUnlocks(made.text)) {
+      m.asksUnlock();
+      return null;
+    }
     // "Yes" to a question of its own, with no press kept for it, was answered with a press of nothing (18 Dec 2026).
     if (thought?.do === 'press' && m.asked === undefined) m = { ...m, wrong: 'No press is waiting: give the steps.' };
     // Nothing to draw: told once, and after that follow() says it could not.
@@ -3487,6 +3505,8 @@ async function react(
         const shut = await openLock();
         if (shut) return { ...shut, sure };
         const goal = mission?.goal ?? (doing || heard);
+        // The unlock was all they wanted.
+        if (!app && unlockOrder(goal) === '') return { ok: true, heard, route: 'done', show: 'Your phone is unlocked.', say: '', sure };
         if (app) return { ok: true, heard, route: 'open_app', show: 'Opening ' + app.label, launch: app.package, doing: goal, sure };
         // Nothing to open yet: the app looks at the screen, and the request is worked out from there.
         return { ok: true, heard, route: 'open_app', show: '', doing: goal, sure, mission: { goal, turns: 0, trail: [...(mission?.trail ?? []), UNLOCKED_FOR] } };
@@ -3868,9 +3888,10 @@ async function react(
     const marks = held && { spoken: held.spoken, agains: held.agains };
     const undo = (): void => { Object.assign(s, planned); if (held) Object.assign(held, marks); };
     const mayFind = input.handsFree === true && money < 0.5 && !(pending && pending.kind !== 'open');
+    let unlockAsked = false;
     const plan = () => think(deps, input.session, s, {
       mayFind, question: mayFind && who === 'question', ...(brief ? { brief } : {}), heard, unsure: ruled === null && !clear && !awaited && who !== 'adjust', names: deps.names?.() ?? [], doing: asked?.goal ?? doing, busy: input.busy, trail, ...(pending && !here ? { asked: pending.say } : {}), ...(here ? { here } : {}),
-      frontApp: input.frontApp, screen: input.screen, picture: input.picture, pictureSize: input.pictureSize, ...(input.hidden ? { hidden: input.hidden } : {}), full: input.full, checks: input.checks, doubleTap: input.doubleTap, hands: input.hands !== undefined, apps, listApps: true, stale: gone, askOther: input.askOther, panels: input.panels, handsFree: input.handsFree, locked: input.locked, unlocks: input.unlocks, car: input.car, cutIn: input.cutIn, ...(lookUpOn ? { looking: lookUpOn.goal } : {}),
+      frontApp: input.frontApp, screen: input.screen, picture: input.picture, pictureSize: input.pictureSize, ...(input.hidden ? { hidden: input.hidden } : {}), full: input.full, checks: input.checks, doubleTap: input.doubleTap, hands: input.hands !== undefined, apps, listApps: true, stale: gone, askOther: input.askOther, panels: input.panels, handsFree: input.handsFree, locked: input.locked, unlocks: input.unlocks, ...(input.unlocks && mayUnlock ? { asksUnlock: () => { unlockAsked = true; } } : {}), car: input.car, cutIn: input.cutIn, ...(lookUpOn ? { looking: lookUpOn.goal } : {}),
     }, ms, (line) => { for (const tell of tells) tell(line); });
     let t = await plan();
     const late = await verdict;
@@ -3879,7 +3900,8 @@ async function react(
     const stands = await setAside(late, undo);
     if (stands) return stands;
     if (heard !== joined) {
-      // Planned again: the first plan was made of the room talk too.
+      // Planned again: the first plan was made of the room talk too, and so was what it said of the lock.
+      unlockAsked = false;
       t = await plan();
       if (gone()) return finish({ ok: true, heard, route: 'ignore', show: '' });
     }
@@ -3888,6 +3910,11 @@ async function react(
     if (late && (doubted || input.queued) && late.do === 'ignore') return finish({ ok: true, heard, route: 'ignore', show: '', who, sure, planner: 'master ' + late.by }, 'Overheard');
     if (late && late.do === 'stop') return finish({ ok: true, heard, route: 'stop_job', show: 'Stopped', who: 'stop_job', sure, planner: 'master ' + late.by });
     if (late && doubted && late.do === 'ask') return finish({ ok: true, heard, route: 'done', show: late.text, who, sure, planner: 'master ' + late.by }, 'Person', true);
+    if (t === null && unlockAsked) {
+      // Asked before for something: that goes on waiting for the same yes.
+      const open: LivePending = pending?.kind === 'unlock' ? pending : { kind: 'unlock', say: 'Your phone is locked. Shall I unlock it?', mission: { goal: 'Unlock the phone.', turns: 0, trail: [] } };
+      return finish({ ok: true, heard, route: 'ask', show: open.say, doing: open.mission?.goal ?? heard, pending: open, who, sure });
+    }
     if (late && t === null && late.do === 'answer') return finish({ ok: true, heard, route: 'done', show: late.text, who, sure, planner: 'master ' + late.by, ...spoken(late) });
     if (t === null) return finish({ ...await askToHand(deps, s, deps.now(), { heard, goal: same && doing ? withAdded(asked?.goal ?? doing, [heard]) : heard, trail, why: 'I could not think that through just now.' }), who, sure });
     const spoke = [...trail, SPOKE + '"' + clip(heard, 200) + '"', ...(here ? [HERE] : [])];

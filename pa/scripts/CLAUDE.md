@@ -17,6 +17,7 @@ Parent brain `pa/CLAUDE.md` auto-loads with this file. Heavy machinery detail li
 - **Standalone node script — no pa/src imports, NOT compiled into dist**; tests exercise it by spawning the real script with a scratch `PA_HOME` + fake `.cmd` shims (`pa/tests/worker-exec-agy-router-heartbeat.test.ts` § 2026-11-14 RCA). A change here needs NO rebuild — never "verify" it via a dist build (the secret filter is loaded from `dist`).
 - **Outcomes**: zero output (`PA_AGY_ZEROBYTE_FAIL_MS`, default 180000) is a dead generation: the other family runs, no mark; both silent prints `AGY_SIGNIN_SUSPECT`. A refused sign-in (`SIGNIN_RE`, tested before quota) ends at once, no mark. Attempt 1 marks only on quota; a failed attempt 2 marks its family with its own text.
 - **`lastErrorText` (≤500 chars, one line, masked then cut by `clampErrorText`) survives `markAlive`**; `lastLimitAt` dates it. `readHealth` drops unknown fields, so add any new one to `emptyHealth`/`readHealth`.
+- **Live messages (2026-12-31):** pa only offers a mailbox (`PA_WORKER_LIVE=1`); `agy-pool-router.js` and `opencode-free-models.js` open it. Their output, the sign of life included, resets pa's time limits, so a wrapper with a sign of life must end a hung run itself.
 
 ## tests/ (CI contract, b08baad 2026-11-02)
 

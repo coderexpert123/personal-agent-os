@@ -7,8 +7,12 @@
  *   .stdin   the worker's input; a small tail process feeds it line by line
  *   .inbox   one line per message sent; its existence means "takes messages"
  *   .read    one line per message the worker took in
+ *   .acted   one line per message it worked on after that (fetching helpers)
  *   .closed  no message is accepted any more
  *   .feeder  the pid of the tail process
+ * agy and OpenCode take no messages on their input, so they have no .stdin,
+ * .feeder: pa's wrapper around them opens the mailbox (openPull) and fetches the
+ * messages itself (pullMessages, notePulled, closePull).
  * Sending and closing take one lock, so a message is either accepted while the
  * input is still open, or refused. Refused and unread messages stay where they
  * wait today (the lane record) and are delivered as they are today.
@@ -45,6 +49,7 @@ export interface LiveReceiver {
 interface InboxEntry { id: string; uuid: string; text: string; at: string }
 
 const PRIVATE = { mode: 0o600 };
+const PULL_POLL_MS = 1_000;
 const LOCK_STALE_MS = 5_000;
 const LOCK_WAIT_MS = 6_000;
 const DISPATCH_ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -68,7 +73,7 @@ function withInboxLock<T>(base: string, fn: () => T): T {
       try {
         // Its holder died: a live one keeps it for microseconds.
         if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) { rmdirSync(lock); continue; }
-      } catch { continue; }
+      } catch { /* gone, or it cannot be removed: until the time is up */ }
       if (Date.now() > until) throw new Error('the mailbox lock is held');
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
     }
@@ -92,8 +97,8 @@ function readLines<T>(path: string): T[] {
 }
 
 const entries = (base: string): InboxEntry[] => readLines<InboxEntry>(`${base}.inbox`);
-const readAt = (base: string, id: string): string | undefined =>
-  readLines<{ id: string; at: string }>(`${base}.read`).find((r) => r.id === id)?.at;
+const notes = (base: string, stage: LiveReceipt['stage']): Array<{ id: string; at: string }> => readLines(`${base}.${stage}`);
+const readAt = (base: string, id: string): string | undefined => notes(base, 'read').find((r) => r.id === id)?.at;
 const isClosed = (base: string): boolean => existsSync(`${base}.closed`) || existsSync(`${base}.exit`);
 
 /** One user message as the CLI reads it on its stream-json input. */
@@ -135,7 +140,7 @@ export function sendLiveMessage(dispatchId: string, msg: { id: string; text: str
       }
       // Recorded first, handed over second: a crash in between leaves a message
       // that was never read, which today's path delivers.
-      if (!readFileSync(`${base}.stdin`, 'utf8').includes(entry.uuid)) {
+      if (existsSync(`${base}.stdin`) && !readFileSync(`${base}.stdin`, 'utf8').includes(entry.uuid)) {
         appendFileSync(`${base}.stdin`, liveUserLine(entry.uuid, entry.text), PRIVATE);
       }
       return { status: 'sent', uuid: entry.uuid, at: entry.at };
@@ -174,13 +179,107 @@ export function closeIfDrained(base: string, force = false): boolean {
   }
 }
 
+// ---- for a helper that fetches its messages itself (agy, OpenCode) ----
+
+/** Open the mailbox of the run this process works for. false = pa offered none
+ *  (PA_WORKER_LIVE), or this process was started from inside that run. */
+export function openPull(dispatchId: string | undefined, offered: string | undefined): boolean {
+  const base = baseOf(dispatchId ?? '');
+  if (offered !== '1' || base === undefined || !existsSync(`${base}.prompt`) || existsSync(`${base}.inbox`)) return false;
+  openLiveInbox(base);
+  return true;
+}
+
+/** The messages the helper has not taken in yet, oldest first. */
+export function pullMessages(dispatchId: string): Array<{ id: string; text: string }> {
+  const base = baseOf(dispatchId);
+  if (base === undefined) return [];
+  const read = new Set(notes(base, 'read').map((r) => r.id));
+  return entries(base).filter((e) => !read.has(e.id)).map(({ id, text }) => ({ id, text }));
+}
+
+/** Note that the helper took these messages in, or worked on after them. */
+export function notePulled(dispatchId: string, ids: readonly string[], stage: LiveReceipt['stage']): void {
+  const base = baseOf(dispatchId);
+  if (base === undefined || ids.length === 0) return;
+  withInboxLock(base, () => {
+    if (!existsSync(`${base}.inbox`)) return;
+    const done = new Set(notes(base, stage).map((r) => r.id));
+    const at = new Date().toISOString();
+    const lines = ids.filter((id) => !done.has(id)).map((id) => `${JSON.stringify({ id, at })}\n`).join('');
+    if (lines !== '') appendFileSync(`${base}.${stage}`, lines, PRIVATE);
+  });
+}
+
+/** The messages it read but has not worked on yet become worked on. */
+export function noteAllActed(dispatchId: string): void {
+  const base = baseOf(dispatchId);
+  if (base === undefined) return;
+  const done = new Set(notes(base, 'acted').map((r) => r.id));
+  notePulled(dispatchId, notes(base, 'read').map((r) => r.id).filter((id) => !done.has(id)), 'acted');
+}
+
+/** The attempt that read these messages failed: the next one gets them again. */
+export function pullAgain(dispatchId: string): void {
+  const base = baseOf(dispatchId);
+  if (base === undefined) return;
+  withInboxLock(base, () => {
+    for (const x of ['.read', '.acted']) { try { unlinkSync(base + x); } catch { /* absent */ } }
+  });
+}
+
+/** Take no more messages. false = one is unread, so the helper has to go on. */
+export function closePull(dispatchId: string, force = false): boolean {
+  const base = baseOf(dispatchId);
+  return base === undefined || closeIfDrained(base, force);
+}
+
+/** pa's side of such a run. The notes are the helper's own, so they are only
+ *  read here, by whichever host follows the run. */
+function createPullReceiver(base: string, onReceipt: (r: LiveReceipt) => void): LiveReceiver {
+  const told = new Set<string>();
+  const tell = (): void => {
+    for (const stage of ['read', 'acted'] as const) {
+      for (const { id, at } of notes(base, stage)) {
+        if (told.has(`${stage} ${id}`)) continue;
+        told.add(`${stage} ${id}`);
+        onReceipt({ id, uuid: entries(base).find((e) => e.id === id)?.uuid ?? '', stage, at });
+      }
+    }
+  };
+  const timer = setInterval(() => {
+    tell();
+    if (!existsSync(`${base}.prompt`)) clearInterval(timer); // the run's files are gone
+  }, PULL_POLL_MS);
+  timer.unref();
+  return {
+    observe: () => {},
+    finalText(text) {
+      clearInterval(timer);
+      tell();
+      return told.size === 0 ? text : metaLast(text);
+    },
+  };
+}
+
+/** Two answers in one text: the [PA_META] line pa reads is the last line. */
+function metaLast(text: string): string {
+  const lines = text.trimEnd().split('\n');
+  const at = lines.map((l) => l.startsWith(META_MARK)).lastIndexOf(true);
+  if (at < 0 || at === lines.length - 1) return text;
+  return [...lines.filter((l) => !l.startsWith(META_MARK)), lines[at]].join('\n');
+}
+
 /** Follows a run's stream: which messages it read and worked on, and when its
- *  input can close. undefined for a run without a mailbox. */
+ *  input can close. undefined for a run without a mailbox. pull = the helper
+ *  fetches its messages itself; it opens the mailbox after it was started. */
 export function createLiveReceiver(
   run: { promptPath: string },
   onReceipt?: (r: LiveReceipt) => void,
+  pull = false,
 ): LiveReceiver | undefined {
   const base = run.promptPath.replace(/\.prompt$/, '');
+  if (pull) return onReceipt && createPullReceiver(base, onReceipt);
   if (!existsSync(`${base}.inbox`)) return undefined;
   const seen = new Set<string>();
   let waiting: InboxEntry[] = [];
@@ -238,7 +337,7 @@ export function createLiveReceiver(
 /** Remove a finished run's mailbox; its feeder goes first. */
 export function removeLiveFiles(base: string): void {
   if (existsSync(`${base}.feeder`)) stopFeeder(base);
-  for (const x of ['.inbox', '.read', '.closed', '.feeder']) {
+  for (const x of ['.inbox', '.read', '.acted', '.closed', '.feeder']) {
     try { unlinkSync(base + x); } catch { /* absent */ }
   }
   try { rmdirSync(`${base}.inbox.lock`); } catch { /* absent */ }

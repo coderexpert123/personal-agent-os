@@ -70,7 +70,8 @@ final class HandsChannel {
     boolean offLimits();
     LivePin gate(PhoneSteps.Screen screen);
     String tap(int x, int y, String label) throws PhoneSteps.Stopped;
-    String longPress(int x, int y) throws PhoneSteps.Stopped;
+    /** ms: how long the finger stays down; 0 for the usual time. */
+    String longPress(int x, int y, int ms) throws PhoneSteps.Stopped;
     String doubleTap(int x, int y) throws PhoneSteps.Stopped;
     /** x below 0: into the field that has the keys. What the field then holds, or null when it cannot be read. */
     String type(int x, int y, String text, boolean replace) throws PhoneSteps.Stopped, PhoneSteps.Unable;
@@ -358,7 +359,9 @@ final class HandsChannel {
         judged(answer, v);
         return;
       }
-      String made = longer ? phone.longPress(x, y) : twice ? phone.doubleTap(x, y) : phone.tap(x, y, label);
+      Integer held = number(args, "held");
+      int ms = held == null ? 0 : Math.min(3000, Math.max(50, held));
+      String made = longer ? phone.longPress(x, y, ms) : twice ? phone.doubleTap(x, y) : phone.tap(x, y, label);
       Map<String, Object> data = spent(v);
       data.put("label", v.label);
       moved(answer, made, data);

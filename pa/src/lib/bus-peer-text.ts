@@ -1,5 +1,5 @@
 /**
- * The operator-readable form of mail from their other profile: which
+ * The operator-readable form of mail from another assistant: which
  * conversation sent it and what it says. Display text only — none of this
  * enters a turn prompt (bus-peer-turn.ts).
  */
@@ -39,4 +39,10 @@ export function peerRequestLine(profile: string, kind: 'opened' | 'further' | 'a
   const verb = kind === 'answer' ? 'answered' : 'asks';
   const head = `Your ${profile} assistant${about ? ` (“${about}”)` : ''} ${verb}: `;
   return head + peerExcerpt(text, PEER_LINE_MAX_CHARS - head.length);
+}
+
+/** The same bubble for mail from another session of this install. */
+export function localRequestLine(body: string): string {
+  const head = 'From another conversation: ';
+  return head + peerExcerpt(body, PEER_LINE_MAX_CHARS - head.length);
 }

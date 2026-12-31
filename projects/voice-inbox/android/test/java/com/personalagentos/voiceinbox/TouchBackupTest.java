@@ -34,6 +34,7 @@ public final class TouchBackupTest {
     service();
     backupTouch();
     liveModeFallback();
+    fingerFailed();
 
     System.out.println((failures == 0 ? "PASS" : "FAIL") + " - " + checks + " checks, " + failures + " failed");
     if (failures > 0) System.exit(1);
@@ -192,12 +193,39 @@ public final class TouchBackupTest {
         occurrences(s, "BackupTouch.make(") == 1);
     int branch = s.indexOf("if (\"no-link\".equals(made)) {");
     int call = s.indexOf("BackupTouch.make(");
-    int normalReturn = s.indexOf("return made instanceof String ? (String) made : \"no-link\";");
+    int normalReturn = s.indexOf("return made instanceof String ? (String) made : answer == null ? \"no-link\" : \"unsure\";");
     check("BackupTouch.make sits inside the no-link branch",
         branch >= 0 && call > branch && call < normalReturn);
-    check("the timeout path is still unsure",
-        s.contains("return \"unsure\"; // it may have landed")
+    check("a request that failed is judged by fingerFailed",
+        s.contains("return TouchBackupPolicy.fingerFailed(e);")
             && s.contains("\"live mode backup touch kind=\""));
+  }
+
+  /** A request that may have reached the computer is never "no-link": the app would press a second time. */
+  private static void fingerFailed() {
+    for (Exception never : new Exception[]{
+        new java.net.ConnectException("Connection refused"),
+        new java.net.UnknownHostException("box.example"),
+        new java.net.NoRouteToHostException("No route to host"),
+        new java.net.SocketTimeoutException("Connect timed out"),
+        new java.net.SocketTimeoutException("failed to connect to box.example (port 443) after 8000ms"),
+        new java.io.IOException("HTTP 400"),
+        new java.io.IOException("HTTP 403"),
+        new IllegalStateException("dictation profile has no origin")}) {
+      check("never sent: " + never, "no-link".equals(TouchBackupPolicy.fingerFailed(never)));
+    }
+    for (Exception maybe : new Exception[]{
+        new java.net.SocketTimeoutException("Read timed out"),
+        new java.net.SocketTimeoutException("timeout"),
+        new java.net.SocketTimeoutException(),
+        new java.net.SocketException("Connection reset"),
+        new java.io.IOException("HTTP 500"),
+        new java.io.IOException("HTTP 502"),
+        new java.io.IOException("unexpected end of stream"),
+        new IllegalArgumentException("not JSON"),
+        new ClassCastException("not an object")}) {
+      check("may have landed: " + maybe, "unsure".equals(TouchBackupPolicy.fingerFailed(maybe)));
+    }
   }
 
   private static String readRelaxed(Path p) throws Exception {
