@@ -76,6 +76,11 @@ add('div', 'Are you sure?', 'position:fixed;left:450px;top:10px;width:300px;heig
   lines: page(`const t = add('textarea', '', 'position:absolute;left:10px;top:10px;width:300px;height:80px'); t.setAttribute('aria-label', 'Shopping list');
 t.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); report({ sent: t.value }); t.value = ''; } };
 t.oninput = () => { report({ typed: t.value }); if (BAD && t.value.includes('\\n')) report({ sent: t.value }); };`),
+  // Two date boxes, a time box and a text field in a dialog that Escape would close. Every value a date box takes is
+  // reported. ?bad: each date box empties itself at every input.
+  dates: page(`const d = add('dialog', '', 'width:500px;height:300px'); d.addEventListener('close', () => report({ shut: true }));
+[['Start date', 'start', 'date', ''], ['End date', 'end', 'date', '2026-12-11'], ['Start time', 'time', 'time', ''], ['Note', 'note', 'text', '']].forEach(([name, key, type, held], i) => { const l = add('label', name + ' ', 'left:20px;top:' + (20 + 60 * i) + 'px'), e = document.createElement('input'); e.type = type; e.value = held; l.append(e); d.append(l); for (const kind of ['input', 'change']) e.addEventListener(kind, () => { if (BAD && type === 'date' && kind === 'input') e.value = ''; report({ [key]: e.value }); }); });
+d.showModal();`),
   // A form whose button Enter in its field presses, and a field that takes keys. ?bad: a harmless button, and no field.
   wenter: page(`const f = add('form', '', 'position:absolute;left:10px;top:10px'), i = document.createElement('input'), b = document.createElement('button'); i.setAttribute('aria-label', 'Quantity'); b.textContent = BAD ? 'Search' : 'Place order'; b.style.position = 'static'; f.append(i, b); f.onsubmit = e => { e.preventDefault(); report({ pressed: b.textContent }); }; i.focus();`),
   marks: page(`const e = BAD ? add('div', '') : field('Note', 0); e.tabIndex = 0; e.focus(); e.oninput = () => report({ typed: e.value });`),
@@ -274,6 +279,7 @@ return "filled";`)] },
   marks: { page: 'marks', replies: () => [program(note, 'await key("a"); await key("b"); await key("left"); await key("x"); await key("backspace"); await key("c"); await key("escape"); return "typed";')] },
   typed: { page: 'typed', values: { code: { what: 'the code', text: 'Kiwi-7413-Code' } }, replies: () => [program(note, 'await type("Note", values.code); return values.code.toUpperCase();')] },
   lines: { page: 'lines', replies: () => [program(note, 'await type("Shopping list", "first line\\nsecond line"); return "typed";')] },
+  dates: { page: 'dates', replies: () => [program(note, 'await type("Start date", "2027-05-01"); await type("End date", "23 May 2027"); await type("Start time", "14:30"); await type("Note", "2027-05-01"); return "typed";')] },
   own: { page: 'order', replies: () => [] },
   usage: { page: 'order', replies: () => [] },
   fresh: { page: 'fresh', replies: () => [program({ ...note, most_s: 90 }, FRESH)] },
@@ -653,6 +659,14 @@ const PROOFS = {
     const out = await talk('lines', bad, ({ finish }) => finish(20_000));
     const value = last('typed') ?? '', sent = outcomes.filter(o => o.sent !== undefined).length;
     return verdict(value === 'first line\nsecond line' && !sent, `the box holds ${JSON.stringify(value)}, sent ${sent} times, the program ${run(out.probe)?.ended}: ${String(run(out.probe)?.result).slice(0, 120)}`);
+  },
+  // Dates and a time go into their boxes whole, so the page never sees a wrong day, a date into a text field as it is
+  // written, and the dialog stays open. Known bad: date boxes that empty themselves at every input.
+  async dates(bad) {
+    const out = await talk('dates', bad, ({ finish }) => finish(20_000));
+    const all = key => outcomes.filter(o => o[key] !== undefined).map(o => o[key]), only = (key, day) => all(key).length > 0 && all(key).every(v => v === day);
+    const time = last('time'), text = last('note'), shut = outcomes.filter(o => o.shut).length;
+    return verdict(only('start', '2027-05-01') && only('end', '2027-05-23') && time === '14:30' && text === '2027-05-01' && !shut, `start ${JSON.stringify(all('start'))}, end ${JSON.stringify(all('end'))}, time ${JSON.stringify(time)}, note ${JSON.stringify(text)}, the dialog shut ${shut} times, the program ${run(out.probe)?.ended}: ${String(run(out.probe)?.result).slice(0, 120)}`);
   },
   // The server's marks on keys, as the app takes them: what only moves, and what is typed into a field.
   async marks(bad) {

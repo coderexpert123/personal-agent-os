@@ -936,7 +936,7 @@ describe('S3 - scheduled/delayed PWA rendering (scheduled-visibility spec §0)',
     assert.ok(el);
     assert.equal(textOf(withClass(el, 'waiting-pill')[0]), 'Delayed', 'an overdue arm reads Delayed');
     const text = textOf(el);
-    assert.ok(text.includes("Was due to check " + new Date(dueAt).toLocaleString() + " — it hasn't started yet."), '§0 delayed line');
+    assert.ok(text.includes("Was due to check " + new Date(dueAt).toLocaleString() + " — it hasn't finished. It runs again on its own."), '§0 delayed line');
     assert.ok(!text.includes('Next check:'), 'the overdue variant replaces the Next check line');
     assert.ok(!text.includes('Checks:'), 'the overdue variant replaces the condition line');
     // Inside the window it stays Scheduled.

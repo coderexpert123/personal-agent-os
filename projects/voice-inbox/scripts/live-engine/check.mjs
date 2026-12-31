@@ -76,7 +76,7 @@ function makeApp() {
   let times = false, first = 27, time = 'T27';
   // moves: at the start of the list the wheel moves the page once, and the list stands that much lower.
   const page = { moves: false, down: 0, lines: null }; // lines: the outline, when a check sets it
-  const fields = { Name: '', Stubborn: 'old', Digits: '', Capitals: '', Secret: '', Short: '', Money: '', Eater: '', Late: '', Lines: '' };
+  const fields = { Name: '', Stubborn: 'old', Digits: '', Capitals: '', Secret: '', Short: '', Money: '', Eater: '', Late: '', Lines: '', Swapped: '2027-01-05', Written: '2027-05-01' };
   const got = { Eater: '' }; let late = 0;
   const item = (id, role, name, x, y, more = {}) => ({ id, role, name, x, y, w: 80, h: 20, ...more });
   const items = () => {
@@ -117,7 +117,7 @@ function makeApp() {
     if (name === 'type') {
       const f = a.label, text = a.text;
       if (f === undefined) return { value: null };
-      if (f === 'Stubborn') return { value: fields[f] };
+      if (/^(Stubborn|Swapped|Written)$/.test(f)) return { value: fields[f] }; // these keep what they hold
       if (f === 'Eater') { got.Eater += text; return { value: '' }; }
       if (f === 'Late') { fields[f] = late++ ? text : text.slice(2); return { value: fields[f] }; }
       // A field that takes each line at its Enter holds the last one.
@@ -384,6 +384,10 @@ try {
   now = since();
   await fails('a secure field is not repeated', 'await type("Secret","abc123")', 'the field did not take the text');
   check('and a secure field is typed once only', now('type').length === 1, String(now('type').length));
+  await fails('a date with day and month changed about is reported', 'await type("Swapped","2027-05-01")', 'now holds "2027-01-05", not what was typed');
+  await has('a date written another way is the same day', 'await type("Written","1 May 2027"); return "fine"', 'fine');
+  await has('also with the month first', 'await type("Written","May 1, 2027"); return "fine"', 'fine');
+  await fails('another day of that month is reported', 'await type("Written","11 May 2027")', 'not what was typed');
   await has('select from a list', 'await select("Size","Large"); return (await ui()).find(o=>o.name==="Size").value', 'Large');
   const picked = option => 'await select("Time","' + option + '"); return (await ui()).find(o=>o.name==="Time").value';
   now = since();

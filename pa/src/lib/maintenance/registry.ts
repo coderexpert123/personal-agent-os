@@ -24,6 +24,7 @@ import { dictationAppProfileReviewJob } from './jobs/dictation-app-profile-revie
 import { liveModeReviewJob } from './jobs/live-mode-review.js';
 import { reviewConflictButtonsJob } from './jobs/review-conflict-buttons.js';
 import { recallIndexJob } from './jobs/recall-index.js';
+import { savedPasswordScrubJob } from './jobs/saved-password-scrub.js';
 import { skillEngagementAuditJob } from './jobs/skill-engagement-audit.js';
 import { sharedTmpSweepJob } from './jobs/shared-tmp-sweep.js';
 import { watchJobsRunnerJob } from './jobs/watch-jobs-runner.js';
@@ -184,6 +185,7 @@ export const MAINTENANCE_JOBS: readonly MaintenanceJob[] = [
   redteamRecurringJob,
   reviewConflictButtonsJob,
   recallIndexJob,
+  savedPasswordScrubJob,
   skillEngagementAuditJob,
   sharedTmpSweepJob,
   watchJobsRunnerJob,

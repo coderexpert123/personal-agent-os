@@ -121,6 +121,13 @@ def real_machine_list(test, pa_home):
 
 
 @unittest.skipUnless(os.name == "posix", "a macOS family account: needs POSIX users and permissions")
+class RuleTextTest(unittest.TestCase):
+    def test_no_placeholder_is_left_in_a_rule(self):
+        for phone in family_member.PHONE_RULES:
+            for text in family_member.rules_for("Asha", "Ravi", "asha@example.com", phone).values():
+                self.assertNotRegex(text, r"\{[a-z]+\}")
+
+
 class InAccountTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -361,7 +368,7 @@ class InAccountTest(unittest.TestCase):
             proc = subprocess.run(["node", "--input-type=module", "-e", js, RULES_JS.as_uri()],
                                   env={**os.environ, "PA_HOME": str(self.pa)},
                                   capture_output=True, text=True, timeout=60)
-            self.assertEqual(proc.stdout.strip(), "5", proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "6", proc.stderr)
 
     def feature_links(self):
         skills = self.pa / "skills"
@@ -429,7 +436,7 @@ class InAccountTest(unittest.TestCase):
         self.assertEqual(rules[0]["created_at"], "2026-01-02T03:04:05.000Z")
         self.assertEqual(rules[1]["text"], "keep me")
         self.assertEqual(sum(r["key"].endswith("decides-own-account") for r in rules), 1)
-        self.assertEqual(len(rules), 6)
+        self.assertEqual(len(rules), 7)
         self.assertEqual(secrets.read_bytes(),
                          b"# mine\r\nOTHER=1\nGOOGLE_AUTH_REDIRECT_URI=https://gw.example/connect\nLAST='a b'")
         self.assertEqual(secrets.stat().st_mode & 0o777, 0o600)
@@ -454,7 +461,7 @@ class InAccountTest(unittest.TestCase):
         rows = self.rules()
         self.assertEqual(rows[0], json.loads(retired)["rules"][0])
         self.assertEqual([r["key"] for r in rows].count("asha-request-is-the-yes"), 1)
-        self.assertEqual(len(rows), 5)
+        self.assertEqual(len(rows), 6)
 
         path.write_text("{ broken: [")
         code, states, out = self.run_script("apply")
@@ -521,7 +528,7 @@ class InAccountTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         loaded = node("")
         self.assertEqual(loaded[:len(values)], written)
-        self.assertEqual(len(loaded), len(values) + 5)
+        self.assertEqual(len(loaded), len(values) + 6)
 
     def test_a_rewrite_waits_for_pa_and_clears_a_dead_lock(self):
         lock = self.pa / "feedback-rules.yaml.lock"

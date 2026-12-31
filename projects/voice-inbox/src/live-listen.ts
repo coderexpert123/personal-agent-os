@@ -123,6 +123,10 @@ export const listenQuestion = (line: number): { type: 'choice'; instructions: st
   },
 });
 
+/** Added to that question when the phone was reading something aloud at that moment. asked: it waits for an answer, which "okay" may be. */
+export const cutInRule = (asked: boolean): string => 'The phone was reading phone_reads_aloud aloud when this was heard. Its own words coming back through the microphone are "others"; '
+  + (asked ? '' : '"okay" or "mm-hm" to it is a "remark"; ') + 'a question about it, a correction, a new request or a stop is said to the phone.';
+
 /** How likely the line is for the phone, by that answer; null when none came. */
 export function listenSure(answer?: { choice?: string; probabilities?: Record<string, number> }): number | null {
   const p = answer?.probabilities ?? (answer?.choice ? { [answer.choice]: 1 } : undefined);

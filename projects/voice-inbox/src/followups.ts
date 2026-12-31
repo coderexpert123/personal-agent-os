@@ -8,6 +8,7 @@
  */
 
 import type Database from 'better-sqlite3';
+import { parseLive } from './followup-live.js';
 
 /** `work` (2026-12-16) is never a composer pick (POST /tasks refuses it): the
  *  operator got a quick answer and tapped "Act on this instead". The brain
@@ -19,6 +20,9 @@ import type Database from 'better-sqlite3';
  *  with its own framing; with nothing running it is the next turn. */
 export type FollowupRequested = 'auto' | 'queue' | 'redirect' | 'ask' | 'answer' | 'work' | 'work_now' | 'redo_now';
 export type FollowupKind = 'queue' | 'redirect' | 'ask' | 'answer';
+/** What a redirect asks of the running work (live delivery, 2026-12-31). NULL =
+ *  not known, handled as 'change'. */
+export type FollowupUrgency = 'add' | 'change' | 'stop';
 export type FollowupState =
   | 'new'
   | 'deciding'
@@ -79,6 +83,9 @@ export interface FollowupRow {
   last_error: string | null;
   created_at: string;
   updated_at: string;
+  urgency: FollowupUrgency | null;
+  /** followup-live.ts LiveDelivery as JSON: the run this message was sent to. */
+  live_json: string | null;
 }
 
 export type FollowupPatch = Partial<Omit<FollowupRow, 'task_id' | 'tenant_id' | 'conversation_id' | 'seq' | 'version' | 'created_at' | 'updated_at'>>;
@@ -86,7 +93,7 @@ export type FollowupPatch = Partial<Omit<FollowupRow, 'task_id' | 'tenant_id' | 
 const PATCH_COLUMNS: ReadonlyArray<keyof FollowupPatch> = [
   'requested', 'kind', 'decided_by', 'rung', 'confidence', 'reason', 'state', 'lease_until', 'target_key',
   'target_record', 'target_run_seq', 'target_dispatch', 'target_task', 'undo_until', 'continued_on',
-  'answer_json', 'attempts', 'last_error',
+  'answer_json', 'attempts', 'last_error', 'urgency', 'live_json',
 ];
 
 function nowIso(): string {
@@ -240,6 +247,11 @@ export interface PublicFollowup {
   continued_on: { from: string; to: string } | null;
   answer: { ack: boolean; source: string; channel: AskChannel | null } | null;
   last_error: string | null;
+  /** Set once the message went to the running helper: it can no longer be
+   *  undone, edited or removed. */
+  live?: { sent_at: string };
+  /** The run was already finishing: nothing is stopped, this is the next turn. */
+  finishing?: true;
 }
 
 function parseJson<T>(raw: string | null): T | null {
@@ -254,6 +266,7 @@ function parseJson<T>(raw: string | null): T | null {
 export function publicFollowup(row: FollowupRow): PublicFollowup {
   const answer = parseJson<{ ack?: unknown; source?: unknown; channel?: unknown }>(row.answer_json);
   const cont = parseJson<{ from?: unknown; to?: unknown }>(row.continued_on);
+  const live = parseLive(row.live_json);
   return {
     state: row.state,
     requested: row.requested,
@@ -272,5 +285,6 @@ export function publicFollowup(row: FollowupRow): PublicFollowup {
         }
       : null,
     last_error: row.last_error,
+    ...(live?.uuid !== undefined ? { live: { sent_at: live.at } } : live !== null ? { finishing: true as const } : {}),
   };
 }

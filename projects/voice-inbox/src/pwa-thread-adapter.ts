@@ -890,6 +890,24 @@ ${laneDeps.pa.oneTurnContract(turnIds)}`
         log('warn', `resume-on-close arm failed for ${resource}: ${(err as Error).message}`, { resource });
       }
     },
+    // Live delivery (2026-12-31): the running helper read a waiting message, so
+    // it is part of this turn from here on. The identity stamp goes first: it
+    // takes a follow-up task only while that is still `received`. The marker
+    // makes the turn close with it or say why not (task_complete.py --covers).
+    onLiveRead: async (rec, itemId, resource) => {
+      const { pa } = laneDeps;
+      const run = rec.runState;
+      if (run?.dispatchId) {
+        const hook = pa.makeVoiceRunningStampHook?.([itemId], resource, pa.routingKeyOfStoreKey ? pa.routingKeyOfStoreKey(key) : key);
+        hook?.({ phase: 'starting', at: Date.now(), dispatchId: run.dispatchId, worker: run.worker ?? '' });
+        await hook?.pending();
+      }
+      markLaneTasksRunning([itemId], resource, undefined, { from: ['received', 'routed'] });
+      const before = selectResumableTaskIds([...(rec.voiceTaskIds ?? [])].reverse().filter((id) => id !== itemId));
+      if (before.length > 0) {
+        await pa.recordConversationOps?.([{ op: 'turn', taskIds: [...before, itemId], turnId: `${resource}@${new Date().toISOString()}` }]);
+      }
+    },
     fire: (claimed) => firePwaRecords(key, claimed, d),
     claimOptions: () => claimOptionsFor(d),
     canClaim: () => laneDeps.isActiveFn === undefined || laneDeps.isActiveFn(),

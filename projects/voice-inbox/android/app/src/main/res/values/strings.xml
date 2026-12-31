@@ -56,6 +56,12 @@
   <string name="signin_failed">Sign-in did not finish. Try again.</string>
   <string name="phone_control_title">Assistant is using your phone. Please don\'t touch.</string>
   <string name="phone_control_stop">Stop</string>
+  <string name="phone_control_pause">Pause</string>
+  <string name="phone_control_go_on">Go on</string>
+  <string name="phone_control_paused">Paused</string>
+  <string name="live_mode_paused">Paused. It does not listen or touch anything.</string>
+  <string name="live_mode_pause_over">Live mode is off: it was paused for 30 minutes.</string>
+  <string name="live_mode_go_on_call">You are in a call. Go on when it is over.</string>
   <string name="wake_label">Hey buddy</string>
   <string name="wake_notification">Say \u201cHey buddy\u201d</string>
   <string name="wake_off">Turn off</string>

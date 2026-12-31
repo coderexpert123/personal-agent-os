@@ -38,7 +38,7 @@ import {
 import { readSessionHistory as readHistoryAgain } from '../src/lib/session-history.js';
 import { quickChoice, quickText, DEFAULT_CHOICE_BUDGET_MS, DEFAULT_TEXT_BUDGET_MS, GROQ_RESERVE_MS, MODEL_MIN_MS, TYPESAFE_MAX_MS } from '../src/lib/model-router/quick-ask.js';
 import { createHash } from 'node:crypto';
-import { buildFollowupRequest, classifyFollowup, FOLLOWUP_QUESTION_ID, FOLLOWUP_ASK_MIN_CONFIDENCE, FOLLOWUP_INSTRUCTIONS_WIDENED } from '../src/lib/model-router/followup-classify.js';
+import { buildFollowupRequest, classifyFollowup, FOLLOWUP_QUESTION_ID, FOLLOWUP_URGENCY_ID, FOLLOWUP_ASK_MIN_CONFIDENCE, FOLLOWUP_INSTRUCTIONS_WIDENED } from '../src/lib/model-router/followup-classify.js';
 import { answerFollowupQuestion, templateAnswer } from '../src/lib/model-router/followup-answer.js';
 import { shapeGlanceAnswer } from '../src/lib/model-router/glance.js';
 import type { TypeSafeResult } from '../src/lib/typesafe-client.js';
@@ -559,6 +559,25 @@ describe('follow-ups v2: classify + answer', () => {
     assert.deepEqual(askWide, { kind: 'ask', by: 'brain', rung: 'typesafe', confidence: 0.37, reason: 'sounds like a question' });
     const askOld = await classifyFollowup({ message: 'is this only one stage?', widened: false }, {}, { askFn: async () => typesafeChoice('ask', 0.37) });
     assert.equal(askOld.kind, 'queue');
+  });
+
+  it('askUrgency: a redirect says whether it adds, changes or stops; the first question is untouched and nothing else carries it', async () => {
+    const plain = buildFollowupRequest({ message: 'x', widened: true });
+    const asked = buildFollowupRequest({ message: 'x', widened: true, askUrgency: true });
+    assert.deepEqual(Object.keys(plain.questions), [FOLLOWUP_QUESTION_ID]);
+    assert.deepEqual(Object.keys(asked.questions), [FOLLOWUP_QUESTION_ID, FOLLOWUP_URGENCY_ID]);
+    assert.deepEqual(asked.questions[FOLLOWUP_QUESTION_ID], plain.questions[FOLLOWUP_QUESTION_ID]);
+    const reply = (kind: string, urgency?: string) => async (): Promise<TypeSafeResult> => {
+      const r = typesafeChoice(kind) as Extract<TypeSafeResult, { ok: true }>;
+      if (urgency !== undefined) r.answers[FOLLOWUP_URGENCY_ID] = { type: 'choice', choice: urgency, probabilities: { [urgency]: 1 }, confidence: 1 };
+      return r;
+    };
+    const ask = async (kind: string, urgency?: string) => classifyFollowup({ message: 'x', askUrgency: true }, {}, { askFn: reply(kind, urgency) });
+    assert.equal((await ask('redirect', 'stop')).urgency, 'stop');
+    assert.equal((await ask('redirect', 'add')).urgency, 'add');
+    assert.equal('urgency' in (await ask('queue', 'stop')), false);
+    const none = await ask('redirect');
+    assert.deepEqual([none.kind, none.by, 'urgency' in none], ['redirect', 'brain', false], 'no second answer: the first still counts');
   });
 
   it('actOnly: Ask is off the table, a torn pick acts now, and an "ask" reply is no valid pick', async () => {

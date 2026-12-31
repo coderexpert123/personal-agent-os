@@ -30,6 +30,7 @@ import {
   type ThreadSessionInfo,
   type PreviousStop,
   hasPendingWork,
+  noteLiveItem,
   settleTakenItems,
   withLineage,
 } from './thread-store.js';
@@ -45,7 +46,7 @@ import { redactSecrets } from '../redact.js';
 import { release as releaseReservations } from '../reservations.js';
 import { logger } from '../log.js';
 import { CLAUDE_SIGNED_OUT_MESSAGE } from '../auth/claude-signin.js';
-import { readStuckHelperStopCached } from '../voice-inbox-routing-config.js';
+import { readLiveDeliveryCached, readStuckHelperStopCached } from '../voice-inbox-routing-config.js';
 import { hopReasonFor, type HopReasonWord } from '../routing-provenance.js';
 import { isStuckStop, STUCK_FAILED_REASON } from '../stall-watch.js';
 import { buildHandoverSection } from './close-resume.js';
@@ -318,6 +319,9 @@ export interface LaneThreadAdapter {
   onFailed(rec: ThreadRecord, info: { reason: string; worker: string }): Promise<void>;
   captureSession(worker: string, result: CommandResult, resource: string): Promise<ThreadSessionInfo | undefined>;
   onDone(rec: ThreadRecord, info: LaneDoneInfo): Promise<void>;
+  /** The running worker read a waiting item while it works (lib/live-inbox.ts);
+   *  `rec` is the record after its task ids joined. */
+  onLiveRead?(rec: ThreadRecord, itemId: string, resource: string): Promise<void>;
   /** Fire records the wake claimed (fire-and-forget). */
   fire(claimed: ThreadRecord[]): void;
   /** Options for the wake's claim (pwa: serial from the conversation mode). */
@@ -648,17 +652,45 @@ async function executeLaneThreadLifecycle(
           await priorSwitch(p);
         };
       }
+      // A picked-up run may hold a mailbox an earlier host opened: always listen.
+      if (attached !== undefined || readLiveDeliveryCached()) {
+        dispatchOptions.onLiveReceipt = (r) => {
+          enqueueStoreWrite(async () => {
+            const changed = await noteLiveItem(key, id, r.id, capturedRunSeq, r.stage, r.at);
+            if (r.stage !== 'read') return;
+            const cur = await getThread(key, id).catch(() => undefined);
+            if (!cur) return;
+            // A picked-up run repeats its receipts: the host before can have
+            // died between the record and the join below, so join again.
+            if (!changed && (attached === undefined || !cur.pendingItems?.some((i) => i.id === r.id && i.liveRead !== undefined && i.takenRunSeq === capturedRunSeq))) return;
+            if (rec) rec = { ...rec, voiceTaskIds: cur.voiceTaskIds }; // the abandonment probe reads it
+            logger.info(log, 'a running helper read a message', { id, key, item: r.id });
+            await adapter.onLiveRead?.(cur, r.id, resource);
+          });
+        };
+      }
       dispatchOptions.handoverSection = async (ranBefore) => {
+        // What the helper before read while it worked is in no prompt yet.
+        await storeWriteChain;
+        const cur = await getThread(key, id).catch(() => undefined);
+        const liveItems = (cur?.pendingItems ?? []).filter((i) => i.liveRead !== undefined);
+        const liveTexts = liveItems.map((i) => i.text);
+        // The next helper starts with them in its prompt: it is not waited for.
+        for (const i of liveItems) await noteLiveItem(key, id, i.id, capturedRunSeq, 'acted', new Date().toISOString()).catch(() => false);
+        const readBefore = liveTexts.length > 0
+          ? `These messages arrived while the helper before you worked. They are part of this turn:\n\n${liveTexts.join('\n\n')}`
+          : '';
         const reason = ranBefore !== undefined ? switchReasons.get(ranBefore) ?? 'stopped' : previousStop?.reason;
-        if (reason === undefined) return '';
-        const ids = (await getThread(key, id).catch(() => undefined))?.voiceTaskIds ?? [];
-        return buildHandoverSection({
+        if (reason === undefined) return readBefore;
+        const ids = cur?.voiceTaskIds ?? [];
+        const section = buildHandoverSection({
           reason,
           progress: ids.length > 0 ? voiceInboxProgressLog({ anchorTaskId: ids[0], taskIds: ids, maxLines: 20, maxChars: 2_500 }) : [],
           outputLogs: [...(previousStop?.earlierLogs ?? []), previousStop?.outputLog, outputLog].filter((p): p is string => p !== undefined && existsSync(p)),
           showPath: !isMemberLaneStoreKey(key),
           guard: !prompt.includes(ONE_SHOT_GUARD),
         });
+        return [section, readBefore].filter((s) => s !== '').join('\n\n');
       };
       if (readStuckHelperStopCached()) {
         dispatchOptions.stallStop = { ...(outputLog !== undefined ? { heartbeatFile: outputLog } : {}), hold: () => stuckStopHold(key, id) };

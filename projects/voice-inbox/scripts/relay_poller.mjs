@@ -63,7 +63,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, uptime } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -215,6 +215,12 @@ export function lockIsLive(pid) {
   }
 }
 
+// A lock written before this computer last started has no living holder, even
+// when its pid number is in use again.
+export function lockPredatesBoot(lock, now = Date.now(), upSeconds = uptime()) {
+  return Number.isFinite(lock?.ts) && lock.ts < now - upSeconds * 1000 - 5000;
+}
+
 export function writeLock(path, pid) {
   writeFileSync(path, `${JSON.stringify({ pid, ts: Date.now() })}\n`, 'utf8');
 }
@@ -236,7 +242,7 @@ export function readLock(path) {
 //    not a foreign holder to contest. We take ownership; nothing is stolen.
 //  - a LIVE, FOREIGN pid holds it (the launcher's ensure-running tick reads
 //    the same file): refuse.
-//  - anything else (missing, corrupt, or a dead pid): steal it.
+//  - a dead pid, or written before the last start: steal it.
 // Returns {acquired:true, stole, ownedByLauncher?} or {acquired:false, holder}.
 //
 // Non-atomicity: readLock-then-writeLock has no OS-level exclusivity, so two
@@ -250,7 +256,7 @@ export function acquireLock(path) {
   if (existing && existing.pid === process.pid) {
     return claimAndVerify(path, existing, { stole: false, ownedByLauncher: true });
   }
-  if (existing && lockIsLive(existing.pid)) return { acquired: false, holder: existing };
+  if (existing && !lockPredatesBoot(existing) && lockIsLive(existing.pid)) return { acquired: false, holder: existing };
   return claimAndVerify(path, existing, { stole: Boolean(existing) });
 }
 

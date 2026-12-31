@@ -2972,6 +2972,20 @@ def uncovered_refusal(conn, caller_id: str, members: list[str]) -> str:
 PARKED_FOLLOWUP_STATES = ("new", "deciding", "decided", "queued", "redirect_waiting")
 
 
+def _sent_live(conn, tenant_id: str, task_id: str) -> bool:
+    """The follow-up went to the running helper (live delivery), so that helper
+    can have read it before its running stamp or turn marker landed. Without
+    this a `redirecting` row means a stop is under way for it."""
+    try:
+        row = conn.execute(
+            "SELECT live_json FROM followups WHERE tenant_id = ? AND task_id = ?",
+            (tenant_id, task_id),
+        ).fetchone()
+    except sqlite3.OperationalError:  # a ledger from before v39
+        return False
+    return row is not None and bool(row[0])
+
+
 def _has_followups_table(conn) -> bool:
     return conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='followups'"
@@ -3023,7 +3037,9 @@ def close_parked_followups(conn, caller_id: str,
     considered (`--covers-all` never touches parked follow-ups). Any id that is
     not a waiting parked follow-up (same tenant and conversation, state
     `received` or `routed` with `worker_dispatch_id IS NULL`, and a `followups`
-    row in `new|deciding|decided|queued|redirect_waiting`) stays in `remaining`
+    row in one of `PARKED_FOLLOWUP_STATES`), nor one sent to the running
+    helper: still `redirecting`, or read by the caller's own run and stamped with
+    it (same `worker_dispatch_id`), stays in `remaining`
     in order for `close_turn_members`.
     """
     if not declared_covers:
@@ -3032,12 +3048,13 @@ def close_parked_followups(conn, caller_id: str,
         return [], list(declared_covers)
     caller = conn.execute(
         "SELECT tenant_id, conversation_id, result_summary, result_short,"
-        " result_structured, suggested_items"
+        " result_structured, suggested_items, worker_dispatch_id"
         " FROM tasks WHERE task_id = ?",
         (caller_id,),
     ).fetchone()
     if caller is None:
         return [], list(declared_covers)
+    batch = (newest_turn_marker(conn, caller_id) or {}).get("turn_tasks") or []
     caller_tenant, caller_conv = caller[0], caller[1]
     member_sets = [
         ("result_summary = ?", caller[2]),
@@ -3060,16 +3077,22 @@ def close_parked_followups(conn, caller_id: str,
             " FROM tasks WHERE task_id = ?",
             (member,),
         ).fetchone()
+        # Read by this very run (live delivery): already stamped as its work,
+        # while the marker that joins it to the turn has not landed yet.
+        own = (row is not None and row[2] == "running" and row[3] is not None
+               and row[3] == caller[6] and member not in batch)
         if (row is None or row[0] != caller_tenant or not caller_conv
-                or row[1] != caller_conv or row[2] not in ("received", "routed")
-                or row[3] is not None):
+                or row[1] != caller_conv
+                or not (own or (row[2] in ("received", "routed") and row[3] is None))):
             remaining.append(member)
             continue
         fu = conn.execute(
             "SELECT state FROM followups WHERE tenant_id = ? AND task_id = ?",
             (caller_tenant, member),
         ).fetchone()
-        if fu is None or fu[0] not in PARKED_FOLLOWUP_STATES:
+        read_live = (fu is not None and (fu[0] == "redirecting" or (own and fu[0] == "picked_up"))
+                     and _sent_live(conn, caller_tenant, member))
+        if fu is None or not (fu[0] in PARKED_FOLLOWUP_STATES or read_live):
             remaining.append(member)
             continue
         record_coverage_declaration(conn, member, caller_id)

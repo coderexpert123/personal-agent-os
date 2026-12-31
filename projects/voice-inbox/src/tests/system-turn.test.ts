@@ -414,10 +414,11 @@ describe('system handoff turns - PWA source pins', () => {
     // WP-B19 (7c02176) added the fourth call site (the trailing-WAITING tail
     // loop) and it forwards the flag like the rest — counts moved 3 -> 4.
     // Phone-fix wave (2026-10-18) added the fifth (the seen-aware fold's
-    // expanded-unseen loop) — counts moved 4 -> 5; it forwards the flag too.
+    // expanded-unseen loop) - counts moved 4 -> 5; it forwards the flag too.
+    // The four calls inside conversationTurns became one helper, turnNodes (2026-12-31): 5 -> 2.
     assert.equal(
       (src.match(/hideQuestion: !!/g) ?? []).length,
-      5,
+      2,
       'every renderTurnContent( call site that passes a task must forward hideQuestion'
     );
     // The definition's own signature is not a call site (the regex match starts at
@@ -425,7 +426,7 @@ describe('system handoff turns - PWA source pins', () => {
     const callSites = (src.match(/renderTurnContent\([^)]*\)/g) ?? []).filter(
       (call) => !/newestAnswered, opts\)$/.test(call)
     );
-    assert.equal(callSites.length, 5, `expected exactly 5 renderTurnContent( call sites, saw ${callSites.length}`);
+    assert.equal(callSites.length, 2, `expected exactly 2 renderTurnContent( call sites, saw ${callSites.length}`);
     for (const call of callSites) {
       assert.match(
         call,

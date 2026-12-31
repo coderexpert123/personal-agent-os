@@ -52,8 +52,7 @@ final class LiveVad {
    * at a quarter and lost a fifth of what was said where the place was as loud as him, as the crowd itself started pieces.
    */
   static final double CUT_HZ = 300;
-  private static final double[] CUT = cut(CUT_HZ);
-  private double x1, x2, y1, y2;
+  private final LiveHighPass sound = new LiveHighPass(CUT_HZ);
 
   private final short[][] before = new short[BEFORE_FRAMES][];
   private int beforeAt = 0;
@@ -92,26 +91,6 @@ final class LiveVad {
     return goesOn;
   }
 
-  /** A second-order high-pass (b0, b1, b2, a1, a2, divided by a0). */
-  private static double[] cut(double hz) {
-    double w = 2 * Math.PI * hz / RATE, cos = Math.cos(w), alpha = Math.sin(w) / (2 * Math.sqrt(0.5)), a0 = 1 + alpha;
-    return new double[]{(1 + cos) / 2 / a0, -(1 + cos) / a0, (1 + cos) / 2 / a0, -2 * cos / a0, (1 - alpha) / a0};
-  }
-
-  /** The frame's level above CUT_HZ: what is compared with the room. The sound itself goes out as it came. */
-  private double voiced(short[] frame) {
-    double sum = 0;
-    for (short s : frame) {
-      double y = CUT[0] * s + CUT[1] * x1 + CUT[2] * x2 - CUT[3] * y1 - CUT[4] * y2;
-      x2 = x1;
-      x1 = s;
-      y2 = y1;
-      y1 = y;
-      sum += y * y;
-    }
-    return Math.sqrt(sum / Math.max(1, frame.length));
-  }
-
   static double level(short[] frame) {
     double sum = 0;
     for (short s : frame) sum += (double) s * s;
@@ -134,7 +113,8 @@ final class LiveVad {
 
   /** One frame of sound; the finished piece when a pause (or the length limit) ended it, else null. */
   short[] feed(short[] frame) {
-    double level = voiced(frame);
+    // Above CUT_HZ, compared with the room. The sound itself goes out as it came.
+    double level = sound.level(frame);
     boolean over = level > Math.max(least, room * ABOVE_ROOM);
     goesOn = false;
     if (piece == null) {
@@ -185,6 +165,14 @@ final class LiveVad {
     }
     reset();
     return speech ? join(ended) : null;
+  }
+
+  /** Somebody spoke over the phone's own voice (LiveCutIn): these frames, so many of them loud, are the start of a piece. */
+  void begin(List<short[]> frames, int hits, double level) {
+    reset();
+    piece = new ArrayList<short[]>(frames);
+    loud = hits;
+    loudness = level * hits;
   }
 
   /** Forgets the piece being heard; the room's level stays. */

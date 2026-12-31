@@ -110,7 +110,7 @@ import { FOLLOWUP_TERMINAL_STATES } from './followups.js';
 import { isFeedbackShapedText } from './bridge-writer.js';
 import { followLinkedTodo, openTodoTimes, type LinkedTodoChange } from './todos.js';
 
-export const LEDGER_SCHEMA_VERSION = 38;
+export const LEDGER_SCHEMA_VERSION = 39;
 
 // --- Device metadata validation patterns (schema v19, 2026-09-30) ------------
 // Live in ONE place: routes.ts imports them for its validate-and-degrade path
@@ -310,7 +310,9 @@ CREATE TABLE IF NOT EXISTS followups (
   attempts        INTEGER NOT NULL DEFAULT 0,
   last_error      TEXT,
   created_at      TEXT NOT NULL,
-  updated_at      TEXT NOT NULL
+  updated_at      TEXT NOT NULL,
+  urgency         TEXT,                    -- v39: add | change | stop (a redirect; NULL = change)
+  live_json       TEXT                     -- v39: JSON {dispatch, uuid, at}: the run it was sent to while that run worked
 );
 CREATE INDEX IF NOT EXISTS followups_conv ON followups(tenant_id, conversation_id, seq);
 CREATE INDEX IF NOT EXISTS followups_open ON followups(state);
@@ -1254,6 +1256,17 @@ function migrateAddV38TodoOrder(db: Database.Database): void {
   if (!columns.has('low_priority')) db.exec('ALTER TABLE todos ADD COLUMN low_priority INTEGER NOT NULL DEFAULT 0');
 }
 
+/** v38 → v39 (live delivery, 2026-12-31): two additive columns at the tail. A
+ *  ledger without the table yet gets them from the schema. */
+function migrateAddV39LiveDelivery(db: Database.Database): void {
+  const columns = new Set(
+    (db.pragma('table_info(followups)') as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (columns.size === 0) return;
+  if (!columns.has('urgency')) db.exec('ALTER TABLE followups ADD COLUMN urgency TEXT');
+  if (!columns.has('live_json')) db.exec('ALTER TABLE followups ADD COLUMN live_json TEXT');
+}
+
 /**
  * v24 → v25 (SSO login, 2026-11-14): three additive columns on `tenants` —
  * nullable `google_sub` (the bound Google account's subject id, backstopped
@@ -1511,6 +1524,7 @@ export function openLedger(dbPath: string): Database.Database {
   migrateAddV35AskPassed(db);
   migrateAddV37TodoDueDate(db);
   migrateAddV38TodoOrder(db);
+  migrateAddV39LiveDelivery(db);
   migrateV9InputChecks(db);
   migrateAddV30LastHeartbeat(db);
   migrateAddV31ModelSource(db);

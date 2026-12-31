@@ -64,7 +64,7 @@ function localTime(ms: number): string | undefined {
 
 /** The operator's card for one notice. `profile` comes from the operator's own
  *  machine list; `ts` (the send time) stands in for an unreadable Seen line. */
-export function upkeepCard(profile: string, id: string, body: string, ts: string): { subject: string; body: string } {
+export function upkeepCard(profile: string, id: string, body: string, ts: string): { subject: string; body: string; notify?: boolean } {
   const parts = body.split(/\n\s*\n/);
   const title = cleaned(oneLine(parts.shift() ?? '')).slice(0, TITLE_MAX) || 'An upkeep notice';
   const seen = /^Seen (.*)$/.exec(parts[parts.length - 1] ?? '');
@@ -72,10 +72,15 @@ export function upkeepCard(profile: string, id: string, body: string, ts: string
   const text = cleaned(parts.join('\n\n'));
   const at = localTime(Date.parse(seen?.[1] ?? '')) ?? localTime(Date.parse(ts)) ?? 'an unknown time';
   const who = profile.charAt(0).toUpperCase() + profile.slice(1);
+  // A change request is the one notice the person knows about, and the operator is notified of it.
+  const request = title.startsWith('Change request: ');
   return {
     subject: `${who}'s assistant: ${title}`,
+    ...(request ? { notify: true } : {}),
     body: [
-      `This is upkeep of ${who}'s assistant. ${who} was not shown it and nothing was started.`,
+      request
+        ? `${who} asked their assistant for something that needs a change to the app, and was told it was passed to you. Nothing was built or changed. Reply here to have it built.`
+        : `This is upkeep of ${who}'s assistant. ${who} was not shown it and nothing was started.`,
       text,
       `Seen at ${at}. The full text is on that account in ~/.pa/bus/upkeep/done/${id}.json.`,
       `(Ref ${id})`,

@@ -634,6 +634,9 @@ export async function deliverAnswer(
  * `--url`/params merge precedent in `commands/auth.ts`. Status vocabulary is
  * `pending|answered|expired|cancelled` (voice-inbox ledger). Throws on an
  * unknown requestId — a driver that minted the row always has it.
+ *
+ * A task minted only to carry the question ends with it, so the conversation
+ * leaves "Needs You"; a worker's own task is left alone.
  */
 export async function closeRequest(
   requestId: string,
@@ -647,11 +650,18 @@ export async function closeRequest(
 
   const { modules, db } = await openModulesAndDb(deps);
   try {
-    db.prepare('UPDATE input_requests SET status = ? WHERE request_id = ? AND tenant_id = ?').run(
-      mark,
-      requestId,
-      brokerRow.tenant_id
-    );
+    db.transaction(() => {
+      db.prepare('UPDATE input_requests SET status = ? WHERE request_id = ? AND tenant_id = ?').run(
+        mark,
+        requestId,
+        brokerRow.tenant_id
+      );
+      try {
+        settleAskingTask(modules, db, brokerRow.tenant_id, brokerRow.task_id, requestId, true);
+      } catch {
+        // the question itself still closes
+      }
+    }).immediate();
   } finally {
     db.close();
   }
@@ -662,6 +672,37 @@ export async function closeRequest(
   const row = readRow(requestId);
   if (row) {
     writeRow({ ...row, status: mark, delivered_at: new Date().toISOString() });
+  }
+}
+
+/**
+ * Settles the asking task for a carrier request: transitions it to 'cancelled'
+ * if the task's request text matches the prompt, or to 'running' otherwise
+ * (the "No answer came in time" step). Returns early if the task is not in
+ * 'awaiting_input' state, or if another input_request of the task is pending.
+ * When carrierOnly is true the 'running' step is skipped entirely.
+ */
+function settleAskingTask(
+  modules: VoiceInboxLedgerModules,
+  db: any,
+  tenant: string,
+  taskId: string,
+  requestId: string,
+  carrierOnly: boolean
+): void {
+  const task = modules.ledger.getTask(db, tenant, taskId);
+  if (!task || task.state !== 'awaiting_input') return;
+  if (db.prepare("SELECT 1 FROM input_requests WHERE task_id = ? AND status = 'pending'").get(taskId)) return;
+  // mintIntoConversation gives a carrier the question as its request text.
+  if (task.request_text === modules.ledger.getInputRequest(db, tenant, taskId, requestId)?.prompt) {
+    modules.ledger.transitionTask(db, tenant, taskId, 'cancelled', { eventKind: 'task.cancelled' });
+    return;
+  }
+  if (!carrierOnly) {
+    modules.ledger.transitionTask(db, tenant, taskId, 'running', {
+      eventKind: 'task.progress',
+      eventPayload: { step: 'No answer came in time' },
+    });
   }
 }
 
@@ -683,18 +724,7 @@ export async function expireWaitedRequest(requestId: string, deps: BrokerDeps = 
       changed = db.prepare(
         "UPDATE input_requests SET status = 'expired', answered_at = ? WHERE request_id = ? AND tenant_id = ? AND status = 'pending'"
       ).run(new Date().toISOString(), requestId, tenant).changes > 0;
-      const task = modules.ledger.getTask(db, tenant, taskId);
-      if (!changed || task?.state !== 'awaiting_input') return;
-      if (db.prepare("SELECT 1 FROM input_requests WHERE task_id = ? AND status = 'pending'").get(taskId)) return;
-      // mintIntoConversation gives a carrier the question as its request text.
-      if (task.request_text === modules.ledger.getInputRequest(db, tenant, taskId, requestId)?.prompt) {
-        modules.ledger.transitionTask(db, tenant, taskId, 'cancelled', { eventKind: 'task.cancelled' });
-        return;
-      }
-      modules.ledger.transitionTask(db, tenant, taskId, 'running', {
-        eventKind: 'task.progress',
-        eventPayload: { step: 'No answer came in time' },
-      });
+      if (changed) settleAskingTask(modules, db, tenant, taskId, requestId, false);
     }).immediate();
   } finally {
     db.close();

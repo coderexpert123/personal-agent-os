@@ -132,3 +132,12 @@ Parent brain `pa/CLAUDE.md` auto-loads with this file. Heavy machinery detail li
 
 ## Reader for public web pages (2026-12-30)
 `read_page.py <url>` reads a public page with Lightpanda (pinned 1.0.11, digest in the code; `--install`, macOS arm64 only), then a fresh headless Chrome via Python Playwright; sign-ins, payments and the live view stay on the browser tool. Only public addresses are read (exit 2 otherwise). Chrome reaches the network only through the script's own loopback proxy, which resolves each host once, checks it and dials that exact IP: that is what stops DNS rebinding, redirects and worker traffic, which Playwright routing does not see. Keep `<-loopback>` in the bypass list. A proxy refusal of the page itself surfaces from `goto` as `ERR_HTTP_RESPONSE_CODE_FAILURE`, not `HTTP 403`. The Playwright driver starts under a narrowed `os.environ`. In tests, `.test` names only resolve through the proxy (fake lookup plus the `connect_ip` seam); an address-rule test needs the fake resolver to answer publicly, or it passes with the rule deleted. Tests: `python3 -m unittest discover -s pa/scripts/tests -p test_read_page.py`.
+
+## Saved passwords stay out of records (2026-12-31)
+
+- **`use_saved_login.py` hands a saved login to a command** by environment variable or stdin, and stars it in the output. Never run it, or `credential_vault.py get`, to look at a value.
+- **`scrub_saved_passwords.py` stars saved passwords in record files, same byte length.** Test it only with scratch `HOME`, `PA_HOME`, `PA_VAULT_REPO_KEY_DIR`, `PA_VAULT_BACKUP_DIR` and `PA_SCRUB_CLAUDE_TMP`, or it reads real records.
+- **Set `PYTHON` to `sys.executable` before a test moves `HOME`.** `python3` can be a wrapper that finds the interpreter through `HOME`.
+- **It cannot reach everything.** A value split across database overflow pages is not found. One left in freed pages, an FTS3/4 table or a UTF-16 database is reported (`remaining`, `failed`), not removed.
+- **Before a first run on real records, read `--dry-run --full --json`.** `by_name` counts hits per `service:field`. A field that is no secret shows as a very high count; put it under `skip`.
+- **A stopped run keeps its place** (`sweep` in the state file, saved every 30 s and at `--max-minutes` or SIGTERM). Search databases without a lock and write only the found rows: a rebuild of a 1 GB index held other writers for 46 s.

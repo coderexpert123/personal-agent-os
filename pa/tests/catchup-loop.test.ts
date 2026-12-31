@@ -149,6 +149,7 @@ before(async () => {
       // claude-cli-refresh (2026-12-22): runMaintenanceTick() drives the real
       // registry here, and the job's default deps spawn the real `claude` CLI.
       'claude-cli-refresh': { enabled: false },
+      'saved-password-scrub': { enabled: false },
     },
   });
   await mkdir(join(dir, 'markers'), { recursive: true });
@@ -764,6 +765,7 @@ describe('pa catchup --loop (2026-09-10 launch-cadence wave)', () => {
           // claude-cli-refresh (2026-12-22): kept off across this rewrite too,
           // so no later full pass can spawn the real `claude` CLI.
           'claude-cli-refresh': { enabled: false },
+          'saved-password-scrub': { enabled: false },
         },
       });
     });

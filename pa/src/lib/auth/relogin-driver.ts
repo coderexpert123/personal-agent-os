@@ -502,6 +502,7 @@ async function runDeviceFlow(
       minted = await io.mintRequest(input);
     } catch (err) {
       mintError = redact(err instanceof Error ? err.message : String(err));
+      child.kill(); // no card, so nobody finishes this login; codex would wait 15 minutes
     }
     // `mintOnce` is already re-entry-guarded, so the push is once-per-run by
     // construction: it can only reach here on the first successful mint.

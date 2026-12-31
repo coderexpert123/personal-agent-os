@@ -301,7 +301,7 @@ public class WakeService extends Service {
           others = othersRecord(audio, mic);
         }
         othersNow = others;
-        String why = WakeGate.whyNot(mode(this), LiveModeService.isOn() || LiveModeService.waking(), inCall(audio), DictationService.captureInFlight, others);
+        String why = WakeGate.whyNot(mode(this), LiveModeService.isOn() || LiveModeService.waking() || PhoneControlReceiver.resting(), inCall(audio), DictationService.captureInFlight, others);
         if (!why.isEmpty()) {
           mic = released(mic);
           now("closed (" + why + ")");
@@ -492,8 +492,8 @@ public class WakeService extends Service {
         over(this);
         return;
       }
-      // A session that is on asks for itself, and nothing is said into a call or another recording.
-      if (LiveModeService.isOn() || LiveModeService.waking() || inCall(getSystemService(AudioManager.class))
+      // A session that is on asks for itself, and nothing is said into a pause, a call or another recording.
+      if (LiveModeService.isOn() || LiveModeService.waking() || PhoneControlReceiver.resting() || inCall(getSystemService(AudioManager.class))
           || othersNow || DictationService.captureInFlight) return;
       try {
         DictationApiClient client = new DictationApiClient(WakeService.this);
@@ -538,6 +538,13 @@ public class WakeService extends Service {
 
   /** A question opens a session with it as the first one (true); words are said. What is left is asked for after it. */
   private boolean tell(DictationApiClient client, String session, Map<String, Object> reply, boolean other) {
+    // Asked for just before a pause: said after it, and after a call that came in it. The server gives it only once.
+    boolean waited = false;
+    while (alive && (PhoneControlReceiver.resting() || waited && inCall(getSystemService(AudioManager.class)))) {
+      waited = true;
+      SystemClock.sleep(LOOK_MS);
+    }
+    if (waited && !alive) return true;
     LiveVoice.about(session);
     String words = LiveText.aloud(reply);
     if (other) {

@@ -393,10 +393,12 @@ final class PhoneRemote {
     KeyguardManager keyguard = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
     boolean locked = keyguard != null && keyguard.isKeyguardLocked();
     // "queue" says "locked" itself, and keeps a place already held.
-    if (locked && !"queue".equals(kind) && !"end".equals(kind) && !"beat".equals(kind) && !"live-end".equals(kind)) return "locked";
+    if (locked && !"queue".equals(kind) && !"end".equals(kind) && !"beat".equals(kind) && !"live-end".equals(kind)
+        && !"status".equals(kind) && !"paused-for".equals(kind)) return "locked";
     final String purpose = text(op, "purpose");
     final boolean bottom = "bottom".equals(text(op, "edge"));
-    if ("start".equals(kind) || "queue".equals(kind) || "beat".equals(kind) || "end".equals(kind) || "status".equals(kind)) {
+    if ("start".equals(kind) || "queue".equals(kind) || "beat".equals(kind) || "end".equals(kind) || "status".equals(kind)
+        || "paused-for".equals(kind)) {
       return banner(context, kind, sid, purpose, bottom);
     }
     // Live mode over the app's own link, the backup for adb: these four names and no other
@@ -405,12 +407,21 @@ final class PhoneRemote {
       return PhoneControlSession.BUSY.equals(banner(context, "held-by-other", sid, "", bottom))
           ? PhoneControlSession.BUSY : live(context, kind, "");
     }
+    // Read before the session is asked: a pause from here on changes the number.
+    final int calm = PhoneControlReceiver.pauses();
     String status = banner(context, "beat", sid, "", bottom);
     // Not plain "busy": a single move answers that while a job runs.
     if (PhoneControlSession.BUSY.equals(status)) return "phone-busy";
     if (!PhoneControlSession.ACTIVE.equals(status)) return status;
+    final boolean looks = "look".equals(text(op, "for"));
+    if (!"do".equals(kind) && !kind.startsWith("live-") && !looks) {
+      status = banner(context, "must-look", sid, "", bottom);
+      if (!PhoneControlSession.ACTIVE.equals(status)) return status;
+    }
     if ("live-start".equals(kind) || "live-say".equals(kind) || "live-status".equals(kind)) {
-      return live(context, kind, text(op, "text"));
+      String answer = live(context, kind, text(op, "text"));
+      if ("live-say".equals(kind) && "ok".equals(answer)) banner(context, "looked", sid, "", bottom);
+      return answer;
     }
     final boolean screenMove = PhoneLinkPolicy.screenMove(kind, text(op, "name"));
     if (screenMove && privateInFront(context)) return "private-app";
@@ -420,17 +431,27 @@ final class PhoneRemote {
       String tree = PhoneScreenReader.read(service, PhoneControlReceiver.ourAreas(false));
       if (privateInFront(context)) return "private-app"; // it came up while being read
       String after = banner(context, "status", sid, "", bottom);
+      if (PhoneControlSession.ACTIVE.equals(after)) {
+        if (calm != PhoneControlReceiver.pauses()) return PhoneControlSession.LOOK_FIRST;
+        if (looks && tree.startsWith("tree:")) banner(context, "looked", sid, "", bottom);
+      }
       return PhoneControlSession.ACTIVE.equals(after) ? tree : after;
     }
     if ("do".equals(kind)) {
       String started = PhoneJobRunner.start(context, sid, text(op, "job"), null, from);
       if (!"started".equals(started)) return started;
+      banner(context, "looked", sid, "", bottom);
       long until = SystemClock.elapsedRealtime() + JOB_LIMIT_MS;
       String last = "job-none";
       while (SystemClock.elapsedRealtime() < until) {
         SystemClock.sleep(400);
         last = PhoneJobRunner.status(sid);
-        if (finished(last)) return last;
+        if (finished(last)) break;
+      }
+      if (calm != PhoneControlReceiver.pauses()) {
+        String now = banner(context, "status", sid, "", bottom);
+        if (PhoneControlSession.PAUSED.equals(now) || PhoneControlSession.PAUSE_OVER.equals(now)
+            || PhoneControlSession.STOPPED.equals(now)) return now;
       }
       return last;
     }
@@ -438,6 +459,10 @@ final class PhoneRemote {
       String made = PhoneJobRunner.single(sid, kind, op);
       if ("picture".equals(kind) && privateInFront(context)) return "private-app";
       String after = banner(context, "status", sid, "", bottom);
+      if (PhoneControlSession.ACTIVE.equals(after)) {
+        if (calm != PhoneControlReceiver.pauses()) return PhoneControlSession.LOOK_FIRST;
+        if (looks && made.startsWith("jpeg:")) banner(context, "looked", sid, "", bottom);
+      }
       return PhoneControlSession.ACTIVE.equals(after) ? made : after;
     }
     if ("launch".equals(kind) || "open".equals(kind)) {
@@ -454,13 +479,21 @@ final class PhoneRemote {
       }
       intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
       try {
+        if (calm != PhoneControlReceiver.pauses()) {
+          String now = banner(context, "status", sid, "", bottom);
+          return PhoneControlSession.ACTIVE.equals(now) ? PhoneControlSession.LOOK_FIRST : now;
+        }
         context.startActivity(intent);
       } catch (RuntimeException e) {
         return "no-app";
       }
       SystemClock.sleep("launch".equals(kind) ? 1500 : 2000);
-      return banner(context, "status", sid, "", bottom).equals(PhoneControlSession.ACTIVE) ? "done"
-          : PhoneControlSession.STOPPED;
+      String after = banner(context, "status", sid, "", bottom);
+      if (PhoneControlSession.ACTIVE.equals(after)) {
+        return calm == PhoneControlReceiver.pauses() ? "done" : PhoneControlSession.LOOK_FIRST;
+      }
+      return PhoneControlSession.PAUSED.equals(after) || PhoneControlSession.LOOK_FIRST.equals(after)
+          || PhoneControlSession.PAUSE_OVER.equals(after) ? after : PhoneControlSession.STOPPED;
     }
     return "bad-op";
   }

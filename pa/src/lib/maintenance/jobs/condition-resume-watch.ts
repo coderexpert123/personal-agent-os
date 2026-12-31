@@ -1,253 +1,121 @@
 /**
- * condition-resume-watch — the rearm-chain watchdog (G2 of
- * plans/2026-10-18-callback-intersection-DIAGNOSIS.md).
+ * condition-resume-watch — keeps every scheduled check going until it is closed.
  *
- * An armed condition-resume (~/.pa/condition-resume/*.json, status "active")
- * only continues because each fired worker turn runs `rearm`/`resolve` and
- * mints the next reminder. That fired turn is a single point of silent
- * failure: a turn that dies with zero output (the AI-477 way) or is lost at
- * the pop-first injection seam leaves the row "active" with NO next reminder
- * — the loop stops permanently and silently. This job is the supervision the
- * module docstring says does not exist.
+ * An armed check (~/.pa/condition-resume/*.json, status "active") goes on only
+ * because the turn it started runs `rearm` or `resolve`. When that turn fails,
+ * is pushed aside, never starts or ends without either, no timer is left and the
+ * check would wait forever. Every 5 minutes this job runs
+ * `condition_resume.py recover-stalled`, which gives such a check a new timer.
+ * That command owns the state files, the timers and the rules (waits, the 8 day
+ * limit); this job only runs it and tells the operator about a check that was
+ * given up. The command names such a check on every sweep until this job says
+ * `--told`, so a notice that did not get out is sent again.
  *
- * Every 5 min it READS every state file and flags a row STALLED when its
- * newest history event is `checked` (a worker was asked to run the check and
- * reported back) older than max(2 x check_in_minutes, 120) minutes with no
- * newer `rearmed`/`resolved` event — i.e. the rearm chain broke after the
- * last check. The 120-minute floor keeps a 1-minute check interval from
- * storming the pager.
- *
- * On a stalled row it pages the operator ONCE per row per UTC day through
- * the same quiet voice-inbox card lane-progress-watch uses
- * (task_complete.py --create --quiet). Dedup state lives in
- * ~/.pa/condition-resume-watch.json (`{lastCarded: {<rowKey>: isoDate}}`);
- * a failed page still stamps the day — one page per row per day, never a
- * 5-minute retry storm when the card transport is down. Page text is plain
- * operator language: the check-in's label, that it stopped responding after
- * its last check, and that arming it again needs a word from the operator —
- * NO ids, NO paths.
- *
- * The job NEVER writes the state files (the G3 last-writer-wins hazard —
- * these files are unlocked whole-file read-modify-write, and a sweep writing
- * them concurrently with worker turns could clobber a `resolve`). Read-only
- * over them; its only write is its own dedup state file.
- *
- * Fail-open
- * per file: any unreadable/corrupt state file is skipped with a warn; the
- * pass never throws.
+ * Until 2026-12-31 the job only sent a quiet card a day and never restarted
+ * anything, and it did not see a run that died before its first command.
  */
 
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
 import { join } from 'node:path';
-import { paHome } from '../../../paths.js';
+import { promisify } from 'node:util';
 import { log } from '../../log.js';
-import { defaultCardFn, type CardRequest } from './lane-progress-watch.js';
+import { repoRootFromModule } from '../../git-root.js';
+import { resolvePythonCommand } from '../../python.js';
+import { notifyUser } from '../../notify.js';
 import type { MaintenanceJob, MaintenanceJobContext, MaintenanceJobResult } from '../types.js';
 
 const MODULE = 'condition-resume-watch';
 const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
 
 export const JOB_EVERY_MS = 5 * MINUTE;
-/** Stall threshold floor: a 1-minute check interval must not page every 5 min. */
-export const STALL_FLOOR_MINUTES = 120;
 
-/** Stall window for a row: max(2 x check_in_minutes, 120) minutes. A missing
- *  or non-positive check_in_minutes degrades to the 120-minute floor (and the
- *  caller warns) — the row stays supervised instead of being silently blind. */
-export function stallThresholdMs(checkInMinutes: unknown): number {
-  const n = Number(checkInMinutes);
-  const scaled = Number.isFinite(n) && n > 0 ? 2 * n : 0;
-  return Math.max(scaled, STALL_FLOOR_MINUTES) * MINUTE;
-}
-
-/** Tolerant timestamp parse: ISO with Z or a numeric offset — the python
- *  writer's stamped-offset shape, a non-UTC "+HH:MM" offset with 6-digit
- *  fractional seconds included, and the
- *  space-separated shape all normalize through Date.parse or one regex
- *  retry. Returns undefined when unparseable — the caller skips the row
- *  rather than paging on partial evidence. */
-export function parseTsMs(value: unknown): number | undefined {
-  if (typeof value !== 'string' || value.trim() === '') return undefined;
-  const raw = value.trim();
-  const direct = Date.parse(raw);
-  if (Number.isFinite(direct)) return direct;
-  const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)\.(\d+)(Z|[+-]\d{2}:?\d{2})?$/.exec(raw);
-  if (m) {
-    const frac = m[3].slice(0, 3).padEnd(3, '0');
-    const secs = m[2].includes(':') ? m[2] : `${m[2]}:00`;
-    const zone = m[4] ?? 'Z';
-    const ms = Date.parse(`${m[1]}T${secs}.${frac}${zone}`);
-    if (Number.isFinite(ms)) return ms;
-  }
-  return undefined;
-}
-
-export interface ConditionResumeRowLike {
-  id?: unknown;
-  label?: unknown;
-  status?: unknown;
-  check_in_minutes?: unknown;
-  history?: unknown;
-}
-
-export interface StalledCheckIn {
-  /** Dedup key: the row id, falling back to the state-file name. */
-  key: string;
+interface CheckRef {
+  id: string;
   label: string;
-  lastCheckedMs: number;
 }
 
-/** Evaluate ONE parsed state file. Returns the stalled-check-in descriptor
- *  when the row is stalled, undefined when it is healthy, not active, or
- *  skipped (corrupt shape, unparseable history timestamp, no history — a row
- *  with no history was never checked and still has its armed reminder in
- *  flight, so it is NEVER paged). Unparseable timestamps skip the whole row:
- *  never page on partial evidence. */
-export function findStalledRow(raw: unknown, now: number, fallbackKey: string): StalledCheckIn | undefined {
-  if (typeof raw !== 'object' || raw === null) return undefined;
-  const row = raw as ConditionResumeRowLike;
-  if (row.status !== 'active') return undefined;
-  if (!Array.isArray(row.history)) return undefined; // no history -> never paged
-
-  const events: { event: string; atMs: number }[] = [];
-  for (const h of row.history as unknown[]) {
-    const ev = (h as { event?: unknown } | null)?.event;
-    const atMs = parseTsMs((h as { at?: unknown } | null)?.at);
-    if (typeof ev !== 'string' || atMs === undefined) {
-      log('warn', MODULE, 'unparseable history event — skipping row', { id: row.id ?? fallbackKey });
-      return undefined;
-    }
-    events.push({ event: ev, atMs });
-  }
-  if (events.length === 0) return undefined;
-
-  events.sort((a, b) => b.atMs - a.atMs);
-  const newest = events[0];
-  if (newest.event !== 'checked') return undefined;
-
-  const n = Number(row.check_in_minutes);
-  if (!Number.isFinite(n) || n <= 0) {
-    log('warn', MODULE, 'missing/invalid check_in_minutes — using the 2 h stall floor', { id: row.id ?? fallbackKey });
-  }
-  if (now - newest.atMs <= stallThresholdMs(row.check_in_minutes)) return undefined;
-
-  // With newest-by-time semantics a newer rearmed/resolved cannot exist, but
-  // the explicit guard keeps the predicate honest if history ever carries
-  // equal/out-of-order timestamps.
-  const superseded = events.some(
-    (e) => (e.event === 'rearmed' || e.event === 'resolved') && e.atMs > newest.atMs
-  );
-  if (superseded) return undefined;
-
-  const label =
-    typeof row.label === 'string' && row.label.trim() ? row.label.trim() : 'a scheduled check-in';
-  return { key: typeof row.id === 'string' && row.id ? row.id : fallbackKey, label, lastCheckedMs: newest.atMs };
-}
-
-function cardFor(s: StalledCheckIn): CardRequest {
-  return {
-    title: `Scheduled check-in stopped: ${s.label}`,
-    short:
-      `The "${s.label}" check-in stopped responding after its last check, so it will not fire again on its own. ` +
-      `Nothing was changed — say the word and it can be armed again.`,
-    long:
-      `The scheduled check-in "${s.label}" stopped responding after its last check — ` +
-      `whatever should have re-armed it did not run, so it will not fire again on its own.\n` +
-      `Nothing was changed. Say the word and it can be armed again.`,
-  };
+export interface RecoverReport {
+  ok: boolean;
+  recovered: CheckRef[];
+  gave_up: CheckRef[];
+  closed: CheckRef[];
+  /** `again`: the sweep before could not handle it either (a script that does not say so counts as yes). */
+  skipped: { id: string; why: string; again?: boolean }[];
+  error?: string;
 }
 
 export interface ConditionResumeWatchDeps {
-  /** Directory holding the *.json state files. Default join(paHome(), 'condition-resume'). */
-  conditionResumeDirFn?: () => string;
-  /** Dedup state path. Default join(paHome(), 'condition-resume-watch.json'). */
-  statePathFn?: () => string;
-  cardFn?: (req: CardRequest) => Promise<boolean>;
+  /** Runs `recover-stalled` with these extra arguments and returns its stdout. */
+  runnerFn?: (args: string[]) => Promise<string>;
+  notifyFn?: typeof notifyUser;
 }
 
-interface WatchState {
-  lastCarded: Record<string, string>;
-}
-
-function readWatchState(path: string): WatchState {
+async function defaultRunner(args: string[]): Promise<string> {
+  const script = join(await repoRootFromModule(__filename), 'projects', 'reminders', 'condition_resume.py');
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
-    const lastCarded = (parsed as { lastCarded?: unknown } | null)?.lastCarded;
-    if (lastCarded && typeof lastCarded === 'object' && !Array.isArray(lastCarded)) {
-      return { lastCarded: lastCarded as Record<string, string> };
-    }
-  } catch {
-    /* missing/corrupt -> empty */
+    const { stdout } = await promisify(execFile)(resolvePythonCommand(process.env), [script, 'recover-stalled', ...args], {
+      timeout: 2 * MINUTE,
+      windowsHide: true,
+      encoding: 'utf8',
+    });
+    return stdout;
+  } catch (err: any) {
+    // Exit 1 still prints the report, with the reason in it.
+    if (typeof err?.stdout === 'string' && err.stdout.trim()) return err.stdout;
+    throw err;
   }
-  return { lastCarded: {} };
-}
-
-function utcDayOf(now: number): string {
-  return new Date(now).toISOString().slice(0, 10);
 }
 
 export async function runConditionResumeWatch(
-  ctx: MaintenanceJobContext,
+  _ctx: MaintenanceJobContext,
   deps: ConditionResumeWatchDeps = {}
 ): Promise<MaintenanceJobResult> {
-  const dir = deps.conditionResumeDirFn?.() ?? join(paHome(), 'condition-resume');
-  const statePath = deps.statePathFn?.() ?? join(paHome(), 'condition-resume-watch.json');
-  const cardFn = deps.cardFn ?? ((req: CardRequest) => defaultCardFn(req, true));
-  const now = ctx.now;
+  const run = deps.runnerFn ?? defaultRunner;
+  const stdout = await run([]);
+  // The report is the last line. An unreadable one throws, so a sweep that
+  // stops working is reported by the maintenance runner, never taken for quiet.
+  const report = JSON.parse(stdout.trim().split('\n').pop() ?? '') as RecoverReport;
+  if (!report.ok) throw new Error(`scheduled checks could not be read: ${report.error ?? 'no reason given'}`);
 
-  let files: string[];
-  try {
-    files = readdirSync(dir).filter((f) => f.endsWith('.json'));
-  } catch {
-    return { touched: 0, detail: { stalled: 0 } }; // absent dir — nothing armed to watch
+  for (const s of report.skipped) log('warn', MODULE, 'check skipped', { ...s });
+  if (report.recovered.length > 0) {
+    log('info', MODULE, 'stopped checks set to run again', { ids: report.recovered.map((r) => r.id) });
   }
-
-  const stalled: StalledCheckIn[] = [];
-  for (const f of files) {
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(join(dir, f), 'utf8'));
-      const hit = findStalledRow(parsed, now, f.replace(/\.json$/, ''));
-      if (hit) stalled.push(hit);
-    } catch (err) {
-      log('warn', MODULE, 'unreadable condition-resume state file — skipped', {
-        file: f,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+  if (report.gave_up.length > 0) {
+    const labels = report.gave_up.map((r) => `- ${r.label}`).join('\n');
+    const one = report.gave_up.length === 1;
+    const told = await (deps.notifyFn ?? notifyUser)(
+      one ? `Scheduled check not done: ${report.gave_up[0].label}` : `${report.gave_up.length} scheduled checks not done`,
+      `${one ? 'This check' : 'These checks'} kept stopping before the end and will not run again:\n${labels}\n` +
+        `If you still need ${one ? 'it' : 'one'}, ask for it again in its conversation.`,
+      { severity: 'warn', dedupKey: `condition-resume-gave-up:${report.gave_up.map((r) => r.id).join(',')}`, dedupWindowMs: DAY }
+    );
+    // notifyUser never throws; only a confirmed notice ends the reminder. A
+    // muted repeat is neither: the next sweep after the mute sends it again.
+    if (!told.sent && !told.suppressed) throw new Error(`the notice about ${report.gave_up.length} given-up check(s) did not get out: ${told.reason}`);
+    if (told.sent) await run(['--told', ...report.gave_up.map((r) => r.id)]);
   }
-  if (stalled.length === 0) {
-    return { touched: 0, detail: { stalled: 0 } };
+  // A busy file is free again by the next sweep; one that cannot be read stays that way.
+  const unreadable = report.skipped.filter((s) => s.again !== false);
+  if (unreadable.length > 0) {
+    const told = await (deps.notifyFn ?? notifyUser)(
+      'Scheduled checks need a repair',
+      `${unreadable.length} scheduled ${unreadable.length === 1 ? 'check' : 'checks'} cannot be read, so nobody can tell whether ` +
+        `${unreadable.length === 1 ? 'it still runs' : 'they still run'}. Ask the assistant to repair the scheduled checks.`,
+      { severity: 'warn', dedupKey: 'condition-resume-unreadable', dedupWindowMs: DAY }
+    );
+    if (!told.sent && !told.suppressed) throw new Error(`the notice about ${unreadable.length} unreadable check(s) did not get out: ${told.reason}`);
   }
-
-  const state = readWatchState(statePath);
-  const today = utcDayOf(now);
-  let paged = 0;
-  const pagedKeys: string[] = [];
-  for (const s of stalled) {
-    if (state.lastCarded[s.key] === today) continue;
-    // Stamp BEFORE the attempt: one page per row per day even when the card
-    // transport fails — the next UTC day retries naturally, never sooner.
-    state.lastCarded[s.key] = today;
-    pagedKeys.push(s.key);
-    try {
-      if (await cardFn(cardFor(s))) paged += 1;
-    } catch (err) {
-      log('warn', MODULE, 'card fn threw', {
-        key: s.key,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-  if (pagedKeys.length > 0) {
-    try {
-      writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-    } catch (err) {
-      log('warn', MODULE, 'failed to write the dedup state file', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-  return { touched: paged, detail: { stalled: stalled.length, paged, keys: pagedKeys } };
+  return {
+    touched: report.recovered.length + report.gave_up.length + report.closed.length,
+    detail: {
+      recovered: report.recovered.length,
+      gaveUp: report.gave_up.length,
+      closed: report.closed.length,
+      skipped: report.skipped.length,
+    },
+  };
 }
 
 export const conditionResumeWatchJob: MaintenanceJob = {
@@ -255,19 +123,14 @@ export const conditionResumeWatchJob: MaintenanceJob = {
   host: 'pa',
   everyMs: JOB_EVERY_MS,
   description:
-    'Rearm-chain watchdog (G2, callback-intersection diagnosis): every 5 min, READ-ONLY over ' +
-    '~/.pa/condition-resume/*.json — an active row whose newest history event is `checked` older than ' +
-    'max(2 x check_in_minutes, 120) min with no newer `rearmed`/`resolved` has a broken rearm chain (its ' +
-    'fired worker turn died silently) and would never fire again. On a finding it creates ONE quiet ' +
-    'voice-inbox card per row per UTC day (task_complete.py --create --quiet, plain operator language, ' +
-    'no ids or paths); dedup is ~/.pa/condition-resume-watch.json, a failed page still stamps the day. ' +
-    'Never writes the state files (G3 last-writer-wins hazard). ' +
-    'Non-destructive, never shed.',
+    'Keeps scheduled checks going: every 5 min it runs condition_resume.py recover-stalled, which sets a new ' +
+    'timer for each active check whose run failed, was pushed aside, never started or ended without closing it. ' +
+    'It tells the operator once about a check given up after 8 days. Non-destructive, never shed.',
   destructive: false,
   shedWhenDegraded: false,
   targets: [],
   runWhen: 'always',
   async run(ctx: MaintenanceJobContext): Promise<MaintenanceJobResult> {
-    return runConditionResumeWatch(ctx, {});
+    return runConditionResumeWatch(ctx);
   },
 };

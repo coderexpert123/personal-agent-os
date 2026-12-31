@@ -131,9 +131,9 @@ describe('offline recovery wiring / version', () => {
     assert.match(SRC, /applyOnlineChange\(false\)/);
   });
 
-  it('SHELL_VERSION and SHELL_CACHE agree on v432', () => {
-    assert.match(SRC, /const SHELL_VERSION = 'v432';/);
-    assert.match(SW, /const SHELL_CACHE = 'voice-inbox-shell-v432';/);
+  it('SHELL_VERSION and SHELL_CACHE agree on v438', () => {
+    assert.match(SRC, /const SHELL_VERSION = 'v438';/);
+    assert.match(SW, /const SHELL_CACHE = 'voice-inbox-shell-v438';/);
   });
 
   it('applyOnlineChange is placed next to applyVisibility', () => {

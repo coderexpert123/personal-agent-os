@@ -10,6 +10,7 @@ Features every family member's assistant gets, run on their own account and data
 - pa drops the output of a run that exits non-zero, so a run with a card exits 0 and the third-failure report waits for a run without one. Known bills are reminded even when new mail cannot be read.
 - Features of personal taste are off until the person turns them on (`on` in `FEATURES`; a stored `on` true or false always wins). The app's Settings, Extras page reads `features list --json` and switches with `on`/`off`.
 - State and settings: `PA_HOME/family-features/`.
+- A change only the app itself could give goes to the operator: `run.sh request_change` hands it over on the upkeep path (row "Change request: " in `machine_noise.UPKEEP_CARDS`; the same subject is sent once a day).
 - The fasting calendar is private: `data/fasting_calendar.json` stays out of git, on each machine (`fasting_calendar.example.json` shows the shape; optional `label` names the feature, optional `tradition` shapes the story). It needs new dates before its last one; the run warns on stderr within 60 days, and a missing or damaged file counts as a failed run, reported after three in a row.
 
 ## Add a feature

@@ -306,7 +306,52 @@ final class HandsRules {
     return screen.cut || screen.items.size() > ITEMS_MOST;
   }
 
+  // --- A part of the screen as a picture ------------------------------------------------
+
+  static final String NO_PART = "no such part of the screen";
+
+  /**
+   * The part {left, top, w, h} of a width by height screen that a box {left, top, w, h} in screen pixels names, clipped
+   * to the screen; null when it is no box, is empty or lies outside.
+   */
+  static int[] part(Object box, int width, int height) {
+    if (!(box instanceof Map)) return null;
+    Map<?, ?> named = (Map<?, ?>) box;
+    Long left = pixels(named.get("left")), top = pixels(named.get("top")), w = pixels(named.get("w")), h = pixels(named.get("h"));
+    if (left == null || top == null || w == null || h == null || w <= 0 || h <= 0) return null;
+    long x = Math.max(0, left), y = Math.max(0, top), right = Math.min(width, left + w), bottom = Math.min(height, top + h);
+    return right <= x || bottom <= y ? null : new int[]{(int) x, (int) y, (int) (right - x), (int) (bottom - y)};
+  }
+
+  /** A number of screen pixels, held far inside what two of them can be added in; null when it is no number. */
+  private static Long pixels(Object value) {
+    return value instanceof Number ? Math.round(Math.max(-1e9, Math.min(1e9, ((Number) value).doubleValue()))) : null;
+  }
+
+  /** How much a picture of w by h is made smaller so that its longest side is at most longest: never larger. */
+  static float scale(int longest, int w, int h) {
+    return Math.min(1f, longest / (float) Math.max(w, h));
+  }
+
+  /** A part is given with sides of at least this: the judge refuses a picture with a side under about 300. */
+  static final int PART_LEAST = 320;
+
+  /**
+   * How a part of w by h is given: {across, down, wide, high}. The part is across by down, enlarged until its shorter side is
+   * PART_LEAST as far as its longer side stays within longest, or made smaller to that; the picture is wide by high, and
+   * what the part leaves free of it is a frame.
+   */
+  static int[] framed(int w, int h, int longest) {
+    float scale = Math.max(1f, Math.min(PART_LEAST / (float) Math.min(w, h), longest / (float) Math.max(w, h)));
+    scale = Math.min(scale, longest / (float) Math.max(w, h));
+    int across = Math.max(1, Math.round(w * scale)), down = Math.max(1, Math.round(h * scale));
+    return new int[]{across, down, Math.max(across, PART_LEAST), Math.max(down, PART_LEAST)};
+  }
+
   // --- The keys and the text ------------------------------------------------------------
+
+  /** A phone has no other keys than those key() knows. */
+  static final String NO_KEY = "the phone's only keys are enter, and escape, which goes back; text goes in with type";
 
   private static final Pattern ENTER = Pattern.compile("(?:shift\\+)?enter|(?:shift\\+)?ctrl\\+(?:shift\\+)?[mMjJ]");
 

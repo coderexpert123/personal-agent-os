@@ -34,6 +34,10 @@ export interface VoiceInboxRoutingFileConfig {
   /** Operational emergency stop for the stuck-helper stop; absent = on. This is
    *  its only reader. (`voice_inbox.stuck_helper_stop`; set only for a boolean.) */
   stuckHelperStop?: boolean;
+  /** Operator messages reach a running worker between two steps instead of
+   *  stopping it (lib/live-inbox.ts); absent = off. This is its only reader.
+   *  (`voice_inbox.live_delivery`; set only for a boolean.) */
+  liveDelivery?: boolean;
   /** K1: set to 'live' whenever the `model_router` block is a mapping (the
    *  brain decides placement on the voice-inbox route drain); absent = no
    *  router block, no brain intake. */
@@ -73,6 +77,8 @@ export function readVoiceInboxRoutingFileConfig(path: string = configPath()): Vo
     if (typeof steerResume === 'boolean') out.steerResume = steerResume;
     const stuckHelperStop = parsed?.voice_inbox?.stuck_helper_stop;
     if (typeof stuckHelperStop === 'boolean') out.stuckHelperStop = stuckHelperStop;
+    const liveDelivery = parsed?.voice_inbox?.live_delivery;
+    if (typeof liveDelivery === 'boolean') out.liveDelivery = liveDelivery;
     const routerRaw = parsed?.model_router;
     if (routerRaw && typeof routerRaw === 'object' && !Array.isArray(routerRaw)) {
       out.pwaBrain = 'live';
@@ -148,4 +154,21 @@ export function readStuckHelperStopCached(nowMs: number = Date.now(), path?: str
 /** Test seam — drop the stuck-helper-stop cache. */
 export function _resetStuckHelperStopCacheForTest(): void {
   stuckHelperStopCache = undefined;
+}
+
+let liveDeliveryCache: { atMs: number; value: boolean } | undefined;
+
+/** `voice_inbox.live_delivery` behind its own 5 s cache. Default off: only an
+ *  explicit `true` reads true. Never throws. */
+export function readLiveDeliveryCached(nowMs: number = Date.now(), path?: string): boolean {
+  if (liveDeliveryCache === undefined || nowMs - liveDeliveryCache.atMs >= STEER_RESUME_CACHE_MS) {
+    const cfg = path === undefined ? readVoiceInboxRoutingFileConfig() : readVoiceInboxRoutingFileConfig(path);
+    liveDeliveryCache = { atMs: nowMs, value: cfg.liveDelivery === true };
+  }
+  return liveDeliveryCache.value;
+}
+
+/** Test seam — drop the live-delivery cache. */
+export function _resetLiveDeliveryCacheForTest(): void {
+  liveDeliveryCache = undefined;
 }

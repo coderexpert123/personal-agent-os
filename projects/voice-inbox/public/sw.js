@@ -628,7 +628,13 @@
 // v430: undated to-dos can be reordered.
 // v431: the to-do list shows its top three.
 // v432: the screen cursor's light outline is one colour token in the two theme blocks (app.js, sw.js, styles.css).
-const SHELL_CACHE = 'voice-inbox-shell-v432';
+// v433: coming back to a conversation folds the messages already read (app.js, sw.js).
+// v434: a passed check says it runs again on its own (app.js, sw.js).
+// v435: a message the working assistant takes in says Sent, then Read (app.js, sw.js).
+// v436: a read shared or question card folds again when you come back, like answers (app.js, sw.js).
+// v437: a shared or question card read while its answer was still running folds on the next open (app.js, sw.js).
+// v438: a shared card revised after it was seen opens again, so the new words are not folded away unread (app.js, sw.js).
+const SHELL_CACHE = 'voice-inbox-shell-v438';
 
 const SHELL_ASSETS = [
   './',

@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'path';
@@ -23,13 +25,15 @@ import { browserEnsureCommand, browserStopCommand } from '../src/commands/browse
 process.env.PA_NOTIFY_DISABLED = '1';
 
 const WS_URL = 'ws://127.0.0.1:9222/devtools/browser/fake-browser-id';
-const CHROME_CMDLINE = '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --remote-debugging-port=9222 --user-data-dir=C:\\profile';
+/** A debug Chrome on the PA profile of this test's home (set in beforeEach). */
+let CHROME_CMDLINE: string;
 
 let tempDir: string;
 let scriptDir: string;
 
 beforeEach(async () => {
   tempDir = await createTempPaHome();
+  CHROME_CMDLINE = `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --remote-debugging-port=9222 --user-data-dir=${join(tempDir, 'browser-profile')}`;
   scriptDir = join(tmpdir(), `pa-test-browser-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   await mkdir(scriptDir, { recursive: true });
 });
@@ -64,6 +68,7 @@ function makeDeps(overrides: Partial<BrowserLauncherDeps> = {}): { deps: Browser
     sleep: async () => {},
     cdpOwnerPid: async () => undefined,
     listChromeCmdlines: async () => [],
+    listTargetIds: async () => new Set(['T1']),
     ...overrides,
   };
   return { deps, calls };
@@ -461,6 +466,121 @@ describe('ensureBrowserChrome', () => {
     assert.equal(handle.mode, 'headless');
     assert.equal(handle.startedByUs, true);
     assert.equal(handle.modeOverride, undefined);
+  });
+});
+
+describe('shared browser (browser turns)', () => {
+  const otherRow = () => ({
+    resource: 'browser-tab:T1', agent: 'another-conversation', pid: process.pid,
+    heartbeat: new Date().toISOString(), used: new Date().toISOString(),
+  });
+  const seedOther = () => writeFile(join(tempDir, 'blackboard.json'), JSON.stringify({ active_locks: [otherRow()] }), 'utf8');
+
+  it('mode mismatch with another caller active keeps the mode', async () => {
+    await writeFile(join(tempDir, 'browser-chrome.pid'), JSON.stringify({ pid: 5555, port: 9222 }), 'utf8');
+    await seedOther();
+    const { deps, calls } = makeDeps();
+    const handle = await ensureBrowserChrome(
+      { port: 9222, profileDir: join(tempDir, 'browser-profile'), mode: 'headless' },
+      deps,
+    );
+    assert.equal(handle.mode, 'headed');
+    assert.equal(handle.modeOverride, true);
+    assert.equal(handle.inUseByOthers, true);
+    assert.deepEqual(calls.kill, []);
+    assert.equal(calls.spawn.length, 0);
+  });
+
+  it('stop without a pidfile kills the default-port owner only when it drives the PA profile', async () => {
+    const own = `chrome --remote-debugging-port=9222 --user-data-dir=${join(tempDir, 'browser-profile')} --no-first-run`;
+    const asked: number[] = [];
+    const mine = makeDeps({ cdpOwnerPid: async (p) => { asked.push(p); return 7777; }, cmdline: async () => own });
+    assert.deepEqual(await stopBrowserChrome(mine.deps), [7777]);
+    assert.deepEqual(asked, [9222]);
+    const foreign = makeDeps({ cdpOwnerPid: async () => 7777, cmdline: async () => `${own.split(' --user')[0]} --user-data-dir=/elsewhere` });
+    assert.deepEqual(await stopBrowserChrome(foreign.deps), []);
+    assert.deepEqual(foreign.calls.kill, []);
+  });
+
+  it('pa browser stop refuses while others use it; --force stops', async () => {
+    await writeFile(join(tempDir, 'browser-chrome.pid'), JSON.stringify({ pid: 4242, port: 9222 }), 'utf8');
+    await seedOther();
+    const { deps, calls } = makeDeps();
+    _setBrowserLauncherDepsForTest(deps);
+    const before = process.exitCode;
+    const refused = await captureConsole(() => browserStopCommand([]));
+    assert.equal(process.exitCode, 1);
+    process.exitCode = before;
+    assert.deepEqual(JSON.parse(refused[refused.length - 1]), {
+      ok: false, inUseByOthers: true, error: 'Another conversation is using the browser. Leave it open; it is shared.',
+    });
+    assert.deepEqual(calls.kill, []);
+    const forced = await captureConsole(() => browserStopCommand(['--force']));
+    assert.deepEqual(JSON.parse(forced[forced.length - 1]), { ok: true, killed: [4242] });
+  });
+
+  const otherProfile = () => CHROME_CMDLINE.replace('browser-profile', 'browser-profile-other');
+
+  it('a stale pidfile never gets another profile Chrome on its port killed', async () => {
+    await writeFile(join(tempDir, 'browser-chrome.pid'), JSON.stringify({ pid: 4242, port: 9222 }), 'utf8');
+    const { deps, calls } = makeDeps({
+      isAlive: async (pid) => pid === 7777,
+      cdpOwnerPid: async () => 7777,
+      cmdline: async () => otherProfile(),
+    });
+    assert.deepEqual(await stopBrowserChrome(deps), []);
+    assert.deepEqual(calls.kill, []);
+  });
+
+  it('a pidfile pid that now drives another profile is left alone', async () => {
+    await writeFile(join(tempDir, 'browser-chrome.pid'), JSON.stringify({ pid: 4242, port: 9222 }), 'utf8');
+    const { deps, calls } = makeDeps({ fetchVersion: async () => null, cmdline: async () => otherProfile() });
+    assert.deepEqual(await stopBrowserChrome(deps), []);
+    assert.deepEqual(calls.kill, []);
+  });
+
+  it("another caller's row for a closed tab blocks neither ensure nor stop", async () => {
+    const pidFile = join(tempDir, 'browser-chrome.pid');
+    await seedOther();
+    const stop = async (overrides: Partial<BrowserLauncherDeps>) => {
+      await writeFile(pidFile, JSON.stringify({ pid: 4242, port: 9222 }), 'utf8');
+      _setBrowserLauncherDepsForTest(makeDeps(overrides).deps);
+      const before = process.exitCode;
+      const lines = await captureConsole(() => browserStopCommand([]));
+      process.exitCode = before;
+      return JSON.parse(lines[lines.length - 1]).ok;
+    };
+    assert.equal(await stop({ listTargetIds: async () => new Set(['other-tab']) }), true, 'tab closed');
+    assert.equal(await stop({ fetchVersion: async () => null, cdpOwnerPid: async () => undefined }), true, 'no Chrome on the port');
+    assert.equal(await stop({ fetchVersion: async () => null, cdpOwnerPid: async () => 4242, listTargetIds: async () => undefined }), false, 'Chrome slow to answer');
+    assert.equal(await stop({ listTargetIds: async () => undefined }), false, 'list unreadable');
+
+    await writeFile(pidFile, JSON.stringify({ pid: 5555, port: 9222 }), 'utf8');
+    const { deps } = makeDeps({ listTargetIds: async () => new Set<string>() });
+    const handle = await ensureBrowserChrome(
+      { port: 9222, profileDir: join(tempDir, 'browser-profile'), mode: 'headless', timeoutMs: 2000 },
+      deps,
+    );
+    assert.equal(handle.inUseByOthers, undefined);
+  });
+
+  // The real socket-owner and command-line lookups, against a listener of our own.
+  it('finds the listening process and its command line on macOS/Linux', { skip: process.platform === 'win32' }, async () => {
+    const profileDir = join(tempDir, 'browser-profile');
+    const child = spawn(process.execPath, [
+      '-e', "require('net').createServer().listen(0,'127.0.0.1',function(){console.log(this.address().port)})",
+      '--', '--remote-debugging-port=0', `--user-data-dir=${profileDir}`,
+    ], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      const port = Number(String((await once(child.stdout!, 'data'))[0]).trim());
+      const handle = await ensureBrowserChrome(
+        { port, profileDir },
+        { fetchVersion: async () => ({ webSocketDebuggerUrl: WS_URL }) },
+      );
+      assert.equal(handle.pid, child.pid);
+    } finally {
+      child.kill('SIGKILL');
+    }
   });
 });
 

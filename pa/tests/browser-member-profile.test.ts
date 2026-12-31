@@ -300,7 +300,7 @@ describe('ensureBrowserChrome noRelaunch (member aid)', () => {
     assertNoRelaunch(calls);
 
     // NC-C2: the same setup WITHOUT noRelaunch reaches stopBrowserChrome.
-    const control = makeDeps({ cmdline: async () => CHROME_CMDLINE + ' --headless=new' });
+    const control = makeDeps({ cmdline: async () => CHROME_CMDLINE.replace('C:\\profile', join(tempDir, 'browser-profile')) + ' --headless=new' });
     await ensureBrowserChrome(
       { port: 9222, profileDir: join(tempDir, 'browser-profile'), mode: 'headed' },
       control.deps,

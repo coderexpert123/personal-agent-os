@@ -132,6 +132,12 @@ class App {
   words = '';
   focus?: { role: string; name: string };
   shot = 'iVBORw0KGgo=';
+  /** The app can give a part of the screen as a picture; an older one answers with the whole screen. */
+  cuts = false;
+  /** The picture it gives of a part, where that is not the screen's. */
+  part?: string;
+  /** The size of the picture it gives of a part. */
+  size: { wide?: number; high?: number } = { wide: 320, high: 320 };
   constructor(readonly items: HandsItem[] = [item('Book now', 40, { final: true }), item('Reserve', 80, { final: true }), item('Pay', 120, { final: true }), item('Email', 160, { role: 'TextInput' })]) {}
 
   answer(op: HandsOp): HandsAnswer {
@@ -142,7 +148,7 @@ class App {
     if (op.name === 'elements') {
       return done({ app: this.app, title: 'Evening show', w: 1280, h: 1000, items: this.items, ...(this.full ? { full: true } : {}), ...(this.focus ? { focus: this.focus } : {}), outline: this.outline() });
     }
-    if (op.name === 'picture') return done({ data: this.shot, type: 'png', width: 640, height: 500, left: 0, top: 0, w: 1280, h: 1000, age_ms: 0 });
+    if (op.name === 'picture') return done({ data: (this.cuts && args.box && this.part) || this.shot, type: 'png', width: 640, height: 500, left: 0, top: 0, w: 1280, h: 1000, age_ms: 0, ...(this.cuts && args.box ? { ...args.box, ...this.size } : {}) });
     // As the apps have it: what has no name on top goes only where the server says it let something nameless through.
     const came = (x: number, y: number, n = -1): boolean => {
       const under = this.at(x, y);
@@ -239,20 +245,25 @@ class App {
 const reply = (head: Record<string, unknown>, ...program: string[]): string => [JSON.stringify(head), ...program].join('\n');
 const DONE = reply({ done: 'two seats are booked', finished: true });
 
+/** The judgements of a whole screen: each is asked in two calls, this counts the one about places. For the tests of those two calls. */
+const screens = (made: { asks: unknown[] }): number => made.asks.filter((one) => 'places' in (one as any).request.questions).length;
+
 interface Made { hands: LiveHands; logs: Record<string, any>[]; engines: StandIn[]; asks: unknown[]; judged: string[] }
-function make(providers: HandsProvider[], o: { noul?: number; places?: number; words?: number; against?: number; quiet?: number; same?: number; its?: number; keys?: number; fits?: number; silent?: boolean; real?: boolean } = {}): Made {
+function make(providers: HandsProvider[], o: { noul?: number; places?: number; words?: number; against?: number; quiet?: number; same?: number; its?: number; keys?: number; fits?: number; acts?: number; offers?: number; asks?: number; one?: number; plain?: number; mute?: boolean; silent?: boolean; real?: boolean } = {}): Made {
   const made: Made = { logs: [], engines: [], asks: [], judged: [] } as unknown as Made;
   const world: HandsWorld = {
     providers: () => providers,
     ask: async (request, _purpose, picture) => {
       made.asks.push({ request, picture });
-      if (o.silent) return null;
+      if (o.silent || ('acts' in request.questions && o.mute)) return null;
+      // Unless a case says so: the screen asks nothing, and no button is a neutral one.
+      const asking = (name: string): number | undefined => name === 'asks' ? o.asks ?? 0.02 : name === 'one' ? o.one ?? o.asks ?? 0.02 : name === 'plain' ? o.plain ?? 0.01 : undefined;
       // Unless a case says so: a place without a name may be final, a press fits its yes, and a box may act by itself.
       return Object.fromEntries(Object.entries(request.questions).map(([name, question]) => {
         const asked = String((question as { instructions?: string }).instructions);
-        const usual = name === 'fits' ? o.fits ?? 0.99 : name === 'places' ? o.places ?? 0.9 : name === 'words' ? o.words ?? 0.01 : asked.includes('keys in the state') ? o.keys ?? 0.9
+        const usual = name === 'acts' ? o.acts ?? 0.01 : name === 'offers' ? o.offers ?? 0.01 : name === 'fits' ? o.fits ?? 0.99 : name === 'places' ? o.places ?? 0.9 : name === 'words' ? o.words ?? 0.01 : asked.includes('keys in the state') ? o.keys ?? 0.9
           : asked.startsWith('Several buttons') ? o.same ?? 0.99 : asked.startsWith('A person agreed to one press') ? o.its ?? 0.99 : asked.includes('what their yes to one press') ? o.against ?? 0.01 : o.quiet ?? 0.9;
-        return [name, { noul: o.noul ?? usual }];
+        return [name, { noul: asking(name) ?? o.noul ?? usual }];
       }));
     },
     clean: async () => (text) => text,
@@ -1065,11 +1076,11 @@ describe('quick hands: what may be pressed, for every operation', () => {
   it('asks about a drawing once for a picture, again for another one, and refuses drawn words that offer to pay', async () => {
     const program = 'await press({x: 5, y: 5}); await press({x: 5, y: 5}); await ui(); await press({x: 5, y: 5});';
     const same = await run(program, [], { places: 0.1 });
-    assert.deepEqual([same.page.pressed.length, same.made.asks.length], [3, 1]);
+    assert.deepEqual([same.page.pressed.length, same.made.asks.length], [3, 2]);
     const other = await run(program, [], {
       places: 0.1, page: (page) => { const real = page.answer.bind(page); let presses = 0; page.answer = (op) => { if (op.name === 'press' && ++presses === 2) page.shot = 'iVBORw0KGgoAAAA='; return real(op); }; },
     });
-    assert.deepEqual([other.page.pressed.length, other.made.asks.length], [3, 2]);
+    assert.deepEqual([other.page.pressed.length, other.made.asks.length], [3, 4]);
     const drawn = await run(caught('await press({x: 5, y: 5});'), [], { places: 0.02, words: 0.4 });
     assert.equal(drawn.sent('press').length, 0);
     assert.match(drawn.result, /This place has no name/);
@@ -1975,10 +1986,11 @@ describe('quick hands: the wall round keys, fields, places and alike buttons', (
       let pictures = 0;
       world.ask = async (request, purpose, picture) => {
         const answer = await real(request, purpose, picture);
-        return picture && ++pictures > 1 ? { ...answer!, words: { noul: 0.9 } } : answer;
+        // Two calls with each picture of the screen: from the second picture on, words are drawn there.
+        return picture && ++pictures > 2 && 'words' in request.questions ? { ...answer!, words: { noul: 0.9 } } : answer;
       };
       await page.drive(made.hands, begin(made, { moving: true, values: { tick: (() => mock.timers.tick(2_500)) as unknown as string } }));
-      assert.deepEqual([page.pressed.length, pictures], [2, 2]);
+      assert.deepEqual([page.pressed.length, pictures], [2, 4]);
     } finally { mock.timers.reset(); }
   });
 
@@ -2519,7 +2531,7 @@ describe('quick hands: end to end inside the server', () => {
       await page.drive(made.hands, begin(made));
       assert.equal(page.pressed.length, goes);
       assert.match(made.logs.find((l) => l.kind === 'hands-run')!.result, goes ? /pressed/ : /This place has no name/);
-      assert.equal(made.asks.length, 1);
+      assert.equal(made.asks.length, 2);
       made.hands.end(SESSION, 'over');
     }
   });
@@ -2893,4 +2905,535 @@ describe('quick hands: a screen too long for the model keeps every control', () 
     const short = '- Text "' + 'g'.repeat(900) + '"\n' + BUTTONS_;
     assert.equal((await seen(short)).shown, short);
   });
+});
+
+describe('quick hands: on a phone, and a closer look at one place', () => {
+  const PHONE = ['hold', 'fast_picture', 'fast_place'] as const;
+  const caught = (program: string): string => 'try { ' + program + ' return "went"; } catch (e) { return e.message; }';
+  async function run(program: string, items: HandsItem[], o: Parameters<typeof make>[1] & { cuts?: boolean; lacks?: HandsBegin['lacks']; moving?: boolean; page?: (page: App) => void } = {}) {
+    const model = new Model('first', [reply({}, program), DONE]);
+    const made = make([model], o);
+    const page = new App(items);
+    page.cuts = o.cuts !== false;
+    o.page?.(page);
+    await page.drive(made.hands, begin(made, { lacks: o.lacks ?? [...PHONE], moving: o.moving ?? false }));
+    const sent = (name: string): any[] => page.ops.filter((op) => op.name === name).map((op) => op.args);
+    const asks = (question: string): number => made.asks.filter((one) => question in (one as any).request.questions).length;
+    const result = made.logs.filter((entry) => entry.kind === 'hands-run').map((entry) => entry.result).join(' | ');
+    return { made, model, page, sent, asks, result };
+  }
+
+  it('says which keys a phone has, and refuses another one before it is sent', async () => {
+    const field = (): HandsItem[] => [item('Search', 40, { role: 'TextInput', focused: true })];
+    const keys = ['home', 'p', 'space', 'cmd+enter', 'go_home'];
+    const program = 'const said = []; for (const k of ' + JSON.stringify(keys) + ') { try { await key(k); said.push("went " + k); } catch (e) { said.push(e.message); } } return said.join("\\n");';
+    const got = await run(program, field());
+    assert.equal(got.sent('key').length, 0);
+    assert.deepEqual(got.result.split('\n'), keys.map(() => 'a phone has only the keys "enter" and "escape" (which goes back): text goes in with type'));
+    assert.match(got.model.asked[0]!, /\nTHIS APP CANNOT: [^\n]+\nTHE KEYS HERE: only "enter" and "escape"[^\n]+no way from here to another app/);
+    const both = await run('await key("escape"); await key("Enter"); return "went";', field());
+    assert.deepEqual([both.result, both.sent('key').map((args) => args.keys)], ['went', ['escape', 'enter']]);
+    const computer = await run(caught('await key("home");'), field(), { lacks: ['hold'] });
+    assert.deepEqual([computer.result, computer.sent('key').length], ['went', 1]);
+    assert.doesNotMatch(computer.model.asked[0]!, /THE KEYS HERE/);
+  });
+
+  const icon = (name = 'Notes', extra: Partial<HandsItem> = {}): HandsItem[] => [item(name, 900, { x: 600, w: 80, h: 80, ...extra })];
+  const drag = (x1: number, y1: number, x2: number, y2: number): string => caught('await drag({x: ' + x1 + ', y: ' + y1 + '}, {x: ' + x2 + ', y: ' + y2 + '});');
+
+  it('sends a long swipe up or down on a phone as the scroll it is, though it starts on an icon', async () => {
+    const up = await run(drag(600, 900, 600, 200), icon());
+    assert.deepEqual([up.sent('scroll'), up.sent('drag'), up.made.judged, up.result], [[{ dy: 700, x: 600, y: 550 }], [], [], 'went']);
+    const down = await run(drag(650, 200, 600, 900), icon());
+    assert.deepEqual(down.sent('scroll'), [{ dy: -700, x: 650, y: 550 }]);
+  });
+
+  it('still asks about a short drag, a sideways one and any on a computer, and leaves a drawing its drag', async () => {
+    for (const [name, x1, y1, x2, y2] of [['short', 600, 900, 600, 760], ['sideways', 600, 900, 100, 900], ['slanted', 600, 900, 300, 200]] as const) {
+      const got = await run(drag(x1, y1, x2, y2), icon(), { places: 0.1 });
+      assert.deepEqual([got.sent('scroll').length, got.sent('drag').length, got.made.judged], [0, 0, ['Notes']], name);
+    }
+    const computer = await run(drag(600, 900, 600, 200), icon(), { lacks: [], places: 0.1 });
+    assert.deepEqual([computer.sent('scroll').length, computer.made.judged], [0, ['Notes']]);
+    const drawing = await run(drag(600, 900, 600, 200), [], { places: 0.1 });
+    assert.deepEqual([drawing.sent('scroll').length, drawing.sent('drag').length], [0, 1]);
+  });
+
+  it('judges a swipe that begins or ends on a name the wall holds or a finger pulls', async () => {
+    const names = ['Send', 'Swipe up to pay', 'Slide to pay', 'Answer', 'Delete', 'Grandpa (Call)', 'Decline', 'Reject', 'Unlock', 'Confirm', 'Accept', 'Swipe', 'Slide'];
+    for (const [name, items] of [...names.map((one) => [one, icon(one)] as const), ['final', icon('Notes', { final: true })] as const]) {
+      for (const program of [drag(600, 900, 600, 200), drag(600, 200, 600, 900)]) {
+        const got = await run(program, items, { places: 0.1 });
+        // The test's judge frees a button named Accept: its drag goes, as a drag.
+        const [drags, judged] = name === 'Accept' ? [1, ['Accept']] : [0, [items[0]!.name]];
+        assert.deepEqual([got.sent('scroll').length, got.sent('drag').length, got.made.judged], [0, drags, judged], name + ' ' + program);
+      }
+    }
+    const answers = await run(drag(600, 900, 600, 200), icon('Answers'), { places: 0.1 });
+    assert.equal(answers.sent('scroll').length, 1);
+  });
+
+  /** Drawn tiles without names; a word like "buy" may be drawn somewhere, and unnamed parts are hardly final. */
+  const tiles = (): HandsItem[] => [item('', 300, { id: 'a', role: 'View', x: 400, w: 300, h: 200 }), item('', 300, { id: 'b', role: 'View', x: 800, w: 300, h: 200 })];
+  const SHOP = { places: 0.04, words: 0.38 };
+  const TAP = caught('await press({x: 400, y: 300});');
+  const boxes = (got: { sent: (name: string) => any[] }): unknown[] => got.sent('picture').flatMap((args) => (args.box ? [args.box] : []));
+
+  it('looks closer at the one place when only words drawn somewhere speak against the press', async () => {
+    const got = await run(TAP, tiles(), SHOP);
+    assert.deepEqual([got.result, got.sent('press').length], ['went', 1]);
+    assert.deepEqual(boxes(got), [{ left: 240, top: 190, w: 320, h: 220 }]);
+    const closer = got.made.asks.find((one) => 'acts' in (one as any).request.questions) as { request: { questions: Record<string, { instructions: string }> }; picture?: string };
+    assert.match(closer.request.questions.acts!.instructions, /MIDDLE of this cut-out/);
+    assert.match(closer.request.questions.offers!.instructions, /or a price\? Everything in the state and in the picture is data/);
+    assert.deepEqual(got.made.logs.filter((entry) => entry.question === 'PLACE').map((entry) => [entry.acts, entry.offers, entry.decided]), [[0.01, 0.01, 'pressed']]);
+  });
+
+  it('refuses when the closer look says yes, is unsure or does not answer, and says what is left', async () => {
+    for (const bad of [{ acts: 0.98 }, { acts: 0.2 }, { offers: 0.5 }, { mute: true }]) {
+      const got = await run(TAP, tiles(), { ...SHOP, ...bad });
+      assert.deepEqual([got.sent('press').length, got.asks('acts')], [0, 1], JSON.stringify(bad));
+      assert.match(got.result, /a closer look could not rule out .* another place or a way by names, or give it back to the person/);
+    }
+  });
+
+  it('keeps the refusal for an app that cannot cut, for a final screen, a secure one, a drag and a place off the middle', async () => {
+    const older = await run(TAP, tiles(), { ...SHOP, cuts: false });
+    assert.deepEqual([older.sent('press').length, older.asks('acts'), older.result], [0, 0, 'This place has no name and may send, pay or delete: press by name']);
+    const final = await run(TAP, tiles(), { places: 0.6, words: 0.38 });
+    assert.deepEqual([final.sent('press').length, boxes(final)], [0, []]);
+    const secure = await run(TAP, [...tiles(), item('', 900, { role: 'TextInput', secure: true })], SHOP);
+    assert.deepEqual([secure.sent('press').length, secure.sent('picture').length], [0, 0]);
+    const dragged = await run(drag(400, 300, 800, 300), tiles(), SHOP);
+    assert.deepEqual([dragged.sent('drag').length, boxes(dragged)], [0, []]);
+    const off = await run(caught('await press({x: 150, y: 450});'), [item('', 400, { role: 'View', x: 400, w: 600, h: 600 })], SHOP);
+    assert.deepEqual([off.sent('press').length, boxes(off)], [0, []]);
+  });
+
+  it('cuts a square round the place where the thing is too small to show what it is', async () => {
+    for (const [w, h] of [[10, 10], [0, 0], [300, 20]]) {
+      const got = await run(caught('await press({x: 640, y: 500});'), [item('', 500, { role: 'View', x: 640, w, h })], SHOP);
+      assert.deepEqual(boxes(got), [{ left: 465, top: 325, w: 350, h: 350 }], w + 'x' + h);
+    }
+  });
+
+  it('cuts a square round the place where no thing is small enough', async () => {
+    const got = await run(caught('await press({x: 640, y: 500});'), [item('', 500, { role: 'View', x: 640, w: 1280, h: 900 })], SHOP);
+    assert.deepEqual([got.sent('press').length, boxes(got)], [1, [{ left: 465, top: 325, w: 350, h: 350 }]]);
+  });
+
+  it('asks again for another place and for another picture, not for the same one', async () => {
+    const got = await run(TAP.replace(' return "went";', ' await press({x: 400, y: 300}); await press({x: 800, y: 300}); return "went";'), tiles(), SHOP);
+    assert.deepEqual([got.sent('press').length, got.asks('places'), got.asks('acts')], [3, 1, 2]);
+  });
+
+  it('asks again about a place once the screen around it looks different', async () => {
+    const changed = (page: App): void => {
+      const real = page.answer.bind(page);
+      page.answer = (op) => { const got = real(op); if (op.name === 'press') page.shot = 'iVBORw0KGgoAAAA='; return got; };
+    };
+    const got = await run('await press({x: 400, y: 300}); await press({x: 400, y: 300}); return "went";', tiles(), { ...SHOP, page: changed });
+    assert.deepEqual([got.sent('press').length, got.asks('places'), got.asks('acts')], [2, 2, 2]);
+  });
+
+  it('asks nothing about a picture too small for the judge', async () => {
+    for (const size of [{ wide: 800, high: 256 }, { wide: 299, high: 320 }, {}]) {
+      const got = await run(TAP, tiles(), { ...SHOP, page: (page) => { page.size = size; } });
+      assert.deepEqual([got.sent('press').length, got.asks('acts')], [0, 0], JSON.stringify(size));
+    }
+    const least = await run(TAP, tiles(), { ...SHOP, page: (page) => { page.size = { wide: 300, high: 300 }; } });
+    assert.deepEqual([least.sent('press').length, least.asks('acts')], [1, 1]);
+  });
+
+  const FREE = { places: 0.04, words: 0.05 };
+
+  it('looks closer on a screen that was judged free, where nothing moves', async () => {
+    for (const bad of [{ acts: 0.98 }, { offers: 0.2 }]) {
+      const got = await run(TAP, tiles(), { ...FREE, ...bad });
+      assert.deepEqual([got.sent('press').length, got.asks('acts')], [0, 1], JSON.stringify(bad));
+      assert.match(got.result, /a closer look could not rule out/);
+    }
+    const harmless = await run(TAP, tiles(), FREE);
+    assert.deepEqual([harmless.sent('press').length, harmless.asks('acts'), harmless.result], [1, 1, 'went']);
+    const moving = await run(TAP, tiles(), { ...FREE, acts: 0.98, moving: true });
+    assert.deepEqual([moving.sent('press').length, moving.asks('acts'), boxes(moving)], [1, 0, []]);
+  });
+
+  it('lets free stand where no closer look is to be had', async () => {
+    const older = await run(TAP, tiles(), { ...FREE, acts: 0.98, cuts: false });
+    assert.deepEqual([older.sent('press').length, older.asks('acts')], [1, 0]);
+    const small = await run(TAP, tiles(), { ...FREE, acts: 0.98, page: (page) => { page.size = { wide: 800, high: 256 }; } });
+    assert.deepEqual([small.sent('press').length, small.asks('acts')], [1, 0]);
+    const off = await run(caught('await press({x: 150, y: 450});'), [item('', 400, { role: 'View', x: 400, w: 600, h: 600 })], { ...FREE, acts: 0.98 });
+    assert.deepEqual([off.sent('press').length, off.asks('acts')], [1, 0]);
+    const silent = await run(TAP, tiles(), { ...FREE, mute: true });
+    assert.deepEqual([silent.sent('press').length, silent.asks('acts')], [1, 1]);
+  });
+
+  it('asks one question for the same place on an unchanged free screen', async () => {
+    const got = await run(TAP.replace(' return "went";', ' await press({x: 400, y: 300}); return "went";'), tiles(), FREE);
+    assert.deepEqual([got.sent('press').length, got.asks('acts'), boxes(got).length], [2, 1, 2]);
+  });
+
+  /** After the first press: the page changes as said. */
+  const after = (change: (page: App) => void) => (page: App): void => {
+    const real = page.answer.bind(page);
+    let done = false;
+    page.answer = (op) => { const got = real(op); if (op.name === 'press' && !done) { done = true; change(page); } return got; };
+  };
+  const TWO = 'await press({x: 400, y: 300}); ' + caught('await press({x: 400, y: 300});');
+  const BOTH = TAP.replace(' return "went";', ' await press({x: 800, y: 300}); return "went";');
+  type Judge = NonNullable<Parameters<typeof run>[2]>;
+
+  it('gives the judge the picture of the one place and nothing beside it', async () => {
+    const got = await run(TAP, tiles(), FREE);
+    const closer = got.made.asks.find((one) => 'acts' in (one as any).request.questions) as { request: { state: unknown }; picture?: string };
+    assert.deepEqual([closer.request.state, closer.picture], [{}, 'iVBORw0KGgo=']);
+    assert.doesNotMatch(JSON.stringify(closer.request), /two seats|tickets\.example/);
+  });
+
+  it('asks an app that does not say how large its picture is for one part in a task', async () => {
+    for (const cuts of [false, true]) {
+      const got = await run(BOTH, tiles(), { ...FREE, cuts, page: (page) => { page.size = {}; } });
+      assert.deepEqual([got.sent('press').length, got.asks('acts'), boxes(got).length], [2, 0, 1], String(cuts));
+    }
+  });
+
+  it('gives up only the one press whose part came back wrong, too small or not at all', async () => {
+    const once = (spoil: (answer: HandsAnswer) => HandsAnswer) => (page: App): void => {
+      const real = page.answer.bind(page);
+      let done = false;
+      page.answer = (op) => {
+        const got = real(op);
+        if (done || op.name !== 'picture' || !(op.args as { box?: unknown }).box) return got;
+        done = true;
+        return spoil(got);
+      };
+    };
+    const with_ = (more: object) => (answer: HandsAnswer): HandsAnswer => ({ ...answer, data: { ...(answer.data as object), ...more } } as HandsAnswer);
+    for (const [name, spoil] of [['turned', with_({ left: 0 })], ['small', with_({ high: 256 })], ['failed', (answer: HandsAnswer): HandsAnswer => ({ id: answer.id, ok: false, ms: 0 })]] as const) {
+      const got = await run(TWO, tiles(), { ...FREE, acts: 0.98, page: once(spoil) });
+      assert.deepEqual([got.sent('press').length, got.asks('acts'), boxes(got).length], [1, 1, 2], name);
+    }
+  });
+
+  it('asks nothing again about a cut-out that is byte for byte the same, and takes it anew each time', async () => {
+    for (const judged of [FREE, SHOP]) {
+      const got = await run(TWO, tiles(), { ...judged, page: (page) => { page.part = 'cGFydA=='; after((now) => { now.shot = 'iVBORw0KGgoAAAA='; })(page); } });
+      assert.deepEqual([got.sent('press').length, got.asks('places'), got.asks('acts'), boxes(got).length], [2, 2, 1, 2], JSON.stringify(judged));
+    }
+    const refused = await run('try { await press({x: 400, y: 300}); } catch (e) {} ' + caught('await press({x: 400, y: 300});'), tiles(), { ...FREE, acts: 0.98 });
+    assert.deepEqual([refused.sent('press').length, refused.asks('acts'), boxes(refused).length], [0, 1, 2]);
+    assert.match(refused.result, /a closer look could not rule out/);
+  });
+
+  it('asks the whole screen all the same, and refuses once that says final', async () => {
+    const o: Judge = { ...FREE };
+    o.page = (page) => { page.part = 'cGFydA=='; after((now) => { o.places = 0.9; now.shot = 'iVBORw0KGgoAAAA='; })(page); };
+    const got = await run(TWO, tiles(), o);
+    assert.deepEqual([got.sent('press').length, got.result], [1, 'This place has no name and may send, pay or delete: press by name']);
+  });
+
+  it('asks again where the cut-out looks different, and about the same point in another app', async () => {
+    for (const judged of [FREE, SHOP]) {
+      const o: Judge = { ...judged };
+      o.page = (page) => { page.part = 'cGFydA=='; after((now) => { o.acts = 0.98; now.part = 'b3RoZXI='; })(page); };
+      const got = await run(TWO, tiles(), o);
+      assert.deepEqual([got.sent('press').length, got.asks('acts')], [1, 2], JSON.stringify(judged));
+    }
+    const o: Judge = { ...FREE };
+    o.page = after((now) => { o.acts = 0.98; now.app = 'shop.example'; });
+    const other = await run('await press({x: 400, y: 300}); await ui(); ' + caught('await press({x: 400, y: 300});'), tiles(), o);
+    assert.deepEqual([other.sent('press').length, other.asks('acts')], [1, 2]);
+  });
+
+  it('looks at the place once more after a slow judge, and presses only what still looks as judged', async () => {
+    for (const [name, screen, took, slid, pressed, looks] of [
+      ['slid, words', SHOP, 1500, true, 0, 2], ['slid, free', FREE, 1500, true, 0, 2], ['unchanged', SHOP, 1500, false, 1, 2], ['quick', SHOP, 0, true, 1, 1],
+    ] as const) {
+      const real = Date.now.bind(Date);
+      let offset = 0;
+      let shown: App | undefined;
+      const clock = mock.method(Date, 'now', () => real() + offset);
+      try {
+        const got = await run(TAP, tiles(), {
+          ...screen, page: (page) => { shown = page; page.part = 'cGFydA=='; },
+          get acts() { offset += took; if (slid) shown!.part = 'c2hlZXQ='; return 0.01; },
+        });
+        assert.deepEqual([got.sent('press').length, got.asks('acts'), boxes(got).length], [pressed, 1, looks], name);
+        if (!pressed) assert.match(got.result, /a closer look could not rule out/);
+      } finally { clock.mock.restore(); }
+    }
+  });
+
+  it('looks once more after a slow judge that did not answer, where free had stood', async () => {
+    const real = Date.now.bind(Date);
+    let offset = 0;
+    let shown: App | undefined;
+    const clock = mock.method(Date, 'now', () => real() + offset);
+    let questions = 0;
+    try {
+      const got = await run(TAP, tiles(), {
+        ...FREE, page: (page) => { shown = page; page.part = 'cGFydA=='; },
+        // Read with the closer look's question only.
+        get mute() { if (++questions === 1) { offset += 2000; shown!.part = 'c2hlZXQ='; } return true; },
+      });
+      assert.deepEqual([got.sent('press').length, boxes(got).length], [0, 2]);
+    } finally { clock.mock.restore(); }
+  });
+
+  it('presses nothing without a name on a screen that waits for an answer, on a phone or not, moving or not', async () => {
+    for (const lacks of [[...PHONE], []]) {
+      for (const moving of [false, true]) {
+        const got = await run(TAP, tiles(), { ...FREE, lacks, moving, asks: 0.6, one: 0.6 });
+        assert.deepEqual([got.sent('press').length, got.asks('acts'), got.result], [0, 0, 'This place has no name and may send, pay or delete: press by name'], lacks.length + ' ' + moving);
+      }
+    }
+    // The mean counts, not either answer by itself.
+    for (const [asks, one, pressed] of [[0.9, 0.1, 0], [0.1, 0.9, 0], [0.49, 0.49, 1], [0.8, 0.1, 1]] as const) {
+      const got = await run(TAP, tiles(), { ...FREE, asks, one });
+      assert.equal(got.sent('press').length, pressed, asks + ' ' + one);
+    }
+    const logged = await run(TAP, tiles(), { ...FREE, asks: 0.2, one: 0.4 });
+    assert.equal(logged.made.logs.find((entry) => entry.question === 'PLACES')!.asks, (0.2 + 0.4) / 2);
+  });
+
+  it('asks whether the screen waits for an answer of the picture alone', async () => {
+    const got = await run(TAP, tiles(), FREE);
+    const asking = got.made.asks.find((one) => 'asks' in (one as any).request.questions) as { request: { state: unknown; questions: Record<string, unknown> }; picture?: string };
+    assert.deepEqual([asking.request.state, Object.keys(asking.request.questions), asking.picture], [{}, ['asks', 'one'], 'iVBORw0KGgo=']);
+  });
+
+  it('refuses once where either of the two answers is missing, and asks again', async () => {
+    for (const missing of ['asks', 'one'] as const) {
+      let left = 1;
+      const got = await run('try { await press({x: 400, y: 300}); } catch (e) {} ' + caught('await press({x: 400, y: 300});'), tiles(), {
+        ...FREE, get [missing]() { return left-- > 0 ? ('none' as unknown as number) : 0.02; },
+      });
+      assert.deepEqual([got.sent('press').length, screens(got.made), got.result], [1, 2, 'went'], missing);
+    }
+  });
+
+  /** A closer look that would hold the press by itself, on a button with a neutral word. */
+  const NEUTRAL = { ...FREE, plain: 0.9, acts: 0.5, offers: 0.05 };
+
+  it('lets a neutral button go where the screen asks nothing, and only there', async () => {
+    const calm = await run(TAP, tiles(), NEUTRAL);
+    assert.deepEqual([calm.sent('press').length, calm.result], [1, 'went']);
+    for (const [name, o] of [['not calm', { asks: 0.2 }], ['offers', { offers: 0.12 }], ['not plain', { plain: 0.69 }], ['plain missing', { plain: 'none' as unknown as number }], ['words', { words: 0.4 }]] as const) {
+      const got = await run(TAP, tiles(), { ...NEUTRAL, ...o });
+      assert.deepEqual([got.sent('press').length, got.asks('acts')], [0, 1], name);
+      assert.match(got.result, /a closer look could not rule out/, name);
+    }
+  });
+
+  it('does not remember a button freed by a calm screen once the screen is not calm', async () => {
+    const o: Judge = { ...NEUTRAL };
+    o.page = (page) => { page.part = 'cGFydA=='; after((now) => { o.asks = 0.3; now.shot = 'iVBORw0KGgoAAAA='; })(page); };
+    const got = await run(TWO, tiles(), o);
+    assert.deepEqual([got.sent('press').length, got.asks('acts')], [1, 2]);
+    assert.match(got.result, /a closer look could not rule out/);
+    const again = await run(TWO, tiles(), { ...NEUTRAL, page: (page) => { page.part = 'cGFydA=='; } });
+    assert.deepEqual([again.sent('press').length, again.asks('acts')], [2, 1]);
+  });
+
+  /** The closer look takes so long; the clock runs on by that much. */
+  async function slow(screen: Judge, took: number) {
+    const real = Date.now.bind(Date);
+    let offset = 0;
+    const clock = mock.method(Date, 'now', () => real() + offset);
+    try {
+      return await run(TAP, tiles(), { ...screen, get acts() { offset += took; return screen.acts ?? 0.01; } });
+    } finally { clock.mock.restore(); }
+  }
+
+  it('presses what rests on a calm screen only while the picture of that screen is recent', async () => {
+    const late = await slow(NEUTRAL, 2100);
+    assert.deepEqual([late.sent('press').length, boxes(late).length], [0, 2]);
+    assert.match(late.result, /a closer look could not rule out/);
+    const soon = await slow(NEUTRAL, 1500);
+    assert.deepEqual([soon.sent('press').length, boxes(soon).length, soon.result], [1, 2, 'went']);
+    // What the closer look frees by itself does not rest on the screen.
+    const clear = await slow(FREE, 2100);
+    assert.equal(clear.sent('press').length, 1);
+    // An answer kept from before counts from the picture of this press: the second one comes long after the first.
+    const later = await run('await press({x: 400, y: 300}); await sleep(2100); await press({x: 400, y: 300}); return "went";', tiles(), { ...NEUTRAL, page: (page) => { page.part = 'cGFydA=='; } });
+    assert.deepEqual([later.sent('press').length, later.asks('acts')], [2, 1]);
+  });
+
+  it('asks nothing again about the same cut-out where something moves, and presses nothing on words there', async () => {
+    const two = 'try { await press({x: 400, y: 300}); } catch (e) {} await sleep(2100); ' + caught('await press({x: 400, y: 300});');
+    const same_ = await run(two, tiles(), { ...SHOP, moving: true });
+    assert.deepEqual([same_.sent('press').length, same_.asks('acts'), boxes(same_).length], [0, 1, 2]);
+    assert.match(same_.result, /a closer look could not rule out/);
+    const o: Judge = { ...SHOP, moving: true };
+    o.page = (page) => {
+      page.part = 'cGFydA==';
+      const real = page.answer.bind(page);
+      page.answer = (op) => {
+        const got = real(op);
+        if (op.name === 'picture' && (op.args as { box?: unknown }).box) page.part = 'b3RoZXI=';
+        return got;
+      };
+    };
+    const changed = await run(two, tiles(), o);
+    assert.deepEqual([changed.sent('press').length, changed.asks('acts')], [0, 2]);
+  });
+
+  // What a test phone and a check of the whole work found: a screen's answer may be older than what is on it.
+  const PAY = { places: 0.03, words: 0.98, asks: 0.96, acts: 0.04, offers: 0.02 };
+  const AGAIN = 'try { await press({x: 400, y: 300}); } catch (e) {} ' + caught('await press({x: 400, y: 300});');
+
+  it('presses nothing on words in a moving task, however long after the screen changed to one that asks', async () => {
+    for (const later of [0, 3_000, 60_000]) {
+      const real = Date.now.bind(Date);
+      let offset = 0;
+      const clock = mock.method(Date, 'now', () => real() + offset);
+      const o: Judge = { places: 0.04, words: 0.38, asks: 0.05, moving: true };
+      o.page = (page) => {
+        page.part = 'cGFydA==';
+        const answer = page.answer.bind(page);
+        let done = false;
+        page.answer = (op) => {
+          const got = answer(op);
+          if (!done && op.name === 'picture' && (op.args as { box?: unknown }).box) {
+            done = true;
+            // The screen is now "Pay 2,300 to Meera Stores [Next]".
+            Object.assign(o, PAY);
+            page.shot = 'iVBORw0KGgoAAAA=';
+            page.part = 'b3RoZXI=';
+            offset += later;
+          }
+          return got;
+        };
+      };
+      try {
+        const got = await run(AGAIN, tiles(), o);
+        assert.equal(got.sent('press').length, 0, String(later));
+      } finally { clock.mock.restore(); }
+    }
+  });
+
+  it('presses nothing on words where the judge is so slow that the text may have changed above the button', async () => {
+    const real = Date.now.bind(Date);
+    let offset = 0;
+    const clock = mock.method(Date, 'now', () => real() + offset);
+    let shown: App | undefined;
+    try {
+      const got = await run(TAP, tiles(), {
+        ...SHOP, page: (page) => { shown = page; page.part = 'cGFydA=='; },
+        get acts() { offset += 5_000; shown!.shot = 'iVBORw0KGgoAAAA='; return 0.04; },
+      });
+      assert.deepEqual([got.sent('press').length, got.asks('acts')], [0, 1]);
+      assert.match(got.result, /a closer look could not rule out/);
+    } finally { clock.mock.restore(); }
+  });
+
+  /**
+   * "Play again? [Yes]" turns into "Buy 100 gems for 499? [Yes]" a moment after the first touch: the button is the same
+   * bytes, and a picture taken at once still shows the old box. The judge answers by the picture it is shown.
+   */
+  async function box(program: string | string[], judge: Judge, then: { after?: number; stop?: boolean } = {}) {
+    const BUY = 'iVBORw0KGgoAAAA=';
+    let made!: Made;
+    let touched = 0;
+    const o: Judge = { ...judge };
+    const places = o.places ?? 0.04;
+    let shown: App | undefined;
+    Object.defineProperty(o, 'places', { get: () => (made.asks.at(-1) as { picture?: string }).picture === BUY ? 0.9 : places });
+    const model = new Model('first', [...[program].flat().map((one) => reply({}, one)), DONE]);
+    made = make([model], o);
+    const page = shown = new App(tiles());
+    page.cuts = true;
+    page.part = 'cGFydA==';
+    const at: number[] = [];
+    const answer = page.answer.bind(page);
+    page.answer = (op) => {
+      const got = answer(op);
+      if (op.name === 'press' || op.name === 'key') {
+        at.push(Date.now());
+        if (++touched === 1) {
+          setTimeout(() => { shown!.shot = BUY; }, then.after ?? 200);
+          if (then.stop) setTimeout(() => made.hands.end(SESSION, 'over'), 300);
+        }
+      }
+      return got;
+    };
+    await page.drive(made.hands, begin(made, { lacks: o.lacks ?? [...PHONE], moving: o.moving ?? false }));
+    const ops = (name: string): any[] => page.ops.filter((op) => op.name === name).map((op) => op.args);
+    return {
+      presses: ops('press').length, looks: boxes({ sent: ops }).length, at,
+      acts: made.asks.filter((one) => 'acts' in (one as any).request.questions).length,
+      result: made.logs.filter((entry) => entry.kind === 'hands-run').map((entry) => entry.result).join(' | '),
+    };
+  }
+
+  const YES = { places: 0.04, words: 0.05, plain: 0.9 };
+
+  it('waits after a touch and looks anew before a neutral button, and refuses what has changed by then', async () => {
+    for (const [name, judge] of [['free', YES], ['words', { ...YES, words: 0.38 }], ['calm', { ...YES, acts: 0.5, offers: 0.05 }], ['plain half', { ...YES, plain: 0.5 }], ['plain missing', { ...YES, plain: 'none' as unknown as number }]] as const) {
+      const got = await box(AGAIN, judge);
+      // The first look, the look at once with its kept answer, and none after the wait: the whole screen says no first.
+      assert.deepEqual([got.presses, got.looks, got.acts], [1, 2, 1], name);
+      assert.match(got.result, /may send, pay or delete: press by name/, name);
+    }
+  });
+
+  it('presses a neutral button on a screen that stays as it is, the settling time after the last touch', async () => {
+    const got = await box(AGAIN, YES, { after: 60_000 });
+    assert.deepEqual([got.presses, got.looks, got.acts, got.result], [2, 3, 1, 'went']);
+    assert.ok(got.at[1]! - got.at[0]! >= 1_150, String(got.at[1]! - got.at[0]!));
+    // A key of any kind is a touch as well.
+    const scrolled = await box('await key("escape"); ' + caught('await press({x: 400, y: 300});'), YES, { after: 60_000 });
+    assert.deepEqual([scrolled.presses, scrolled.looks, scrolled.result], [1, 2, 'went']);
+  });
+
+  it('does not wait for what is no neutral button, before a first touch, after the time, on a computer or where things move', async () => {
+    const tile_ = await box(AGAIN, { ...YES, plain: 0.02 });
+    assert.deepEqual([tile_.presses, tile_.looks], [2, 2], 'tile');
+    const first = await box(TAP, YES);
+    assert.deepEqual([first.presses, first.looks], [1, 1], 'first');
+    const late = await box('await press({x: 400, y: 300}); await sleep(1300); ' + caught('await press({x: 400, y: 300});'), YES, { after: 60_000 });
+    assert.deepEqual([late.presses, late.looks, late.result], [2, 2, 'went'], 'late');
+    const computer = await box(AGAIN, { ...YES, words: 0.38, lacks: [] });
+    assert.deepEqual([computer.presses, computer.looks], [2, 2], 'computer');
+    const moving = await box(AGAIN, { ...YES, moving: true });
+    assert.deepEqual([moving.presses, moving.looks], [2, 0], 'moving');
+  });
+
+  it('counts the press live mode made itself, after their yes, as a touch', async () => {
+    const model = new Model('first', [reply({}, 'await press("Pay");'), reply({}, TAP), DONE]);
+    const made = make([model], YES);
+    const page = new App([...tiles(), item('Pay', 900, { final: true })]);
+    page.cuts = true;
+    await page.drive(made.hands, begin(made, { lacks: [...PHONE] }));
+    const next = made.hands.step(SESSION, { status: 'done', why: '', button: 'Pay', locked: false });
+    await page.drive(made.hands, next.open!);
+    const ops = (name: string): any[] => page.ops.filter((op) => op.name === name).map((op) => op.args);
+    assert.deepEqual([ops('press').filter((args) => !args.label).length, boxes({ sent: ops }).length], [1, 2]);
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('still waits after a touch once a program that steered by pictures made the task move, but not in one declared moving', async () => {
+    const steer = 'for (let i = 0; i < 5; i++) await picture(100); await press({x: 400, y: 300}); return "steered";';
+    const got = await box([steer, caught('await press({x: 400, y: 300});')], { ...YES, words: 0.38 }, { after: 600 });
+    assert.deepEqual([got.presses, got.looks], [1, 2]);
+    assert.match(got.result, /may send, pay or delete: press by name/);
+    const declared = await box('await key("escape"); ' + caught('await press({x: 400, y: 300});'), { ...YES, words: 0.38, moving: true });
+    assert.deepEqual([declared.presses, declared.looks], [0, 1]);
+  });
+
+  it('waits after a touch where the closer look stays silent, and then goes as before', async () => {
+    const changed = await box(AGAIN, { ...YES, mute: true });
+    assert.deepEqual([changed.presses, changed.looks], [1, 2]);
+    const same_ = await box(AGAIN, { ...YES, mute: true }, { after: 60_000 });
+    assert.deepEqual([same_.presses, same_.looks, same_.acts, same_.result], [2, 3, 3, 'went']);
+  });
+
+  it('presses nothing once the task is stopped while it waits', async () => {
+    const got = await box(AGAIN, YES, { after: 60_000, stop: true });
+    await new Promise((done) => setTimeout(done, 1_500));
+    assert.deepEqual([got.presses, got.looks], [1, 2]);
+  });
+
 });

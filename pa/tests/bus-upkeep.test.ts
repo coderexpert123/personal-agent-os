@@ -147,6 +147,14 @@ describe('upkeep wire body and card', () => {
     assert.equal(bare.body.split('\n\n').length, 3);
   });
 
+  it('card: a change request says so and notifies; other notices do not', async () => {
+    const m = await upkeep();
+    const asked = m.upkeepCard('member2', ID, `Change request: Bigger text\n\nPlease.\n\nSeen ${TS}`, TS);
+    assert.equal(asked.notify, true);
+    assert.ok(asked.body.startsWith('Member2 asked their assistant for something that needs a change to the app'));
+    assert.equal(m.upkeepCard('member2', ID, `T one\n\nSeen ${TS}`, TS).notify, undefined);
+  });
+
   it('card: title and text are cleaned again', async () => {
     const m = await upkeep();
     const c = m.upkeepCard('member2', ID,

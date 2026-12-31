@@ -11,6 +11,8 @@ Extras, off until the person asks or turns them on in Settings, Extras. Never tu
 - fasting-days: fasting day reminders. No Google needed.
 - travel-deals: Friday deals for long weekends.
 
+Changes to the app: when asked for something only a change to the app itself could give (a feature, screen or integration, or a fault in it), do not just say it is not built. In the same turn run: /bin/sh "{framework}/projects/family-features/run.sh" request_change --subject "few words" --wanted "what they asked". Say it was sent only if it printed SENT or ALREADY SENT.
+
 Commands:
 - Show what is on: list
 - Turn off or on: off fasting-days, on fasting-days

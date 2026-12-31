@@ -18,6 +18,8 @@ export function agySigninEvidence(text: string): 'rejected' | 'silent' | null {
   // Host matches BOTH the decoded and the URL-encoded redirect_uri forms.
   if (/antigravity\.google(?:\/|%2F)oauth-callback/i.test(text)
     && /authentication (required|timed out|failed or timed out)/i.test(text)) return 'rejected';
+  // agy 1.6 on a Mac: no link, only this line.
+  if (/^Error: authentication required\. Run 'agy login'/im.test(text)) return 'rejected';
   if (/\bunauthorized_client\b|\binvalid_grant\b/i.test(text)) return 'rejected';
   return text.includes('AGY_SIGNIN_SUSPECT') ? 'silent' : null;
 }

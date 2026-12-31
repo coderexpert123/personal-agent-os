@@ -1,6 +1,6 @@
 # Reviewing a live mode conversation
 
-A turn that says "Review live mode conversations" is started by the `live-mode-review` job about two minutes after the operator's own live mode session ended. All of a day's sessions share one conversation, so read its earlier turns first and build on them. Operator, 28 Dec 2026: "go through all these live mode conversations and try to figure out what to improve ... if it has, it should ideally try to improve."
+A turn that says "Review live mode conversations" is started by the `live-mode-review` job about two minutes after the operator's own live mode session ended. All of a day's sessions share one conversation, so read its earlier turns first and build on them; when that conversation stays busy for 10 minutes, the job starts a new one, which starts with no earlier turns (`improvements.md` holds what was found). Operator, 28 Dec 2026: "go through all these live mode conversations and try to figure out what to improve ... if it has, it should ideally try to improve."
 
 ## 1. Read
 - `python3 projects/voice-inbox/scripts/live_review.py show <session> ...` prints each session. The raw rows are in `<PA_HOME>/voice-inbox/live-mode/log.jsonl`; the sound of what was heard stays three days in `live-mode/heard/<day>/`.
@@ -17,7 +17,7 @@ Nothing to improve is a good result: say so in one or two sentences and change n
 - **Fix now, without asking:** a proven fault with a small change that can be taken back. Follow the repo's rules for code (free lane, `pa claim`, a test that fails without the fix, a separate check of the change, commit by the commit skill, local only). Server changes go live with a normal build; the idle restart picks them up. At most two or three fixes a turn; the rest goes into the notes.
 - **Ask first, in the answer itself:** never leave an open question form. The turn always closes as done, with what needs a yes as one numbered line under NEXT ACTIONS. An open question holds up the reviews of every later session that day. This covers: a new app version on the phone (build, sign and test it first, then ask for the yes), a change in how live mode behaves that is a matter of taste, anything that costs money, weakens a safety stop (payments, sending, PINs, banks) or adds an app permission.
 - **Never:** try things on the operator's phone without a phone session they agreed to. Test on the emulator or on a copy of the log.
-- A test session of yours starts with typed words, which is how the job tells it from the operator's own.
+- A test session of yours starts with typed words, which is how the job tells it from the operator's own, unless a spoken piece in it is then taken as a request (a `route` other than `ignore`).
 
 ## 4. Update the brain, every time
 Nothing else does this: the hidden upkeep turns read the app's conversations, never the live mode log. Operator, 28 Dec 2026: "You should ideally update the brain also at the end of each conversation." Do it also when there was nothing to improve.

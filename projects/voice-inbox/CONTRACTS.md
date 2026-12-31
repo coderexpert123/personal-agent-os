@@ -1067,7 +1067,9 @@ field maps `queue → queue`, `interrupt → redirect`, else `auto`.
 (`queue | redirect | ask | answer`), `decided_by` (`operator | brain | fallback`), `rung`,
 `confidence` (recorded, never thresholded), `reason` (≤ 4 plain words), `state`, `version`,
 `lease_until`, `target_key/record/run_seq/dispatch/task`, `undo_until`, `continued_on`
-(JSON `{from,to}`), `answer_json`, `attempts`, `last_error`. Every write is a
+(JSON `{from,to}`), `answer_json`, `attempts`, `last_error`, `urgency` (a redirect:
+`add | change | stop`; NULL = change) and `live_json` (`{dispatch, uuid, at}`: the run it was sent to;
+both v39, see Live delivery). Every write is a
 compare-and-set `UPDATE … WHERE state IN (…)` that bumps `version`: two actors (an Undo tap
 and the undo timer) can never both win. Acting on a decision also requires the row's
 `version` as read: a tap that re-decides the message meanwhile (Ask instead, Redirect now,
@@ -1122,6 +1124,16 @@ refired — the watcher re-dispatches the record, carrying its items. Orphaned `
 records (crash between stop and refire) belong to the lane reconciler's A3 re-dispatch
 (it carries `pendingItems` + `lineage` to the new record); only when the reconciler is
 not wired does the engine refire one itself, after 15 s with no executor. A dispatch that delivers a redirect item is ONE turn with the work it changes: it stamps the item tasks running and writes one turn marker for the stopped turn's live tasks plus the taken items (pwa-thread-adapter prepareDispatch; any dispatch of two or more tasks stamps its taken items first, also two redirects sent back to back and waiting messages taken together, because the marker only joins routed/running tasks), so the steps share one log and the one close covers the message (--covers).
+
+**Live delivery (2026-12-31, `voice_inbox.live_delivery`, default off).** A redirect first goes to the running helper through pa's mailbox (`pa/src/lib/live-inbox.ts`); nothing is stopped and there is no undo window. The routing brain also says what the redirect is (`urgency`):
+
+| `urgency` | Who sets it | What happens |
+|---|---|---|
+| `add` | the brain; an Undo after it was sent | sent; never stops the run. Unread at the end = the next turn |
+| `change` | the brain; a Redirect pick or tap; NULL | sent; stopped when unread for 30 s, or read and followed by no work for 3 minutes. An automatic one gets the undo window first |
+| `stop` | the brain; "Stop the work and do this" | stops at once, no undo window |
+
+A helper that takes no messages, a message that picks another model than the running turn has, or the switch off, means the stop above. A run that was already finishing takes nothing: the row stays `redirecting`, `followup.finishing` is true, and the message is the next turn. Read = the item is taken by this run (`liveRead` on the lane item, `liveActed` once work followed), its task is stamped running and one turn marker joins it to the turn (`onLiveRead` in the pwa adapter), so the turn closes with it or refuses. If the helper then stops, the next one gets the message in its hand-over text. Once sent, a message cannot be edited, removed or made an Ask (409 `already sent to the running work`), and Undo only drops the stop. Decisions: `src/followup-live.ts`.
 
 **Continuation (lane-executor).** Each CLI resumes its OWN newest session (per-CLI
 `lineage` on the record); a CLI with no session of its own starts fresh. Both prompts carry
@@ -1180,7 +1192,7 @@ message cancels nothing, and an Ask never runs, so it never cancels.
 |---|---|---|
 | `POST /api/v1/followups/:taskId/actions` | `{action_id, action, to?, text?}` | `action`: `undo \| redirect_now \| remove \| make \| edit \| retry`; `make` needs `to: queue \| redirect \| ask`; `edit` needs `text` (1..3000). 200 `{ok, followup}`; refusals 409 `{ok:false, error, followup}`; a repeated `action_id` returns the stored result. `make to:queue` (or `to:redirect`, "Stop the work and do this": `requested: work_now`, redirected at once) on an `answered` Ask ("Act on this instead") sends the message again as work: a new follow-up with `requested: work` (`task_id` in the reply, attachments copied, one per `action_id`); with nothing running it is an ordinary next turn (row `released`). 404 when v2 is off. |
 | `POST /api/v1/tasks/:id/cancel` | — | on a waiting follow-up: its `remove` action (only its own item goes; the run it waits behind is untouched). |
-| `GET /api/v1/conversations/:id` | — | each follow-up task carries `followup` (`state, requested, kind, decided_by, reason, version, undo_until, target_task, continued_on, answer{ack,source,channel}, last_error`); a turn a redirect stopped carries `redirect_marks`; glance lines of a follow-up carry `followup` + `source`; `followups_v2: true` when the engine runs; every turn carries `answer_parts` (Turn parts below). |
+| `GET /api/v1/conversations/:id` | — | each follow-up task carries `followup` (`state, requested, kind, decided_by, reason, version, undo_until, target_task, continued_on, answer{ack,source,channel}, last_error, live{sent_at}` when it went to the running helper, `finishing: true` when that run was already finishing); a turn a redirect stopped carries `redirect_marks`; glance lines of a follow-up carry `followup` + `source`; `followups_v2: true` when the engine runs; every turn carries `answer_parts` (Turn parts below). |
 
 Live updates ride the existing `changed` ping (any ledger write, including `followups`).
 
@@ -1596,11 +1608,11 @@ A later completion on a member already closed this way writes nothing: if the ta
 `task.completed` payload has `answered_in`, emit `{"task_id": …, "state": "done",
 "answered_in": …, "written": false}` and exit 0.
 
-**Answered while parked (2026-12-01).** A message sent while a turn runs is a follow-up the engine parks ("Send after"). It is never a member of that turn's batch. While it still waits, `--covers <id>` also accepts it: same tenant and conversation as the closing task, `received` or `routed`, no `worker_dispatch_id`, and a `followups` row in `new`, `deciding`, `decided`, `queued` or `redirect_waiting`. The close writes the coverage marker and moves it to `done` through the conditional edge `allow_parked_followup`, with `{"answered_in": <caller>, "covered_while_parked": true}` and the caller's answer copied.
+**Answered while parked (2026-12-01).** A message sent while a turn runs is a follow-up the engine parks ("Send after"). It is never a member of that turn's batch. While it still waits, `--covers <id>` also accepts it: same tenant and conversation as the closing task, `received` or `routed`, no `worker_dispatch_id`, and a `followups` row in `new`, `deciding`, `decided`, `queued` or `redirect_waiting`. It also accepts one that was sent to the running helper (`live_json` is set): still `redirecting`, or read by the closing run itself (same `worker_dispatch_id`) before its turn marker landed. The close writes the coverage marker and moves it to `done` through the conditional edge `allow_parked_followup`, with `{"answered_in": <caller>, "covered_while_parked": true}` and the caller's answer copied.
 
 The caller's payload names these ids under `parked_covered`, never under `turn_tasks`; the printed result carries `parked_covered` too. `--covers-all` does not cover them. The follow-up engine then moves the row to the terminal state `covered` (`target_task` is the answering task) and takes the waiting item off the lane record. That happens on its next tick and at the record's settle: `PwaThreadDeps.settleFollowups` runs first in `onDone` and `onFailed`, so the message never becomes a turn of its own.
 
-Rows in `redirecting` or `redirected` are not retired, because a stop is in flight. A task whose newest `task.completed` payload carries `answered_in` is not the conversation's newest message: the reply that answered it stays the newest, and that reply's `--next` is stored.
+Rows in `redirected`, or in `redirecting` without `live_json`, are not covered, because a stop is in flight. A task whose newest `task.completed` payload carries `answered_in` is not the conversation's newest message: the reply that answered it stays the newest, and that reply's `--next` is stored.
 
 ## Supersede pointers (2026-11-02, fulfillment audit)
 

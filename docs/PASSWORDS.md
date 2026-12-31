@@ -28,7 +28,11 @@ Jobs that you start in the app already know about the store. The lines below are
 ```text
 Saved logins are in an encrypted store. Before asking me for a login, run:
   python3 ~/personal-agent-os/pa/scripts/credential_vault.py list
-Read one with "get --service NAME" and save one with "set --service NAME".
+Never read a password into your own context. To sign in on a web page run:
+  pa browser fill --service NAME --host HOST --what username|password|code
+For a command that needs one run:
+  python3 ~/personal-agent-os/pa/scripts/use_saved_login.py --service NAME --env VARIABLE -- command
+Use "get --service NAME" only when neither can do it. Save with "set --service NAME".
 For a six-digit login code, run:
   python3 ~/personal-agent-os/pa/scripts/totp_code.py --service NAME
 Ask for a new password in a separate secret field, and never repeat one in the chat.
@@ -65,12 +69,28 @@ Keep the site's recovery codes somewhere else too. A password and its code in th
 ## What it protects, and what it does not
 
 - **The files are encrypted, but the key is next to them.** Both are in `~/.pa/vault`. This protects a stray copy of the password file. It does not protect against someone who can use your account on this computer.
-- **Your AI tool sees a password when it uses one.** The tool reads it to type it, so it can reach the company behind that tool and the tool's own records. Before an answer is saved, the app checks it for saved passwords of six characters or more and refuses it if it finds one.
+- **Normally your AI tool uses a password without seeing it.** A command types it into the web page, or hands it to another program, and reports only that it did. If a tool does read one, the half-hourly clean-up stars it out of the records on this computer. The company behind the tool may still have received it. Before an answer is saved, the app checks it for saved passwords of six characters or more and refuses it if it finds one.
 - **There is no master password.** Anyone signed in to the app as you, on your private connection, can press **Show**.
 - **The page does not open over the Cloudflare address.** Use the computer itself or Tailscale.
 - **Other people you add to the app** cannot open the Passwords page, and the store refuses their jobs. This is not a hard barrier, because their jobs run on your computer under your account.
 
 For your most important accounts, keep using a dedicated password manager.
+
+## The clean-up of records
+
+Every half hour, the assistant looks through the records that AI tools keep on this computer. It replaces each saved password it finds with the same number of asterisks. It deletes nothing and moves nothing.
+
+It does not catch everything:
+
+- **Short or simple passwords.** Anything under eight characters, only digits, or only one kind of character is left alone. So are short mixes of small letters and digits.
+- **ID numbers used as passwords.** A value that is also a username stays.
+- **Extra details that are not secret.** A web address, name, date or phone number saved with a login stays, because it stands in many records for good reason.
+- **The app's own conversation store.** Only the app writes to that file, so the clean-up leaves it.
+- **Some places inside databases.** A trace can stay in space a database has freed. The clean-up counts those files but cannot clear them.
+- **Copies elsewhere.** Backups, other computers and compressed files are not touched.
+- **A recent Claude conversation's private reasoning.** It is cleaned after a week, because changing it sooner can stop the conversation from resuming.
+
+To leave one login out, list its name under `skip` in `~/.pa/scrub-saved-passwords.json`. Folders listed under `extra_roots` are also checked, but only on a full pass. A full pass runs after a password changes.
 
 ## Back it up
 

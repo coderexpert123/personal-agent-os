@@ -63,7 +63,9 @@ export const FORBIDDEN_ROOTS: PolicyRoot[] = [
       '~/.claude/projects/<hash>/*.jsonl across 9 GC runs on 2026-08-02 ' +
       '(removed cleanupClaudeSessions, commit b2cf18c). PA has no way to ' +
       "distinguish its own spawned worker transcripts from the operator's own " +
-      'sessions, so it must never touch this tree.',
+      'sessions, so it must never touch this tree. The one exception is saved-password-scrub (operator, ' +
+      '2026-12-31), which only overwrites saved passwords with asterisks of equal length and never deletes, ' +
+      'moves or shortens a transcript.',
   },
   {
     resolve: () => join(homedir(), '.gemini', 'tmp'),

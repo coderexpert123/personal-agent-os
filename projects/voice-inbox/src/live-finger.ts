@@ -12,6 +12,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 export interface Finger { kind: string; x1?: number; y1?: number; x2?: number; y2?: number; ms?: number; text?: string; points?: Array<[number, number]> }
 /** 'no-link': nothing was sent. 'unsure': it was sent, and no word came back, so it is never sent again. */
 export type FingerMade = 'done' | 'no-link' | 'unsure';
+/** 'refused': the PIN was typed and the phone is still locked. 'no-pad': no lock screen or no PIN screen to type into, so nothing was typed. 'no-pin': this computer keeps none for it. 'held': not typed, after two that did not work (PhoneLock). The others as for a touch. */
+export type UnlockMade = FingerMade | 'refused' | 'no-pad' | 'no-pin' | 'held';
 export interface FingerLine { command: string; args: string[] }
 
 const KEEP_MS = 180_000;
@@ -21,6 +23,8 @@ const OPEN_MS = 12_000;
 /** A press waits this long for a line that is only now being opened. */
 const PATIENCE_MS = 3_000;
 const ANSWER_MS = 4_000;
+/** Waking it, the PIN, and up to 3 s until the lock screen is gone. */
+const UNLOCK_MS = 25_000;
 /** Added to the wait for each point of a stroke: a move takes about 50 ms on the phone. */
 const POINT_MS = 150;
 
@@ -49,6 +53,24 @@ export function fingerCommand(f: Finger): string | undefined {
   if (!isSpot(f.x2) || !isSpot(f.y2) || typeof f.ms !== 'number' || !Number.isInteger(f.ms) || f.ms < 50 || f.ms > 5_000) return undefined;
   const kind = f.kind === 'swipe' || f.kind === 'hold' ? 'swipe' : f.kind === 'drag' ? 'draganddrop' : undefined;
   return kind ? `input ${kind} ${f.x1} ${f.y1} ${f.x2} ${f.y2} ${f.ms}` : undefined;
+}
+
+/**
+ * Opens the phone's own lock (operator, 31 Dec 2026). It waits for the PIN screen, because
+ * digits sent earlier are lost. While the phone says that screen is not there, nothing is typed: another app may be in front of the lock screen. The digits and Enter each go out only while the lock screen is
+ * there: a finger on the sensor in between must not send them into the app behind it. One try, and what the phone
+ * says at the end decides, not that it was typed. p says afterwards whether the PIN went out. Undefined for what is no PIN.
+ */
+export function unlockCommand(pin: string): string | undefined {
+  if (!/^\d{4,16}$/.test(pin)) return undefined;
+  return 'p=0; s() { dumpsys window 2>/dev/null | grep -o "isKeyguardShowing=[a-z]*"; }; '
+    + 'k() { case "$(s)" in *true*) return 0;; esac; return 1; }; '
+    + 'u() { case "$(s)" in *true*) return 1;; *false*) return 0;; esac; return 1; }; '
+    + 'b() { dumpsys activity service com.android.systemui/.SystemUIService 2>/dev/null | grep -o "isBouncerShowing(): [a-z]*"; }; '
+    + '{ if ! u; then input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; sleep 0.3; '
+    + 'n=0; w=; while [ $n -lt 6 ] && k; do w="$(b)"; case "$w" in *true*) break;; esac; [ $n -eq 2 ] && wm dismiss-keyguard; sleep 0.2; n=$((n+1)); done; sleep 0.3; '
+    + 'case "$w" in *false*) ;; *) k && { p=1; input text ' + pin + '; }; sleep 0.4; k && input keyevent 66;; esac; '
+    + 'n=0; while [ $n -lt 12 ] && ! u; do sleep 0.25; n=$((n+1)); done; fi; u; } </dev/null';
 }
 
 interface Line { child: ChildProcess; waiting: Map<number, (ok: boolean) => void> }
@@ -130,9 +152,63 @@ export class PhoneFinger {
     return (await this.run(command, most)) ? 'done' : 'unsure';
   }
 
+  /** The phone's own lock, one try. PhoneLock sees to it that only one runs at a time. */
+  async unlock(pin: string): Promise<UnlockMade> {
+    const command = unlockCommand(pin);
+    if (command === undefined) return 'no-pin';
+    // They asked for just this, so a line that is only now being opened is waited for.
+    if (!(await this.start()) || !this.line) return 'no-link';
+    const { line } = this;
+    if (await this.run(command, UNLOCK_MS)) return 'done';
+    // A line that still answers means that the phone said no, and it knows whether the PIN went out.
+    if (this.line !== line || !(await this.run('true', ANSWER_MS))) return 'unsure';
+    return (await this.run('[ "$p" = 0 ]', ANSWER_MS)) ? 'no-pad' : 'refused';
+  }
+
   end(): void {
     clearTimeout(this.idle);
     this.line?.child.kill();
     this.line = undefined;
+  }
+}
+
+/** More wrong PINs lock the person out of their own phone, so after this many it is not typed again for a while. */
+const LOCK_TRIES = 2;
+const LOCK_REST_MS = 30 * 60_000;
+
+/** The phone's lock with the PIN this computer keeps for it. The PIN is read anew each time; only one that did not work is remembered, and only what became of it leaves here. */
+export class PhoneLock {
+  private failed = { pin: '', times: 0, at: 0 };
+  private busy: Promise<UnlockMade> | undefined;
+
+  /** name: what the PIN is saved under; undefined when this computer keeps none. */
+  constructor(private readonly o: {
+    name: () => string | undefined;
+    read: (name: string) => Promise<string | undefined>;
+    type: (pin: string, name: string) => Promise<UnlockMade>;
+    now?: () => number;
+  }) {}
+
+  can(): boolean {
+    return this.o.name() !== undefined;
+  }
+
+  /** Two that ask at the same time share one try, and it counts once. */
+  unlock(): Promise<UnlockMade> {
+    return (this.busy ??= this.once().finally(() => { this.busy = undefined; }));
+  }
+
+  private async once(): Promise<UnlockMade> {
+    const name = this.o.name();
+    const pin = name === undefined ? undefined : await this.o.read(name).catch(() => undefined);
+    if (name === undefined || pin === undefined || pin === '') return 'no-pin';
+    const now = (this.o.now ?? Date.now)();
+    const times = this.failed.pin === pin && now - this.failed.at < LOCK_REST_MS ? this.failed.times : 0;
+    if (times >= LOCK_TRIES) return 'held';
+    const made = await this.o.type(pin, name).catch(() => 'unsure' as const);
+    if (made === 'done') this.failed = { pin: '', times: 0, at: 0 };
+    // 'unsure' may have been typed, so it counts. For 'no-link' and 'no-pad' nothing was typed.
+    else if (made === 'refused' || made === 'unsure') this.failed = { pin, times: times + 1, at: now };
+    return made;
   }
 }

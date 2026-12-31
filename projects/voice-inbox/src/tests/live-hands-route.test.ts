@@ -146,6 +146,27 @@ describe('quick hands through the live-mode route', () => {
     }
   });
 
+  it('opens the app a task is in before handing it over, once, and hands it over at once when it is in front', async () => {
+    const apps = [...APPS, { label: 'Notes', package: 'com.example.notes' }];
+    const marker = (app: string): string => '{"hands": "write the list", "app": "' + app + '", "note": "On it"}';
+    const r = rig({ think: [marker('Notes'), marker('Notes')] });
+    const first = await r.said('write the list', { apps });
+    assert.match(r.turns[0], /in the app or page in front and cannot open an app/);
+    assert.deepEqual([first.route, first.launch, first.hands, r.hands.live(r.session)], ['open_app', 'com.example.notes', undefined, false]);
+    assert.deepEqual([first.mission!.turns, first.mission!.trail.at(-1)], [1, 'Opened Notes for a task for quick hands, to give over on its screen: write the list']);
+    // Still not in front by its name: quick hands begins all the same, and nothing is opened twice.
+    const next = await r.step(first.mission, { apps });
+    assert.match(r.turns[1], /Opened Notes for a task for quick hands/);
+    assert.deepEqual([next.route, next.launch], ['hands', undefined]);
+    r.hands.end(r.session, 'test over');
+    for (const [app, front] of [['Notes', 'Notes'], ['Notes', 'com.example.notes'], ['Nothing Such', 'Chrome']]) {
+      const now = rig({ think: [marker(app!)] });
+      const reply = await now.said('write the list', { apps, front_app: front });
+      assert.deepEqual([reply.route, reply.launch], ['hands', undefined], app + ' in ' + front);
+      now.hands.end(now.session, 'test over');
+    }
+  });
+
   it('(a) offers quick hands with the flag and full access, and hands the task over', async () => {
     const r = rig({ think: [MARKER] });
     const reply = await r.said('book two seats');
@@ -171,6 +192,60 @@ describe('quick hands through the live-mode route', () => {
       assert.ok(existsSync(on) === (name !== 'switched off'));
     }
     writeFileSync(on, '');
+  });
+
+  it('keeps quick hands off the Mac when the switch file says "phone"', async () => {
+    const on = join(settings, 'hands.on');
+    const got = async (file: string | null, device: Record<string, unknown>) => {
+      if (file === null) rmSync(on, { force: true }); else writeFileSync(on, file);
+      const r = rig({ think: [MARKER] });
+      const reply = await r.said('book two seats', device);
+      r.hands.end(r.session, 'test over');
+      return [reply.route === 'hands', r.turns.some((turn) => turn.includes(HANDS_LINE))];
+    };
+    try {
+      assert.deepEqual(await got('Phone\n', {}), [true, true], 'the phone keeps it');
+      assert.deepEqual(await got('Phone\n', { device: 'mac' }), [false, false], 'the Mac does not get it');
+      assert.deepEqual(await got('', {}), [true, true]);
+      assert.deepEqual(await got('', { device: 'mac' }), [true, true]);
+      assert.deepEqual(await got(null, {}), [false, false]);
+      assert.deepEqual(await got(null, { device: 'mac' }), [false, false]);
+    } finally { writeFileSync(on, ''); }
+  });
+
+  it('keeps quick hands off the Mac when the switch file starts with the word "phone"', async () => {
+    const on = join(settings, 'hands.on');
+    const got = async (file: string) => {
+      writeFileSync(on, file);
+      const r = rig({ think: [MARKER] });
+      const reply = await r.said('book two seats', { device: 'mac' });
+      r.hands.end(r.session, 'test over');
+      return reply.route === 'hands';
+    };
+    try {
+      assert.deepEqual([await got('Phone only\n'), await got('phones and Macs')], [false, true]);
+    } finally { writeFileSync(on, ''); }
+  });
+
+  it('tells the app at ready whether a person may cut in', async () => {
+    const file = join(settings, 'cut-in.json');
+    const r = rig();
+    try {
+      assert.deepEqual((await r.send('ready', {})).cut_in, { on: true });
+      writeFileSync(file, '{"on": false, "least": 90}');
+      assert.deepEqual((await r.send('ready', {})).cut_in, { on: false, least: 90 });
+      writeFileSync(file, 'not JSON');
+      assert.deepEqual((await r.send('ready', {})).cut_in, { on: true });
+    } finally { rmSync(file, { force: true }); }
+  });
+
+  it('logs only the numbers and yes or no of what the app counted while it read aloud', async () => {
+    const r = rig();
+    await r.send('noise', { cut_in: { cuts: 2, words: 'secret' } });
+    await r.send('noise', { cut_in: { on: true, seconds: 'secret', words: 'secret' } });
+    await r.send('noise', { cut_in: 'secret' });
+    assert.deepEqual(r.logs.filter((entry) => entry.kind === 'noise').map((entry) => entry.cut_in), [{ cuts: 2 }, { on: true }, undefined]);
+    assert.ok(!JSON.stringify(r.logs).includes('secret'));
   });
 
   it('(c) asks once, starts on a plain yes with no further turn of the deciding model, and a no ends the task', async () => {

@@ -86,9 +86,12 @@ export interface HandsReading {
 }
 export interface HandsPicture { data: string; type: 'png' | 'jpeg'; width: number; height: number; left: number; top: number; w: number; h: number; age_ms: number }
 
+export interface HandsBox { left: number; top: number; w: number; h: number }
+
 export interface HandsArgs {
   elements: Record<string, never>;
-  picture: { longest: number; png: boolean };
+  /** box: only this part, in screen pixels; the answer's left, top, w and h say what was taken, wide and high how large the picture is. */
+  picture: { longest: number; png: boolean; box?: HandsBox };
   /** label: only when an item so named is at this place now. */
   press: { x: number; y: number; label?: string; times?: 1 | 2; long?: true; names?: string[] };
   /** Without x and y: into the field that has the keys. replace: in place of what the field holds. */

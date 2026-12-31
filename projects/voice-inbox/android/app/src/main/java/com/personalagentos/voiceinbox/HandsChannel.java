@@ -42,14 +42,22 @@ final class HandsChannel {
   /** A picture, its size, and the screen's. */
   static final class Picture {
     final byte[] data;
+    /** The part of the screen it shows: where it begins, and its size there. */
+    final int left, top;
     final int width, height, w, h;
+    /** The size of the picture itself: for a part, the frame round it counts. */
+    final int wide, high;
 
-    Picture(byte[] data, int width, int height, int w, int h) {
+    Picture(byte[] data, int width, int height, int left, int top, int w, int h, int wide, int high) {
       this.data = data;
       this.width = width;
       this.height = height;
+      this.left = left;
+      this.top = top;
       this.w = w;
       this.h = h;
+      this.wide = wide;
+      this.high = high;
     }
   }
 
@@ -69,7 +77,8 @@ final class HandsChannel {
     String key(String name) throws PhoneSteps.Stopped;
     String swipe(int x1, int y1, int x2, int y2) throws PhoneSteps.Stopped;
     String drag(int x1, int y1, int x2, int y2) throws PhoneSteps.Stopped;
-    Picture picture(int longest, boolean png) throws PhoneSteps.Stopped;
+    /** part: {left, top, w, h} on the screen to take only that, or null for all of it. */
+    Picture picture(int longest, boolean png, int[] part) throws PhoneSteps.Stopped;
     void end();
   }
 
@@ -411,7 +420,7 @@ final class HandsChannel {
       throws PhoneSteps.Stopped {
     String keys = LiveText.text(args, "keys"), name = HandsRules.key(keys);
     if (name == null) {
-      fail(answer, "no such key on the phone");
+      fail(answer, HandsRules.NO_KEY);
       return;
     }
     HandsRules.Verdict meant = rules.marked(screen, name, args.get("free"), args.get("on"), Boolean.TRUE.equals(args.get("unfocused")));
@@ -487,8 +496,17 @@ final class HandsChannel {
     Integer asked = number(args, "longest");
     int longest = Math.max(LONGEST_LEAST, Math.min(LONGEST_MOST, asked == null ? 800 : asked));
     boolean png = Boolean.TRUE.equals(args.get("png"));
+    int[] part = null;
+    if (args.get("box") != null) {
+      int[] size = phone.size();
+      part = HandsRules.part(args.get("box"), size[0], size[1]);
+      if (part == null) {
+        fail(answer, HandsRules.NO_PART);
+        return;
+      }
+    }
     for (int tries = 0; tries <= 3; tries++, longest = longest * 7 / 10) {
-      Picture shot = phone.picture(longest, png);
+      Picture shot = phone.picture(longest, png, part);
       if (shot == null) break;
       String data = Base64.getEncoder().encodeToString(shot.data);
       if (data.length() > PICTURE_MOST) continue;
@@ -497,10 +515,14 @@ final class HandsChannel {
       out.put("type", png ? "png" : "jpeg");
       out.put("width", shot.width);
       out.put("height", shot.height);
-      out.put("left", 0);
-      out.put("top", 0);
+      out.put("left", shot.left);
+      out.put("top", shot.top);
       out.put("w", shot.w);
       out.put("h", shot.h);
+      if (part != null) {
+        out.put("wide", shot.wide);
+        out.put("high", shot.high);
+      }
       out.put("age_ms", 0);
       done(answer, out);
       return;

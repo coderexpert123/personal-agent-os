@@ -9,6 +9,8 @@ import base64
 import gzip
 import json
 import os
+import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -31,14 +33,28 @@ STUBS = {
     # mode: ok | stopped | none | no-app; "banner" exists while the banner is up.
     "am": """
 [ "$1" = start ] && { echo "am $*" >> "$PHONE/touched"; exit 0; }
-mode=$(cat "$PHONE/mode"); op=""; prev=""
-for a in "$@"; do [ "$prev" = op ] && op=$a; [ "$prev" = sid ] && sid=$a; [ "$prev" = edge ] && echo "$a" > "$PHONE/edge"; [ "$prev" = text ] && printf '%s' "$a" > "$PHONE/live-text"; prev=$a; done
+mode=$(cat "$PHONE/mode"); op=""; prev=""; look=""
+for a in "$@"; do [ "$prev" = for ] && look=$a; [ "$prev" = op ] && op=$a; [ "$prev" = sid ] && sid=$a; [ "$prev" = edge ] && echo "$a" > "$PHONE/edge"; [ "$prev" = text ] && printf '%s' "$a" > "$PHONE/live-text"; prev=$a; done
+echo "$op $look" >> "$PHONE/broadcasts"
+# While paused the app reads and starts nothing; "do" and the live ops look for themselves, so look-first does not hold them.
+if [ "$mode" = ok ]; then
+  held=""
+  case "$op" in
+    read) held=$("$PHONE/line" peek "$sid" "$PHONE" "$look");;
+    do|live-start|live-say|live-status) held=$("$PHONE/line" peek "$sid" "$PHONE" look);;
+  esac
+  case "$held" in paused|look-first|pause-over)
+    [ "$op" = live-status ] && held="$held | "
+    echo "Broadcast completed: result=0, data=\\"$held\\""; exit 0;; esac
+fi
 # The app's own step runner (PhoneJobRunner): "do" starts a job, "do-status" reports it.
+[ "$op" = do ] && [ "$(cat "$PHONE/do-answer")" = started ] && "$PHONE/line" looked "$sid" "$PHONE" >/dev/null
 if [ "$op" = do ]; then echo "$*" >> "$PHONE/jobs"; echo "Broadcast completed: result=0, data=\\"$(cat "$PHONE/do-answer")\\""; exit 0; fi
 if [ "$op" = do-status ]; then echo "Broadcast completed: result=0, data=\\"job:$(base64 < "$PHONE/job-status" | tr -d '\n')\\""; exit 0; fi
 if [ "$op" = jev-key ]; then echo "$*" >> "$PHONE/keys"; echo "Broadcast completed: result=0, data=\\"stored\\""; exit 0; fi
 # The app's live mode (LiveModeService.overAdb): start, say (text), status, end.
 if [ "$op" = live-start ]; then echo "$op" >> "$PHONE/live"; touch "$PHONE/live-on"; echo 'Broadcast completed: result=0, data="ok"'; exit 0; fi
+[ "$op" = live-say ] && "$PHONE/line" looked "$sid" "$PHONE" >/dev/null
 if [ "$op" = live-say ]; then echo "$op" >> "$PHONE/live"; cp "$PHONE/live-text" "$PHONE/live-said"; echo 'Broadcast completed: result=0, data="ok"'; exit 0; fi
 if [ "$op" = live-end ]; then echo "$op" >> "$PHONE/live"; rm -f "$PHONE/live-on"; echo 'Broadcast completed: result=0, data="ok"'; exit 0; fi
 if [ "$op" = live-status ]; then
@@ -53,6 +69,8 @@ if [ "$op" = read ] && [ "$mode" = ok ]; then
   if [ -s "$PHONE/no-tree" ]; then d="tree-none:$(cat "$PHONE/no-tree")"; else
     n=$(grep -oE '(text|content-desc|hint)="[^"]' "$PHONE/ui.xml" | wc -l | tr -d ' ')
     d="tree:$n:$(gzip -c "$PHONE/ui.xml" | base64 | tr -d '\\n')"; fi
+  # "on-read" holds what happens on the phone right after a reading was answered.
+  if [ -s "$PHONE/on-read" ]; then for o in $(cat "$PHONE/on-read"); do "$PHONE/line" "$o" x "$PHONE" >/dev/null; done; rm "$PHONE/on-read"; fi
   echo "Broadcast completed: result=0, data=\\"$d\\""; exit 0
 fi
 [ "$mode" = no-app ] && { echo "Broadcast completed: result=0"; exit 0; }
@@ -60,11 +78,18 @@ state=active
 if [ "$mode" = stuck ]; then state=not-moved
 elif [ "$mode" = stopped ]; then state=stopped; rm -f "$PHONE/banner"
 elif [ "$mode" = old ] && [ "$op" = queue ]; then state=none
-else state=$("$PHONE/line" "$op" "$sid" "$PHONE"); fi
+else state=$("$PHONE/line" "$op" "$sid" "$PHONE" "$look"); fi
 echo "Broadcast completed: result=0, data=\\"$state\\""
 """,
     "dumpsys": """
 if [ "$2" = windows ]; then
+  # "pause-at-guard" holds "N OP...": the line does OP... at the Nth look for the banner's layers,
+  # which is after a guard's beat and before the touch.
+  if [ -s "$PHONE/pause-at-guard" ]; then
+    read n ops < "$PHONE/pause-at-guard"
+    if [ "$n" -le 1 ]; then rm "$PHONE/pause-at-guard"; for o in $ops; do "$PHONE/line" "$o" x "$PHONE" >/dev/null; done
+    else echo "$((n - 1)) $ops" > "$PHONE/pause-at-guard"; fi
+  fi
   [ -e "$PHONE/banner" ] || exit 0
   # hide: none (both layers seen) | base (a protected screen) | all
   hide=$(cat "$PHONE/hide"); base=true; top=true
@@ -79,24 +104,37 @@ front=$(cat "$PHONE/front")
 if [ "$front" = none ]; then echo "mCurrentFocus=null"; else echo "mCurrentFocus=Window{1 u0 $front/x.Main}"; fi
 cat "$PHONE/lock"
 """,
-    "input": 'echo "input $*" >> "$PHONE/touched"',
+    # "on-input" holds what happens on the phone right after the next touch.
+    "input": """
+echo "input $*" >> "$PHONE/touched"
+if [ -s "$PHONE/on-input" ]; then for o in $(cat "$PHONE/on-input"); do "$PHONE/line" "$o" x "$PHONE" >/dev/null; done; rm "$PHONE/on-input"; fi
+""",
     "cmd": """
 case "$*" in *"resolve-activity --brief"*com.no.such*) echo "No activity found";;
 *"resolve-activity --brief"*) for a in "$@"; do last=$a; done; echo "priority=0"; echo "$last/.Home";; esac
 """,
     "monkey": 'echo "monkey $*" >> "$PHONE/touched"',
     "sleep": "exit 0",
-    "screencap": "printf '\\211PNG rest'",
+    # "on-shot" holds what happens on the phone while the picture is being taken.
+    "screencap": """
+echo shot >> "$PHONE/shots"
+if [ -s "$PHONE/on-shot" ]; then for o in $(cat "$PHONE/on-shot"); do "$PHONE/line" "$o" x "$PHONE" >/dev/null; done; rm "$PHONE/on-shot"; fi
+printf '\\211PNG rest'
+""",
 }
 
 # Who has the phone and who waits, by the rules of PhoneControlSession: "banner" is there
 # while the holder's lease runs. Both links and every pretend computer ask this one.
+# PAUSE, GOON and OVER are the person's taps and the 30 minutes; "peek" asks what holds a step.
 LINE = """#!{python}
 import fcntl, json, os, sys, time
 op, sid, home = sys.argv[1:4]
+looks = sys.argv[4:5] == ["look"]
 lock = open(home + "/line.lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX)
 path, banner = home + "/line.json", home + "/banner"
 s = json.load(open(path)) if os.path.exists(path) else {"holder": "", "line": [], "stopped": []}
+for key, empty in (("paused", 0), ("paused_s", 0), ("over", []), ("look", [])):
+    s.setdefault(key, empty)
 now, held = time.time(), os.path.exists(banner)
 def first():
     s["line"] = [e for e in s["line"] if now - e[1] < 120]
@@ -109,17 +147,45 @@ def decide():
     if op == "STOP":
         s["stopped"] += [s["holder"]] + [e[0] for e in s["line"]]
         s["line"] = []
+        s["paused"] = 0
         if held: os.remove(banner)
         return ""
+    if op == "PAUSE":
+        s["paused"] = now; s["look"].append(s["holder"])
+        return ""
+    if op == "GOON":
+        s["paused_s"] += now - s["paused"]; s["paused"] = 0
+        return ""
+    if op == "OVER":
+        s["over"].append(s["holder"]); s["paused"] = 0
+        if held: os.remove(banner)
+        return ""
+    if op == "paused-for" and os.path.exists(home + "/paused-for"):
+        return open(home + "/paused-for").read()
     if op == "end":
         s["line"] = [e for e in s["line"] if e[0] != sid]
+        if s["paused"] and s["holder"] == sid:  # the pause outlives the assistant's end
+            s["holder"] = "(nobody)"
+            return "busy"
         if held and s["holder"] != sid: return "busy"
         if held: os.remove(banner)
         return "none"
     if sid in s["stopped"]: return "stopped"
+    if sid in s["over"]: return "pause-over"
     mine = held and s["holder"] == sid
+    said = lambda a: "look-first" if a == "active" and not looks and sid in s["look"] else a
+    if op == "paused-for" and mine:
+        return str(int(s["paused_s"] + (now - s["paused"] if s["paused"] else 0)))
+    if s["paused"]:
+        if mine: return "paused"
+        if op == "start": return "busy"
+        if op != "queue": return "none"
+    if op == "peek": return said("active")
+    if op == "looked" and mine:
+        s["look"] = [e for e in s["look"] if e != sid]
+        return "looked"
     if op == "start":
-        return take() if mine or not held and first() in ("", sid) else "busy"
+        return said(take()) if mine or not held and first() in ("", sid) else "busy"
     if op == "queue":
         place = next((e for e in s["line"] if e[0] == sid), None)
         if "=true" in open(home + "/lock").read():
@@ -131,7 +197,7 @@ def decide():
         else: s["line"].append([sid, now])
         if not held and first() == sid: return take()
         return "waiting-%d" % ([e[0] for e in s["line"]].index(sid) + 1)
-    return "active" if mine else "none"
+    return said("active") if mine else "none"
 print(decide())
 json.dump(s, open(path, "w"))
 """
@@ -226,18 +292,32 @@ class Phone:
     def begin(self, request=REQUEST, task=TASK, handed_back=True):
         opened = self.run("begin", "--request", request, task=task)
         if handed_back and opened.get("ok"):
-            # Most tests drive the moves themselves, as after a step Jev handed back.
+            # Most tests drive the moves themselves, as after live mode could not finish
+            # the job and Jev handed a step back. handed_back=False is a session as begin leaves it.
             self.hand_back(True)
+            self.patch_session(live_given=True)
         return opened
 
     def hand_back(self, value):
-        path = self.home / "voice-inbox" / "phone-control" / "session.json"
-        state = json.loads(path.read_text())
-        state["jev_handed_back"] = value
-        path.write_text(json.dumps(state))
+        self.patch_session(jev_handed_back=value)
 
-    def ask_line(self, op, sid=""):
-        return subprocess.run([str(self.dir / "line"), op, sid, str(self.dir)],
+    def patch_session(self, **values):
+        path = self.home / "voice-inbox" / "phone-control" / "session.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), **values}))
+
+    def pause(self):
+        self.ask_line("PAUSE")
+
+    def go_on(self):
+        self.ask_line("GOON")
+
+    @property
+    def broadcasts(self):
+        path = self.dir / "broadcasts"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def ask_line(self, op, sid="", look=""):
+        return subprocess.run([str(self.dir / "line"), op, sid, str(self.dir), look],
                               capture_output=True, text=True, check=True).stdout.strip()
 
     def lapse(self):
@@ -313,7 +393,7 @@ def test_no_name_means_the_phone_is_this_profiles(phone, value):
 
 def test_begin_act_end(phone):
     opened = phone.begin()
-    assert opened["ok"] and phone.banner and "do --goal" in opened["next"]
+    assert opened["ok"] and phone.banner and "live --task" in opened["next"]
     assert phone.run("tap", "--x", "5", "--y", "2000")["ok"]
     assert "input tap 5 2000" in phone.touched
     assert phone.run("type", "--text", "it's a test")["ok"]
@@ -334,6 +414,7 @@ def test_every_move_goes_through_jev_first(phone):
                  ("swipe", "--from", "1,2", "--to", "3,4"), ("key", "--name", "back")):
         assert "through Jev" in phone.run(*move)["error"]
     assert phone.touched == ""
+    assert phone.run("live", "--say", "open settings", "--wait", "0")["ok"]
     phone.set(**{"job-status": json.dumps({"finished": True, "status": "handed_back",
                                             "why": "several fit", "done": [], "did": []})})
     assert phone.run("do", "--goal", "open settings")["status"] == "handed_back"
@@ -552,15 +633,24 @@ class App:
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
 
-    def answer(self, name, sid):
-        if name in ("queue", "end") and name not in self.answers:
-            return self.phone.ask_line(name, sid)
-        if name not in ("queue", "end", "ping", "live-end") and self.phone.ask_line("beat", sid) == "none":
-            if self.phone.ask_line("start", sid) == "busy":
+    def answer(self, name, sid, look=""):
+        if name in ("queue", "end", "status", "paused-for") and name not in self.answers:
+            return self.phone.ask_line(name, sid, look)
+        if name not in ("queue", "end", "ping", "live-end", "status", "paused-for"):
+            if self.phone.ask_line("beat", sid) == "none" and self.phone.ask_line("start", sid) == "busy":
                 return "phone-busy"
+            # PhoneRemote's "must-look": do and the live ops look for themselves.
+            own = name == "do" or name.startswith("live-")
+            held = self.phone.ask_line("peek", sid, "look" if own else look)
+            if held in ("paused", "look-first", "pause-over"):
+                return held
         value = self.answers.get(name, "done")
         if isinstance(value, list):
-            return value.pop(0) if len(value) > 1 else value[0]
+            value = value.pop(0) if len(value) > 1 else value[0]
+        if (name == "do" and value.startswith("job:") or name == "live-say" and value == "ok"
+                or look and (name == "read" and value.startswith("tree:")
+                             or name == "picture" and value.startswith("jpeg:"))):
+            self.phone.ask_line("looked", sid)
         return value
 
     def serve(self):
@@ -570,7 +660,7 @@ class App:
                 path.unlink()
                 self.seen.append(op)
                 (self.dir / (op["id"] + ".result.json")).write_text(
-                    json.dumps({"id": op["id"], "result": self.answer(op["op"], op["sid"])}))
+                    json.dumps({"id": op["id"], "result": self.answer(op["op"], op["sid"], op.get("for", ""))}))
             time.sleep(0.02)
 
 
@@ -750,6 +840,130 @@ def test_end_turns_live_mode_off(phone):
     assert (phone.dir / "live").read_text().splitlines()[-1] == "live-end"
     state = json.loads((phone.home / "voice-inbox" / "phone-control" / "session.json").read_text())
     assert "live" not in state
+
+
+# --- Live mode first (31 Dec 2026) -----------------------------------------------
+
+DONE = {"finished": True, "status": "done", "why": "every step is done", "done": ["open settings"], "did": ["tap"]}
+REASON = "live mode stopped half way through"
+
+
+def assert_live_first(text):
+    assert 'live --task T --say "..."' in text and "screen" in text and "do" in text
+    assert "every move goes through Jev: do --goal" not in text
+
+
+def jobs(phone):
+    path = phone.dir / "jobs"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def job_done(app):
+    app.answers["do"] = "job:" + base64.b64encode(json.dumps(DONE).encode()).decode()
+
+
+def test_begin_says_to_give_the_request_to_live_mode(phone):
+    opened = phone.begin(handed_back=False)
+    assert_live_first(opened["next"])
+    assert "link" in opened["next"] and "names" in opened["next"]
+
+
+def test_begin_says_it_over_the_apps_link_too(phone, app):
+    assert_live_first(phone.begin(handed_back=False)["next"])
+
+
+def test_do_waits_for_live_mode_and_the_refusal_costs_nothing(phone):
+    phone.set(**{"job-status": json.dumps(DONE)})
+    phone.begin(handed_back=False)
+    before = phone.session
+    refused = phone.run("do", "--goal", "open settings")
+    assert not refused["ok"] and "--not-live" in refused["error"]
+    assert_live_first(refused["error"])
+    assert phone.touched == "" and jobs(phone) == [] and not (phone.dir / "live").exists()
+    assert phone.banner and phone.session == before
+    # The same session, no new yes.
+    assert phone.run("live", "--say", "open settings", "--wait", "0")["ok"]
+    assert phone.run("do", "--goal", "open settings")["status"] == "done"
+    assert len(jobs(phone)) == 1
+
+
+def test_asking_how_live_mode_is_does_not_open_do(phone):
+    phone.begin(handed_back=False)
+    assert phone.run("live", "--wait", "0")["ok"]
+    assert "--not-live" in phone.run("do", "--goal", "open settings")["error"] and jobs(phone) == []
+
+
+def test_words_live_mode_did_not_take_do_not_open_do(phone, app):
+    phone.begin(handed_back=False)
+    app.answers.update({"live-status": "listening | ", "live-say": "not-done"})
+    assert "did not take" in phone.run("live", "--say", "open settings", "--wait", "0")["error"]
+    assert "--not-live" in phone.run("do", "--goal", "open settings")["error"]
+    assert not any(op["op"] == "do" for op in app.seen)
+
+
+def test_a_new_session_waits_for_live_mode_again(phone):
+    phone.begin(handed_back=False)
+    assert phone.run("live", "--say", "open settings", "--wait", "0")["ok"]
+    phone.question("ir-dddddddddddd")
+    phone.begin("ir-dddddddddddd", handed_back=False)
+    assert "--not-live" in phone.run("do", "--goal", "open settings")["error"] and jobs(phone) == []
+
+
+def test_do_goes_with_a_reason_why_live_mode_cannot(phone):
+    phone.set(**{"job-status": json.dumps(DONE)})
+    phone.begin(handed_back=False)
+    out = phone.run("do", "--goal", "open settings", "--not-live", REASON)
+    assert out["status"] == "done" and out["not_live"] == REASON
+    assert phone.session["not_live"] == REASON
+    # The reason is for that call only; it does not stand in for live mode.
+    assert "--not-live" in phone.run("do", "--goal", "open settings")["error"] and len(jobs(phone)) == 1
+
+
+def test_do_goes_with_a_reason_over_the_apps_link(phone, app):
+    job_done(app)
+    phone.begin(handed_back=False)
+    assert "--not-live" in phone.run("do", "--goal", "open settings")["error"]
+    assert not any(op["op"] == "do" for op in app.seen)
+    out = phone.run("do", "--goal", "open settings", "--not-live", REASON)
+    assert out["via"] == "app" and out["not_live"] == REASON and phone.session["not_live"] == REASON
+
+
+@pytest.mark.parametrize("reason", ["", "no", "   too short    ", "123456789"])
+def test_a_reason_too_short_is_refused(phone, reason):
+    phone.set(**{"job-status": json.dumps(DONE)})
+    phone.begin(handed_back=False)
+    refused = phone.run("do", "--goal", "open settings", "--not-live", reason)
+    assert not refused["ok"] and "at least 10 characters" in refused["error"]
+    assert jobs(phone) == [] and phone.touched == "" and phone.banner and "not_live" not in phone.session
+
+
+def test_a_phone_app_too_old_for_live_mode_opens_do(phone, app):
+    job_done(app)
+    phone.begin(handed_back=False)
+    app.answers["live-status"] = "bad-op"
+    assert "use do instead" in phone.run("live", "--say", "open settings", "--wait", "0")["error"]
+    assert phone.run("do", "--goal", "open settings")["status"] == "done"
+
+
+def test_the_documented_sign_in_command_is_taken_right_after_begin(phone):
+    with open(os.path.join(os.path.dirname(SCRIPT), "..", "..", "..", "docs", "assistant-signin.md"),
+              encoding="utf-8") as handle:
+        line = re.search(r"`phone_control\.py (do --task [^`]+)`", handle.read()).group(1)
+    words = shlex.split(line.replace("<this task>", TASK))
+    assert words[:3] == ["do", "--task", TASK]
+    phone.set(**{"job-status": json.dumps(DONE)})
+    handed_over(phone)
+    assert phone.run("begin", "--signin", "claude")["ok"]
+    out = phone.run("do", *words[3:])
+    assert out["status"] == "done" and "secret code" in out["not_live"]
+
+
+def test_the_help_says_live_mode_first(phone):
+    for args in (["--help"], ["do", "--help"]):
+        said = subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, check=True).stdout
+        said = " ".join(said.split())
+        assert "--not-live" in said and "live mode" in said
+        assert "Use this first for every job" not in said
 
 
 # --- Payments (27 Dec 2026) ------------------------------------------------------
@@ -1077,3 +1291,405 @@ def test_the_place_is_read_from_the_phones_answer():
     sys.path.insert(0, os.path.dirname(SCRIPT))
     import phone_control as pc
     assert pc.banner_state('Broadcast completed: result=0, data="waiting-2"') == "waiting-2"
+
+
+def handed_over(phone, minutes_ago=0):
+    folder = phone.home / "auth"
+    folder.mkdir(exist_ok=True)
+    (folder / "assistant-signin-claude").write_text(stamp(minutes_ago))
+    (folder / "standing.json").write_text(json.dumps({"t": {"conversation_id": "conv-1"}}))
+
+
+def test_a_sign_in_handed_to_the_assistant_needs_no_question_and_opens_once(phone):
+    handed_over(phone)
+    opened = phone.run("begin", "--signin", "claude")
+    assert opened["ok"] and phone.banner
+    assert opened["purpose"] == "To approve your assistant's own Claude sign-in"
+    assert phone.run("end")["ok"]
+    assert "already used" in phone.run("begin", "--signin", "claude")["error"] and not phone.banner
+
+
+@pytest.mark.parametrize("minutes,task,provider", [
+    (None, TASK, "claude"), (241, TASK, "claude"), (0, OTHER, "claude"), (0, TASK, "codex")])
+def test_only_the_sign_in_that_was_handed_over_opens_the_phone(phone, minutes, task, provider):
+    if minutes is not None:
+        handed_over(phone, minutes)
+    refused = phone.run("begin", "--signin", provider, task=task)
+    assert not refused["ok"] and "use ask" in refused["error"]
+    assert not phone.touched and not phone.banner
+
+
+def test_a_handed_over_sign_in_does_not_open_a_locked_phone(phone):
+    handed_over(phone)
+    phone.set(lock="isKeyguardShowing=true")
+    assert "locked" in phone.run("begin", "--signin", "claude")["error"] and not phone.banner
+    phone.set(lock="isKeyguardShowing=false")
+    assert phone.run("begin", "--signin", "claude")["ok"]
+
+
+# --- Pause (31 Dec 2026, app 2.1.85) ---------------------------------------------
+
+P = ("paused: the operator paused this and is using the phone; nothing more is touched. Run wait --task T "
+     "(up to 240 s, may be repeated), then screen before anything else.")
+L = ("the operator paused this and used the phone themselves; nothing more was touched. Run screen before "
+     "anything else, then go on with the request from what it shows.")
+O = ("the pause ended without a go on (after 30 minutes, or the phone app was restarted), so this session is "
+     "over; ask again if more is needed")
+N1 = "run screen before anything else, then go on with the request from what it shows"
+N2 = "run wait again, or end to give up"
+DONE_MOVE = "the move before it was done; "
+
+MOVES = {
+    "screen": ("screen",), "tap": ("tap", "--x", "5", "--y", "2000"), "type": ("type", "--text", "hi"),
+    "swipe": ("swipe", "--from", "500,1800", "--to", "500,600"), "key": ("key", "--name", "back"),
+    "open": ("open", "--url", "https://example.com"), "launch": ("launch", "--package", "com.example.maps"),
+    "do": ("do", "--goal", "open settings"), "live": ("live", "--say", "open settings", "--wait", "0")}
+
+
+def assert_held(phone, out, error, code=4):
+    assert (phone.code, out.get("error")) == (code, error)
+    assert out["ok"] is False
+
+
+@pytest.mark.parametrize("move", sorted(MOVES))
+def test_paused_nothing_is_touched(phone, move):
+    assert phone.begin()["ok"]
+    phone.pause()
+    assert_held(phone, phone.run(*MOVES[move]), P)
+    assert phone.touched == "" and jobs(phone) == [] and not (phone.dir / "live-said").exists()
+    assert not (phone.dir / "shots").exists() and not (phone.dir / "read").exists()
+
+
+@pytest.mark.parametrize("move", sorted(MOVES))
+def test_paused_nothing_is_touched_over_the_apps_link(phone, app, move):
+    assert phone.begin()["ok"]
+    phone.pause()
+    before = len(app.seen)
+    assert_held(phone, phone.run(*MOVES[move]), P)
+    assert phone.touched == "" and len(app.seen) == before + 1
+
+
+@pytest.mark.parametrize("guard,move", [
+    (2, "tap"), (1, "type"), (1, "swipe"), (1, "key"), (1, "open"), (1, "launch")])
+def test_a_pause_between_the_guard_and_the_touch_stops_it(phone, guard, move):
+    assert phone.begin()["ok"]
+    phone.set(**{"pause-at-guard": f"{guard} PAUSE"})
+    assert_held(phone, phone.run(*MOVES[move]), P)
+    assert phone.touched == ""
+
+
+def test_long_text_stops_between_its_parts(phone):
+    assert phone.begin()["ok"]
+    text = "a" * 39 + " " + "b" * 60
+    assert phone.run("type", "--text", text)["typed"] == 100
+    assert phone.touched.splitlines() == [
+        "input text " + "a" * 39 + "%s", "input text " + "b" * 40, "input text " + "b" * 20]
+    (phone.dir / "touched").unlink()
+    phone.set(**{"on-input": "PAUSE"})
+    assert_held(phone, phone.run("type", "--text", text), P)
+    assert phone.touched.splitlines() == ["input text " + "a" * 39 + "%s"]
+
+
+def test_after_go_on_the_screen_is_looked_at_first(phone):
+    assert phone.begin()["ok"]
+    phone.pause()
+    phone.go_on()
+    assert_held(phone, phone.run("tap", "--x", "5", "--y", "2000"), L)
+    assert phone.touched == "" and "looked " not in phone.broadcasts
+    assert phone.run("screen")["items"]
+    assert "read look" in phone.broadcasts and "looked " in phone.broadcasts
+    assert phone.run("tap", "--x", "5", "--y", "2000")["ok"]
+    assert "input tap 5 2000" in phone.touched
+
+
+def test_go_on_between_the_payment_reading_and_the_tap_refuses_the_tap(phone):
+    assert phone.begin()["ok"]
+    phone.set(**{"pause-at-guard": "2 PAUSE GOON"})
+    assert_held(phone, phone.run("tap", "--x", "5", "--y", "2000"), L)
+    assert phone.touched == ""
+
+
+def test_a_screen_that_was_not_read_is_not_looked_at(phone):
+    assert phone.begin()["ok"]
+    phone.pause()
+    phone.go_on()
+    phone.set(**{"no-tree": "no-window"})
+    assert phone.run("screen", "--only", "text")["ok"]
+    assert "looked " not in phone.broadcasts
+    assert_held(phone, phone.run("tap", "--x", "5", "--y", "9", "--shows", "Next level"), L)
+    assert phone.run("screen", "--only", "image")["image"]
+    assert "looked " in phone.broadcasts
+
+
+@pytest.mark.parametrize("only", ["auto", "both"])
+def test_a_refused_reading_takes_no_picture(phone, only):
+    assert phone.begin()["ok"]
+    phone.set(**{"pause-at-guard": "1 PAUSE"})
+    assert_held(phone, phone.run("screen", "--only", only), P)
+    assert not (phone.dir / "shots").exists() and "looked " not in phone.broadcasts
+
+
+def test_only_screen_reads_as_a_look(phone):
+    assert phone.begin()["ok"]
+    assert phone.run("tap", "--text", "Authorize", "--then", "text")["ok"]
+    assert set(line for line in phone.broadcasts if line.startswith("read")) == {"read "}
+    assert "looked " not in phone.broadcasts
+
+
+def test_over_the_apps_link_for_look_goes_only_from_screen(phone, app):
+    assert phone.begin()["ok"]
+    assert phone.run("tap", "--text", "Authorize", "--then", "both")["ok"]
+    assert not [op for op in app.seen if op["op"] in ("read", "picture") and "for" in op]
+    before = len(app.seen)
+    assert phone.run("screen", "--only", "both")["image"]
+    assert [(op["op"], op.get("for")) for op in app.seen[before:]] == [("read", "look"), ("picture", "look")]
+
+
+@pytest.mark.parametrize("move", ["do", "live"])
+def test_after_go_on_do_and_live_need_no_screen_first(phone, move):
+    phone.set(**{"job-status": json.dumps(DONE)})
+    assert phone.begin()["ok"]
+    phone.pause()
+    phone.go_on()
+    assert phone.run(*MOVES[move])["ok"]
+    assert phone.run("tap", "--x", "5", "--y", "2000")["ok"] is (move == "live")
+
+
+@pytest.mark.parametrize("move", ["do", "live"])
+def test_after_go_on_do_and_live_need_no_screen_over_the_link(phone, app, move):
+    job_done(app)
+    app.answers.update({"live-start": "ok", "live-say": "ok", "live-status": ["off", "working | "]})
+    assert phone.begin()["ok"]
+    phone.pause()
+    phone.go_on()
+    assert phone.run(*MOVES[move])["ok"]
+
+
+def test_a_do_the_app_answers_with_paused(phone):
+    assert phone.begin()["ok"]
+    phone.set(**{"do-answer": "paused"})
+    assert_held(phone, phone.run("do", "--goal", "open settings"), P)
+
+
+def test_live_status_saying_paused_is_a_pause(phone, app):
+    assert phone.begin()["ok"]
+    app.answers["live-status"] = "paused | opening the settings"
+    assert_held(phone, phone.run("live", "--say", "open settings", "--wait", "0"), P)
+    assert_held(phone, phone.run("live", "--wait", "0"), P)
+    assert not [op for op in app.seen if op["op"] in ("live-start", "live-say")]
+
+
+@pytest.mark.parametrize("after,words", [("PAUSE GOON", L), ("PAUSE", P)])
+def test_a_move_done_before_the_pause_is_told(phone, after, words):
+    assert phone.begin()["ok"]
+    phone.set(**{"on-input": after})
+    assert_held(phone, phone.run("tap", "--x", "5", "--y", "2000", "--then", "text"), DONE_MOVE + words)
+    assert phone.touched.splitlines() == ["input tap 5 2000"]
+
+
+def test_a_gesture_a_job_asks_for_is_not_made_during_a_pause(phone):
+    assert phone.begin()["ok"]
+    phone.set(**{"job-status": json.dumps({"finished": False, "pointer": {
+        "id": 1, "kind": "swipe", "x1": 540, "y1": 1800, "x2": 540, "y2": 600, "ms": 300}})})
+    phone.set(**{"pause-at-guard": "3 PAUSE"})
+    assert_held(phone, phone.run("do", "--goal", "pull the panel up"), P)
+    assert phone.touched == ""
+
+
+# --- Waiting for go on -----------------------------------------------------------
+
+
+def after(seconds, act):
+    timer = threading.Timer(seconds, act)
+    timer.start()
+    return timer
+
+
+def test_wait_returns_at_go_on_and_the_screen_is_still_to_be_looked_at(phone):
+    assert phone.begin()["ok"]
+    phone.pause()
+    timer = after(1.5, phone.go_on)
+    out = phone.run("wait", "--wait", "30")
+    timer.join()
+    assert (phone.code, out) == (0, {"ok": True, "session": "open", "next": N1})
+    assert "status look" in phone.broadcasts
+    assert_held(phone, phone.run("tap", "--x", "5", "--y", "2000"), L)
+    assert phone.touched == ""
+
+
+def test_end_during_a_pause_closes_this_side_and_the_pause_stays(phone):
+    assert phone.begin()["ok"]
+    phone.pause()
+    assert phone.run("end")["ok"] and phone.session["closed"] == "done"
+    assert phone.banner and phone.line["paused"]
+
+
+def test_wait_and_stop(phone):
+    assert phone.begin()["ok"]
+    phone.pause()
+    phone.ask_line("STOP")
+    out = phone.run("wait")
+    assert phone.code == 3 and "pressed Stop" in out["error"] and phone.session["closed"] == "stopped"
+
+
+@pytest.mark.parametrize("command", [("wait",), ("tap", "--x", "5", "--y", "2000"), ("screen",)])
+def test_a_pause_that_ran_out_ends_the_session(phone, command):
+    assert phone.begin()["ok"]
+    phone.pause()
+    phone.ask_line("OVER")
+    assert_held(phone, phone.run(*command), O, 1)
+    assert phone.session["closed"] == "pause" and phone.touched == ""
+
+
+def test_wait_gives_up_after_its_time_and_the_session_stays(phone):
+    assert phone.begin()["ok"]
+    phone.pause()
+    phone.patch_session(began=time.time() - 1700)  # waiting itself never closes for time
+    out = phone.run("wait", "--wait", "0")
+    assert (phone.code, out) == (0, {"ok": True, "session": "paused", "next": N2})
+    assert "closed" not in phone.session and phone.banner
+
+
+def test_wait_with_nothing_paused(phone):
+    assert phone.begin()["ok"]
+    assert phone.run("wait") == {"ok": True, "session": "open", "next": N1}
+
+
+def test_wait_over_the_apps_link(phone, app):
+    assert phone.begin()["ok"]
+    phone.pause()
+    assert phone.run("wait", "--wait", "0")["session"] == "paused"
+    app.answers["status"] = ["locked", "paused", "active"]
+    assert phone.run("wait", "--wait", "30") == {"ok": True, "session": "open", "next": N1}
+    assert [op.get("for") for op in app.seen if op["op"] == "status"] == ["look"] * 4
+    app.answers["status"] = "bad-op"
+    assert "bad-op" in phone.run("wait")["error"] and phone.code == 1
+
+
+def test_wait_with_a_phone_that_does_not_answer(phone):
+    assert phone.begin()["ok"]
+    phone.set(mode="no-app")
+    assert "missing" in phone.run("wait")["error"] and phone.code == 1
+
+
+# --- A pause is outside the 15 minutes -------------------------------------------
+
+
+def aged(phone, monkeypatch, seconds, paused_for):
+    pc = control(phone, monkeypatch)
+    phone.set(**{"paused-for": paused_for})
+    phone.patch_session(began=time.time() - seconds)
+    return pc
+
+
+@pytest.mark.parametrize("seconds,paused_for,open_", [
+    (1499, "600", True), (1501, "600", False), (901, "active", False), (901, "pause-over", False)])
+def test_the_pause_does_not_count_into_the_15_minutes(phone, monkeypatch, seconds, paused_for, open_):
+    assert phone.begin()["ok"]
+    pc = aged(phone, monkeypatch, seconds, paused_for)
+    if open_:
+        assert pc.live_session(TASK)["paused_s"] == 600 == phone.session["paused_s"]
+        phone.set(**{"paused-for": "none"})  # the largest answer is kept
+        assert pc.live_session(TASK)["paused_s"] == 600
+    else:
+        with pytest.raises(SystemExit):
+            pc.live_session(TASK)
+        assert phone.session["closed"] == "time" and not phone.banner
+
+
+def test_the_pause_is_asked_for_over_the_apps_link_too(phone, app, monkeypatch):
+    assert phone.begin()["ok"]
+    app.answers["paused-for"] = "600"
+    pc = aged(phone, monkeypatch, 1499, "0")
+    assert pc.live_session(TASK)["paused_s"] == 600
+
+
+def test_a_phone_that_cannot_be_asked_counts_no_pause(phone, monkeypatch):
+    assert phone.begin()["ok"]
+    pc = aged(phone, monkeypatch, 901, "600")
+    real = pc.phone_sh
+    monkeypatch.setattr(pc, "phone_sh", lambda config, serial, script: pc.fail("the phone did not answer in time")
+                        if "paused-for" in script else real(config, serial, script))
+    with pytest.raises(SystemExit):
+        pc.live_session(TASK)
+    assert phone.session["closed"] == "time"
+
+
+def test_the_help_names_the_wait_and_exit_code_4():
+    said = " ".join(subprocess.run([sys.executable, SCRIPT, "--help"], capture_output=True, text=True,
+                                   check=True).stdout.split())
+    assert "wait --task T [--wait 240]" in said and "exit code 4" in said
+    assert "after a pause only screen, do or live go through" in said.lower()
+
+
+# --- No picture of a paused phone ------------------------------------------------
+
+
+def kept_pictures(phone):
+    return list((phone.home / "voice-inbox" / "phone-control").glob("screen.*"))
+
+
+@pytest.mark.parametrize("only,tree", [("image", ""), ("both", ""), ("auto", "no-window")])
+def test_a_pause_before_the_picture_stops_it(phone, only, tree):
+    assert phone.begin()["ok"]
+    phone.set(**{"no-tree": tree, "pause-at-guard": "1 PAUSE"} if only == "image" else {"no-tree": tree})
+    if only != "image":
+        phone.set(**{"on-read": "PAUSE"})
+    assert_held(phone, phone.run("screen", "--only", only), P)
+    assert not (phone.dir / "shots").exists() and "looked " not in phone.broadcasts
+
+
+def test_a_pause_before_the_picture_of_a_move_stops_it(phone):
+    assert phone.begin()["ok"]
+    phone.set(**{"pause-at-guard": "3 PAUSE"})
+    assert_held(phone, phone.run("tap", "--x", "5", "--y", "2000", "--then", "image"), DONE_MOVE + P)
+    assert not (phone.dir / "shots").exists()
+
+
+def test_a_pause_before_the_jobs_picture_stops_it(phone, monkeypatch, capsys):
+    assert phone.begin()["ok"]
+    pc = control(phone, monkeypatch)
+    phone.set(**{"pause-at-guard": "1 PAUSE"})
+    with pytest.raises(SystemExit) as stopped:
+        pc.act(TASK, pc.RAW)
+    assert stopped.value.code == 4 and json.loads(capsys.readouterr().out)["error"] == P
+    assert not (phone.dir / "shots").exists()
+
+
+@pytest.mark.parametrize("during,words", [("PAUSE", P), ("PAUSE GOON", L)])
+@pytest.mark.parametrize("only,tree,before", [
+    ("image", "", ""), ("image", "", "PAUSE GOON"), ("both", "", "PAUSE GOON"), ("auto", "no-window", "")])
+def test_a_picture_with_a_pause_in_it_is_not_kept_and_is_no_look(phone, only, tree, before, during, words):
+    assert phone.begin()["ok"]
+    for op in before.split():
+        phone.ask_line(op)
+    phone.set(**{"no-tree": tree, "on-shot": during})
+    assert_held(phone, phone.run("screen", "--only", only), words)
+    assert not kept_pictures(phone)
+    phone.go_on() if during == "PAUSE" else None
+    assert_held(phone, phone.run("tap", "--x", "5", "--y", "9", "--shows", "Next level"), L)
+    assert phone.touched == ""
+
+
+@pytest.mark.parametrize("during,words", [("PAUSE", P), ("PAUSE GOON", L)])
+def test_a_picture_after_a_move_with_a_pause_in_it_is_not_kept(phone, during, words):
+    assert phone.begin()["ok"]
+    phone.set(**{"on-shot": during})
+    assert_held(phone, phone.run("tap", "--x", "5", "--y", "2000", "--then", "image"), DONE_MOVE + words)
+    assert not kept_pictures(phone)
+
+
+def test_a_pause_between_the_reading_and_looked_is_told(phone):
+    assert phone.begin()["ok"]
+    phone.set(**{"on-read": "PAUSE"})
+    assert_held(phone, phone.run("screen", "--only", "text"), P)
+    assert "looked " not in phone.broadcasts
+
+
+@pytest.mark.parametrize("answer,words,code", [("paused", P, 4), ("look-first", L, 4), ("pause-over", O, 1)])
+@pytest.mark.parametrize("then,step", [("text", "read"), ("image", "picture")])
+def test_over_the_link_a_done_move_is_told_when_the_reading_is_held(phone, app, then, step, answer, words, code):
+    assert phone.begin()["ok"]
+    app.answers[step] = answer
+    assert_held(phone, phone.run("key", "--name", "back", "--then", then), DONE_MOVE + words, code)
+    assert [op["op"] for op in app.seen if op["op"] == "key"] == ["key"]

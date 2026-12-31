@@ -54,7 +54,7 @@ import {
 } from '../followup-engine.js';
 import { followupEngineDeps, followupStoreHooks, releaseUndecidedFollowups, runLedgerScript } from '../followup-wiring.js';
 import { _setPwaThreadAdapterLiveTrackedForTest, firePwaRecords, pumpPwaThreads, type PwaThreadDeps } from '../pwa-thread-adapter.js';
-import { getFollowup, listConversationFollowups, type FollowupRequested } from '../followups.js';
+import { getFollowup, listConversationFollowups, publicFollowup, type FollowupRequested } from '../followups.js';
 import type { LaneExecutorPa } from '../lane-executor.js';
 import { markAsksPassedInLedger, readNewAsksFromLedger } from '../channel-engine.js';
 import { recordBusyAsk } from '../thread-notes-store.js';
@@ -69,6 +69,7 @@ const brain = await import('../../../../pa/dist/src/lib/model-router/brain.js');
 const paLog = await import('../../../../pa/dist/src/lib/log.js');
 const conversationEvents = await import('../../../../pa/dist/src/lib/conversation-events.js');
 const steerCompose = await import('../../../../pa/dist/src/lib/steer-compose.js');
+const routingConfig = await import('../../../../pa/dist/src/lib/voice-inbox-routing-config.js');
 const followupAnswer = await import('../../../../pa/dist/src/lib/model-router/followup-answer.js');
 
 type ThreadRecord = import('../../../../pa/dist/src/lib/lane-engine/thread-store.js').ThreadRecord;
@@ -90,13 +91,13 @@ const now = (): number => Date.now() + clockOffsetMs;
 // --- the fake routing brain --------------------------------------------------------
 
 /** message substring → decision; unmatched = the brain is down (fallback). */
-let brainRules: Array<{ match: string; kind: FollowupDecision['kind'] }> = [];
+let brainRules: Array<{ match: string; kind: FollowupDecision['kind']; urgency?: FollowupDecision['urgency'] }> = [];
 let brainCalls: FollowupEvidence[] = [];
 let brainBudgets: number[] = [];
 /** message substring → how long the brain takes on it (real ms). */
 let brainDelays: Array<{ match: string; ms: number }> = [];
-function brainSays(match: string, kind: FollowupDecision['kind']): void {
-  brainRules.push({ match, kind });
+function brainSays(match: string, kind: FollowupDecision['kind'], urgency?: FollowupDecision['urgency']): void {
+  brainRules.push({ match, kind, ...(urgency !== undefined ? { urgency } : {}) });
 }
 async function fakeClassify(ev: FollowupEvidence, budgetMs: number): Promise<FollowupDecision> {
   brainCalls.push(ev);
@@ -106,7 +107,7 @@ async function fakeClassify(ev: FollowupEvidence, budgetMs: number): Promise<Fol
   const hit = brainRules.find((r) => ev.message.includes(r.match));
   if (hit === undefined) return { kind: 'queue', by: 'fallback', reason: 'assistant unavailable' };
   const reasons = { queue: 'sounds like new work', redirect: 'sounds like a change', ask: 'sounds like a question', answer: 'answers its question' };
-  return { kind: hit.kind, by: 'brain', rung: 'typesafe', confidence: 0.9, reason: reasons[hit.kind] };
+  return { kind: hit.kind, by: 'brain', rung: 'typesafe', confidence: 0.9, reason: reasons[hit.kind], ...(ev.askUrgency && hit.urgency !== undefined ? { urgency: hit.urgency } : {}) };
 }
 
 let answerCalls: FollowupAnswerEvidence[] = [];
@@ -165,6 +166,8 @@ interface FakeRun {
   outcome: Deferred<'ok' | 'killed' | 'fail'>;
   settled: boolean;
   killed: boolean;
+  /** Live delivery: how the run reports what it read (RunOptions.onLiveReceipt). */
+  receipt?: (r: { id: string; uuid: string; stage: 'read' | 'acted'; at: string }) => void;
 }
 
 class World {
@@ -183,6 +186,7 @@ class World {
     const getExtraArgs = options.getExtraArgs as ((w: { name: string }) => string[] | undefined) | undefined;
     const hops: Hop[] = [];
     let last = order[0];
+    let before: string | undefined;
     for (const worker of order) {
       last = worker;
       const args = getExtraArgs?.({ name: worker }) ?? [];
@@ -195,6 +199,9 @@ class World {
       const resumedFrom = flagAt >= 0 ? args[flagAt + 1] : undefined;
       const sessionId = resumedFrom ?? randomUUID();
       const n = ++this.seq;
+      // What pa's runWithFailover adds for the helper after a failed one.
+      const told = before !== undefined ? await (options.handoverSection as ((w?: string) => Promise<string>) | undefined)?.(before) : undefined;
+      before = worker;
       const run: FakeRun = {
         n,
         resource: String(options.resource ?? ''),
@@ -202,12 +209,13 @@ class World {
         sessionId,
         ...(resumedFrom !== undefined ? { resumedFrom } : {}),
         dispatchId: `dsp-${n}`,
-        prompt,
+        prompt: told ? `${prompt}\n\n${told}` : prompt,
         hops,
         voiceTaskIds: [...((options.voiceTaskIds as string[] | undefined) ?? [])],
         outcome: deferred(),
         settled: false,
         killed: false,
+        receipt: options.onLiveReceipt as FakeRun['receipt'],
       };
       this.runs.push(run);
       const onPhase = options.onDispatchPhase as ((ev: Record<string, unknown>) => void) | undefined;
@@ -392,6 +400,10 @@ let glanceFails = false;
 let placeDelayMs = 0;
 let placingStarted = false;
 let askThreadOverride: FollowupEngineDeps['askThread'] | undefined;
+/** Live delivery: the fake mailboxes, one per dispatch. */
+let liveOverride: FollowupEngineDeps['live'] | undefined;
+let mail: Array<{ dispatch: string; id: string; text: string }> = [];
+let mailboxOf: (dispatchId: string) => 'open' | 'closed' | 'none' = () => 'open';
 
 function makeFollowupDeps(): FollowupEngineDeps {
   return {
@@ -425,6 +437,7 @@ function makeFollowupDeps(): FollowupEngineDeps {
       }).join('\n');
     },
     ...(askThreadOverride !== undefined ? { askThread: askThreadOverride } : {}),
+    ...(liveOverride !== undefined ? { live: liveOverride } : {}),
     readSessionFull: (s) => {
       if (deepReadThrows) throw new Error('session read boom');
       const read = sessionHistory.readSessionHistory(s, { homeDir: SESS_HOME, codexSessionsDir: CODEX_SESSIONS, maxEvents: 4000, maxBytes: 2 * 1024 * 1024 });
@@ -550,6 +563,10 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     deepAnswerThrows = false;
     deepReadThrows = false;
     askThreadOverride = undefined;
+    liveOverride = undefined;
+    mail = [];
+    mailboxOf = () => 'open';
+    routingConfig._resetLiveDeliveryCacheForTest();
     glanceCalls = [];
     answerInputCalls = [];
     releaseCalls = [];
@@ -2703,6 +2720,299 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     world.finish(run);
     await new Promise((r) => setTimeout(r, 1500));
     assert.equal(world.runs.length, 1, 'the waiting message never became a turn');
+  });
+
+  // --- live delivery (plans/2026-12-31-realtime-messages-briefs/SPEC-A.md) ---
+
+  /** Switch it on, with a mailbox the test reads and answers. */
+  function goLive(): void {
+    writeFileSync(join(PA_HOME_DIR, 'config.yaml'), 'voice_inbox:\n  live_delivery: true\n');
+    routingConfig._resetLiveDeliveryCacheForTest();
+    liveOverride = {
+      enabled: () => routingConfig.readLiveDeliveryCached(),
+      supports: (d) => mailboxOf(d) === 'open',
+      send: (dispatch, m) => {
+        if (mailboxOf(dispatch) === 'none') return { status: 'unsupported' };
+        if (mailboxOf(dispatch) === 'closed') return { status: 'closed' };
+        mail.push({ dispatch, ...m });
+        return { status: 'sent', uuid: `u-${m.id}`, at: new Date(now()).toISOString() };
+      },
+      contract: steerCompose.oneTurnContract,
+    };
+    fu = createFollowupEngine(makeFollowupDeps());
+  }
+  /** The running CLI takes the message in (and works on). */
+  async function reads(run: FakeRun, id: string, acts = true): Promise<void> {
+    const m = mail.find((x) => x.id === id && x.dispatch === run.dispatchId);
+    assert.ok(m, 'the message is in this run\'s mailbox');
+    run.prompt += `\n${m.text}`;
+    const at = new Date(now()).toISOString();
+    run.receipt!({ id, uuid: `u-${id}`, stage: 'read', at });
+    if (acts) run.receipt!({ id, uuid: `u-${id}`, stage: 'acted', at });
+    await waitFor(async () => {
+      const i = (await rec()).pendingItems?.find((x) => x.id === id);
+      return (acts ? i?.liveActed : i?.liveRead) !== undefined && taskState(id) === 'running';
+    }, 'the receipt to land');
+  }
+  const publicOf = (id: string) => publicFollowup(getFollowup(db, tenantId, id)!);
+  /** Every prompt that carried the message, one entry per time it is in there. */
+  const carried = (id: string): number => world.runs.filter((r) => r.prompt.includes(`[Voice task ${id}]`)).length;
+
+  it('S100 a correction the running helper reads and works on: nothing is stopped, one turn, one close', async () => {
+    goLive();
+    const { conv, run } = await startWork('Migrate the billing tables to MySQL');
+    brainSays('Postgres', 'redirect', 'change');
+    const f = send(conv, 'actually use Postgres, not MySQL');
+    await settle();
+    assert.deepEqual([state(f.task_id), publicOf(f.task_id).undo_until], ['redirecting', null], 'sent at once, no undo window');
+    assert.ok(publicOf(f.task_id).live?.sent_at);
+    assert.equal(mail.length, 1);
+    assert.match(mail[0].text, /^\[From the operator, about the work in progress/);
+    assert.ok(mail[0].text.includes('actually use Postgres'));
+    assert.ok(mail[0].text.endsWith(steerCompose.oneTurnContract([conv, f.task_id])), 'it says how the two are closed together');
+    await reads(run, f.task_id);
+    clockOffsetMs += 200_000;
+    await settle();
+    assert.equal(state(f.task_id), 'picked_up');
+    assert.equal(world.stops.length, 0, 'nothing was stopped');
+    assert.equal(mail.length, 1, 'sent once');
+    world.finish(run);
+    await waitFor(() => taskState(f.task_id) === 'done', 'the message to be answered');
+    await engine._waitForThreadExecutionsForTest();
+    assert.equal(world.runs.length, 1);
+    assert.deepEqual((await rec()).pendingItems ?? [], []);
+  });
+
+  it('S101 a correction nobody read for 30 s: undo window, one stop, delivered once', async () => {
+    goLive();
+    const { conv } = await startWork('Migrate the billing tables to MySQL');
+    brainSays('Postgres', 'redirect', 'change');
+    const f = send(conv, 'actually use Postgres, not MySQL');
+    await settle();
+    clockOffsetMs += 25_000;
+    await settle();
+    assert.equal(state(f.task_id), 'redirecting');
+    clockOffsetMs += 6_000;
+    await settle();
+    assert.equal(state(f.task_id), 'redirect_waiting', 'now it can be undone');
+    assert.equal(world.stops.length, 0, 'nothing was stopped');
+    clockOffsetMs += 11_000;
+    await fu.tick();
+    await waitFor(() => world.runs.length === 2, 'the corrected run');
+    assert.equal(world.stops.filter((s) => s.killed === 1).length, 1);
+    assert.equal(carried(f.task_id), 1);
+    assert.equal(publicOf(f.task_id).live, undefined);
+  });
+
+  it('S102 a correction read, then 3 minutes without work: stopped, and delivered again', async () => {
+    goLive();
+    const { conv, run } = await startWork('Migrate the billing tables to MySQL');
+    const f = send(conv, 'actually use Postgres, not MySQL', 'redirect');
+    await settle();
+    await reads(run, f.task_id, false);
+    clockOffsetMs += 170_000;
+    await settle();
+    assert.equal(state(f.task_id), 'redirecting', 'not done yet');
+    assert.equal(world.stops.length, 0, 'a long command or a long thought is not a stuck helper');
+    clockOffsetMs += 11_000;
+    await fu.tick();
+    await waitFor(() => world.runs.length === 2, 'the corrected run');
+    assert.equal(world.stops.filter((s) => s.killed === 1).length, 1);
+    assert.ok(world.runs[1].prompt.includes('actually use Postgres'));
+  });
+
+  it('S102b the same for a correction the assistant recognised: undo window first, then one stop', async () => {
+    goLive();
+    const { conv, run } = await startWork('Migrate the billing tables to MySQL');
+    brainSays('Postgres', 'redirect', 'change');
+    const f = send(conv, 'actually use Postgres, not MySQL');
+    await settle();
+    await reads(run, f.task_id, false);
+    clockOffsetMs += 181_000;
+    await settle();
+    assert.equal(state(f.task_id), 'redirect_waiting', 'it can still be undone');
+    await settle();
+    assert.equal(state(f.task_id), 'redirect_waiting', 'and it waits for that');
+    assert.equal(world.stops.length, 0, 'nothing was stopped');
+    clockOffsetMs += 11_000;
+    await fu.tick();
+    await waitFor(() => world.runs.length === 2, 'the corrected run');
+    assert.equal(world.stops.filter((s) => s.killed === 1).length, 1);
+    assert.ok(world.runs[1].prompt.includes('actually use Postgres'));
+  });
+
+  it('S102c work inside the undo window calls the stop off', async () => {
+    goLive();
+    const { conv, run } = await startWork('Migrate the billing tables to MySQL');
+    brainSays('Postgres', 'redirect', 'change');
+    const f = send(conv, 'actually use Postgres, not MySQL');
+    await settle();
+    await reads(run, f.task_id, false);
+    clockOffsetMs += 181_000;
+    await settle();
+    run.receipt!({ id: f.task_id, uuid: `u-${f.task_id}`, stage: 'acted', at: new Date(now()).toISOString() });
+    await waitFor(async () => (await rec()).pendingItems?.[0]?.liveActed !== undefined, 'the receipt to land');
+    clockOffsetMs += 60_000;
+    await settle();
+    assert.equal(state(f.task_id), 'picked_up');
+    assert.equal(world.stops.length, 0, 'nothing was stopped');
+  });
+
+  it('S103 an addition never stops the run, however long it waits; unread at the end it is the next turn', async () => {
+    goLive();
+    const { conv, run } = await startWork('Write the quarterly mail');
+    brainSays('pricing', 'redirect', 'add');
+    const f = send(conv, 'also add a pricing table');
+    await settle();
+    clockOffsetMs += 30 * 60_000;
+    await settle();
+    assert.equal(state(f.task_id), 'redirecting');
+    assert.equal(world.stops.length, 0, 'nothing was stopped');
+    world.finish(run);
+    await waitFor(() => world.runs.length === 2, 'the next turn');
+    assert.equal(carried(f.task_id), 1);
+    assert.equal(world.stops.length, 0, 'nothing was stopped');
+  });
+
+  it('S104 stop, and "Stop the work and do this", stop at once', async () => {
+    goLive();
+    const { conv } = await startWork('Clean up the database');
+    brainSays('production', 'redirect', 'stop');
+    const f = send(conv, "stop, don't touch the production database");
+    await settle();
+    await waitFor(() => world.runs.length === 2, 'the corrected run');
+    assert.equal(world.stops.length, 1);
+    assert.equal(mail.length, 0);
+    assert.equal(carried(f.task_id), 1);
+    const g = send(conv, 'list the tables instead', 'work_now');
+    await settle();
+    await waitFor(() => world.runs.length === 3, 'the third run');
+    assert.equal(mail.length, 0);
+    assert.ok(world.runs[2].prompt.includes(g.task_id));
+  });
+
+  it('S105 a helper that takes no messages gets today\'s undo window and stop; one that is finishing is left to finish', async () => {
+    goLive();
+    mailboxOf = () => 'none';
+    const { conv } = await startWork('Migrate the billing tables to MySQL');
+    brainSays('Postgres', 'redirect', 'change');
+    const f = send(conv, 'actually use Postgres, not MySQL');
+    await settle();
+    assert.equal(state(f.task_id), 'redirect_waiting');
+    clockOffsetMs += 11_000;
+    await fu.tick();
+    await waitFor(() => world.runs.length === 2, 'the corrected run');
+    assert.equal(world.stops.length, 1);
+
+    mailboxOf = () => 'closed';
+    const g = send(conv, 'and name it billing_v2', 'redirect');
+    await settle();
+    assert.equal(world.stops.length, 1, 'no second stop');
+    assert.deepEqual([publicOf(g.task_id).live, publicOf(g.task_id).finishing], [undefined, true], 'and the app is told that nothing is stopped');
+    world.finish(world.runs[1]);
+    await waitFor(() => world.runs.length === 3, 'the next turn');
+    assert.equal(carried(g.task_id), 1);
+    assert.equal(world.stops.length, 1);
+  });
+
+  it('S105b a correction that asks for another model needs a new run: stopped as today, never sent', async () => {
+    goLive();
+    const { conv } = await startWork('Migrate the billing tables to MySQL');
+    brainSays('Postgres', 'redirect', 'change');
+    const pick = (text: string, manualSelectOverride: string): TaskRow => {
+      const t = createTask(db, tenantId, { source: 'text', requestText: text, conversationId: conv, supersedeAtJoin: false, manualSelectOverride });
+      fu.register({ tenantId, taskId: t.task_id, conversationId: conv, requested: 'auto' });
+      return t;
+    };
+    const f = pick('actually use Postgres, not MySQL', '{"cli":"codex"}');
+    await settle();
+    assert.equal(state(f.task_id), 'redirect_waiting');
+    clockOffsetMs += 11_000;
+    await fu.tick();
+    await waitFor(() => world.runs.length === 2, 'the corrected run');
+    assert.equal(world.stops.length, 1);
+    assert.equal(mail.length, 0);
+    // The run that has that model now takes the next one while it works.
+    await waitFor(async () => (await rec()).runState?.dispatchId === world.runs[1].dispatchId, 'its dispatch id');
+    const g = pick('and Postgres 17', '{"cli":"codex"}');
+    await settle();
+    assert.equal(state(g.task_id), 'redirecting');
+    assert.deepEqual(mail.map((m) => m.id), [g.task_id]);
+    assert.equal(world.stops.length, 1);
+  });
+
+  it('S106 switched off with a message on its way: stopped as today, delivered once', async () => {
+    goLive();
+    const { conv } = await startWork('Migrate the billing tables to MySQL');
+    const f = send(conv, 'actually use Postgres, not MySQL', 'redirect');
+    await settle();
+    assert.equal(mail.length, 1);
+    writeFileSync(join(PA_HOME_DIR, 'config.yaml'), 'voice_inbox:\n  live_delivery: false\n');
+    routingConfig._resetLiveDeliveryCacheForTest();
+    await fu.tick();
+    await waitFor(() => world.runs.length === 2, 'the corrected run');
+    assert.equal(world.stops.length, 1);
+    assert.equal(carried(f.task_id), 1);
+  });
+
+  it('S107 once sent it cannot be removed, edited or turned into a question; undo only drops the stop', async () => {
+    goLive();
+    const { conv, run } = await startWork('Migrate the billing tables to MySQL');
+    brainSays('Postgres', 'redirect', 'change');
+    const f = send(conv, 'actually use Postgres, not MySQL');
+    await settle();
+    clockOffsetMs += 31_000;
+    await settle();
+    assert.equal(state(f.task_id), 'redirect_waiting');
+    for (const a of [{ action: 'remove' }, { action: 'edit', text: 'x' }, { action: 'make', to: 'ask' }] as const) {
+      const r = await fu.act(tenantId, f.task_id, { actionId: `tap-${a.action}-1`, ...a });
+      assert.deepEqual([r.status, r.error], [409, 'already sent to the running work'], a.action);
+    }
+    assert.equal((await fu.act(tenantId, f.task_id, { actionId: 'tap-undo-01', action: 'undo' })).ok, true);
+    clockOffsetMs += 120_000;
+    await settle();
+    assert.equal(world.stops.length, 0, 'nothing was stopped');
+    await reads(run, f.task_id);
+    await settle();
+    assert.equal(state(f.task_id), 'picked_up');
+  });
+
+  it('S108 the helper is replaced before it read the message: the next helper gets it, once', async () => {
+    goLive();
+    world.chain = ['claude', 'codex'];
+    const { conv, run } = await startWork('Migrate the billing tables to MySQL');
+    const f = send(conv, 'actually use Postgres, not MySQL', 'redirect');
+    await settle();
+    world.fail(run);
+    await waitFor(() => world.runs.length === 2, 'the second helper');
+    const second = world.runs[1];
+    await waitFor(async () => (await rec()).runState?.dispatchId === second.dispatchId, 'its dispatch id');
+    await settle();
+    assert.deepEqual(mail.map((m) => m.dispatch), [run.dispatchId, second.dispatchId]);
+    await reads(second, f.task_id);
+    await settle();
+    assert.equal(state(f.task_id), 'picked_up');
+    assert.equal(world.stops.length, 0, 'nothing was stopped');
+  });
+
+  it('S109 the helper dies right after reading: the next one was told in its hand-over text and is not stopped for it', async () => {
+    goLive();
+    world.chain = ['claude', 'codex'];
+    const { conv, run } = await startWork('Migrate the billing tables to MySQL');
+    const f = send(conv, 'actually use Postgres, not MySQL', 'redirect');
+    await settle();
+    await reads(run, f.task_id, false);
+    world.fail(run);
+    await waitFor(() => world.runs.length === 2, 'the second helper');
+    assert.ok(world.runs[1].prompt.includes('actually use Postgres'), 'told');
+    clockOffsetMs += 200_000;
+    await settle();
+    assert.equal(world.stops.length, 0, 'nothing was stopped');
+    assert.equal(state(f.task_id), 'picked_up');
+    world.finish(world.runs[1]);
+    await waitFor(() => taskState(f.task_id) === 'done', 'the message to be answered');
+    await engine._waitForThreadExecutionsForTest();
+    assert.equal(world.runs.length, 2);
   });
 });
 

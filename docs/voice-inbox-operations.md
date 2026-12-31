@@ -218,7 +218,8 @@ plus live arms the server reads straight from `~/.pa/reminders.json`
 (`src/scheduled-arms.ts`, 5 s TTL, fail-open — a missing file hides the chip,
 never breaks the listing). A marker-armed arm is deduped by its `crId` so it
 counts once. An arm still armed but past `next_check + DELAYED_WINDOW_MS` counts
-as DELAYED instead — the reminders chain missed its fire. To arm a check that
+as DELAYED instead: its run stopped or never started. The
+`condition-resume-watch` job sets a new time (`maintenance-jobs.md`). To arm a check that
 shows up this way: `python projects/reminders/condition_resume.py arm
 --conversation-id vi-<thread> --title … --short … --skill <area> --label <l>
 --condition "<what>" --action "<what then>"`; `condition_resume.py --resolve`

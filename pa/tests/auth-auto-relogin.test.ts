@@ -563,15 +563,34 @@ describe('a tapped Sign in for codex (AI-597)', () => {
     assert.equal(driven[0]!.opts.force, true);
   });
 
-  it('an unattended trigger still does not sign codex in by itself', async () => {
+  it('an unattended codex failure starts the run for the assistant', async () => {
+    let argv: string[] | undefined;
     let spawned = 0;
     const r = await maybeAutoRelogin('codex', passDeps({
-      spawnFn: () => {
+      spawnFn: (_argv0: string, args: string[]) => {
+        argv = args;
         spawned++;
         return { pid: 1, unref() {} };
       },
     }));
-    assert.deepEqual(r, { spawned: false, reason: 'not-agy' });
-    assert.equal(spawned, 0);
+    assert.deepEqual(r, { spawned: true, pid: 1 });
+    assert.equal(spawned, 1);
+    assert.ok(argv?.includes('--assistant'), `argv should include --assistant, got: ${JSON.stringify(argv)}`);
+  });
+
+  it('a tapped codex sign-in stays with the operator: no --assistant', async () => {
+    let argv: string[] | undefined;
+    let spawned = 0;
+    const r = await maybeAutoRelogin('codex', passDeps({
+      attended: true,
+      spawnFn: (_argv0: string, args: string[]) => {
+        argv = args;
+        spawned++;
+        return { pid: 1, unref() {} };
+      },
+    }));
+    assert.deepEqual(r, { spawned: true, pid: 1 });
+    assert.equal(spawned, 1);
+    assert.ok(argv?.includes('--assistant') === false, `argv should NOT include --assistant, got: ${JSON.stringify(argv)}`);
   });
 });

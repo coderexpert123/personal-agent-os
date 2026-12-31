@@ -16,6 +16,10 @@ import { getTask, TERMINAL_TASK_STATES } from './ledger.js';
 import { listOpenFollowups, transitionFollowup } from './followups.js';
 import { ASK_EVIDENCE_DEFAULT_LIMITS } from './ask-evidence.js';
 import { composeFollowupItems, type FollowupEngineDeps, type FollowupLog } from './followup-engine.js';
+// pa values imported directly, as followup-engine.ts does for the lane key.
+import { liveSupported, sendLiveMessage } from '../../../pa/dist/src/lib/live-inbox.js';
+import { readLiveDeliveryCached } from '../../../pa/dist/src/lib/voice-inbox-routing-config.js';
+import { oneTurnContract } from '../../../pa/dist/src/lib/steer-compose.js';
 
 type ThreadStoreModule = typeof import('../../../pa/dist/src/lib/lane-engine/thread-store.js');
 type ThreadRecord = import('../../../pa/dist/src/lib/lane-engine/thread-store.js').ThreadRecord;
@@ -301,6 +305,7 @@ export function followupEngineDeps(input: {
     ...(input.ownsOrphans !== undefined ? { ownsOrphans: input.ownsOrphans } : {}),
     ...(input.askThread !== undefined ? { askThread: input.askThread } : {}),
     stopWorker: (resource, dispatchId) => pa.stopWorkerByResource(resource, undefined, dispatchId),
+    live: { enabled: () => readLiveDeliveryCached(), supports: liveSupported, send: sendLiveMessage, contract: oneTurnContract },
     pump: input.pump,
     fire: input.fire,
     classify: async (ev, budgetMs) => {

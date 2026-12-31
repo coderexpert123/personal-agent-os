@@ -38,8 +38,9 @@ describe('MAINTENANCE_JOBS registry', () => {
   // 2026-12-24 (one computer owns the shared limits): -settings-sync, -usage-share, +shared-limits-check → 73.
   // 2026-12-25 (Claude sign-in): +claude-signin-check (hourly; reminder and sign-in card) → 74.
   // 2026-12-28 (live mode reviews itself): +live-mode-review (a review turn after a spoken session) → 75.
-  it('registry declares 75 jobs (75 pa + 0 bot) with the expected names', () => {
-    assert.equal(MAINTENANCE_JOBS.length, 75);
+  // 2026-12-31 (saved passwords stay out of records): +saved-password-scrub → 76.
+  it('registry declares 76 jobs (76 pa + 0 bot) with the expected names', () => {
+    assert.equal(MAINTENANCE_JOBS.length, 76);
     const names = MAINTENANCE_JOBS.map((j) => j.name).sort();
     assert.deepEqual(names, [
       'alert-census',
@@ -102,6 +103,7 @@ describe('MAINTENANCE_JOBS registry', () => {
       'review-conflict-buttons',
       'routing-policy-audit',
       'routing-policy-cycle',
+      'saved-password-scrub',
       'self-improver-monthly-digest',
       'self-improver-review',
       'session-copies-gc',
@@ -149,8 +151,8 @@ describe('MAINTENANCE_JOBS registry', () => {
     );
   });
 
-  it('splits jobs correctly by host (75 pa, 0 bot)', () => {
-    assert.equal(jobsForHost('pa').length, 75);
+  it('splits jobs correctly by host (76 pa, 0 bot)', () => {
+    assert.equal(jobsForHost('pa').length, 76);
     assert.equal(jobsForHost('bot').length, 0);
     assert.deepEqual(jobsForHost('bot').map((j) => j.name), []);
   });

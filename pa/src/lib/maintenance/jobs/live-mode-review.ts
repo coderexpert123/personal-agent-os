@@ -1,6 +1,7 @@
 /**
  * live-mode-review — about two minutes after one of the operator's own live mode
- * sessions ended, start a turn in the day's one review conversation. The turn
+ * sessions ended, start a turn in the day's one review conversation (a new one
+ * when that stays busy past BUSY_MOST_MS). The turn
  * follows projects/voice-inbox/docs/live-mode-review.md.
  *
  * The switch is <PA_HOME>/live-mode/review.json ({topic, since}); without it the
@@ -26,6 +27,8 @@ const MODULE = 'live-mode-review';
 const TAIL_BYTES = 8 * 1024 * 1024;
 const QUIET_SESSION_MS = 15 * 60_000;
 const SETTLE_MS = 2 * 60_000;
+/** Longest wait on a busy day's conversation, from the end of the oldest waiting session. */
+const BUSY_MOST_MS = 10 * 60_000;
 const MAX_SESSIONS_PER_TURN = 12;
 const MAX_TURNS_PER_DAY = 10;
 /** After this many failed starts in a row the day's conversation is given up for a new one. */
@@ -45,6 +48,7 @@ export interface LiveLogRow {
   session?: unknown;
   kind?: unknown;
   mic?: unknown;
+  route?: unknown;
   seq?: unknown;
   seconds?: unknown;
   sound?: unknown;
@@ -106,8 +110,10 @@ function groupSessions(rows: LiveLogRow[], now: number): { ended: LiveSession[];
     const first = said.reduce<LiveLogRow | undefined>(
       (a, b) => (a === undefined || (typeof a.seq === 'number' && typeof b.seq === 'number' && b.seq < a.seq) ? b : a),
       undefined);
+    // A typed start is also the operator's once they speak a request; room talk and remarks are 'ignore'.
+    const spoken = (row: LiveLogRow): boolean => typeof row.mic === 'string' && row.mic !== '';
     const operator = first
-      ? typeof first.mic === 'string' && first.mic !== ''
+      ? spoken(first) || said.some((row) => spoken(row) && typeof row.route === 'string' && row.route !== '' && row.route !== 'ignore')
       : Boolean(noise?.sound) && Number(noise?.seconds) >= HEARD_NOTHING_MIN_SECONDS;
     ended.push({ id, start, end, operator });
   }
@@ -262,7 +268,7 @@ export async function runLiveModeReview(
   const day = localDay(now);
   const sameDay = state.day === day;
   const turns = sameDay ? state.turns : 0;
-  const thread = sameDay && CONVERSATION_ID_RE.test(state.conversation) ? state.conversation : undefined;
+  let thread = sameDay && CONVERSATION_ID_RE.test(state.conversation) ? state.conversation : undefined;
 
   if (turns >= MAX_TURNS_PER_DAY) {
     if (state.limitWarnedDay !== day) {
@@ -272,7 +278,9 @@ export async function runLiveModeReview(
     return { touched: 0, detail: { skipped: 'daily-limit' } };
   }
   if (thread && !(deps.idleFn ?? voiceInboxConversationIdle)(thread)) {
-    return { touched: 0, detail: { skipped: 'busy' } };
+    if (now - waiting[0].end < BUSY_MOST_MS) return { touched: 0, detail: { skipped: 'busy' } };
+    // Busy for hours must not mean no review: start a new conversation, which becomes the day's one.
+    thread = undefined;
   }
 
   const taken = waiting.slice(0, MAX_SESSIONS_PER_TURN);

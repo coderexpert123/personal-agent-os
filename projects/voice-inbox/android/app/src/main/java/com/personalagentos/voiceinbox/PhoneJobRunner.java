@@ -115,6 +115,8 @@ final class PhoneJobRunner {
     PhoneRemote.Server from;
     /** Live mode with full access: makes a real touch, over the computer's link to this phone. */
     Finger finger;
+    /** The count of pauses when it began: one more, and it is over for good. */
+    final int born = PhoneControlReceiver.pauses();
     volatile int pointerAsked = 0;
     volatile int pointerDone = 0;
 
@@ -182,6 +184,7 @@ final class PhoneJobRunner {
         Object label = op.get("label");
         return phone.pressAt(x, y, label == null ? "" : String.valueOf(label), PRESS_REST_MS);
       }
+      phone.still();
       return phone.listSwipe(x, y, number(op, "x2"), number(op, "y2")) ? "done" : "needs-adb";
     } catch (PhoneSteps.Stopped e) {
       return "stopped";
@@ -340,6 +343,36 @@ final class PhoneJobRunner {
     return new Quick(new OnPhone(service, sid, job));
   }
 
+  /** How long the cursor may take to arrive in another box than the tapped one. */
+  private static final long FIELD_MOVED_MS = 1_200;
+
+  /**
+   * The box that takes the text once `node` was tapped: the one with the cursor where that one lies, since a tap may rebuild it.
+   * A start page may show only a stand-in, whose tap puts the cursor into the real box elsewhere (Chrome, 28 and 30 Dec 2026):
+   * then that one, when it is of the same app, no password box, and did not have the cursor before. Else `node` itself.
+   */
+  private static AccessibilityNodeInfo tapped(DictationAccessibilityService service, AccessibilityNodeInfo node) {
+    AccessibilityNodeInfo before = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+    Rect was = new Rect(), is = new Rect();
+    node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+    node.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+    SystemClock.sleep(FIELD_READY_MS);
+    // Read after the wait: a keyboard that opens moves the page up.
+    node.getBoundsInScreen(was);
+    for (long end = SystemClock.elapsedRealtime() + FIELD_MOVED_MS - FIELD_READY_MS; ; SystemClock.sleep(100)) {
+      AccessibilityNodeInfo field = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+      if (field != null && field.isEditable()) {
+        field.getBoundsInScreen(is);
+        if (Rect.intersects(was, is)) return field;
+        if (!field.isPassword() && !field.equals(before) && String.valueOf(node.getPackageName()).contentEquals(String.valueOf(field.getPackageName()))) {
+          Log.i(TAG, "phone job: the cursor went to another box, typing there");
+          return field;
+        }
+      }
+      if (SystemClock.elapsedRealtime() >= end) return node;
+    }
+  }
+
   static final class Quick implements HandsChannel.Phone {
     private final OnPhone phone;
 
@@ -435,10 +468,12 @@ final class PhoneJobRunner {
     @Override
     public String longPress(int x, int y) throws PhoneSteps.Stopped {
       phone.alive();
+      phone.still();
       if (landed(phone.byFinger("hold", x, y, x, y, OnPhone.HOLD_MS))) return "done";
       for (AccessibilityNodeInfo n : phone.under(x, y)) {
         AccessibilityNodeInfo at = n;
         while (at != null && !at.isLongClickable()) at = at.getParent();
+        phone.still();
         if (at != null && at.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) return "done";
       }
       return "nothing there can be pressed and held";
@@ -461,18 +496,10 @@ final class PhoneJobRunner {
           break;
         }
         if (node == null) throw new PhoneSteps.Unable("that is no text field");
-        node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-        SystemClock.sleep(FIELD_READY_MS);
       }
-      AccessibilityNodeInfo field = phone.service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-      if (node != null) {
-        // The click may have rebuilt the box: the one with the cursor, when it lies where that one was.
-        Rect was = new Rect(), is = new Rect();
-        node.getBoundsInScreen(was);
-        if (field != null) field.getBoundsInScreen(is);
-        if (field == null || !field.isEditable() || !Rect.intersects(was, is)) field = node;
-      }
+      // With no box named, the one that has the cursor.
+      phone.still();
+      AccessibilityNodeInfo field = node != null ? tapped(phone.service, node) : phone.service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
       if (field == null || !field.isEditable()) throw new PhoneSteps.Unable("that is no text field");
       if (field.isPassword()) throw new PhoneSteps.Unable("a password box is on the screen");
       String old = holding(field);
@@ -480,12 +507,15 @@ final class PhoneJobRunner {
         Bundle end = new Bundle();
         end.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, old.length());
         end.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, old.length());
+        phone.still();
         field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, end);
         SystemClock.sleep(50);
       }
-      if (!PhoneKeyboard.type(phone.service, phone.app, field, text, replace)) {
+      phone.still();
+      if (!PhoneKeyboard.type(phone.service, phone.app, field, text, replace, phone.job.born)) {
         Bundle args = new Bundle();
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, replace ? text : old + text);
+        phone.still();
         if (!field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
           throw new PhoneSteps.Unable("the box refused the text");
         }
@@ -503,16 +533,19 @@ final class PhoneJobRunner {
     public String key(String name) throws PhoneSteps.Stopped {
       phone.alive();
       if ("back".equals(name) || "home".equals(name)) {
+        phone.still();
         boolean went = phone.service.performGlobalAction("back".equals(name)
             ? android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK
             : android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME);
         return went ? "done" : "the phone did not take " + name;
       }
-      if (!"enter".equals(name)) return "no such key on the phone";
+      if (!"enter".equals(name)) return HandsRules.NO_KEY;
       AccessibilityNodeInfo focus = phone.service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+      phone.still();
       if (focus != null && Build.VERSION.SDK_INT >= 30
           && focus.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId())) return "done";
       Finger finger = phone.job.finger;
+      phone.still();
       return finger != null && landed(finger.make("enter", 0, 0, 0, 0, 0, null)) ? "done" : "Enter could not be pressed";
     }
 
@@ -520,6 +553,7 @@ final class PhoneJobRunner {
     public String swipe(int x1, int y1, int x2, int y2) throws PhoneSteps.Stopped {
       phone.alive();
       if (landed(phone.byFinger("swipe", x1, y1, x2, y2, 300))) return "done";
+      phone.still();
       return phone.listSwipe(x1, y1, x2, y2) ? "done" : "nothing there scrolls";
     }
 
@@ -530,12 +564,13 @@ final class PhoneJobRunner {
     }
 
     @Override
-    public HandsChannel.Picture picture(int longest, boolean png) throws PhoneSteps.Stopped {
+    public HandsChannel.Picture picture(int longest, boolean png, int[] part) throws PhoneSteps.Stopped {
       phone.longest = longest;
       phone.png = png;
+      phone.part = part;
       byte[] shot = phone.picture(true);
-      int[] size = phone.shotSize;
-      return shot == null ? null : new HandsChannel.Picture(shot, size[0], size[1], size[2], size[3]);
+      int[] size = phone.shotSize, from = phone.shotFrom;
+      return shot == null ? null : new HandsChannel.Picture(shot, size[0], size[1], from[0], from[1], size[2], size[3], size[4], size[5]);
     }
 
     private static boolean landed(String made) {
@@ -602,6 +637,10 @@ final class PhoneJobRunner {
           result = new LinkedHashMap<String, Object>();
           result.put("status", "handed_back");
           result.put("why", "the phone app failed: " + e.getClass().getSimpleName());
+        }
+        // A pause is no Stop: the request goes on after it.
+        if ("stopped".equals(result.get("status")) && PhoneControlSession.PAUSED_WHY.equals(result.get("why"))) {
+          result.put("status", "handed_back");
         }
         result.put("phone_ms", SystemClock.elapsedRealtime() - run.began);
         result.put("spent", run.spent.all());
@@ -690,11 +729,14 @@ final class PhoneJobRunner {
     final String sid;
     /** The last picture's size, named in a refusal so a bad one can be told apart. */
     static volatile String lastPicture = "";
-    /** The last picture's width and height, and the screen's. */
-    int[] shotSize = {1, 1, 1, 1};
+    /** The last picture's width and height, the screen's or its part's, and the whole picture's with the frame round a part. */
+    int[] shotSize = {1, 1, 1, 1, 1, 1};
     /** For quick hands: the picture's longest side and its kind; 0 is the small JPEG of the model and Jev. */
     int longest;
     boolean png;
+    /** For quick hands: the {left, top, w, h} of the screen to take, or null for all of it; and where the last one began. */
+    int[] part;
+    int[] shotFrom = {0, 0};
     List<AccessibilityNodeInfo> nodes = new ArrayList<AccessibilityNodeInfo>();
     String app = "";
 
@@ -726,6 +768,7 @@ final class PhoneJobRunner {
         throw new PhoneSteps.Unable("this move needs a finger gesture, which the phone app leaves to the computer "
             + "over adb; make it yourself with swipe");
       }
+      still();
       int id = ++job.pointerAsked;
       Map<String, Object> ask = new LinkedHashMap<String, Object>();
       ask.put("id", id);
@@ -739,6 +782,7 @@ final class PhoneJobRunner {
       long until = SystemClock.elapsedRealtime() + POINTER_WAIT_MS;
       try {
         while (job.pointerDone < id) {
+          still();
           if (SystemClock.elapsedRealtime() > until) {
             throw new PhoneSteps.Unable("the computer did not make the finger gesture in time");
           }
@@ -878,6 +922,7 @@ final class PhoneJobRunner {
         while (at != null && !at.isClickable()) at = at.getParent();
         if (at == null) continue;
         if (!at.isEnabled()) return "not-done";
+        still();
         if (!at.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "not-done";
         if (rest > 0) SystemClock.sleep(rest);
         return "done";
@@ -892,7 +937,8 @@ final class PhoneJobRunner {
       if (field == null || !field.isEditable()) return "no-field";
       if (field.isPassword()) return "password";
       try {
-        if (PhoneKeyboard.type(service, String.valueOf(field.getPackageName()), field, text, false)) return "done";
+        still();
+        if (PhoneKeyboard.type(service, String.valueOf(field.getPackageName()), field, text, false, job.born)) return "done";
       } finally {
         PhoneKeyboard.end(service);
       }
@@ -908,10 +954,12 @@ final class PhoneJobRunner {
       Bundle args = new Bundle();
       args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
           old.substring(0, from) + text + old.substring(to));
+      still();
       if (!field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return "not-done";
       Bundle cursor = new Bundle();
       cursor.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, from + text.length());
       cursor.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, from + text.length());
+      still();
       field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, cursor);
       SystemClock.sleep(250);
       return "done";
@@ -930,17 +978,29 @@ final class PhoneJobRunner {
       return new int[]{r.left, r.top, r.right, r.bottom};
     }
 
+    /** The person paused since this job began. A pause that is over again counts too. */
+    private boolean gone() {
+      return job.born != PhoneControlReceiver.pauses();
+    }
+
+    /** Directly before every press, gesture and typing: nothing of an old job after a pause. */
+    private void still() throws PhoneSteps.Stopped {
+      if (gone()) throw new PhoneSteps.Stopped(PhoneControlSession.PAUSED_WHY);
+    }
+
     private void alive() throws PhoneSteps.Stopped {
+      still();
       // New words are being judged: the next move waits for them, so a correction lands before the old line of work
       // presses again (20 Dec 2026: the old name was typed into X 4 s after "no, not that one").
       while (SystemClock.elapsedRealtime() < heldUntil) {
         SystemClock.sleep(50);
+        still();
         if (!PhoneControlSession.ACTIVE.equals(PhoneControlReceiver.renewForJob(sid))) break;
       }
       String status = PhoneControlReceiver.renewForJob(sid);
       if (!PhoneControlSession.ACTIVE.equals(status)) {
-        throw new PhoneSteps.Stopped(PhoneControlSession.STOPPED.equals(status)
-            ? "stopped: the person pressed Stop" : "the phone session ended");
+        throw new PhoneSteps.Stopped(PhoneControlSession.PAUSED.equals(status) ? PhoneControlSession.PAUSED_WHY
+            : PhoneControlSession.STOPPED.equals(status) ? "stopped: the person pressed Stop" : "the phone session ended");
       }
     }
 
@@ -1009,6 +1069,7 @@ final class PhoneJobRunner {
       alive();
       if (item != null) {
         // This app's own press changed nothing here. "": a finger would not help either.
+        still();
         String made = touched ? "covered" : finger(nodeOf(item));
         if (!landed(made)) throw new PhoneSteps.Unable("no-link".equals(made) ? NO_LINK : "");
         SystemClock.sleep(300);
@@ -1122,15 +1183,18 @@ final class PhoneJobRunner {
       if (small == null) {
         // A small player that the app in front draws itself.
         AccessibilityNodeInfo button = closer(nodes, PhoneSteps.CLOSES_PLAYER);
+        still();
         if (button == null || !button.performAction(AccessibilityNodeInfo.ACTION_CLICK)) throw new PhoneSteps.Unable(PhoneSteps.NO_FLOATING);
         SystemClock.sleep(400);
         return look();
       }
       String of = appOf(small), how = "asked";
       AccessibilityNodeInfo root = small.getRoot();
+      still();
       boolean takes = root != null && root.performAction(AccessibilityNodeInfo.ACTION_DISMISS);
       if (stays(takes ? 1_000 : 0)) {
         how = "its own button";
+        still();
         pressCloser(of);
       }
       // A card, such as a caller app's with a code in it, opens its app when it is touched: the sign-in page behind it was lost (19 Dec 2026).
@@ -1141,13 +1205,16 @@ final class PhoneJobRunner {
         how = "dragged to the cross";
         Rect r = boundsOf(floating(service));
         android.util.DisplayMetrics size = screenSize(service);
+        still();
         if (r != null) byFinger("swipe", r.centerX(), r.centerY(), size.widthPixels / 2, size.heightPixels * 93 / 100, SLIDE_MS);
         if (stays(1_500)) {
           // Many show their cross only after a touch.
           how = "its button after a touch";
           r = boundsOf(floating(service));
+          still();
           if (r != null) byFinger("tap", r.centerX(), r.centerY(), r.centerX(), r.centerY(), 0);
           SystemClock.sleep(500);
+          still();
           pressCloser(of);
         }
       }
@@ -1173,7 +1240,7 @@ final class PhoneJobRunner {
     }
 
     /** The close button in the floating window itself, or in the menu Android puts over its small video. */
-    private void pressCloser(String of) {
+    private void pressCloser(String of) throws PhoneSteps.Stopped {
       for (android.view.accessibility.AccessibilityWindowInfo w : service.getWindows()) {
         android.view.accessibility.AccessibilityWindowInfo small = floating(service);
         if (small == null) return;
@@ -1184,6 +1251,7 @@ final class PhoneJobRunner {
         all(w.getRoot(), all);
         AccessibilityNodeInfo button = closer(all, PhoneSteps.CLOSES);
         if (button == null && app.equals(of)) button = corner(all, over);
+        still();
         if (button != null && button.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return;
       }
     }
@@ -1228,7 +1296,7 @@ final class PhoneJobRunner {
      * biggest one anywhere, then a real swipe. Each counts only when the page has moved: some lists take the order and
      * stay where they are, and a page behind a panel may be the biggest (19 Dec 2026).
      */
-    private void scroll(boolean down) {
+    private void scroll(boolean down) throws PhoneSteps.Stopped {
       android.util.DisplayMetrics size = screenSize(service);
       Rect keys = PhoneScreenReader.keyboardArea(service), small = boundsOf(floating(service));
       int bottom = keys.isEmpty() ? size.heightPixels : Math.min(size.heightPixels, keys.top);
@@ -1253,11 +1321,13 @@ final class PhoneJobRunner {
       int tried = 0;
       for (AccessibilityNodeInfo n : lists) {
         if (tried == 4) break;
+        still();
         if (!n.performAction(can(n, upright) ? upright.getId() : down ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) continue;
         tried++;
         if (moved(was)) return;
       }
       if (job.finger == null) return;
+      still();
       String made = byFinger("swipe", x, down ? low : high, x, down ? high : low, 300);
       Log.i(TAG, "live mode scroll by a finger: " + made + ", " + tried + " of " + lists.size() + " lists took the order and stayed");
     }
@@ -1324,16 +1394,28 @@ final class PhoneJobRunner {
       return false;
     }
 
+    /** What the computer types in one go: a pause lets no more than this through. */
+    private static final int PART = 40;
+
     private String byComputer(String text) {
       job.spent.enter("finger");
       try {
-        return job.finger.make("type", 0, 0, 0, 0, 0, text);
+        // Text the computer refuses (live-finger.ts) goes whole, so that it is refused before any of it is typed.
+        int part = text.matches("[\\x20-\\x7e]{1,500}") && !text.contains("%s") ? PART : Math.max(1, text.length());
+        String made = "unsure";
+        for (int from = 0; from == 0 || from < text.length(); from += part) {
+          if (gone()) return "unsure";
+          made = job.finger.make("type", 0, 0, 0, 0, 0, text.substring(from, Math.min(text.length(), from + part)));
+          if (!landed(made)) return from == 0 ? made : "unsure";
+        }
+        return made;
       } finally {
         job.spent.exit();
       }
     }
 
     private void enterByComputer() {
+      if (gone()) return;
       job.spent.enter("finger");
       try {
         job.finger.make("enter", 0, 0, 0, 0, 0, null);
@@ -1358,12 +1440,16 @@ final class PhoneJobRunner {
     private String byFingerNow(String kind, int x1, int y1, int x2, int y2, int ms) {
       if (job.finger == null) return "no-link";
       // Both ends of a swipe or a drag.
-      if (!mine(x1, y1) && !mine(x2, y2)) return job.finger.make(kind, x1, y1, x2, y2, ms, null);
+      if (!mine(x1, y1) && !mine(x2, y2)) {
+        if (gone()) return "unsure";
+        return job.finger.make(kind, x1, y1, x2, y2, ms, null);
+      }
       PhoneControlReceiver.aside(true);
       try {
         for (int i = 0; i < 20 && (mine(x1, y1) || mine(x2, y2)); i++) SystemClock.sleep(25);
         // A note counts itself gone before the system takes touches off its window, as before a picture of the screen.
         SystemClock.sleep(150);
+        if (gone()) return "unsure";
         return job.finger.make(kind, x1, y1, x2, y2, ms, null);
       } finally {
         PhoneControlReceiver.aside(false);
@@ -1398,9 +1484,11 @@ final class PhoneJobRunner {
       AccessibilityNodeInfo field = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
       if (field != null && field.isEditable()) {
         if (field.isPassword()) return false;
-        if (PhoneKeyboard.type(service, app, field, text, true)) return true;
+        still();
+        if (PhoneKeyboard.type(service, app, field, text, true, job.born)) return true;
         Bundle args = new Bundle();
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+        still();
         if (field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true;
       }
       // A keyboard is up, so something takes text, even if this app is not shown what.
@@ -1408,7 +1496,8 @@ final class PhoneJobRunner {
       for (android.view.accessibility.AccessibilityWindowInfo w : service.getWindows()) {
         if (w.getType() == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD) keyboard = true;
       }
-      return keyboard && (PhoneKeyboard.type(service, app, null, text, true)
+      still();
+      return keyboard && (PhoneKeyboard.type(service, app, null, text, true, job.born)
           || job.finger != null && !"no-link".equals(byComputer(text)));
     }
 
@@ -1446,6 +1535,7 @@ final class PhoneJobRunner {
           key = nodeOf(now.keys[value.charAt(i) - '0']);
         }
         while (key != null && !key.isClickable()) key = key.getParent();
+        still();
         if (key == null || !key.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return false;
         SystemClock.sleep(90);
       }
@@ -1464,15 +1554,18 @@ final class PhoneJobRunner {
         String part = gate.boxes.size() == 1 ? value : value.substring(i, i + 1);
         box = nodeOf(gate.boxes.get(i));
         if (box == null) return false;
+        still();
         box.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
         Bundle args = new Bundle();
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, part);
+        still();
         if (!box.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false;
         SystemClock.sleep(80);
         // It shows dots, one for each character; a page that has gone on by itself shows nothing.
         if (box.refresh() && box.getText() != null && !box.isShowingHintText() && box.getText().length() != part.length()) return false;
       }
       if (box != null && Build.VERSION.SDK_INT >= 30) {
+        still();
         box.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
       }
       return box != null;
@@ -1503,9 +1596,11 @@ final class PhoneJobRunner {
       alive();
       AccessibilityNodeInfo node = nodeOf(item);
       if ("back".equals(kind)) {
+        still();
         service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
       } else if ("home".equals(kind) || "recent_apps".equals(kind) || "notifications".equals(kind)
           || "quick_settings".equals(kind)) {
+        still();
         service.performGlobalAction("home".equals(kind)
             ? android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME
             : "recent_apps".equals(kind) ? android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_RECENTS
@@ -1516,16 +1611,19 @@ final class PhoneJobRunner {
         if (node == null) throw new PhoneSteps.Unable("the element to press and hold is gone");
         AccessibilityNodeInfo at = node;
         while (at != null && !at.isLongClickable()) at = at.getParent();
+        still();
         if (at == null || !at.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
           int[] b = box(node);
           pointer("hold", (b[0] + b[2]) / 2, (b[1] + b[3]) / 2, (b[0] + b[2]) / 2, (b[1] + b[3]) / 2, 800);
         }
       } else if (PhoneSteps.SWIPES.contains(kind)) {
+        still();
         if (!nodeSwipe(kind, node)) {
           android.util.DisplayMetrics screen = new android.util.DisplayMetrics();
           service.getSystemService(android.view.WindowManager.class).getDefaultDisplay().getRealMetrics(screen);
           int[] p = PhoneSteps.swipePoints(kind, box(node), screen.widthPixels, screen.heightPixels);
           // No computer watching: what lies under the swipe scrolls itself, as far as it can.
+          still();
           if (job.pointer || !listSwipe(p[0], p[1], p[2], p[3])) pointer("swipe", p[0], p[1], p[2], p[3], 300);
         }
       } else if ("drag".equals(kind)) {
@@ -1535,10 +1633,13 @@ final class PhoneJobRunner {
             (onto[0] + onto[2]) / 2, (onto[1] + onto[3]) / 2, 1500);
       } else if ("enter".equals(kind)) {
         AccessibilityNodeInfo focus = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        still();
         boolean went = focus != null && Build.VERSION.SDK_INT >= 30
             && focus.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+        still();
         if (!went && job.finger != null) enterByComputer();
       } else if ("scroll_down".equals(kind) || "scroll_up".equals(kind)) {
+        still();
         scroll("scroll_down".equals(kind));
       } else if ("type".equals(kind) && node != null) {
         // Read before the click, which drops the selection: text selected as a whole is typed over.
@@ -1549,15 +1650,10 @@ final class PhoneJobRunner {
               node.getHintText() == null ? null : node.getHintText().toString(), node.isShowingHintText());
           over = PhoneSteps.allSelected(held, node.getTextSelectionStart(), node.getTextSelectionEnd());
         }
-        node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-        // The click opens the keyboard and may rebuild the box: the one that has the cursor now gets the text.
-        SystemClock.sleep(FIELD_READY_MS);
-        Rect was = new Rect(), is = new Rect();
-        node.getBoundsInScreen(was);
-        AccessibilityNodeInfo field = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-        if (field != null) field.getBoundsInScreen(is);
-        if (field == null || !field.isEditable() || field.isPassword() || !Rect.intersects(was, is)) field = node;
+        // The click opens the keyboard, and may rebuild the box or move the cursor to another one.
+        still();
+        AccessibilityNodeInfo field = tapped(service, node);
+        if (field.isPassword()) field = node;
         // A note, a mail or a message body keeps what it holds: the text goes after it, never over it (19 Dec 2026:
         // typing into Keep replaced a list that was there). A one-line box, such as a search, is replaced.
         String old = DictationTextCleaner.fieldText(field.getText() == null ? null : field.getText().toString(),
@@ -1569,14 +1665,17 @@ final class PhoneJobRunner {
           Bundle end = new Bundle();
           end.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, old.length());
           end.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, old.length());
+          still();
           field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, end);
           SystemClock.sleep(100);
         }
-        boolean keyed = PhoneKeyboard.type(service, app, field, put, !adds);
+        still();
+        boolean keyed = PhoneKeyboard.type(service, app, field, put, !adds, job.born);
         Log.i(TAG, "phone job: typed " + (keyed ? "as a keyboard" : "from outside") + (adds ? ", after what was there" : ""));
         if (!keyed) {
           Bundle args = new Bundle();
           args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, adds ? old + put : text);
+          still();
           if (!field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) Log.w(TAG, "phone job: the box refused the text");
         }
         // Read back: what was there must still be there, and the new text with it.
@@ -1589,9 +1688,11 @@ final class PhoneJobRunner {
         }
       } else if (node != null) {
         // tap, turn_on, turn_off: the item itself, or the nearest clickable one holding it.
+        still();
         touched = "tap".equals(kind) && FINGER_APPS.contains(app) && landed(finger(node));
         AccessibilityNodeInfo at = touched ? null : node;
         while (at != null && !at.isClickable()) at = at.getParent();
+        still();
         if (at != null) at.performAction(AccessibilityNodeInfo.ACTION_CLICK);
       }
       SystemClock.sleep(250);
@@ -1725,22 +1826,44 @@ final class PhoneJobRunner {
           // into a plain sRGB picture: the screen's own wide-colour buffer is not
           // what a JPEG reader expects (a Settings picture was refused, 18 Dec 2026).
           int w = wrapped.getWidth(), h = wrapped.getHeight();
+          // Only a part was asked for: clipped once more to what the picture really has.
+          Rect from = null;
+          if (part != null) {
+            from = new Rect(part[0], part[1], part[0] + part[2], part[1] + part[3]);
+            if (!from.intersect(0, 0, w, h)) {
+              wrapped.recycle();
+              return null;
+            }
+            w = from.width();
+            h = from.height();
+          }
           float scale = Math.min(0.5f, 800f / Math.max(w, h));
           scale = Math.max(scale, 280f / Math.max(1, Math.min(w, h)));
-          if (longest > 0) scale = Math.min(1f, longest / (float) Math.max(w, h));
+          if (longest > 0) scale = HandsRules.scale(longest, w, h);
           int sw = Math.max(1, Math.round(w * scale)), sh = Math.max(1, Math.round(h * scale));
-          Bitmap small = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888,
+          int wide = sw, high = sh;
+          // A part is enlarged, and framed in grey where it stays too narrow to be judged.
+          if (from != null) {
+            int[] framed = HandsRules.framed(w, h, longest);
+            sw = framed[0];
+            sh = framed[1];
+            wide = framed[2];
+            high = framed[3];
+          }
+          Bitmap small = Bitmap.createBitmap(wide, high, Bitmap.Config.ARGB_8888,
               false, ColorSpace.get(ColorSpace.Named.SRGB));
           android.graphics.Canvas canvas = new android.graphics.Canvas(small);
-          canvas.drawColor(android.graphics.Color.BLACK);
-          canvas.drawBitmap(wrapped, null, new Rect(0, 0, sw, sh),
+          canvas.drawColor(from == null ? android.graphics.Color.BLACK : android.graphics.Color.rgb(128, 128, 128));
+          int left = (wide - sw) / 2, top = (high - sh) / 2;
+          canvas.drawBitmap(wrapped, from, new Rect(left, top, left + sw, top + sh),
               new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
           wrapped.recycle();
           ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
           small.compress(png ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG, 75, jpeg);
           small.recycle();
-          lastPicture = sw + "x" + sh + ", " + (jpeg.size() / 1024) + " KB";
-          shotSize = new int[]{sw, sh, w, h};
+          lastPicture = wide + "x" + high + ", " + (jpeg.size() / 1024) + " KB";
+          shotSize = new int[]{sw, sh, w, h, wide, high};
+          shotFrom = from == null ? new int[]{0, 0} : new int[]{from.left, from.top};
           return jpeg.toByteArray();
         } catch (RuntimeException e) {
           Log.w(TAG, "phone picture unreadable: " + e.getClass().getSimpleName() + ": " + e.getMessage());

@@ -91,6 +91,36 @@ describe('follow-ups v2 UI — one status per follow-up', () => {
     assert.deepEqual(render(fu({ state: 'picked_up', kind: 'queue' })), []);
   });
 
+  it('a message handed to the running helper says Sent, then Read, then Answered; without it the old words stay', () => {
+    const live = { sent_at: '2026-12-31T10:00:00.000Z' };
+    assert.equal(render(fu({ state: 'redirecting', kind: 'redirect', live })).map(text).join(''), '✓ Sent· the assistant reads it at its next step');
+    assert.equal(render({ ...fu({ state: 'redirecting', kind: 'redirect', live }), state: 'running' }).map(text).join(''), '✓ Read', 'read, and not worked on yet');
+    const read = fu({ state: 'picked_up', kind: 'redirect', live });
+    assert.equal(render({ ...read, state: 'running' }).map(text).join(''), '✓ Read');
+    assert.equal(render({ ...read, state: 'done' }).map(text).join(''), '✓ Answered');
+    assert.match(render(fu({ state: 'redirecting', kind: 'redirect' })).map(text).join(''), /Redirecting….*stopping the current step/);
+    assert.equal(render(fu({ state: 'redirecting', kind: 'redirect', finishing: true })).map(text).join(''), '✓ Next· the current work is finishing');
+    assert.match(render(fu({ state: 'picked_up', kind: 'redirect' })).map(text).join(''), /Redirected/);
+  });
+
+  it('its options: a message the helper has cannot be edited, removed or made a question; the stop can be undone', () => {
+    const rowsOf = (followup: Record<string, unknown>): string[] => {
+      let sheet: FakeEl | undefined;
+      const el = (tag: string, attrs: Record<string, unknown> | null, ...children: unknown[]) => {
+        const n = Object.assign(h(tag, attrs, ...children), { addEventListener() {}, focus() {} });
+        if (attrs?.role === 'dialog') sheet = n;
+        return n;
+      };
+      const open = new Function('h', 'document', 'closeSheet', 'armSheetKeyboard', 'followupWhyText', 'flagIcon', 'openAskMissDialog', 'followupAction',
+        `let sheetEl = null, sheetTrigger = null, scrimEl = null;\n${sliceFn('openFollowupSheet')}; return openFollowupSheet;`,
+      )(el, { activeElement: null, body: { append() {} } }, () => {}, () => {}, () => '', () => null, () => {}, () => {}) as (t: unknown, c: unknown) => void;
+      open(fu({ state: 'redirect_waiting', kind: 'redirect', ...followup }), null);
+      return buttons(sheet!);
+    };
+    assert.deepEqual(rowsOf({ live: { sent_at: '2026-12-31T10:00:00.000Z' } }), ['Undo — let the current work go on', 'Redirect now', 'Give feedback']);
+    assert.deepEqual(rowsOf({}), ['Undo — send after the current work instead', 'Redirect now', 'Ask instead — quick answer, work keeps going', 'Edit', 'Remove', 'Give feedback']);
+  });
+
   it('failed: Retry only when there is something to retry; otherwise the reason', () => {
     const decided = render(fu({ state: 'failed', kind: 'ask', last_error: 'the answer could not be delivered' }));
     assert.deepEqual(decided.flatMap(buttons), ['Retry']);

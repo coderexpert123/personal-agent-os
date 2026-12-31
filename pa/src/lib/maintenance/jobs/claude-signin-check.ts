@@ -8,6 +8,7 @@
  * on a timer.
  */
 
+import { reportStalledSignins } from '../../auth/assistant-signin.js';
 import { checkClaudeSignin } from '../../auth/claude-signin.js';
 import type { MaintenanceJob, MaintenanceJobContext, MaintenanceJobResult } from '../types.js';
 
@@ -21,6 +22,7 @@ export const claudeSigninCheckJob: MaintenanceJob = {
   shedWhenDegraded: true,
   targets: [],
   async run(ctx: MaintenanceJobContext): Promise<MaintenanceJobResult> {
+    await reportStalledSignins(ctx.now);
     const verdict = await checkClaudeSignin(ctx.now);
     return { touched: verdict === 'ending' || verdict === 'signed-out' ? 1 : 0, detail: { verdict } };
   },

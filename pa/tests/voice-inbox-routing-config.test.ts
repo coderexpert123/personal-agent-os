@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   STEER_RESUME_CACHE_MS,
+  _resetLiveDeliveryCacheForTest,
   _resetSteerResumeCacheForTest,
   _resetStuckHelperStopCacheForTest,
+  readLiveDeliveryCached,
   readStuckHelperStopCached,
   readSteerResumeCached,
   readVoiceInboxRoutingFileConfig,
@@ -261,6 +263,30 @@ describe('readStuckHelperStopCached — voice_inbox.stuck_helper_stop (PA-25)', 
       });
     } finally {
       _resetStuckHelperStopCacheForTest();
+    }
+  });
+});
+
+describe('readLiveDeliveryCached — voice_inbox.live_delivery', () => {
+  it('LD1: only an explicit true reads on; a change is seen after 5 s', () => {
+    const readFresh = (yaml: string): boolean => {
+      let value: boolean | undefined;
+      withTempConfig(yaml, (path) => { _resetLiveDeliveryCacheForTest(); value = readLiveDeliveryCached(0, path); });
+      return value!;
+    };
+    try {
+      assert.equal(readFresh('voice_inbox:\n  inbox_topic: "0_0"\n'), false);
+      assert.equal(readFresh('voice_inbox:\n  live_delivery: "yes"\n'), false);
+      assert.equal(readFresh('voice_inbox:\n  live_delivery: true\n'), true);
+      _resetLiveDeliveryCacheForTest();
+      withTempConfig('voice_inbox:\n  live_delivery: true\n', (path) => {
+        assert.equal(readLiveDeliveryCached(0, path), true);
+        writeFileSync(path, 'voice_inbox:\n  live_delivery: false\n', 'utf8');
+        assert.equal(readLiveDeliveryCached(1000, path), true, 'inside the window');
+        assert.equal(readLiveDeliveryCached(STEER_RESUME_CACHE_MS, path), false, 'at the window');
+      });
+    } finally {
+      _resetLiveDeliveryCacheForTest();
     }
   });
 });

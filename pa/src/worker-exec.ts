@@ -36,11 +36,12 @@ import { discoverSessionId, opencodeFreeLimitSince } from './lib/session-discove
 import { appendUsage, extractUsageFromEvent, type UsageRecord } from './lib/usage-ledger.js';
 import { appendTelemetryRecord } from './lib/model-router/telemetry.js';
 import { writeQuotaState } from './lib/model-router/quota-headroom.js';
-import { codexWindowsFromRateLimits, codexQuotaStateFromWindows, type CodexRateLimitWindow } from './rate-limits-codex.js';
+import { codexWindowsFromRateLimits, codexQuotaStateFromWindows, type CodexRateLimitWindow, classifyCodexAuthError } from './rate-limits-codex.js';
 import { loadConfig } from './config.js';
 import { redactSecrets } from './lib/redact.js';
 import { appendSessionCopy } from './lib/session-copies.js';
 import { attachDurable, durableRunPaths, failedDurable, removeDurableRunFiles, spawnDurable, startDurableOnWindows, type DurableRun } from './lib/durable-run.js';
+import { createLiveReceiver, liveUserLine } from './lib/live-inbox.js';
 import { filterEnabledWorkers, isModelEnabled, loadAliasTargets, loadModelPrefs, type ModelPrefs } from './model-prefs.js';
 import {
   TraceCollector,
@@ -1505,6 +1506,11 @@ export async function executeWorker(
     // Runs BEFORE quoteArg so tokens are still raw flag/value pairs.
     args = stripDisabledModelArgs(worker.name, args);
 
+    // Messages while it runs (lib/live-inbox.ts): the CLI says which it took in.
+    const wantLive = reattach === undefined && useStdinJson && worker.output_format === 'stream-json'
+      && options.outliveHost === true && options.onLiveReceipt !== undefined && process.platform !== 'win32';
+    if (wantLive) args = [...args, '--replay-user-messages'];
+
     // shell:true runs on all platforms — quote args that contain spaces or
     // shell metacharacters so they aren't word-split by cmd.exe / sh.
     args = args.map(quoteArg);
@@ -1654,7 +1660,9 @@ export async function executeWorker(
     }
 
     // Claude Code stream-json expects: {"type":"user","message":{"role":"user","content":"..."}}
-    const stdinText = !useStdin ? undefined : useStdinJson
+    const stdinText = !useStdin ? undefined : wantLive
+      ? liveUserLine(randomUUID(), prompt)
+      : useStdinJson
       ? JSON.stringify({ type: 'user', message: { role: 'user', content: prompt } }) + '\n'
       : prompt;
     // The worker-pids entry, all but the pid and the start time.
@@ -1676,6 +1684,7 @@ export async function executeWorker(
       run: durable,
       stdinPath: durableStdinPath,
       ...(stdinText !== undefined ? { stdinText } : {}),
+      ...(wantLive ? { live: true } : {}),
       prompt,
       cwd: options.cwd || process.cwd(),
       env: mergedEnv,
@@ -2309,7 +2318,7 @@ export async function executeWorker(
         // the kill's captured output is THIS text (the answer), never the kill
         // note, even if a future regression re-opens the empty-result arm
         // (retaining '' then honestly yields an empty output downstream).
-        resultLingerResultText = event.result;
+        resultLingerResultText = liveRx?.finalText(event.result) ?? event.result;
         // An empty result (e.g. a background-task notification turn, num_turns 0) is never a
         // final answer: the process keeps working on the real turn. Idle timer covers it.
         if (event.result.trim() === '') return;
@@ -3108,6 +3117,8 @@ export async function executeWorker(
       // every boundary. StringDecoder holds the trailing partial sequence
       // until the rest arrives; the close handler flushes any remainder.
       // The tee still writes the raw Buffer — byte-exact, unaffected.
+      const liveRun = reattach?.durable ?? durable;
+      const liveRx = liveRun !== undefined ? createLiveReceiver(liveRun, options.onLiveReceipt) : undefined;
       const stdoutDecoder = new StringDecoder('utf8');
       const stderrDecoder = new StringDecoder('utf8');
 
@@ -3132,6 +3143,7 @@ export async function executeWorker(
               const event = JSON.parse(line);
               trace.observe(event);
               stallWatch?.observe(event);
+              liveRx?.observe(event);
 
               // Session ID detection
               if (event.sessionId) capturedSessionId = event.sessionId;
@@ -3227,7 +3239,7 @@ export async function executeWorker(
               disarmResultLingerKill(event);
               armResultLingerKill(event);
               if (event.type === 'result' && event.result) {
-                stdout = event.result; // result replaces accumulated assistant text
+                stdout = liveRx?.finalText(event.result) ?? event.result; // result replaces accumulated assistant text
               } else if (event.type === 'assistant' || (event.type === 'message' && event.role === 'assistant')) {
                 // Accumulate streaming content
                 // Claude: { type: 'assistant', message: { content: [{ type: 'text', text: '...' }] } }
@@ -3627,13 +3639,13 @@ export async function executeWorker(
           // families count too: the sign-in run's own probe decides, and a
           // working sign-in raises no card.
           // Detached self-spawn + all unattended bounds live in the lib.
-          if (signin !== null && !exitWasCancelled) { void (async () => { const { maybeAutoRelogin } = await import('./lib/auth/auto-relogin.js'); await maybeAutoRelogin(worker.name); })().catch(err => logger.warn('worker-exec', 'auto-relogin hook failed', { error: err?.message ?? String(err) })); }
+          if ((signin !== null || (worker.name === 'codex' && classifyCodexAuthError('', combinedError ?? '') !== null)) && !exitWasCancelled) { void (async () => { const { maybeAutoRelogin } = await import('./lib/auth/auto-relogin.js'); await maybeAutoRelogin(worker.name); })().catch(err => logger.warn('worker-exec', 'auto-relogin hook failed', { error: err?.message ?? String(err) })); }
           if (!options.suppressExitAlert && !exitWasCancelled && !resultLingerKilled) {
             const resourceKey = options.resource ?? 'unknown';
             const exitBody = `Worker: ${worker.name}\nResource: ${resourceKey}\nExit code: ${code}\nError: ${(combinedError ?? '').slice(0, 500)}`;
             notifyUser(
               isAgyAuthExpired ? `Worker auth expired: ${worker.name}` : `Worker exited with code ${code}: ${worker.name}`,
-              isAgyAuthExpired ? `Auth expired — a phone re-auth card may already be in the voice inbox; if not, run \`pa auth relogin --provider agy\` or sign in interactively (\`agy\` on this PC); dispatches fail over until then.\n${exitBody}` : exitBody,
+              isAgyAuthExpired ? `Signed out on this computer. The assistant signs it back in; until then its work goes to other models.\n${exitBody}` : exitBody,
               isAgyAuthExpired ? { dedupKey: `worker-auth-expired-${worker.name}`, severity: 'error' } : { dedupKey: `worker-exit-${worker.name}-${resourceKey}`, severity: 'error' },
             ).catch(err => logger.warn('worker-exec', 'notifyUser failed for exit alert', { error: err?.message ?? String(err) }));
           }

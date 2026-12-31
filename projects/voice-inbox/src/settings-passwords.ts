@@ -163,13 +163,13 @@ export async function revealPassword(service: string): Promise<RevealResult> {
   }
 }
 
-/** One audit line per reveal — the service name only, NEVER the value. Never throws. */
-export function auditReveal(auditPath: string, service: string, now: Date = new Date()): void {
+/** One audit line per reveal — the service name only, NEVER the value. Never throws. 'password.used': this computer typed it itself, and nobody saw it. */
+export function auditReveal(auditPath: string, service: string, now: Date = new Date(), kind: 'password.reveal' | 'password.used' = 'password.reveal'): void {
   try {
     mkdirSync(dirname(auditPath), { recursive: true });
     appendFileSync(
       auditPath,
-      JSON.stringify({ at: now.toISOString(), kind: 'password.reveal', service }) + '\n',
+      JSON.stringify({ at: now.toISOString(), kind, service }) + '\n',
       'utf8'
     );
   } catch {

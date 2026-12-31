@@ -13,6 +13,8 @@ export interface LockEntry {
   pid: number;
   heartbeat: string;
   contextId?: string;  // per-call execution context UUID; allows same-context nested re-entrancy
+  since?: string;      // browser turns (lib/browser-turns.ts): when this waiter joined the line
+  used?: string;       // browser turns: last action; may lie in the future (a held turn)
 }
 
 export interface BlackboardData {
@@ -139,7 +141,7 @@ function getBlackboardPath(): string {
 /**
  * Check if a PID is still alive.
  */
-function isPidAlive(pid: number): boolean {
+export function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -485,14 +487,52 @@ export class Blackboard {
    * plain staleness check with no grace, so it could declare itself "lost"
    * purely from raw heartbeat age even when nothing had actually purged it.
    */
-  async getActiveLocks(): Promise<LockEntry[]> {
+  async getActiveLocks(opts?: { quiet?: boolean }): Promise<LockEntry[]> {
     await this.ensureFile();
-    const data = await this.readData();
+    // quiet: same result, but an unreadable store is not logged (the Wingman
+    // plugin runs inside a stdio MCP server).
+    const data: BlackboardData = opts?.quiet
+      ? await fs.readJson(this.path).catch(() => ({ active_locks: [] }))
+      : await this.readData();
     const nowMs = Date.now();
-    return data.active_locks.filter((lock) => {
+    return (data?.active_locks ?? []).filter((lock) => {
       const disposition = classifyLock(lock, nowMs);
       return disposition === 'alive' || disposition === 'grace';
     });
+  }
+
+  /** The rows as stored, without the store lock (every writer replaces the
+   *  file whole). Throws when the store cannot be read; prints nothing. */
+  async readRows(): Promise<LockEntry[]> {
+    await this.ensureFile();
+    return ((await fs.readJson(this.path)) as BlackboardData | null)?.active_locks ?? [];
+  }
+
+  /**
+   * One atomic read-change-write of the rows. Throws when the store cannot be
+   * locked or read; prints nothing (it runs inside a stdio MCP server, where
+   * stdout is the protocol). Returning the array that was passed in skips the write.
+   */
+  async updateRows<T>(change: (rows: LockEntry[]) => { rows: LockEntry[]; result: T }): Promise<T> {
+    await this.ensureFile();
+    let compromised: Error | undefined;
+    const release = await lockfile.lock(this.path, safeLockOptions('blackboard', {
+      // A person's page waits on this: short steps, about 3 s in all.
+      retries: { retries: 24, factor: 1.5, minTimeout: 15, maxTimeout: 150, randomize: true },
+      onCompromised: (err: Error) => { compromised = err; },
+    }));
+    try {
+      const data: BlackboardData = await fs.readJson(this.path);
+      const before = data?.active_locks ?? [];
+      const { rows, result } = change(before);
+      if (rows !== before) {
+        if (compromised) throw compromised;
+        await writeJsonAtomic(this.path, { ...data, active_locks: rows }, { spaces: 2 });
+      }
+      return result;
+    } finally {
+      await release().catch(() => {});
+    }
   }
 
   /**

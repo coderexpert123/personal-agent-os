@@ -152,7 +152,7 @@ for (const knows of [true, false]) {
     };
     const world: HandsWorld = {
       providers: () => [provider], clean: async () => (text) => text, engine: (host) => new Engine(host), log: () => undefined, now: () => Date.now(),
-      ask: async (request) => Object.fromEntries(Object.keys(request.questions).map((name) => [name, { noul: name === 'places' ? 0.05 : name === 'words' ? 0.01 : 0.9 }])),
+      ask: async (request) => Object.fromEntries(Object.keys(request.questions).map((name) => [name, { noul: name === 'places' ? 0.05 : name === 'words' ? 0.01 : name === 'asks' || name === 'one' ? 0.02 : 0.9 }])),
     };
     const hands = new LiveHands(world);
     const open = hands.begin({ session: SESSION, task: 'play', moving: false, values: {}, notes: {}, request: 'play', heard: 'play', trail: [], turns: 0, lacks: [], free: async () => false, ...(knows ? { nameless: true as const } : {}) });

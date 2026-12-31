@@ -45,7 +45,7 @@ function reading(p: Page): void {
 }
 
 describe('coming back to the same place', () => {
-  it('RP1 opened parts and the earlier-messages fold survive the page', () => {
+  it('RP1 opened parts survive the page; the old fold list does not', () => {
     const s = new Map<string, string>();
     const a = page(s); reading(a); a.write();
     const b = page(s); b.seed(b.take()); b.applyOpen('vi-c');
@@ -53,8 +53,8 @@ describe('coming back to the same place', () => {
     assert.deepEqual([...b.state.expandedAnswers], ['t2']);
     assert.ok(b.state.expandedRecaps.has('vi-c'));
     assert.equal(b.state.recapPaging.get('vi-c').shown, 20);
-    assert.equal(JSON.stringify(b.state.foldOpen.ids), '["t1","t2"]');
-    assert.equal(b.state.foldOpenViewedAt, '2026-12-16T00:00:00Z');
+    assert.equal(b.state.foldOpenViewedAt, undefined);
+    assert.equal(b.state.foldOpen, null);
   });
 
   it('RP2 the place waits hours for the operator to switch back', () => {
@@ -107,9 +107,9 @@ describe('coming back to the same place', () => {
   it('RP7 a seed populated from convPlaces drives listPlaceApplyOpen like a reload seed', () => {
     const s = new Map<string, string>();
     const a = page(s); reading(a); a.write();
-    a.convPlaces.set('vi-c', { y: 500, bottom: false, anchor: { p: [0], k: '|m', t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, ff: null, fv: null, n: null }, draft: 'first\n\nsecond' });
+    a.convPlaces.set('vi-c', { y: 500, bottom: false, anchor: { p: [0], k: '|m', t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, n: null }, draft: 'first\n\nsecond' });
     const b = page(s);
-    b.convPlaces.set('vi-other', { y: 300, bottom: false, anchor: { p: [0], k: '|o', t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, ff: null, fv: null, n: null }, draft: '' });
+    b.convPlaces.set('vi-other', { y: 300, bottom: false, anchor: { p: [0], k: '|o', t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, n: null }, draft: '' });
     b.seed(b.take());
     b.applyOpen('vi-c');
     assert.ok(b.state.expanded.has('t3'));
@@ -119,8 +119,8 @@ describe('coming back to the same place', () => {
   it('RP8 per-conversation independence two ids store independently in convPlaces', () => {
     const s = new Map<string, string>();
     const a = page(s); reading(a); a.write();
-    a.convPlaces.set('vi-c1', { y: 100, bottom: false, anchor: { p: [0], k: '|c1', t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, ff: null, fv: null, n: null }, draft: '' });
-    a.convPlaces.set('vi-c2', { y: 200, bottom: false, anchor: { p: [0], k: '|c2', t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, ff: null, fv: null, n: null }, draft: '' });
+    a.convPlaces.set('vi-c1', { y: 100, bottom: false, anchor: { p: [0], k: '|c1', t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, n: null }, draft: '' });
+    a.convPlaces.set('vi-c2', { y: 200, bottom: false, anchor: { p: [0], k: '|c2', t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, n: null }, draft: '' });
     assert.equal(a.convPlaces.get('vi-c1').y, 100);
     assert.equal(a.convPlaces.get('vi-c2').y, 200);
   });
@@ -131,7 +131,7 @@ describe('coming back to the same place', () => {
     for (let i = 1; i <= 13; i++) {
       const id = `vi-c-${i}`;
       if (a.convPlaces.has(id)) a.convPlaces.delete(id);
-      a.convPlaces.set(id, { y: i * 10, bottom: false, anchor: { p: [0], k: `|c${i}`, t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, ff: null, fv: null, n: null }, draft: '' });
+      a.convPlaces.set(id, { y: i * 10, bottom: false, anchor: { p: [0], k: `|c${i}`, t: 0 }, open: { ex: new Set(), st: new Set(), tu: new Set(), ct: new Set(), an: new Set(), or: new Set(), ga: new Set(), rc: false, rp: null, n: null }, draft: '' });
       if (a.convPlaces.size > 12) a.convPlaces.delete(a.convPlaces.keys().next().value);
     }
     assert.equal(a.convPlaces.size, 12);
@@ -172,5 +172,14 @@ describe('coming back to the same place', () => {
     const src = SRC;
     const rv = src.slice(src.indexOf('function renderView('), src.indexOf('function viewRoot('));
     assert.match(rv, /state\.view === 'conversation' && state\.conversation && typeof convPlaceRemember === 'function'\) convPlaceRemember\(\);/);
+  });
+
+  it('RP14 coming back mid-way keeps only the turn being read open; from the end, none', () => {
+    const seed = (bottom: boolean) => ({ id: 'vi-c', y: 500, bottom, anchor: { p: [0], k: 'P|x', t: 0, i: 't3' }, open: {} });
+    const mid = page(new Map()); mid.place.convSeed = seed(false); mid.applyOpen('vi-c');
+    assert.equal(mid.state.foldOpen.keep, 't3');
+    assert.equal(mid.state.foldOpen.ids, null);
+    const end = page(new Map()); end.place.convSeed = seed(true); end.applyOpen('vi-c');
+    assert.equal(end.state.foldOpen, null);
   });
 });

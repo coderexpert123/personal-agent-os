@@ -54,6 +54,7 @@
  * Zero npm deps — Node 22 global WebSocket + fetch + Buffer only.
  */
 
+import { execFile } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -339,6 +340,110 @@ export function createRequestInterceptor({ member, send, nextId, lookupFn = dnsL
   };
   return self;
 }
+
+// Browser turns (pa/src/lib/browser-turns.ts): a blackboard row
+// 'browser-tab:<targetId>' says which conversation works in a tab. Unpinned,
+// the stream stays on its own conversation's tab and never shows another's.
+const TAB_ROW = 'browser-tab:';
+const TAB_IDLE_MS = 30 * 60_000;
+
+/** rows = blackboard.json active_locks -> { mine: tab ids, newest `used` first;
+ *  others: tab ids of other callers }. Dead-pid and idle rows are ignored. */
+export function tabOwners(rows, caller, isAlive) {
+  const mine = [];
+  const others = new Set();
+  const now = Date.now();
+  for (const r of Array.isArray(rows) ? rows : []) {
+    if (typeof r?.resource !== 'string' || !r.resource.startsWith(TAB_ROW) || !isAlive(r.pid)) continue;
+    const at = Date.parse(r.used ?? r.heartbeat);
+    if (!(now - at <= TAB_IDLE_MS)) continue;
+    const id = r.resource.slice(TAB_ROW.length);
+    if (r.agent === caller) mine.push({ id, at });
+    else others.add(id);
+  }
+  mine.sort((a, b) => b.at - a.at);
+  return { mine: mine.map((m) => m.id), others };
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+export function readTabOwners(env = process.env) {
+  const none = { mine: [], others: new Set() };
+  const caller = env.PA_BUS_ADDRESS || env.PA_WORKER_RESOURCE;
+  if (!caller) return none;
+  try {
+    const file = join(env.PA_HOME || join(homedir(), '.pa'), 'blackboard.json');
+    return tabOwners(JSON.parse(readFileSync(file, 'utf8')).active_locks, caller, pidAlive);
+  } catch {
+    return none;
+  }
+}
+
+/** The targets an unpinned stream may choose from: my newest tab alone when it
+ *  is listed, else everything that is not another conversation's. A tab opened
+ *  from another (openers: targetId -> openerId) belongs to the nearest tab up
+ *  that chain that has a row, and one of mine is newer than its opener (a
+ *  sign-in window). */
+export function ownedTargets(targets, owners, openers = new Map()) {
+  if (!Array.isArray(targets)) return targets;
+  const mine = new Set(owners.mine);
+  // [the rowed tab the chain leads to, how many openers away]
+  const rootOf = (id) => {
+    const seen = new Set();
+    for (let cur = id, depth = 0; cur && !seen.has(cur); cur = openers.get(cur), depth++) {
+      if (mine.has(cur) || owners.others.has(cur)) return [cur, depth];
+      seen.add(cur);
+    }
+    return [undefined, 0];
+  };
+  const free = targets.filter((t) => t && !owners.others.has(rootOf(t.id)[0]));
+  for (const id of owners.mine) {
+    const own = free
+      .filter((t) => t.type === 'page' && rootOf(t.id)[0] === id)
+      .sort((a, b) => rootOf(b.id)[1] - rootOf(a.id)[1])[0];
+    // A popup with a row of its own is in owners.mine and was judged by its own age.
+    if (own) return [own];
+  }
+  return free;
+}
+
+/** targetId -> openerId from Target.getTargets on the browser endpoint (/json
+ *  has no openerId). Empty on any failure. */
+export async function fetchOpeners(cdpPort) {
+  let ws;
+  try {
+    const version = await fetchJson(`http://127.0.0.1:${cdpPort}/json/version`, 3000);
+    ws = new WebSocket(version.webSocketDebuggerUrl);
+    await waitForOpen(ws, 3000);
+    const infos = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Target.getTargets timed out')), 3000);
+      ws.addEventListener('message', (event) => {
+        const msg = JSON.parse(event.data);
+        if (msg.id !== 1) return;
+        clearTimeout(timer);
+        resolve(msg.result?.targetInfos ?? []);
+      });
+      ws.send(JSON.stringify({ id: 1, method: 'Target.getTargets' }));
+    });
+    return new Map(infos.filter((t) => t.openerId).map((t) => [t.targetId, t.openerId]));
+  } catch {
+    return new Map();
+  } finally {
+    try { ws?.close(); } catch { /* ignore */ }
+  }
+}
+
+// How often the watched conversation's turns are kept alive: well inside the
+// 3 minutes a site turn may idle.
+export const HOLD_MS = 45_000;
 
 // Tab-follow decision for a fresh CDP /json target list. pinnedId (--target-id)
 // never follows. Otherwise: top page target already attached → stay; a different
@@ -888,9 +993,17 @@ async function main() {
     );
   }
 
+  // Unpinned, only this conversation's tabs and unclaimed ones are choosable.
+  const choosable = async (list) => {
+    if (cfg.targetId) return list;
+    const owners = readTabOwners();
+    const claimed = owners.mine.length > 0 || owners.others.size > 0;
+    return ownedTargets(list, owners, claimed ? await fetchOpeners(cfg.cdpPort) : undefined);
+  };
+
   let target;
   try {
-    target = pickTarget(targets, cfg.targetId);
+    target = pickTarget(await choosable(targets), cfg.targetId);
   } catch (e) {
     await fatal(e.message);
   }
@@ -1251,7 +1364,7 @@ async function main() {
     }
     let decision;
     try {
-      decision = tabFollowDecision(targets, conn.targetId, cfg.targetId);
+      decision = tabFollowDecision(await choosable(targets), conn.targetId, cfg.targetId);
     } catch (e) {
       const t = Date.now();
       if (t - lastFollowLogAt >= 5000) {
@@ -1297,6 +1410,20 @@ async function main() {
     }
   }, FOLLOW_MS);
   follow.unref();
+
+  // While the person watches, nobody else takes the site: keep this
+  // conversation's turns alive. Errors (no `pa` on PATH) are ignored.
+  if (!cfg.member) {
+    const hold = () => {
+      try {
+        execFile('pa', ['browser', 'hold'], { timeout: 30000, windowsHide: true }, () => {});
+      } catch {
+        // never stops the stream
+      }
+    };
+    hold();
+    setInterval(hold, HOLD_MS).unref(); // unref'd like the follow timer; neither is ever cleared
+  }
 
   void inputPollLoop(cfg.task);
   for (const id of cfg.alsoTasks) void inputPollLoop(id);

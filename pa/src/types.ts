@@ -1,6 +1,7 @@
 import type { RateLimitClassification, RateLimitSource } from './rate-limits.js';
 import type { SystemicConfigInput } from './lib/systemic-types.js';
 import type { DurableRun } from './lib/durable-run.js';
+import type { LiveReceipt } from './lib/live-inbox.js';
 import type { WorkerPidEntry } from './worker-pids.js';
 
 export type FailoverKind = 'rate-limit' | 'unavailable' | 'failure' | 'proactive-warning';
@@ -716,6 +717,9 @@ export interface RunOptions {
   };
   /** Fired by executeWorker at each start phase. Advisory: a throwing callback is caught and logged. */
   onDispatchPhase?: (ev: DispatchPhaseEvent) => void;
+  /** Set = this run may take operator messages while it works (lib/live-inbox.ts);
+   *  called when the worker reads one and when it works on after that. */
+  onLiveReceipt?: (r: LiveReceipt) => void;
   /** Memory-admission class override; absent = derived (admissionClassFor). */
   admissionClass?: AdmissionClass;
 }

@@ -153,7 +153,7 @@ rule: any reminder about a pending decision carries a `voice_inbox_resume` paylo
 scoped to where the request originated — a plain-text-only reminder for that case is a
 mistake, not a valid shortcut.
 
-`condition_resume.py arm/check/rearm/resolve/list` wraps this pattern. "Wait for a
+`condition_resume.py arm/check/rearm/resolve/list` wraps this pattern (`recover-stalled` restarts a check whose run stopped; see `conditionResumeWatchJob` in `docs/maintenance-jobs.md`). "Wait for a
 condition, then run an action" needs no hand-composed reminder JSON and no freehand
 self-rearm prompt. `arm` writes state to `~/.pa/condition-resume/<id>.json` (condition,
 action, chat/thread, attempt count, max attempts). It mints a reminder whose prompt is

@@ -270,7 +270,12 @@ const INPUT_KINDS = ['secret', 'text', 'choice', 'oauth', 'file', 'confirm', 'fo
 // v430: undated to-dos can be dragged into your own order or sent to the end as lower priority.
 // v431: the to-do list shows its top three; View all opens the rest.
 // v432: the screen cursor's light outline is one colour token in the two theme blocks (sw.js, styles.css).
-const SHELL_VERSION = 'v432';
+// v433: coming back to a conversation folds the messages already read (sw.js).
+// v434: a passed check says it runs again on its own (sw.js).
+// v436: a read shared or question card folds again when you come back, like answers (app.js, sw.js).
+// v437: a shared or question card read while its answer was still running folds on the next open (app.js, sw.js).
+// v438: a shared card revised after it was seen opens again, so the new words are not folded away unread (app.js, sw.js).
+const SHELL_VERSION = 'v438';
 
 /** WP-5 recap pagination: folded earlier turns render in pages of this size. */
 const RECAP_PAGE = 10;
@@ -1149,6 +1154,7 @@ const state = {
   foldOpen: null,          // { ids } fold set frozen at the first render of an open
   openScrolled: false,     // the land-on-newest scroll ran for this open
   foldOpenViewedAt: undefined, // viewed_at snapshot at page open (fold boundary); undefined = not taken
+  foldOpenCardsSeen: undefined, // cards-seen snapshot at page open; undefined = not taken
   conversation: null,      // its last GET /conversations/:id payload
   signature: '',           // the last rendered payload's signature (E14)
   listSignature: '',       // the list payload's render guard — separate from
@@ -2073,7 +2079,8 @@ function placeAnchorTake() {
       el = kids[i];
     }
     if (!path.length) return null;
-    return { p: path, k: placeElKey(el), t: Math.round(el.getBoundingClientRect().top) };
+    const turn = el.closest ? el.closest('[data-turn]') : null;
+    return { p: path, k: placeElKey(el), t: Math.round(el.getBoundingClientRect().top), i: turn ? turn.getAttribute('data-turn').split(' ')[0] : null };
   } catch { return null; }
 }
 
@@ -2081,14 +2088,18 @@ function placeAnchorTake() {
 function placeAnchorY(a) {
   const body = document.getElementById('conv-body');
   if (!body || !a) return null;
+  // The turn being read, by name: other turns can carry the same words, and the way down shifts when turns fold.
+  const own = a.i ? Array.from(body.querySelectorAll('[data-turn~="' + a.i + '"]')) : [];
+  const inOwn = (x) => own.some((n) => n.contains(x));
   let el = body;
   for (const i of a.p) { el = el && el.children[i]; }
-  if (!el || placeElKey(el) !== a.k) {
+  if (!el || placeElKey(el) !== a.k || (own.length && !inOwn(el))) {
     const tag = a.k.slice(0, a.k.indexOf('|'));
     // Something was added above, or a time in the text moved on ("5 m ago"): look for the same text, else trust the way down.
-    const named = a.k.length > tag.length + 1
-      ? Array.from(body.getElementsByTagName(tag)).find((x) => placeElKey(x) === a.k && x.getClientRects().length > 0) : null;
-    el = named || (el && el.tagName === tag ? el : null);
+    const all = a.k.length > tag.length + 1 ? Array.from(body.getElementsByTagName(tag)) : [];
+    const same = (x) => placeElKey(x) === a.k && x.getClientRects().length > 0;
+    const named = all.find((x) => inOwn(x) && same(x)) || all.find(same) || null;
+    el = named || (el && el.tagName === tag && (!own.length || inOwn(el)) ? el : own[0] || null);
   }
   if (!el || !el.getClientRects().length) return null;
   return Math.round((window.scrollY || 0) + el.getBoundingClientRect().top - a.t);
@@ -2101,8 +2112,6 @@ function placeOpenState(id) {
     ex: list(state.expanded), st: list(state.expandedSteps), tu: list(state.expandedTurns), ct: list(state.collapsedTurns),
     an: list(state.expandedAnswers), or: list(state.expandedOriginals), ga: list(state.glanceAutoOpened),
     rc: state.expandedRecaps.has(id), rp: state.recapPaging.get(id) || null,
-    ff: state.foldOpen && state.foldOpen.ids ? state.foldOpen.ids : null, fv: state.foldOpenViewedAt || null,
-    fw: (state.foldOpen && state.foldOpen.from) || null,
   };
   const st = notesPanelEl ? notesSheetState : null;
   if (st && String(st.convId) === String(id)) {
@@ -2118,21 +2127,28 @@ function placeDraftTake() {
   return c.items.filter((it) => it.kind === 'text').map((it) => it.text).concat(composerExpandPastes(composerUi.field.value, c.pastes)).filter((t) => String(t || '').trim()).join('\n\n');
 }
 
-/** Opening the conversation a reload left: the same parts open, the same earlier messages folded away. */
+/** A card key: one part's open or closed state, or a turn's "Shared earlier in this turn" group. */
+function isCardKey(k) {
+  return typeof k === 'string' && (k.startsWith('part-open:') || k.startsWith('part-closed:') || k.endsWith(':parts'));
+}
+/** Opening the conversation a reload or Back left: earlier messages already read fold away; only the turn being read keeps its card open state. */
 function listPlaceApplyOpen(id) {
   const seed = listPlace.convSeed;
   if (seed && String(seed.id) !== String(id)) { listPlace.convSeed = null; return; }
   const o = seed && seed.open;
   if (!o || isSplitViewport()) return;
   const fill = (set, arr) => { for (const k of Array.isArray(arr) ? arr : []) if (typeof k === 'string') set.add(k); };
-  fill(state.expanded, o.ex); fill(state.expandedSteps, o.st); fill(state.expandedTurns, o.tu); fill(state.collapsedTurns, o.ct);
+  // A return keeps the card open state of the turn being read only (its place); every other card folds like an answer.
+  const readingTurn = !seed.bottom && seed.anchor && typeof seed.anchor.i === 'string' ? seed.anchor.i : null;
+  const keepCard = (k) => !isCardKey(k) || (readingTurn !== null && typeof k === 'string'
+    && (k.startsWith('part-open:' + readingTurn + ':') || k.startsWith('part-closed:' + readingTurn + ':') || k === readingTurn + ':parts'));
+  fill(state.expanded, Array.isArray(o.ex) ? o.ex.filter(keepCard) : o.ex); fill(state.expandedSteps, o.st); fill(state.expandedTurns, o.tu); fill(state.collapsedTurns, o.ct);
   fill(state.expandedAnswers, o.an); fill(state.expandedOriginals, o.or); fill(state.glanceAutoOpened, o.ga);
   if (o.rc === true) state.expandedRecaps.add(id);
   if (o.rp && (o.rp.mode === 'head' || o.rp.mode === 'tail') && o.rp.shown > 0) state.recapPaging.set(id, { mode: o.rp.mode, shown: o.rp.shown });
-  if (Array.isArray(o.ff)) {
-    state.foldOpen = { ids: o.ff.filter((x) => typeof x === 'string'), from: typeof o.fw === 'string' ? o.fw : null };
-    state.foldOpenViewedAt = typeof o.fv === 'string' ? o.fv : null;
-  }
+  // A return is a new open: which turns fold is judged again from the current view stamp. Only the turn being read stays open.
+  const reading = !seed.bottom && seed.anchor && typeof seed.anchor.i === 'string' ? seed.anchor.i : null;
+  if (reading) state.foldOpen = { ids: null, keep: reading };
 }
 
 /** After the first render: the Notes panel and the half-typed reply come back too. */
@@ -2248,7 +2264,7 @@ function takeReloadPlace() {
     const lists = rec.lists && typeof rec.lists === 'object' ? rec.lists : {};
     const a = rec.anchor;
     const anchor = a && Array.isArray(a.p) && a.p.length <= 24 && a.p.every((n) => Number.isInteger(n) && n >= 0)
-      && typeof a.k === 'string' && a.k.indexOf('|') > 0 && Number.isFinite(a.t) ? { p: a.p, k: a.k, t: a.t } : null;
+      && typeof a.k === 'string' && a.k.indexOf('|') > 0 && Number.isFinite(a.t) ? { p: a.p, k: a.k, t: a.t, i: typeof a.i === 'string' && /^[A-Za-z0-9_.-]{1,120}$/.test(a.i) ? a.i : null } : null;
     const obj = (x) => (x && typeof x === 'object' ? x : null);
     return {
       v: rec.v, id, y: num(rec.y), bottom: rec.bottom === true, lists: { list: num(lists.list), archive: num(lists.archive) },
@@ -12897,6 +12913,10 @@ function onSplitViewportChange() {
   else if (state.view === 'settings') showSettings(state.settingsSubview);
 }
 
+/** Card open state lasts one open, like the answers' (2026-12-31): a shared or question card reopens folded when it was read. Keys: part-open/part-closed per part, and "<task>:parts" for the folded group. */
+function clearCardOpenState() {
+  for (const k of Array.from(state.expanded)) if (isCardKey(k)) state.expanded.delete(k);
+}
 // ---------------------------------------------------------------------------
 // Conversation view (E13)
 // ---------------------------------------------------------------------------
@@ -12906,6 +12926,7 @@ function showConversation(id) {
   state.conversationId = id;
   state.conversation = null;
   state.foldOpenViewedAt = undefined; // fresh open => fresh fold snapshot
+  state.foldOpenCardsSeen = undefined;
   state.foldOpen = null;              // ...and a fresh frozen fold set
   state.openScrolled = false;         // ...and one land-on-newest scroll
   state.signature = '';
@@ -12916,6 +12937,7 @@ function showConversation(id) {
   state.expandedTurns.clear();
   state.expandedAnswers.clear();
   state.expandedOriginals.clear();
+  clearCardOpenState();
   if (listPlace.convSeed == null && !isSplitViewport() && convPlaces.has(id)) {
     const p = convPlaces.get(id);
     listPlace.convSeed = { id, y: p.y, bottom: p.bottom, anchor: p.anchor, open: p.open, draft: '' };
@@ -14679,6 +14701,8 @@ async function refreshConversation(opts) {
   // per open (showConversation resets it); null = never viewed = all unread.
   if (state.foldOpenViewedAt === undefined) state.foldOpenViewedAt = conv.viewed_at || null;
   conv.fold_viewed_at = state.foldOpenViewedAt;
+  if (state.foldOpenCardsSeen === undefined && typeof cardsSeenMs === 'function') state.foldOpenCardsSeen = cardsSeenMs(conv.conversation_id);
+  conv.fold_cards_seen = state.foldOpenCardsSeen;
   // The fold set is frozen at the FIRST render of this open (conversationTurns
   // fills the holder): a turn that was in view at open — or any turn added
   // later — never folds during the live session, only on re-open.
@@ -14692,7 +14716,10 @@ async function refreshConversation(opts) {
   // OD-1: lazily re-read this conversation's stored recordings (once per id).
   annHydrateConversation(conv).then((n) => { if (n) annRefreshConversation(); }).catch(() => {});
   const sig = conversationSignature(conv);
-  if (sig === state.signature) return true;
+  if (sig === state.signature) {
+    if (typeof noteCardsSeen === 'function') noteCardsSeen(conv); // the page may only now be visible
+    return true;
+  }
   // Under a take-over a rebuild would replace the live pane and close the phone
   // keyboard. The signature stays stale, so the refresh after the exit renders.
   if (typeof liveTakeoverHoldsPage === 'function' && liveTakeoverHoldsPage()) {
@@ -14703,6 +14730,7 @@ async function refreshConversation(opts) {
   state.signature = sig;
   const renderT0 = perfNow();
   renderConversationBody(conv);
+  if (typeof noteCardsSeen === 'function') noteCardsSeen(conv);
   perfAfterRender('conv', renderT0, Array.isArray(conv.tasks) ? conv.tasks.length : 0);
   // Open lands on the newest turn (once per open; later poll re-renders never
   // move the operator). scrollIntoView finds the right scroller — window on
@@ -17041,6 +17069,13 @@ function conversationTurns(conv) {
   if (!allTasks.length) return [];
   const omitted = Math.max(0, Math.floor(Number(conv.omitted_count) || 0));
   const newestAnswered = newestAnsweredRequest(conv);
+  // Every id a turn goes by: combined messages are filed under one of them.
+  const idsOf = (task) => [task.task_id].concat((task.turn_requests || []).map((t) => t.task_id).filter((x) => x !== task.task_id));
+  const turnNodes = (task) => {
+    const made = renderTurnContent(task, conv, newestAnswered, { hideQuestion: !!task.system_turn });
+    for (const n of made) if (n && n.dataset) n.dataset.turn = idsOf(task).join(' ');
+    return made;
+  };
 
   // Phase B (UI-5): trailing WAITING messages always render in full, in send
   // order, below the work they wait for; the recap rule applies to the rest.
@@ -17058,14 +17093,9 @@ function conversationTurns(conv) {
   // turn added or answered while the page is open never moves into the bar.
   const foldHolder = conv.fold_open || null;
   const firstFoldPass = !!foldHolder && !foldHolder.ids;
-  if (firstFoldPass) {
-    foldHolder.ids = [];
-    // Where this open's turn list started: latest-first reads freeze the set
-    // over a window, and turns before it were never judged.
-    foldHolder.from = allTasks[0].task_id;
-  }
+  if (firstFoldPass) foldHolder.ids = [];
   const tailNodes = [];
-  for (const task of allTasks.slice(end)) tailNodes.push(...renderTurnContent(task, conv, newestAnswered, { hideQuestion: !!task.system_turn }));
+  for (const task of allTasks.slice(end)) tailNodes.push(...turnNodes(task));
   if (!tasks.length) {
     // Latest-first reads: omitted turns still need the bar even when every
     // returned turn is a trailing waiting/follow-up message.
@@ -17075,7 +17105,7 @@ function conversationTurns(conv) {
   // If there is only one turn, show it directly in full (unless older turns
   // are omitted: then the Earlier conversation bar still rides above it).
   if (tasks.length === 1 && omitted === 0) {
-    return [...renderTurnContent(tasks[0], conv, newestAnswered, { hideQuestion: !!tasks[0].system_turn }), ...tailNodes];
+    return [...turnNodes(tasks[0]), ...tailNodes];
   }
 
   // Multiple turns: SEEN earlier turns collapse into a recap bar (2026-10-18;
@@ -17106,10 +17136,7 @@ function conversationTurns(conv) {
   const viewStampMs = foldStamp ? Date.parse(foldStamp) : NaN;
   const foldTasks = [];
   const freshTasks = [];
-  // A record saved without the window start falls back to its first folded turn.
-  const windowStart = foldHolder ? (foldHolder.from || (foldHolder.ids || [])[0]) : null;
-  const windowAt = earlierTasks.findIndex((t) => t.task_id === windowStart);
-  for (const [at, task] of earlierTasks.entries()) {
+  for (const task of earlierTasks) {
     let seen = !(hasOpenSnap && !foldStamp);
     if (Number.isFinite(viewStampMs)) {
       const ts = Date.parse(task.updated_at || task.created_at || '');
@@ -17130,11 +17157,9 @@ function conversationTurns(conv) {
     // foldHolder.ids by refreshConversation, so being in the frozen set now
     // also means "count as seen" (it folds like the rest, never renders as a
     // newly added turn); a turn absent from the set still stays expanded.
-    // A turn before the frozen window (a restored open loading the whole
-    // history) keeps the view-stamp verdict above.
-    if (foldHolder && !firstFoldPass) {
-      seen = foldHolder.ids.indexOf(task.task_id) !== -1 || (at < windowAt && seen);
-    }
+    if (foldHolder && !firstFoldPass) seen = idsOf(task).some((x) => foldHolder.ids.indexOf(x) !== -1);
+    // Coming back: the turn being read stays open, so the place holds.
+    else if (foldHolder && foldHolder.keep && idsOf(task).indexOf(foldHolder.keep) !== -1) seen = false;
     // An older answer being redone stays in view while the work runs.
     if (task.versions && ['done', 'failed', 'cancelled'].indexOf(task.state) === -1) seen = false;
     if (seen && !pendingAsk) {
@@ -17145,8 +17170,8 @@ function conversationTurns(conv) {
 
   const nodes = [];
   if (foldTasks.length || omitted > 0) nodes.push(earlierRecapSection(foldTasks, conv, newestAnswered));
-  for (const task of freshTasks) nodes.push(...renderTurnContent(task, conv, newestAnswered, { hideQuestion: !!task.system_turn }));
-  for (const task of shownTasks) nodes.push(...renderTurnContent(task, conv, newestAnswered, { hideQuestion: !!task.system_turn }));
+  for (const task of freshTasks) nodes.push(...turnNodes(task));
+  for (const task of shownTasks) nodes.push(...turnNodes(task));
   nodes.push(...tailNodes);
   return nodes;
 }
@@ -19987,7 +20012,7 @@ function scheduledCard(conv) {
     const lines = [];
     if (overdue) {
       lines.push(h('p', { class: 'meta waiting-label' },
-        "Was due to check " + new Date(arm.nextCheckMs).toLocaleString() + " — it hasn't started yet."));
+        "Was due to check " + new Date(arm.nextCheckMs).toLocaleString() + " — it hasn't finished. It runs again on its own."));
     } else {
       if (arm.nextCheckMs !== null) {
         lines.push(h('p', { class: 'meta waiting-label' }, 'Next check: ' + new Date(arm.nextCheckMs).toLocaleString()));
@@ -20192,7 +20217,7 @@ function followupMenuItems(conv) {
     waiting
       ? { intent: 'answer', label: 'Answer', hint: 'Your message becomes the answer to its question' }
       : { intent: 'queue', label: 'Send after', hint: 'Waits until the current work finishes' },
-    { intent: 'redirect', label: 'Redirect now', hint: 'Stops it and continues with your change' },
+    { intent: 'redirect', label: 'Redirect now', hint: 'Applies your change to the current work now' },
     { intent: 'ask', label: 'Ask', hint: 'Quick answer — the work keeps going' },
   ];
 }
@@ -20288,10 +20313,14 @@ function followupStatusNodes(task) {
       ];
     }
     case 'redirecting':
+      // Handed to the running helper: nothing is stopped (live delivery).
+      if (f.live) return [task.state === 'running' ? fuLine('fu-done', '✓ Read') : fuLine('fu-done', '✓ Sent', '· the assistant reads it at its next step')];
+      if (f.finishing) return [fuLine('fu-done', '✓ Next', '· the current work is finishing')];
       return [fuLine('fu-pending', '↪ Redirecting…', '· stopping the current step')];
     case 'redirected':
       return [fuLine('fu-done', '↪ Redirected', cont ? '· ' + cliName(cont.to) + ' continues from ' + cliName(cont.from) + "'s session" : '· being applied now')];
     case 'picked_up':
+      if (f.live) return [fuLine('fu-done', task.state === 'done' ? '✓ Answered' : '✓ Read')];
       return f.kind === 'redirect'
         ? [fuLine('fu-done', '↪ Redirected', cont ? '· ' + cliName(cont.to) + ' continues from ' + cliName(cont.from) + "'s session" : null)]
         : [];
@@ -20331,6 +20360,7 @@ if (typeof window !== 'undefined' && typeof window.setInterval === 'function' &&
 }
 
 const FU_ERRORS = {
+  'already sent to the running work': 'The assistant already has this message.',
   'already picked up': 'It has already gone to the worker.',
   'already redirected': 'Too late to undo — it has already redirected.',
   'nothing to undo': 'Nothing to undo.',
@@ -20414,13 +20444,15 @@ function openFollowupSheet(task, conv) {
   const closeThen = (fn) => () => { closeSheet(); fn(); };
   const rows = [];
   const row = (label, fn) => rows.push(h('button', { class: 'menu-row', type: 'button', onclick: closeThen(fn) }, h('span', {}, label)));
-  if (f.state === 'redirect_waiting') row('Undo — send after the current work instead', () => followupAction(task, 'undo'));
+  // A message the running helper already has cannot be taken back, only the stop.
+  const has = !!f.live;
+  if (f.state === 'redirect_waiting') row(has ? 'Undo — let the current work go on' : 'Undo — send after the current work instead', () => followupAction(task, 'undo'));
   if (['queued', 'redirect_waiting', 'decided'].includes(f.state)) row('Redirect now', () => followupAction(task, 'redirect_now'));
-  if (['queued', 'redirect_waiting', 'decided'].includes(f.state) && f.kind !== 'ask') row('Ask instead — quick answer, work keeps going', () => followupAction(task, 'make', { to: 'ask' }));
-  if (['queued', 'redirect_waiting'].includes(f.state)) row('Edit', () => openFollowupEditSheet(task));
+  if (!has && ['queued', 'redirect_waiting', 'decided'].includes(f.state) && f.kind !== 'ask') row('Ask instead — quick answer, work keeps going', () => followupAction(task, 'make', { to: 'ask' }));
+  if (!has && ['queued', 'redirect_waiting'].includes(f.state)) row('Edit', () => openFollowupEditSheet(task));
   // (Editing a correction still counting down first holds it — see
   // openFollowupEditSheet — so the old words never go out mid-edit.)
-  if (['new', 'deciding', 'decided', 'queued', 'redirect_waiting'].includes(f.state)) row('Remove', () => followupAction(task, 'remove'));
+  if (!has && ['new', 'deciding', 'decided', 'queued', 'redirect_waiting'].includes(f.state)) row('Remove', () => followupAction(task, 'remove'));
   if (f.state === 'failed' && f.kind) row('Retry', () => followupAction(task, 'retry'));
   rows.push(h('button', {
     class: 'menu-row', type: 'button',
@@ -20605,7 +20637,7 @@ function turnPartNode(task, conv, part) {
   const isAsk = part.origin === 'ask';
   const key = 'part-closed:' + task.task_id + ':' + part.id;
   const openKey = 'part-open:' + task.task_id + ':' + part.id;
-  const read = partReadAtOpen(conv, part);
+  const read = partReadAtOpen(conv, part, task);
   const isOpen = state.expanded.has(key) ? false : (state.expanded.has(openKey) || !read);
   const timing = partTimingLabel(part, turnTiming(task));
   const timingNode = timing ? h('p', { class: 'meta part-timing', title: String(part.at || '') }, timing) : null;
@@ -20671,16 +20703,70 @@ function turnPartNode(task, conv, part) {
   return card;
 }
 
+const LS_CARDS_SEEN = 'vi.cardsSeen';
+const CARDS_SEEN_KEEP = 200;
+
+function readCardsSeen() {
+  try {
+    const o = JSON.parse(localStorage.getItem(LS_CARDS_SEEN) || '{}');
+    return o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+  } catch { return {}; }
+}
+
+/** The newest card time this device has shown for a conversation (ms), or 0. */
+function cardsSeenMs(id) {
+  const v = readCardsSeen()[id];
+  return typeof v === 'number' && v > 0 ? v : 0;
+}
+
+/** When a card last changed (ISO). The server sends no updated_at, but a
+ *  revision is its own task.result_ready event (part key + rev), so a card
+ *  revised after it was seen does not count as read. */
+function partChangedAt(task, part) {
+  if (part.updated_at) return part.updated_at;
+  let at = part.at || '';
+  const key = part.rev > 1 ? (/^w-vi-[0-9a-f]{12}-(.+)$/.exec(String(part.id)) || [])[1] : '';
+  if (!key) return at;
+  for (const e of (task && task.events) || []) {
+    const p = e && e.kind === 'task.result_ready' && e.payload && e.payload.part;
+    if (p && p.key === key && p.rev === part.rev && Date.parse(e.ts) > Date.parse(at)) at = e.ts;
+  }
+  return at;
+}
+
+/** Cards seen (2026-12-31): remember the newest shared or question card on
+ *  screen, so one read while its answer was still running folds on the next
+ *  open. Only while the page is visible; viewed_at keeps its own meaning. */
+function noteCardsSeen(conv) {
+  if (document.hidden || !conv || !Array.isArray(conv.tasks)) return;
+  let newest = 0;
+  for (const t of conv.tasks) {
+    for (const p of (t && Array.isArray(t.answer_parts) ? t.answer_parts : [])) {
+      const ms = p ? Date.parse(partChangedAt(t, p)) : NaN;
+      if (ms > newest) newest = ms;
+    }
+  }
+  const store = readCardsSeen();
+  if (!newest || store[conv.conversation_id] >= newest) return;
+  delete store[conv.conversation_id]; // re-insert: the newest entry goes last
+  store[conv.conversation_id] = newest;
+  const ids = Object.keys(store);
+  for (const id of ids.slice(0, Math.max(0, ids.length - CARDS_SEEN_KEEP))) delete store[id];
+  try { localStorage.setItem(LS_CARDS_SEEN, JSON.stringify(store)); } catch { /* private mode */ }
+}
+
 /** Collapse once read: true when the part (its latest share) is not after the
- *  conversation's view stamp as it was at open - the earlier-turn fold rule.
- *  No stamp (never viewed) = unread, so the card stays open. */
-function partReadAtOpen(conv, part) {
+ *  conversation's view stamp as it was at open - the earlier-turn fold rule -
+ *  or shown on this device before this open (fold_cards_seen). Neither a view
+ *  stamp nor a seen record = unread, so the card stays open. */
+function partReadAtOpen(conv, part, task) {
   if (!conv || !part) return false;
   const hasOpenSnap = Object.prototype.hasOwnProperty.call(conv, 'fold_viewed_at');
   const stamp = hasOpenSnap ? conv.fold_viewed_at : conv.viewed_at;
-  const stampMs = stamp ? Date.parse(stamp) : NaN;
-  const atMs = Date.parse(part.updated_at || part.at || '');
-  return Number.isFinite(stampMs) && Number.isFinite(atMs) && atMs <= stampMs;
+  const viewedMs = stamp ? Date.parse(stamp) : NaN;
+  const stampMs = Math.max(Number.isFinite(viewedMs) ? viewedMs : 0, conv.fold_cards_seen || 0);
+  const atMs = Date.parse(partChangedAt(task, part));
+  return stampMs > 0 && Number.isFinite(atMs) && atMs <= stampMs;
 }
 
 /** Turn parts: a part's ONE work-log line at the moment it was first shared;

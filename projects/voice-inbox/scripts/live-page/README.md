@@ -66,3 +66,5 @@ The request, the page's text and pictures of the page go to the model of the acc
 ## Practice pages and proofs
 
 `practice/` holds everyday screen situations with a checker; see its README. `node scripts/live-page/prove.mjs --list` names the end-to-end proofs.
+
+`node scripts/live-page/prove-phone.mjs --adb <file> --serial emulator-<port> --apk <file> [--dist <folder>] [--pin <digits>] [--shots <folder>] [--known-bad] <name ...>` proves the phone app on an emulator; `pause`, `pausestop`, `pauselock`, `banner`, `script` and `link` are the proofs of the pause.

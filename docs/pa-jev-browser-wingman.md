@@ -25,11 +25,35 @@ It starts the shared Chrome itself at the first call. A machine still on 0.4 nee
 
 The package is a separate repository, published to npm. Before publish, an installing agent puts the `jev-browser-wingman` command on PATH (for example `npm link` in a source checkout). PA never imports the package at runtime.
 
-- The plugin module `pa/src/lib/wingman-plugin.ts` is loaded by path through the package's machine-local config. It injects PA's one TypeSafe client, a read-only browser-session lock check and PA logging. It passes no extra sensitive hosts; the config's `sensitive_hosts` is the single source.
+- The plugin module `pa/src/lib/wingman-plugin.ts` is loaded by path through the package's machine-local config. It provides a read-only browser-session lock check and browser turn-taking (below). It injects no TypeSafe client and no logger: PA's logger writes to stdout, which is the MCP server's protocol. It passes no extra sensitive hosts; the config's `sensitive_hosts` is the single source.
 - Worker environments carry `PA_BROWSER_SESSION_LOCK_CONTEXT`, so the plugin can tell whether the run holding the browser-session lock is the run asking to act.
 - `pa init --provision` adds the wingman MCP entry only when `jev-browser-wingman --version` succeeds; a registration-key collision retries with the existing entry alone.
 
 PA scripts that load package code locate it only through `pa/scripts/wingman_pkg.mjs`. It honours `WINGMAN_PKG_DIR` / `WINGMAN_DIST_DIR` and otherwise resolves the globally installed package. A missing package prints one line naming the env var and exits 3.
+
+## Browser turns
+
+Several conversations use the one shared Chrome at the same time. The rules (rows on the blackboard, `pa/src/lib/browser-turns.ts`):
+
+1. Every caller opens its own Chrome window, so no caller has to come to the front.
+2. A caller never acts on, selects or closes a tab another live caller works in.
+3. Acting (not reading) on one site is one caller at a time, first come first served. The turn is freed when its process ends or after 3 minutes without an action. Search engines (`OPEN_HOSTS` in the plugin) need no turn.
+4. Closing or restarting the shared Chrome is refused while others work in it.
+5. The live screen shows the tab of its own conversation, and follows a window that tab opens (a sign-in popup).
+
+Coordination errors fail open: they never stop browser work. The plugin keeps rules 2 and 3 through `takenTabs` and `turn`; a package that does not call them changes nothing.
+
+| Command | What it does |
+|---|---|
+| `pa browser turn <host> [--wait <seconds>] [--minutes <1-20>]` | Take or wait for the turn on a site; `--minutes` holds it without an action. |
+| `pa browser done <host>` | Give the turn back. |
+| `pa browser fill --service <name> --host <host> [--what <field>]` | Type a saved login into this conversation's tab without printing it. A new site needs `--new-site`. |
+| `pa browser hold` | Keep this conversation's tabs and turns from idling out (the live screen runs it). |
+| `pa browser stop [--force]` | Refused while others use the browser, unless forced. |
+
+A caller is `PA_BUS_ADDRESS`, else `PA_WORKER_RESOURCE`, else the worker CLI's process (the first one above the command or the server that is not a shell, `env`, `timeout`, python or `pa`); CLI rows carry that process. A held turn keeps its process while it lives. A row for a tab Chrome no longer lists blocks neither `ensure` nor `stop`.
+
+A script of your own that drives Chrome directly is bound only by the worker rule in `pa/src/lib/pwa-worker-rules.ts`; nothing enforces it. Member accounts are not taught these commands, because their command guard refuses them.
 
 ## Machine-local config and the mode gate
 

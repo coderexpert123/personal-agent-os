@@ -22,7 +22,7 @@
  */
 
 import { randomBytes } from 'crypto';
-import { exec, spawn } from 'child_process';
+import { exec, execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { existsSync } from 'fs';
 import { mkdir, readFile, unlink, writeFile } from 'fs/promises';
@@ -31,6 +31,7 @@ import { homedir, platform } from 'os';
 import { paHome } from '../paths.js';
 import { areProcessesAlive, findProcessesByCommandLine, getCommandLines, killProcessTree } from '../process-tree.js';
 import { blackboard } from '../blackboard.js';
+import { othersUsingBrowser, TAB } from './browser-turns.js';
 import { logger } from './log.js';
 import type { PaConfig } from '../types.js';
 
@@ -88,6 +89,8 @@ export interface BrowserLauncherDeps {
   listChromeCmdlines?: () => Promise<Array<{ pid: number; cmdline: string }>>;
   /** Defaults to ~/.pa/browser-chrome.pid. */
   pidFilePath?: string;
+  /** Ids of the open targets (GET /json/list); undefined when unreadable. */
+  listTargetIds?: (port: number) => Promise<Set<string> | undefined>;
 }
 
 async function defaultFetchVersion(port: number, timeoutMs: number): Promise<VersionProbe | null> {
@@ -103,15 +106,51 @@ async function defaultFetchVersion(port: number, timeoutMs: number): Promise<Ver
   }
 }
 
+async function defaultListTargetIds(port: number): Promise<Set<string> | undefined> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) });
+    const body = res.ok ? ((await res.json()) as Array<{ id: string }>) : undefined;
+    return Array.isArray(body) ? new Set(body.map((t) => t.id)) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
-/** Default socket-owner resolution via `netstat -ano` — a console app, so
- *  windowsHide:true prevents the window flash. Not a process-tree query (the
- *  Win32_Process snapshot cannot see socket ownership), so it does not go
- *  through process-tree.ts. */
+/** macOS/Linux socket owner via lsof (/usr/sbin is often off a service's PATH). */
+async function lsofOwnerPid(port: number): Promise<number | undefined> {
+  for (const bin of ['lsof', '/usr/sbin/lsof']) {
+    try {
+      const { stdout } = await execFileAsync(bin, ['-nP', '-t', `-iTCP:${port}`, '-sTCP:LISTEN'], { timeout: 10_000 });
+      const pid = parseInt(stdout.trim().split('\n')[0] ?? '', 10);
+      return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+    } catch (err: any) {
+      if (err?.code !== 'ENOENT') return undefined; // lsof exits 1 when nothing listens
+    }
+  }
+  return undefined;
+}
+
+async function defaultCmdline(pid: number): Promise<string> {
+  const found = (await getCommandLines([pid])).get(pid) ?? '';
+  if (found || platform() === 'win32') return found;
+  try {
+    return (await execFileAsync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { timeout: 10_000 })).stdout.trim();
+  } catch {
+    return '';
+  }
+}
+
+/** Default socket-owner resolution: `netstat -ano` on Windows — a console app,
+ *  so windowsHide:true prevents the window flash — and lsof elsewhere. Not a
+ *  process-tree query (the Win32_Process snapshot cannot see socket ownership),
+ *  so it does not go through process-tree.ts. */
 async function defaultCdpOwnerPid(port: number): Promise<number | undefined> {
+  if (platform() !== 'win32') return lsofOwnerPid(port);
   try {
     const { stdout } = await execAsync('netstat -ano -p tcp', { windowsHide: true, timeout: 10_000 });
     for (const line of stdout.split('\n')) {
@@ -137,6 +176,7 @@ interface ResolvedDeps {
   cdpOwnerPid: (port: number) => Promise<number | undefined>;
   listChromeCmdlines: () => Promise<Array<{ pid: number; cmdline: string }>>;
   pidFilePath: string;
+  listTargetIds: (port: number) => Promise<Set<string> | undefined>;
 }
 
 let _testDeps: BrowserLauncherDeps | null = null;
@@ -158,12 +198,13 @@ function resolveDeps(deps?: BrowserLauncherDeps): ResolvedDeps {
         spawn(chromePath, args, { detached: opts.detached, stdio: opts.stdio, windowsHide: opts.windowsHide })),
     fileExists: merged.fileExists ?? existsSync,
     isAlive: merged.isAlive ?? (async (pid) => (await areProcessesAlive([pid])).get(pid) === true),
-    cmdline: merged.cmdline ?? (async (pid) => (await getCommandLines([pid])).get(pid) ?? ''),
+    cmdline: merged.cmdline ?? defaultCmdline,
     killTree: merged.killTree ?? killProcessTree,
     sleep: merged.sleep ?? defaultSleep,
     cdpOwnerPid: merged.cdpOwnerPid ?? defaultCdpOwnerPid,
     listChromeCmdlines: merged.listChromeCmdlines ?? (() => findProcessesByCommandLine('chrome')),
     pidFilePath: merged.pidFilePath ?? join(paHome(), 'browser-chrome.pid'),
+    listTargetIds: merged.listTargetIds ?? defaultListTargetIds,
   };
 }
 
@@ -211,6 +252,8 @@ export interface BrowserChromeHandle {
    *  the port stayed answered by a Chrome stopBrowserChrome does not own).
    *  `mode` then reports the EXISTING mode, not the requested one. */
   modeOverride?: boolean;
+  /** Set with modeOverride when other conversations are working in the browser. */
+  inUseByOthers?: boolean;
 }
 
 interface PidFileRecord {
@@ -359,6 +402,33 @@ async function browserSessionLockHeld(): Promise<boolean> {
   }
 }
 
+/** Others' turn rows count, except a row for a tab the running Chrome no longer lists. */
+async function browserInUseByOthers(d: ResolvedDeps, port: number): Promise<boolean> {
+  try {
+    const others = await othersUsingBrowser();
+    if (others.length === 0) return false;
+    const open = await d.listTargetIds(port);
+    return others.some((r) => !r.resource.startsWith(TAB) || !open || open.has(r.resource.slice(TAB.length)));
+  } catch {
+    return true; // unreadable: treat as in use, like the lock above
+  }
+}
+
+/** For `pa browser stop`: whether others work in the running Chrome. A port
+ *  nobody listens on is used by nobody. The port is the pidfile's, else the
+ *  configured one. */
+export async function browserUsedByOthers(configPort?: number, deps?: BrowserLauncherDeps): Promise<boolean> {
+  const d = resolveDeps(deps);
+  let port: number | undefined;
+  try {
+    port = parsePidFile(await readFile(d.pidFilePath, 'utf8'))?.port;
+  } catch {}
+  port ??= configPort ?? DEFAULT_BROWSER_CDP_PORT;
+  // Slow is not gone: only a port nobody listens on proves there is no Chrome.
+  const gone = (await d.fetchVersion(port, 1500)) === null && (await d.cdpOwnerPid(port)) === undefined;
+  return !gone && browserInUseByOthers(d, port);
+}
+
 function modeFromCmdline(cmdline: string): 'headed' | 'headless' {
   return cmdline.includes('--headless') ? 'headless' : 'headed';
 }
@@ -418,8 +488,11 @@ export async function ensureBrowserChrome(
         modeOverride: true,
       };
     }
-    if (await browserSessionLockHeld()) {
-      logger.warn('browser-launcher', `Chrome on port ${port} is ${runningMode} but ${requestedMode} was requested — browser-session lock held, keeping existing mode`, {
+    const lockHeld = await browserSessionLockHeld();
+    const inUseByOthers = await browserInUseByOthers(d, port);
+    if (lockHeld || inUseByOthers) {
+      const why = lockHeld ? 'browser-session lock held' : 'another conversation is using it';
+      logger.warn('browser-launcher', `Chrome on port ${port} is ${runningMode} but ${requestedMode} was requested — ${why}, keeping existing mode`, {
         port, runningMode, requestedMode, pid,
       });
       return {
@@ -429,6 +502,7 @@ export async function ensureBrowserChrome(
         startedByUs: false,
         mode: runningMode,
         modeOverride: true,
+        ...(inUseByOthers ? { inUseByOthers: true } : {}),
       };
     }
     await stopBrowserChrome(deps);
@@ -576,7 +650,8 @@ export async function ensureBrowserChrome(
  *  1. the pidfile's recorded pid (skipped when dead, or alive but positively
  *     not a debug-port Chrome — a recycled pid),
  *  2. the CDP socket owner, when the record named a dead bootstrapper and the
- *     port still answers,
+ *     port still answers; with no pidfile, the owner of the default port, only
+ *     when its cmdline carries the PA profile marker,
  *  3. ANY chrome.exe whose cmdline carries --user-data-dir=<PA profile> —
  *     WP-A2: foreign/orphaned holders (Playwright MCP's pipe Chromes) have no
  *     pidfile entry but wedge `ensure` by accepting the spawn hand-off; the
@@ -598,14 +673,18 @@ export async function stopBrowserChrome(deps?: BrowserLauncherDeps): Promise<num
 
   const killed: number[] = [];
 
+  const profileDir = rec?.profileDir ?? join(paHome(), 'browser-profile');
+
   // Recycled-pid guard: a live pid whose cmdline positively shows it is NOT a
-  // debug Chrome is not ours to kill. An empty cmdline (dead handle / query
-  // flake) stays killable — the pidfile's authority stands.
-  const tryKill = async (pid: number): Promise<boolean> => {
+  // debug Chrome on the PA profile is not ours to kill. For the pidfile's own
+  // pid an empty cmdline (dead handle / query flake) stays killable — the
+  // pidfile's authority stands; a socket owner needs the proof.
+  const tryKill = async (pid: number, needsProof = false): Promise<boolean> => {
     if (!(await d.isAlive(pid))) return false;
     const cmdline = (await d.cmdline(pid)).trim();
-    if (cmdline && !(cmdline.toLowerCase().includes('chrome') && cmdline.includes('--remote-debugging-port'))) {
-      logger.warn('browser-launcher', `browser-chrome.pid pid ${pid} is alive but not a debug Chrome — skipping kill (recycled pid)`, {
+    const ours = cmdline.toLowerCase().includes('chrome') && cmdline.includes('--remote-debugging-port') && profileMarkerMatches(cmdline, profileDir);
+    if (!ours && (cmdline || needsProof)) {
+      logger.warn('browser-launcher', `pid ${pid} is alive but not a debug Chrome on the PA profile — skipping kill`, {
         pid,
         cmdline: cmdline.slice(0, 200),
       });
@@ -627,10 +706,24 @@ export async function stopBrowserChrome(deps?: BrowserLauncherDeps): Promise<num
     await d.sleep(800); // let the fire-and-forget taskkill actually land
     if (await d.fetchVersion(rec.port, 800)) {
       const owner = await d.cdpOwnerPid(rec.port);
-      if (owner && owner !== rec.pid && (await tryKill(owner))) {
+      if (owner && owner !== rec.pid && (await tryKill(owner, true))) {
         logger.warn('browser-launcher', `CDP port ${rec.port} outlived recorded pid ${rec.pid} — killed socket-owner pid ${owner}`);
         killed.push(owner);
       }
+    }
+  }
+
+  // No pidfile: the default port's owner, and only on proof it drives our profile.
+  if (!rec) {
+    const owner = await d.cdpOwnerPid(DEFAULT_BROWSER_CDP_PORT);
+    if (
+      owner &&
+      (await d.isAlive(owner)) &&
+      profileMarkerMatches((await d.cmdline(owner)).trim(), profileDir)
+    ) {
+      d.killTree(owner);
+      logger.info('browser-launcher', `Stopped browser-session Chrome found on port ${DEFAULT_BROWSER_CDP_PORT} (pid ${owner})`, { pid: owner });
+      killed.push(owner);
     }
   }
 
@@ -639,7 +732,6 @@ export async function stopBrowserChrome(deps?: BrowserLauncherDeps): Promise<num
   // pidfile entry) that wedge `ensure` live here. Re-verify the marker at
   // kill time: the enumeration can come from a ≤300ms-stale snapshot, and a
   // recycled pid must never take the taskkill aimed at the dead Chrome.
-  const profileDir = rec?.profileDir ?? join(paHome(), 'browser-profile');
   for (const pid of await chromePidsOnProfile(profileDir, d)) {
     if (killed.includes(pid)) continue;
     if (!(await d.isAlive(pid))) continue;

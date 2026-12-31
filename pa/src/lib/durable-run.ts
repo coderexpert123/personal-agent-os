@@ -28,6 +28,7 @@ import { EventEmitter } from 'events';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, unlinkSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { paHome } from '../paths.js';
+import { feederScript, openLiveInbox, removeLiveFiles } from './live-inbox.js';
 import type { DurableHostSpec } from './durable-host.js';
 
 /** The files and settings of one durable run, stored on its worker-pids entry. */
@@ -77,6 +78,7 @@ export function durableRunPaths(dispatchId: string): Pick<DurableRun, 'stderrPat
 /** Remove a finished run's side files. The tee file stays (its own pruning). */
 export function removeDurableRunFiles(run: Pick<DurableRun, 'stderrPath' | 'exitPath' | 'promptPath'>): void {
   const base = run.promptPath.replace(/\.prompt$/, '');
+  removeLiveFiles(base);
   for (const p of [run.stderrPath, run.exitPath, run.promptPath, ...['.stdin', '.spec', '.spec.taken', '.started'].map((x) => base + x)]) {
     try { unlinkSync(p); } catch { /* absent */ }
   }
@@ -190,6 +192,9 @@ export interface SpawnDurableArgs {
   stdinPath: string;
   /** Text for the worker's stdin; undefined = no stdin (argv workers). */
   stdinText?: string;
+  /** The worker takes messages while it runs (lib/live-inbox.ts): its input
+   *  stays open and is fed from stdinPath. POSIX only, needs stdinText. */
+  live?: boolean;
   prompt: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
@@ -213,13 +218,16 @@ export function spawnDurable(a: SpawnDurableArgs): ChildProcess {
   };
   try {
     const exitQ = shQuote(a.run.exitPath);
+    const base = a.run.promptPath.replace(/\.prompt$/, '');
+    const live = a.live === true && a.stdinText !== undefined;
+    if (live) openLiveInbox(base);
     const child = spawn(
-      `${a.commandLine}\npa_code=$?\nprintf '%s' "$pa_code" > ${exitQ}.tmp && mv -f ${exitQ}.tmp ${exitQ}\nexit $pa_code`,
+      `${live ? feederScript(base, a.commandLine) : `${a.commandLine}\npa_code=$?`}\nprintf '%s' "$pa_code" > ${exitQ}.tmp && mv -f ${exitQ}.tmp ${exitQ}\nexit $pa_code`,
       {
         cwd: a.cwd,
         shell: true,
         env: a.env,
-        stdio: [a.stdinText !== undefined ? open(a.stdinPath, 'r') : 'ignore', open(a.run.stdoutPath, 'a'), open(a.run.stderrPath, 'a')],
+        stdio: [a.stdinText !== undefined && !live ? open(a.stdinPath, 'r') : 'ignore', open(a.run.stdoutPath, 'a'), open(a.run.stderrPath, 'a')],
         detached: true,
       },
     );

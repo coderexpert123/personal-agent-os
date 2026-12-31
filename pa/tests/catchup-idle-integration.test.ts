@@ -150,6 +150,7 @@ describe('catchup x idle gate integration (phase 2, WP-B)', () => {
         // claude-cli-refresh (2026-12-22): NOT idle-gated, so the spread above misses it, and its
         // default deps spawn the real `claude` CLI and can rebuild the catalog. Same disable.
         'claude-cli-refresh': { enabled: false },
+        'saved-password-scrub': { enabled: false },
       },
     });
     process.env.PA_IDLE_GATE = '1';

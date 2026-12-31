@@ -172,12 +172,33 @@ function sandbox(ask, fill, K) {
       await push(enabled(again), how);
     }
   };
+  // The day a whole text names, as yyyy-mm-dd. Null when it names none, or could be two days (01/05/2027).
+  const NAMES = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+  const dayOf = s => {
+    const text = String(s).toLowerCase().replace(/,/g, ' ').replace(/\s+/g, ' ').trim();
+    let y, m, d, a;
+    const month = word => word === 'sept' ? 9 : NAMES.findIndex(name => name.startsWith(word)) + 1;
+    if (a = /^(\d{4})([-\/.])(\d{1,2})\2(\d{1,2})$/.exec(text)) { y = +a[1]; m = +a[3]; d = +a[4]; }
+    else if (a = /^(\d{1,2})(?:st|nd|rd|th)?[ -]([a-z]{3,9})\.?[ -](\d{4})$/.exec(text)) { d = +a[1]; m = month(a[2]); y = +a[3]; }
+    else if (a = /^([a-z]{3,9})\.? (\d{1,2})(?:st|nd|rd|th)? (\d{4})$/.exec(text)) { m = month(a[1]); d = +a[2]; y = +a[3]; }
+    else if (a = /^(\d{1,2})([-\/.])(\d{1,2})\2(\d{4})$/.exec(text)) {
+      const p = +a[1], q = +a[3];
+      if (p <= 12 && q <= 12 && p !== q) return null;
+      y = +a[4]; if (p > 12) { d = p; m = q; } else { m = p; d = q; }
+    } else return null;
+    const last = [31, y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+    if (!last || d < 1 || d > last) return null;
+    const two = n => String(n).padStart(2, '0');
+    return String(y).padStart(4, '0') + '-' + two(m) + '-' + two(d);
+  };
   // Did a field take the text? It may write it its own way (capitals, currency, spaces, a date in another order), but nothing may be missing.
   const plain = s => s.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Extended_Pictographic}.\-+@/:_=*]/gu, '');
   const took = (value, want) => {
     const v = plain(value), w = plain(want), digits = s => s.replace(/\D/g, '');
     const groups = s => (s.match(/\d+/g) || []).map(Number).sort((a, b) => a - b).join();
     if (!want.trim()) return !value.trim();
+    const held = dayOf(value), asked = dayOf(want);
+    if (held && asked) return held === asked; // day and month changed about is another day
     if (!w) return value.includes(want.trim());
     if (/\d,\d{1,2}\s*$/.test(want) && !/[.,]\d{1,2}\D*$/.test(value)) return false; // a decimal comma was lost
     if (/^-?\d*\.?\d+$/.test(w)) {

@@ -24,6 +24,12 @@ final class LiveText {
     return flat.length() <= max ? flat : flat.substring(0, max - 1).trim() + "\u2026";
   }
 
+  /** Like clip, but the end is kept: in what was read aloud, the sentence being spoken is the last. */
+  static String tail(String text, int max) {
+    String flat = text == null ? "" : text.replaceAll("\\s+", " ").trim();
+    return flat.length() <= max ? flat : "\u2026" + flat.substring(flat.length() - max + 1).trim();
+  }
+
   /** A reply on the screen. A question is never cut: what would be pressed may stand anywhere in it. */
   static String shown(String text, boolean asks) {
     return clip(text, asks ? Integer.MAX_VALUE : MOST);

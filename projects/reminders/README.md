@@ -12,7 +12,7 @@ The reminders system manages due reminders stored in `~/.pa/reminders.json` and 
 2. **`process_reminders.py`**: Evaluates due items against the current timestamp. A due reminder is written to the in-flight journal first and then removed from `reminders.json` (see Claim Semantics). Plain reminders are delivered by `pa notify --subject Reminder --body <text> --dedup-key reminder-<id or due_at>` (`send_reminder_card`; 60 s timeout, a non-zero exit or timeout is a failed send and follows the retry/DLQ path). `--topic-thread <chat_id>_<thread_id>` is passed only when both are set; `voice-inbox` or no thread (or no chat_id) goes to the default alerts conversation. No bot token is read. The card door carries no Done / 1 h / Tomorrow keyboard (2026-11-17). Resume-action reminders only write the pending-resume record (no dispatch notice); if that append fails they fall back to the plain card. A failed send does not block the rest of the batch.
 3. **Scheduler Integration**: Polled every minute by the `reminders` lane of `pa catchup --loop`. An older install may also run the legacy `PA-Catchup-Reminders` task (`pa catchup --topic reminders`); retire it through `docs/catchup-watchdog.md`, "Retiring the legacy reminders task".
 4. **Store claim lock**: every read-modify-write of `~/.pa/reminders.json` runs under `reminders_store_lock` (`add_reminder.py`), a sibling `reminders.json.lock` created exclusively and treated as abandoned after 60 s, and only when the recorded holder PID is confirmed dead (an unreadable PID falls back to a 900 s hard ceiling). `process_reminders.py` holds it only while it partitions due reminders and writes the rest back, never while sending, so concurrent processors deliver each due reminder exactly once.
-5. **At-most-once for resume-action reminders (2026-11-09)**: the claim writes `_claim_pid`/`_claimed_at` and, for a `resume_action`, `_action_started` into `reminders-inflight.json` BEFORE the action runs. A tick leaves a journal entry alone while its claimer is alive (<600 s), so overlapping ticks never re-fire it. The entry leaves the journal right after the resume is queued. A dead claimer's entry with `_action_started` is NOT requeued: it is parked in `reminders-dlq.json` with a loud `NOT resent` warning (trips `reminders-liveness`); re-arm it by hand. A claim that never reached the action (queue-append failure) clears the mark, so it is retried instead of parked. `_owner_in_progress` is bounded to 600 s in both directions, so a reused PID or a stepped clock delays a requeue by at most 600 s. Plain reminders stay at-least-once. Tests: `tests/test_fire_at_most_once.py`.
+5. **At-most-once for resume-action reminders (2026-11-09)**: the claim writes `_claim_pid`/`_claimed_at` and, for a `resume_action`, `_action_started` into `reminders-inflight.json` BEFORE the action runs. A tick leaves a journal entry alone while its claimer is alive (<600 s), so overlapping ticks never re-fire it. The entry leaves the journal right after the resume is queued. A dead claimer's entry with `_action_started` is NOT requeued: it is parked in `reminders-dlq.json` with a loud `NOT resent` warning (trips `reminders-liveness`). When its turn never started, `condition_resume.py recover-stalled` sets a new timer. A claim that never reached the action (queue-append failure) clears the mark, so it is retried instead of parked. `_owner_in_progress` is bounded to 600 s in both directions, so a reused PID or a stepped clock delays a requeue by at most 600 s. Plain reminders stay at-least-once. Tests: `tests/test_fire_at_most_once.py`.
 
 ## Claim Semantics
 
@@ -58,6 +58,22 @@ stays the worker-facing text — both are stored). Validated identically to the 
 `--trigger-summary`. `condition_resume.py arm` derives it automatically (`--title` >
 `--short` > "Automatic follow-up - <humanized label>") and stores it on the arm state, so
 every rearm mints the SAME value.
+
+### Restart checks whose run stopped
+```bash
+python projects/reminders/condition_resume.py recover-stalled
+```
+The `condition-resume-watch` maintenance job runs this every 5 minutes; the last printed line is a JSON report. A given-up check stays in that report until `recover-stalled --told <id>`. Rules: `docs/maintenance-jobs.md`, `conditionResumeWatchJob`. Every command that changes a check takes a lock on its state file.
+
+**Checks run by hand, and questions.** `check` notes the app turn it runs in (tasks whose `worker_dispatch_id` is `PA_WORKER_DISPATCH_ID`), so a check the operator asks for in any words, in any conversation, is known.
+
+- **Looking changes nothing.** `check` from any turn moves no timer. Only the check's own run, which includes the operator's Retry, takes the place of a pending recovery timer. A recovery that waited behind it is told to do nothing.
+- **While such a turn works, the sweep waits**, for a turn in another conversation at most a day after its last sign of life.
+- **A question holds a check** when the check's own run asked it, or when a turn named it with `rearm --after-answer`, which `check` prints for a turn the operator started. Any other question changes nothing, because nobody can tell from outside what it is about. The command needs an open question and uses up no attempt.
+- **A held check has no timer.** Its conversation reads Scheduled, and the days do not count toward the 8 days. When the question is closed and nobody goes on, `recover-stalled` looks after the check again.
+- **In the history** the command writes a `rearmed` entry with `held`: no timer was set. It lets a run close, also the run that asked, until the next `check` after the answer turns it into `waited`.
+- **A timer gone before its time** is set again for the same time. That is no failure and starts no 8 days.
+- **A recovery is saved before its timer is set**, so a crash in between keeps the warning to repeat nothing.
 
 ### Process due reminders
 ```bash

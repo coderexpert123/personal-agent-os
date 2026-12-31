@@ -90,6 +90,7 @@ public final class PhoneControlTest {
         && "none".equals(h.liveBeat("live-8", 6)));
 
     line();
+    pauses();
 
     Path main = Paths.get("app", "src", "main");
     String manifest = read(main.resolve("AndroidManifest.xml"));
@@ -154,7 +155,7 @@ public final class PhoneControlTest {
     check("live mode's own work is told before every request", src.contains("SESSION.liveBusy(LiveModeService.busyForPerson());"));
     check("start needs the overlay permission", src.contains("Settings.canDrawOverlays(context)"));
 
-    int read = src.indexOf("private void read(String sid)");
+    int read = src.indexOf("private void read(String sid");
     String body = read < 0 ? "" : src.substring(read, src.indexOf("private void reply", read));
     check("the screen is read only in an active session",
         body.indexOf("ACTIVE.equals(status)") > 0
@@ -257,6 +258,135 @@ public final class PhoneControlTest {
     g.start("b", 2);
     check("live mode under the holder goes on while others ask", "active".equals(g.liveBeat("live-1", 3)) && "a".equals(g.host(3)));
     check("only the holder's own live mode is its to end", g.heldByOther("b", 3) && !g.heldByOther("a", 3));
+  }
+
+  /** The person's pause (31 Dec 2026). */
+  private static void pauses() {
+    final long lease = PhoneControlSession.LEASE_MS;
+
+    PhoneControlSession s = paused();
+    check("a second pause tap does nothing", !s.pause(2001) && s.paused(2001));
+    check("the holder is told paused", "paused".equals(s.beat("a", 3000)) && "paused".equals(s.status("a", 3000))
+        && "paused".equals(s.start("a", 3000)) && "paused".equals(s.queue("a", 3000)) && "paused".equals(s.looked("a", 3000)));
+    check("others are busy, wait or are none", "busy".equals(s.start("b", 3000)) && "waiting-1".equals(s.queue("b", 3000))
+        && "none".equals(s.beat("b", 3000)) && "none".equals(s.status("b", 3000)));
+    check("the paused banner stays and never says waiting", s.bannerShown(3000) && !s.waiting(602000));
+    check("the seconds paused", "60".equals(s.pausedFor("a", 62000)) && "none".equals(s.pausedFor("b", 62000)));
+    check("the holder is the host", "a".equals(s.host(3000)));
+
+    check("go on works once", s.goOn(62000) && !s.goOn(62001) && !s.paused(62001));
+    check("after it a beat is active", "active".equals(s.beat("a", 62001)));
+    check("but the screen has to be looked at first", "look-first".equals(s.said("active", "a", false))
+        && "active".equals(s.said("active", "a", true)) && "paused".equals(s.said("paused", "a", false)));
+    check("once looked, active again", "looked".equals(s.looked("a", 70000)) && "active".equals(s.said("active", "a", false))
+        && "60".equals(s.pausedFor("a", 70000)));
+    check("the ordinary lease is back", s.bannerDue(182000) && !s.bannerDue(183000));
+
+    s = new PhoneControlSession();
+    s.start("a", 1000);
+    s.pause(2000);
+    s.goOn(12000);
+    s.pause(20000);
+    check("a second pause adds up", "15".equals(s.pausedFor("a", 25000)));
+
+    s = paused();
+    check("still paused just before 30 minutes", "paused".equals(s.status("a", 1801999)));
+    check("then the pause is over", "pause-over".equals(s.status("a", 1802000)) && !s.bannerDue(1802000) && !s.goOn(1802000));
+    check("and stays over", "pause-over".equals(s.start("a", 1802001)) && "pause-over".equals(s.queue("a", 1802001))
+        && "pause-over".equals(s.beat("a", 1802001)) && "pause-over".equals(s.liveStart("a", "l1", 1802001))
+        && "pause-over".equals(s.pausedFor("a", 1802001)));
+    check("a new request starts", "active".equals(s.start("b", 1802002)));
+    s.end("a");
+    check("the end of the old one changes nothing", "active".equals(s.status("b", 1802003)));
+    check("goOn is checked against the time even when nothing else was", !paused().goOn(1802000));
+
+    s = paused();
+    check("another waits", "waiting-1".equals(s.queue("b", 3000)));
+    s.stopByPerson();
+    check("Stop ends the pause for all", "stopped".equals(s.status("a", 4000)) && "stopped".equals(s.start("a", 4000))
+        && "stopped".equals(s.start("b", 4000)) && !s.goOn(4000) && !s.bannerDue(4000) && !s.paused(4000));
+    check("a new one starts after Stop", "active".equals(s.start("c", 4000)));
+
+    s = paused();
+    s.end("a");
+    check("the pause outlives the end", "none".equals(s.status("a", 3000)) && s.bannerShown(3000) && s.paused(3000)
+        && s.host(3000).isEmpty());
+    check("and the next one waits", "busy".equals(s.start("b", 3000)) && "waiting-1".equals(s.queue("b", 3000))
+        && "busy".equals(s.liveStart("", "l1", 3000)));
+    check("go on then frees the phone", s.goOn(4000) && !s.bannerDue(4000));
+    check("for the line", "active".equals(s.queue("b", 4001)) && "0".equals(s.pausedFor("b", 4001)));
+    s = paused();
+    s.stopByPerson();
+    s.start("c", 4000);
+    s.pause(5000);
+    s.end("c");
+    check("a stopped host hears stopped, also in a pause", "stopped".equals(s.liveStart("a", "l1", 5001)));
+    s = paused();
+    s.end("a");
+    s.stopByPerson();
+    check("Stop never remembers the holder that ended", "none".equals(s.status("(nobody)", 3001)));
+
+    s = live();
+    check("live mode alone pauses without a banner", !s.bannerShown(3000) && "paused".equals(s.liveBeat("l1", 3000))
+        && s.host(3000).isEmpty());
+    check("a new id of live mode is told paused", "paused".equals(s.liveStart("", "l2", 3000))
+        && "paused".equals(s.liveBeat("l1", 3000)));
+    check("an assistant waits for it", "busy".equals(s.start("a", 3000)) && "waiting-1".equals(s.queue("a", 3000)));
+    check("live mode goes on without looking", s.goOn(4000) && "active".equals(s.liveBeat("l1", 4001))
+        && "active".equals(s.said("active", "l1", false)));
+    s = live();
+    s.liveEnd("l1");
+    check("live mode's end ends its pause", "active".equals(s.start("a", 3000)));
+    check("its pause runs out too", "pause-over".equals(live().liveBeat("l1", 1802000)));
+
+    s = hosted();
+    check("live mode under an assistant is told paused", "paused".equals(s.liveBeat("l1", 3000))
+        && "paused".equals(s.beat("a", 3000)) && "paused".equals(s.liveStart("a", "l2", 3000)));
+    s.liveEnd("l1");
+    check("its end leaves the pause", "paused".equals(s.beat("a", 3000)));
+    s = hosted();
+    s.end("a");
+    check("the assistant's end takes it along", "none".equals(s.liveBeat("l1", 3000)));
+    s = hosted();
+    check("both are over after 30 minutes", "pause-over".equals(s.status("a", 1802000))
+        && "pause-over".equals(s.liveBeat("l1", 1802000)));
+
+    s = new PhoneControlSession();
+    check("nothing runs: no pause", !s.pause(1000) && !s.goOn(1000) && !s.paused(1000));
+    s.start("a", 0);
+    check("nor after the lease lapsed", !s.pause(lease));
+
+    s = new PhoneControlSession();
+    s.lostInPause("a");
+    check("a pause lost with the app is over", "pause-over".equals(s.start("a", 1)) && "pause-over".equals(s.queue("a", 1))
+        && "pause-over".equals(s.beat("a", 1)) && "pause-over".equals(s.status("a", 1)));
+    check("others start", "active".equals(s.start("b", 1)));
+  }
+
+  /** The assistant "a" started at 1000 and was paused at 2000. */
+  private static PhoneControlSession paused() {
+    PhoneControlSession s = new PhoneControlSession();
+    check("a session starts", "active".equals(s.start("a", 1000)));
+    check("and pauses", s.pause(2000));
+    return s;
+  }
+
+  /** Live mode's own session "l1", paused at 2000. */
+  private static PhoneControlSession live() {
+    PhoneControlSession s = new PhoneControlSession();
+    s.liveBusy(false);
+    check("live mode starts", "active".equals(s.liveStart("", "l1", 1000)));
+    check("and pauses", s.pause(2000));
+    return s;
+  }
+
+  /** Live mode "l1" under the assistant "a", paused at 2000. */
+  private static PhoneControlSession hosted() {
+    PhoneControlSession s = new PhoneControlSession();
+    s.start("a", 1000);
+    s.liveStart("a", "l1", 1000);
+    s.pause(2000);
+    return s;
   }
 
   private static String read(Path p) {

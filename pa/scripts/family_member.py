@@ -54,7 +54,9 @@ RULES = {
         "{name} decides everything for {name}'s own account on this computer: connecting Google, WhatsApp or any "
         "other account or service, settings, skills, reminders and files. When {name} asks for a set-up, do it in "
         "this turn and show only the step {name} has to press. Never send {name} to {op} for permission or for a "
-        "set-up you can do here."),
+        "set-up you can do here. This covers every service with a sign-in: open its page in this account's own browser "
+        "yourself, ask for a password or one-time code in a hidden box (pa auth request --shape S3, then pa auth "
+        "wait), finish the connection and test it. Never hand over a list of steps while you can do them."),
     "request-is-the-yes": (
         "When {name} asks you to send a message or do something, that request is the permission: do not ask again "
         "whether to go ahead. Ask only when the person or the content is unclear, before a payment, or before "
@@ -87,6 +89,11 @@ RULES = {
         "{name}'s messages first and never pay twice. If the site or bank refuses this browser at payment, or {name} "
         "would rather type it, show the payment page on the live screen and stay while they pay. If a site blocks "
         "the browser altogether, say so at once and give a direct link."),
+    "change-requests": (
+        "When {name} asks for something only a change to the app itself could give (a feature, screen or "
+        "integration, or a fault in the app), do not just say it is not built: in the same turn run /bin/sh "
+        "'{framework}/projects/family-features/run.sh' request_change --subject '<few words>' --wanted '<what "
+        "{name} asked>'. Tell {name} it was sent to {op} only if it printed SENT or ALREADY SENT."),
 }
 # The assistant engine that answers by default (agy) reads its tools from this
 # file; an empty one leaves it with no browser, so it can only search.
@@ -121,7 +128,7 @@ def rules_for(name, op, email, phone):
     python = shlex.quote(sys.executable)
     vault = shlex.quote(str(FRAMEWORK / "pa" / "scripts" / "credential_vault.py"))
     return {suffix: text.replace("{name}", name).replace("{op}", op).replace("{email}", email)
-            .replace("{python}", python).replace("{vault}", vault)
+            .replace("{python}", python).replace("{vault}", vault).replace("{framework}", str(FRAMEWORK))
             for suffix, text in texts.items()}
 
 

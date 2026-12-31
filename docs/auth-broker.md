@@ -3,14 +3,15 @@
 > Audience: anyone wiring a new provider into the phone-approval path, or debugging why a
 > worker is stuck waiting on authorization.
 
-The auth broker is a generalized phone-approval path for any tool a worker runs that
-needs a human step — a URL to open, a code to type, a key to supply, a yes/no to
-answer. One path serves every provider, instead of per-tool ad-hoc asks in chat.
+The auth broker is the phone-approval path for any tool needing a human step: a URL to open, a code to type, a key to supply, a yes/no to
+answer. One path serves every provider.
 
-A worker (or a human, via the bot) runs `pa auth request`, waits on `pa auth wait`,
+A worker or a human runs `pa auth request`, waits on `pa auth wait`,
 and resumes the blocked tool with the returned value.
-Phase A ships the CLI, the broker's own on-disk store, a callback endpoint for OAuth
+Phase A ships the CLI, its on-disk store, a callback endpoint for OAuth
 code flows, the Telegram fallback, and a maintenance job that reaps answered secrets.
+
+Unattended, a signed-out tool goes to the assistant before any card: `docs/assistant-signin.md`.
 
 Phase B adds `pa auth relogin`, a driver that runs a worker CLI's own login command
 and bridges its exchange to the broker (see "CLI re-login" below). It resolves provider

@@ -598,3 +598,67 @@ def test_p12c_an_ordinary_batched_turn_stores_the_anchor_next(tmp_path, monkeypa
     assert tg._state(db_path, tg.MEMBER) == "done"
     assert tg._newest_payload(db_path, tg.MEMBER, "task.completed")["answered_in"] == CALLER
     assert _next_action(db_path) == NEXT_TEXT
+
+
+# ---------------------------------------------------------------------------
+# P13 — live delivery (2026-12-31): the caller's own run read the message
+# while it worked, and closes before the marker that joins the two landed
+# ---------------------------------------------------------------------------
+
+def _sent_live(db_path, task_id):
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute("UPDATE followups SET live_json = ? WHERE task_id = ?",
+                     ('{"dispatch":"d1","uuid":"u","at":"2026-12-31T00:00:00.000Z"}', task_id))
+    conn.close()
+
+
+def _stamp(db_path, task_id, dispatch_id):
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute("UPDATE tasks SET worker_dispatch_id = ? WHERE task_id = ?", (dispatch_id, task_id))
+    conn.close()
+
+
+@pytest.mark.parametrize("state, dispatch, followup_state", [
+    ("received", None, "redirecting"),
+    ("running", "d1", "redirecting"),
+    ("running", "d1", "picked_up"),
+])
+def test_p13_a_message_the_same_run_read_closes_with_the_reply(
+        tmp_path, monkeypatch, state, dispatch, followup_state):
+    db_path = _seed_caller(tmp_path, monkeypatch)
+    _seed_parked(db_path, state=state, followup_state=followup_state)
+    _stamp(db_path, CALLER, "d1")
+    _stamp(db_path, B, dispatch)
+    _sent_live(db_path, B)
+
+    proc = _complete(tmp_path, "--covers", B)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert tg._state(db_path, B) == "done"
+    assert tg._newest_payload(db_path, B, "task.completed")["answered_in"] == CALLER
+
+
+@pytest.mark.parametrize("state, dispatch, followup_state", [
+    ("received", None, "redirecting"),
+    ("running", "d1", "picked_up"),
+])
+def test_p13c_a_message_that_was_never_sent_live_is_refused_as_before(
+        tmp_path, monkeypatch, state, dispatch, followup_state):
+    db_path = _seed_caller(tmp_path, monkeypatch)
+    _seed_parked(db_path, state=state, followup_state=followup_state)
+    _stamp(db_path, CALLER, "d1")
+    _stamp(db_path, B, dispatch)
+
+    proc = _complete(tmp_path, "--covers", B)
+    _assert_named_and_untouched(db_path, proc, B, state)
+
+
+def test_p13b_a_message_another_run_works_on_is_not_covered(tmp_path, monkeypatch):
+    db_path = _seed_caller(tmp_path, monkeypatch)
+    _seed_parked(db_path, state="running", followup_state="picked_up")
+    _stamp(db_path, CALLER, "d1")
+    _stamp(db_path, B, "d2")
+
+    proc = _complete(tmp_path, "--covers", B)
+    _assert_named_and_untouched(db_path, proc, B, "running")

@@ -21,7 +21,8 @@ import java.util.UUID;
 /**
  * The voice of a hands-free session ("Hey buddy"): the phone reads replies, questions and what went wrong aloud.
  * One for the app, as the engine takes a moment to start: WakeService opens it so the first answer is not late.
- * While it speaks, and a moment after, busy() is true, and nobody listens to the microphone.
+ * While it speaks, and a moment after, busy() is true. A person who speaks over it makes it wait (hold): it goes on from there
+ * (goOn) or is dropped (stop), whatever their words turn out to be (LiveCutIn).
  *
  * The voice comes from the server, sentence by sentence (LiveVoiceStream decides what from where); the phone's own
  * engine says it when the server is late or fails, so it is never silent.
@@ -82,6 +83,20 @@ final class LiveVoice {
   private static final long REOPEN_MS = 10_000;
   /** An engine that never says it is done does not deafen the phone for ever. */
   private long giveUpAt;
+  /** Since when it waits for a person who speaks over it; -1 when it does not. */
+  private long heldAt = -1;
+  /** Never longer than this: then the rest is dropped. */
+  private static final long HELD_MS = 15_000;
+  /** What the phone's own engine had not said when it was held. */
+  private final List<String> kept = new ArrayList<String>();
+  private boolean low;
+  private double loud;
+  /** Something played on the phone when this run began. */
+  private boolean music;
+  /** The sentences begun lately, and when. */
+  private final List<String> said = new ArrayList<String>();
+  private final List<Long> saidAt = new ArrayList<Long>();
+  private static final long SAID_MS = 20_000;
 
   private LiveVoice(Context context) {
     app = context;
@@ -100,7 +115,9 @@ final class LiveVoice {
     });
     engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
       @Override
-      public void onStart(String id) {}
+      public void onStart(String id) {
+        starts(id);
+      }
 
       @Override
       public void onDone(String id) {
@@ -127,6 +144,8 @@ final class LiveVoice {
       early.clear();
       return;
     }
+    // goOn() says them.
+    if (heldAt >= 0) return;
     int set = engine.setLanguage(new Locale("en", "IN"));
     if (set == TextToSpeech.LANG_MISSING_DATA || set == TextToSpeech.LANG_NOT_SUPPORTED) engine.setLanguage(Locale.getDefault());
     List<String> now = new ArrayList<String>(early);
@@ -158,17 +177,17 @@ final class LiveVoice {
   }
 
   /** The phone's own engine. */
-  private void speak(String said, boolean car) {
+  private void speak(String words, boolean car) {
     engine.setAudioAttributes(attributes(car));
     String id = "buddy-" + (++ids);
-    open.put(id, said);
+    open.put(id, words);
     // Its own time: what the server's voice took before is not taken from it.
     engineAt = SystemClock.elapsedRealtime();
-    giveUpAt = Math.max(giveUpAt, engineAt) + 100L * said.length();
-    if (engine.speak(said, TextToSpeech.QUEUE_ADD, null, id) == TextToSpeech.SUCCESS) return;
+    giveUpAt = Math.max(giveUpAt, engineAt) + 100L * words.length();
+    if (engine.speak(words, TextToSpeech.QUEUE_ADD, null, id) == TextToSpeech.SUCCESS) return;
     done(id);
     if (!reopen()) return;
-    early.add(said);
+    early.add(words);
     earlyCar = car;
   }
 
@@ -192,12 +211,22 @@ final class LiveVoice {
     if (reopen()) earlyCar = car;
   }
 
+  /** The engine reached it: only now is it what is being read. All of a reply is queued at once, so not at speak(). */
+  private synchronized void starts(String id) {
+    String words = open.get(id);
+    if (words != null) begun(words);
+  }
+
   private synchronized void done(String id) {
     open.remove(id);
   }
 
   private void quiet() {
-    doneAt = SystemClock.elapsedRealtime();
+    // Held, it has been silent since then.
+    doneAt = heldAt >= 0 ? heldAt : SystemClock.elapsedRealtime();
+    heldAt = -1;
+    low = false;
+    kept.clear();
     giveUpAt = 0;
     if (focus != null) audio.abandonAudioFocusRequest(focus);
     focus = null;
@@ -210,9 +239,105 @@ final class LiveVoice {
     return run != null || now - doneAt < AFTER_MS;
   }
 
+  /** Sound comes out, or is about to, or has only just ended: false while it waits for a person who speaks. */
+  synchronized boolean speaks() {
+    return busy() && heldAt < 0;
+  }
+
+  synchronized boolean held() {
+    return heldAt >= 0;
+  }
+
+  /** The person speaks over it: silent at once, and what is left is kept. False when there is nothing to hold. */
+  synchronized boolean hold() {
+    if (run == null || heldAt >= 0) return false;
+    long now = SystemClock.elapsedRealtime();
+    heldAt = now;
+    if (run.track != null) run.track.pause();
+    if (!open.isEmpty()) {
+      kept.addAll(open.values());
+      open.clear();
+      engine.stop();
+    }
+    // From here on nobody waits for its sound.
+    LiveVoiceStream.Part part = queue.head();
+    if (part != null) queue.waiting(part, false, now);
+    Log.i(TAG, "wake: voice held");
+    return true;
+  }
+
+  /** It was not for the phone: it reads on from where it stopped; the phone's own engine says its sentence again. */
+  synchronized void goOn() {
+    if (heldAt < 0) return;
+    long now = SystemClock.elapsedRealtime();
+    Log.i(TAG, "wake: voice goes on after " + (now - heldAt) + " ms");
+    heldAt = -1;
+    low(false);
+    if (run == null) return;
+    giveUpAt = Math.max(giveUpAt, now + 10_000);
+    run.playedAt = run.movedAt = now;
+    if (run.track != null) run.track.play();
+    List<String> again = new ArrayList<String>(kept);
+    kept.clear();
+    if (ready == null) {
+      early.addAll(0, again);
+      earlyCar = run.car;
+    } else if (ready) {
+      again.addAll(early);
+      early.clear();
+      for (String words : again) speak(words, run.car);
+    }
+  }
+
+  /** Somebody may be speaking: quieter, so that they are heard. The phone's own engine cannot do that in the middle of a sentence. */
+  synchronized void low(boolean on) {
+    low = on;
+    if (run != null && run.track != null) run.track.setVolume(on ? LiveCutIn.LOW_VOLUME : 1f);
+  }
+
+  /** How loud it is around now, at the full volume of the phone; -1 when the phone's own engine speaks, which does not tell. */
+  synchronized double loud() {
+    // Just after the end the room still has the last of it.
+    if (run == null) return loud;
+    if (!open.isEmpty()) return loud = -1;
+    return loud = run.track == null ? 0 : run.given.around(run.head) * (low ? LiveCutIn.LOW_VOLUME : 1);
+  }
+
+  /** Something played when it began to speak: the person may mean that. */
+  synchronized boolean overMusic() {
+    return music;
+  }
+
+  /** What it has read aloud lately, the sentence it is at included. */
+  synchronized String said() {
+    StringBuilder all = new StringBuilder();
+    long now = SystemClock.elapsedRealtime();
+    for (int i = 0; i < said.size(); i++) {
+      if (i + 1 < said.size() && now - saidAt.get(i + 1) > SAID_MS) continue;
+      if (all.length() > 0) all.append(' ');
+      all.append(said.get(i));
+    }
+    return all.toString();
+  }
+
+  /** The sentence it is at. */
+  synchronized String at() {
+    return said.isEmpty() ? "" : said.get(said.size() - 1);
+  }
+
+  private void begun(String sentence) {
+    said.add(sentence);
+    saidAt.add(SystemClock.elapsedRealtime());
+    while (said.size() > 12) {
+      said.remove(0);
+      saidAt.remove(0);
+    }
+  }
+
   /** The person ended it: not one word more. */
   synchronized void stop() {
     early.clear();
+    kept.clear();
     engine.stop();
     open.clear();
     queue.stop();
@@ -247,6 +372,8 @@ final class LiveVoice {
     /** When the speaker last moved, or had nothing to move for. */
     long playedAt;
     boolean heard;
+    /** How loud what the track was given is. */
+    LiveLoudness given = new LiveLoudness();
 
     Run(boolean car, long began) {
       this.car = car;
@@ -284,12 +411,15 @@ final class LiveVoice {
                 AudioTrack.getMinBufferSize(LiveVoiceStream.RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)))
             .build();
         track.play();
+        if (low) track.setVolume(LiveCutIn.LOW_VOLUME);
+        given = new LiveLoudness();
         written = sound = head = 0;
         playedAt = SystemClock.elapsedRealtime();
       }
       int took = track.write(bytes, 0, bytes.length, AudioTrack.WRITE_NON_BLOCKING);
       if (took < 0) throw new IllegalStateException("write " + took);
       written += took / 2;
+      given.add(bytes, took);
       return took;
     }
 
@@ -314,6 +444,9 @@ final class LiveVoice {
   }
 
   private void start(boolean car, long now) {
+    music = audio.isMusicActive();
+    said.clear();
+    saidAt.clear();
     focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK).setAudioAttributes(attributes(car)).build();
     audio.requestAudioFocus(focus);
     final Run started = new Run(car, now);
@@ -385,6 +518,17 @@ final class LiveVoice {
   private boolean step(Run mine) {
     if (mine.over) return false;
     long now = SystemClock.elapsedRealtime();
+    if (heldAt >= 0) {
+      if (now - heldAt > HELD_MS) {
+        Log.i(TAG, "wake: voice held too long, the rest is dropped");
+        stop();
+        return false;
+      }
+      // Nothing is late, stuck or given up while the person speaks.
+      giveUpAt = Math.max(giveUpAt, now + 10_000);
+      mine.playedAt = mine.movedAt = engineAt = now;
+      return true;
+    }
     if (now > giveUpAt) {
       stop();
       return false;
@@ -419,6 +563,7 @@ final class LiveVoice {
       if (mine.part != part) {
         mine.part = part;
         mine.from = 0;
+        begun(part.text);
       }
       boolean enough = queue.enough(part, mine.from, !mine.drained(), mine.sound > 0);
       queue.waiting(part, !enough && mine.drained(), now);

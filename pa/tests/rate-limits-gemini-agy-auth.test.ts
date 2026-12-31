@@ -3,7 +3,7 @@ import './test-env-guard.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { classifyGeminiError } from '../src/rate-limits-gemini.js';
+import { agySigninEvidence, classifyGeminiError } from '../src/rate-limits-gemini.js';
 import { isRateLimited } from '../src/workers.js';
 
 // ---------------------------------------------------------------------------
@@ -121,4 +121,9 @@ describe('isRateLimited gate seam — Rule A reachability', () => {
     const result = isRateLimited(agyLike, { output: AGY_OAUTH_EXPIRY_SPECIMEN, error: '', exitCode: 1, success: false });
     assert.equal(result.hit, false, 'agy output text must NOT trigger the rate-limit gate');
   });
+});
+
+it('agy 1.6 on a Mac says it is signed out without a link', () => {
+  assert.equal(agySigninEvidence("Error: authentication required. Run 'agy login' or 'agy' to log in, then retry.\nerror: authentication failed or timed out"), 'rejected');
+  assert.equal(agySigninEvidence('the docs say: authentication required'), null);
 });

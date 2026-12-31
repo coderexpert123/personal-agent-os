@@ -13,19 +13,24 @@ it down at the end.
             phone keeps the line. "session": "waiting" with your place means: run
             begin again with the same --request, soon, to keep the place (the yes is
             not used up, but is still good for 30 minutes only); end gives it up.
+            --signin claude|agy|codex in place of --request: your own sign-in, handed to
+            you by pa, needs no question (docs/assistant-signin.md).
    * live   --task T [--say "the operator's words"] [--wait SECONDS (default 90, max 240)]
-            FIRST CHOICE for any phone request: the phone app's own live mode
-            does the job, listening and looking at the screen itself. With --say it
+            ALWAYS FIRST: give the whole request to live mode with --say, with the
+            facts it needs (link, names), then check with `screen`. The phone app's own
+            live mode does the job, listening and looking at the screen itself. --say
             sends the operator's words (UTF-8 fine) and starts live mode when it is
             off; then waits until it is asking, listening (two polls after 4 s), or
             off, or the wait runs out. Check the result with `screen`; answer an
             asking question with --say only if the operator's yes covers it.
             Works over both links: the direct link (adb) and the app's own link
-            when adb is down. Use `do` (Jev) only when live mode cannot finish it.
+            when adb is down. Use `do` (Jev) only when live mode could not finish it:
+            do is refused until live mode has been given something in this session
+            (or the phone app is too old for live mode), unless --not-live says why.
   3. screen --task T                       what is on screen as text; a picture only where
                                          there is no usable text (--only both for both)
-     Every move goes through Jev (operator, 18 Dec 2026): tap, type, swipe and key are
-     refused until a do hands a step back or leaves a final press to you, and they
+     Past live mode, every move goes through Jev (operator, 18 Dec 2026): tap, type,
+     swipe and key are refused until a do hands a step back or leaves a final press to you, and they
      only finish that step; the next do locks them again.
      (tap, type, swipe, key, open and launch take --then auto to
      return the new screen in the same trip: use it, it halves the waiting)
@@ -36,11 +41,13 @@ it down at the end.
      swipe  --task T --from X,Y --to X,Y
      key    --task T --name back|home|enter|tab|delete|recents
      do     --task T --goal "..." --step "open the search box" \
-            --step "type the value named city into the search box" --value "city:where to go=Pune"
+            --step "type the value named city into the search box" --value "city:where to go=Pune" \
+            [--not-live "why live mode cannot do this"]
             (--plain-value instead of --value for a search word: it may be sent out,
             and results that repeat it stay readable)
-            Use this first for every job, in any
-            app: Jev finds each item and acts, all in one call. Name controls as
+            Only after live mode (above): before it, do needs --not-live with the reason
+            (at least 10 characters), each time. In any app Jev finds each item and
+            acts, all in one call. Name controls as
             the app shows them, one action to a step. The goal is the mission and
             the steps are your plan: when a step's control is not on screen, Jev
             makes its own moves toward the goal, any number, never a final press.
@@ -54,6 +61,10 @@ it down at the end.
             then look with screen and send it on with do, or do the step yourself.
   4. end    --task T                       always, also after a failure; turns
                                           live mode off when live was started
+     wait --task T [--wait 240]           when a step ends with "paused" (exit code 4): the
+            operator tapped Pause and is using the phone. It returns at their Go on; run it
+            again while it answers "paused". After a pause only screen, do or live go through,
+            until the screen has been looked at.
 
 Every step re-checks the session on the phone in the same shell call as the
 action, so nothing is touched once the operator pressed Stop, or on a screen
@@ -122,12 +133,23 @@ VISIBLE = ("pa_vis() { dumpsys window windows | awk '/Window #/ { w = $NF } "
            "/isVisible=true/ { if (w ~ /" + BANNER_TITLE + "/) print w }'; }")
 SESSION_SECONDS = 15 * 60
 ANSWER_FRESH_SECONDS = 30 * 60
+SIGNIN_NAMES = {"claude": "Claude", "agy": "Antigravity", "codex": "Codex"}
+SIGNIN_SECONDS = 3 * 3600  # ASSISTANT_SIGNIN_MS in pa/src/lib/auth/assistant-signin.ts
 LEASE_SECONDS = 120
 POLL_SECONDS = 3  # the phone skips a waiting request that has not asked for 15 s
 PURPOSE_MAX = 110  # what the banner can show in two lines
 PROMPT_HEAD = "May I use your phone for a few minutes to "
 PROMPT_TAIL = ("? A red banner with a Stop button shows while I do, and goes away when I finish. "
                "Please keep the phone unlocked and don't touch it until then.")
+# What the phone app answers while the operator has the phone to themselves (PhoneControlSession).
+HELD = ("paused", "look-first", "pause-over")
+PAUSED_ERROR = ("paused: the operator paused this and is using the phone; nothing more is touched. Run wait --task T "
+                "(up to 240 s, may be repeated), then screen before anything else.")
+LOOK_FIRST_ERROR = ("the operator paused this and used the phone themselves; nothing more was touched. Run screen "
+                    "before anything else, then go on with the request from what it shows.")
+PAUSE_OVER_ERROR = ("the pause ended without a go on (after 30 minutes, or the phone app was restarted), so this "
+                    "session is over; ask again if more is needed")
+MOVED = "the move before it was done; "
 KEYS = {"back": 4, "home": 3, "enter": 66, "tab": 61, "delete": 67, "recents": 187}
 
 
@@ -317,7 +339,7 @@ APP_NEVER = {
 }
 
 
-def remote_step(state: dict, op: str, wait: float = 25, **extras: str) -> str:
+def remote_step(state: dict, op: str, wait: float = 25, moved: bool = False, **extras: str) -> str:
     """A step in a session held through the app: Stop and a lock end it as over adb."""
     answer = remote_call(op, state["sid"], wait, **extras)
     if answer is None:
@@ -325,6 +347,8 @@ def remote_step(state: dict, op: str, wait: float = 25, **extras: str) -> str:
     if answer == "stopped":
         close(load_config(), state, "stopped")
         fail("stopped: the operator pressed Stop. The session is closed; do not continue.", 3)
+    if answer in HELD:
+        hold(load_config(), state, answer, moved)
     if answer == "phone-busy":
         lost_phone(state)
     if answer == "locked":
@@ -334,8 +358,9 @@ def remote_step(state: dict, op: str, wait: float = 25, **extras: str) -> str:
     return answer
 
 
-JEV_FIRST = ("every move goes through Jev: do --goal \"<the whole mission>\" with your planned steps; "
-             "tap, type, swipe and key work only to finish a step Jev handed back or left to you")
+# The first move of every session (operator, 31 Dec 2026): what begin answers, and what do says until then.
+LIVE_FIRST = ('give the whole request to live mode: live --task T --say "...", with the facts it needs (link, names), '
+              "then check with screen; use do only when live mode could not finish it")
 APP_ONLY = ("the phone is reached through the app right now (adb is down): everything works, live mode too, except "
             "that a swipe only scrolls what can scroll by itself, and drag, pinch, tab and delete need adb")
 
@@ -349,12 +374,15 @@ def phone_sh(config: dict, serial: str, script: str) -> str:
     return run_adb(config, ["-s", serial, "shell", f"echo {blob} | base64 -d | sh"])
 
 
-def banner_call(op: str, sid: str, purpose: str = "", edge: str = "top") -> str:
+def banner_call(op: str, sid: str, purpose: str = "", edge: str = "top", look: bool = False) -> str:
+    """`look` marks a call that itself looks at the screen afresh, which a go on does not hold up."""
     words = ["am", "broadcast", "--user", "0", "--include-stopped-packages",
              "-n", f"{APP}/.PhoneControlReceiver", "--es", "op", op, "--es", "sid", sid,
              "--es", "edge", edge]
     if purpose:
         words += ["--es", "purpose", purpose]
+    if look:
+        words += ["--es", "for", "look"]
     return " ".join(shlex.quote(w) for w in words)
 
 
@@ -413,6 +441,31 @@ def approved_purpose(task_id: str, request_id: str) -> tuple[str, str]:
     if answer != "true":
         fail("the operator said no")
     return prompt[len(PROMPT_HEAD):-len(PROMPT_TAIL)], row["answered_at"]
+
+
+def signin_purpose(task_id: str, provider: str) -> tuple[str, str, str]:
+    """The operator's standing yes to the assistant's own sign-ins (31 Dec 2026): one session for
+    each sign-out pa handed to you, only in the conversation it was handed to. (purpose, when, request)"""
+    folder = os.path.join(pa_home(), "auth")
+    try:
+        with open(os.path.join(folder, "assistant-signin-" + provider), encoding="utf-8") as handle:
+            handed = handle.read().strip()
+        with open(os.path.join(folder, "standing.json"), encoding="utf-8") as handle:
+            places = [entry["conversation_id"] for entry in json.load(handle).values()]
+        age = seconds_since(handed)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        fail(f"no {provider} sign-in was handed to you; use ask")
+    if not 0 <= age <= SIGNIN_SECONDS:
+        fail(f"the {provider} sign-in was handed over more than 3 hours ago; use ask")
+    conn = open_ledger_ro()
+    try:
+        task = conn.execute("SELECT conversation_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+    finally:
+        conn.close()
+    if task is None or task["conversation_id"] not in places:
+        fail("that sign-in was handed to another conversation; use ask")
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return f"approve your assistant's own {SIGNIN_NAMES[provider]} sign-in", now, f"signin-{provider}-{handed}"
 
 
 # --- The session on this side --------------------------------------------------
@@ -522,11 +575,33 @@ def drop_screens() -> None:
             os.remove(os.path.join(state_dir(), name))
 
 
-def live_session(task_id: str) -> dict:
+def open_session(task_id: str) -> dict:
     state = load_state()
     if state.get("task") != task_id or state.get("closed"):
         fail("no phone session is open for this task; run begin first")
-    if time.time() - state["began"] > SESSION_SECONDS:
+    return state
+
+
+def paused_seconds(state: dict) -> int:
+    """How long the operator has had this session paused; 0 when the phone cannot tell."""
+    import io
+    answer = ""
+    with contextlib.suppress(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+        if via_app(state):
+            answer = remote_call("paused-for", state["sid"], wait=10) or ""
+        else:
+            answer = job_answer(phone_sh(load_config(), state["serial"], job_call("paused-for", state["sid"])))
+    return int(answer) if re.fullmatch(r"\d+", answer) else 0
+
+
+def live_session(task_id: str) -> dict:
+    state = open_session(task_id)
+    if time.time() - state["began"] <= SESSION_SECONDS:
+        return state
+    # A pause is outside the 15 minutes.
+    state["paused_s"] = max(state.get("paused_s", 0), paused_seconds(state))
+    save_state(state)
+    if time.time() - state["began"] > SESSION_SECONDS + state["paused_s"]:
         close(load_config(), state, "time")
         fail("the 15 minutes are over and the banner is down; ask again if more is needed")
     return state
@@ -567,6 +642,15 @@ def banner_guard(start: str, beat: str) -> str:
     ])
 
 
+def hold(config: dict, state: dict, answer: str, moved: bool = False) -> NoReturn:
+    """The operator paused, or had paused: nothing more goes to the phone. `moved`: a move was made before it."""
+    before = MOVED if moved else ""
+    if answer == "pause-over":
+        close(config, state, "pause")
+        fail(before + PAUSE_OVER_ERROR)
+    fail(before + (PAUSED_ERROR if answer == "paused" else LOOK_FIRST_ERROR), 4)
+
+
 def guard_ok(config: dict, state: dict, out: str) -> None:
     """What the guard's answer means: fail unless the banner was active and nothing blocked the move."""
     status = banner_state(out, last=True)
@@ -575,6 +659,8 @@ def guard_ok(config: dict, state: dict, out: str) -> None:
         fail("stopped: the operator pressed Stop. The session is closed; do not continue.", 3)
     if status == "busy":
         lost_phone(state)
+    if status in HELD:
+        hold(config, state, status, moved="PA_ACTED" in out)
     if status == "not-moved":
         fail("the banner did not move out of the way, so nothing was touched; try again")
     if status != "active":
@@ -591,11 +677,12 @@ def guard_ok(config: dict, state: dict, out: str) -> None:
 
 
 def act(task_id: str, action: str, y: int | None = None, check_front: bool = True,
-        then: str = "") -> str:
+        then: str = "", look: bool = False) -> str:
     """Renew the banner and, only while it is active, run one action.
 
     `y` is the height about to be touched: the banner moves to the other half.
     `then` reads the screen in the same trip, after checking everything again.
+    An action that touches calls pa_last directly before each touch, for a pause since the guard.
     """
     config = load_config()
     state = live_session(task_id)
@@ -619,10 +706,16 @@ def act(task_id: str, action: str, y: int | None = None, check_front: bool = Tru
         place = ("h=$(dumpsys window displays | sed -n 's/.* cur=[0-9]*x\\([0-9]*\\).*/\\1/p' | head -n 1)\n"
                  "[ -n \"$h\" ] || { echo PA_NO_SIZE; exit 0; }\n"
                  f"if [ {y} -lt $((h / 2)) ]; then edge=bottom; else edge=top; fi")
-    start = banner_call("start", state["sid"], state["purpose"], edge).replace("PA_EDGE", '"$edge"')
-    beat = banner_call("beat", state["sid"], edge=edge).replace("PA_EDGE", '"$edge"')
+    start = banner_call("start", state["sid"], state["purpose"], edge, look).replace("PA_EDGE", '"$edge"')
+    beat = banner_call("beat", state["sid"], edge=edge, look=look).replace("PA_EDGE", '"$edge"')
+    # With the guard's edge: an active "status" moves the banner to the edge it is sent with.
+    ask = banner_call("status", state["sid"], edge=edge, look=look).replace("PA_EDGE", '"$edge"')
+    strict = banner_call("status", state["sid"], edge=edge).replace("PA_EDGE", '"$edge"')
+    last = "\n".join(name + "() { r=$(" + call + "); echo \"$r\"; "
+                     "case \"$r\" in *'data=\"active\"'*) ;; *) exit 0;; esac; }"
+                     for name, call in (("pa_last", ask), ("pa_still", strict)))
     guard = banner_guard(start, beat)
-    steps = [place, guard, (front if check_front else "") + action]
+    steps = [place, guard, last, (front if check_front else "") + action]
     if then:
         steps += ["echo PA_ACTED", guard, front + then]
     script = "\n".join([*steps, "echo PA_DONE"]).replace("PA_SID", state["sid"])
@@ -631,6 +724,8 @@ def act(task_id: str, action: str, y: int | None = None, check_front: bool = Tru
         fail("the phone did not report its screen size")
     # The last answer counts: Stop may land between the action and the read.
     if "PA_ACTED" in out and "PA_DONE" not in out and banner_state(out, last=True) != "stopped":
+        if banner_state(out, last=True) in HELD:
+            hold(config, state, banner_state(out, last=True), moved=True)
         return out  # the action happened; only the read was refused
     guard_ok(config, state, out)
     if "PA_DONE" not in out:
@@ -643,19 +738,50 @@ def act(task_id: str, action: str, y: int | None = None, check_front: bool = Tru
 
 # The app on the phone reads the screen itself, waits until it stops moving and
 # answers only while the banner is up. See PhoneScreenReader.java for the shape.
-TEXT = 'u=$(' + banner_call("read", "PA_SID") + '); echo "$u"'
-PICTURE = "echo PA_PNG_BEGIN; screencap -p | base64; echo PA_PNG_END"
+def read_text(look: bool = False) -> str:
+    return 'u=$(' + banner_call("read", "PA_SID", look=look) + '); echo "$u"'
+
+
+TEXT = read_text()
+# A look for a pause on both sides of every capture: pa_last before, and after it pa_still, which is strict
+# also for a look, so a picture with a pause in it is never kept and a go on during it leaves look-first.
+PICTURE = "pa_last; echo PA_PNG_BEGIN; screencap -p | base64; echo PA_PNG_END; pa_still"
 # Text goes first: reading it waits for the screen to stop moving, so the
 # picture that follows is of the settled screen.
 # "auto" works like a browser snapshot: text, and a picture only where the
 # text is missing or next to nothing (games, the service switched off).
-AUTO = (TEXT + "\nn=$(echo \"$u\" | sed -n 's/.*data=\"tree:\\([0-9]*\\):.*/\\1/p')\n"
-        + f"if [ \"${{n:-0}}\" -lt 3 ]; then\n{PICTURE}\nfi")
-READS = {"auto": AUTO, "text": TEXT, "image": PICTURE, "both": TEXT + "\n" + PICTURE}
+AUTO_PICTURE = ("\nn=$(echo \"$u\" | sed -n 's/.*data=\"tree:\\([0-9]*\\):.*/\\1/p')\n"
+                f"if [ \"${{n:-0}}\" -lt 3 ]; then\n{PICTURE}\nfi")
+
+
+def unless_held(script: str) -> str:
+    """Not after a reading the phone refused: no picture is taken of a paused phone."""
+    words = "|".join(f"*'data=\"{word}\"'*" for word in HELD)
+    return f'\ncase "$u" in {words}) ;; *)\n{script}\n;; esac'
+
+
+def reading(what: str, look: bool = False) -> str:
+    """The shell that reads the screen. `look` is the screen command's own reading, the one after
+    which the phone takes moves again: it says so only when something was read."""
+    text = read_text(look)
+    said = job_call("looked", "PA_SID") if look else ""
+    # "looked" goes before the capture: a pause after it sets look-first again, which pa_still then sees.
+    # Not again after a text reading, which a go on since then would not have renewed.
+    picture = f'[ -n "$pa_seen" ] || {{ pa_last; {said}; }}\n{PICTURE}' if look else PICTURE
+    if what == "image":
+        return picture
+    saw = f"case \"$u\" in *'data=\"tree:'*) pa_last; {said}; pa_seen=1;; esac" if look else ""
+    if what == "text":
+        return text + ("\n" + saw if look else "")
+    rest = AUTO_PICTURE.replace(PICTURE, picture) if what == "auto" else "\n" + picture
+    return text + ("\n" + saw if look else "") + unless_held(rest)
+
+
+READS = {what: reading(what) for what in ("auto", "text", "image", "both")}
 # The screen's raw pixels, packed on the phone: shrinking them here is quick,
 # where a PNG would first have to be unpacked pixel by pixel.
-RAW = ("echo PA_RAW_BEGIN; if command -v gzip >/dev/null 2>&1; then echo gz; screencap | gzip -1 | base64; "
-       "else echo raw; screencap | base64; fi; echo PA_RAW_END")
+RAW = ("pa_last; echo PA_RAW_BEGIN; if command -v gzip >/dev/null 2>&1; then echo gz; screencap | gzip -1 | base64; "
+       "else echo raw; screencap | base64; fi; echo PA_RAW_END; pa_still")
 
 
 def png(width: int, height: int, rows: list[bytes]) -> bytes:
@@ -833,9 +959,12 @@ def cmd_begin(args: argparse.Namespace) -> None:
     config = load_config()
     place = read_json(waiting_file(args.task), {})
     try:
-        purpose, answered_at = approved_purpose(args.task, args.request)
+        if args.signin:
+            purpose, answered_at, args.request = signin_purpose(args.task, args.signin)
+        else:
+            purpose, answered_at = approved_purpose(args.task, args.request)
     except SystemExit:  # too old by now, or taken back
-        if place.get("request") == args.request:
+        if place and place.get("request") == args.request:
             leave_line(config, args.task, place["sid"], reach(config))
         raise
     old = load_state()
@@ -908,40 +1037,56 @@ def cmd_begin(args: argparse.Namespace) -> None:
     drop_screens()  # the last request's pictures
     opened = {"session": "open", "purpose": state["purpose"], "seconds": SESSION_SECONDS}
     if via_app(state):
-        emit({**opened, "via": "app", "note": APP_ONLY, "next": JEV_FIRST})
+        emit({**opened, "via": "app", "note": APP_ONLY, "next": LIVE_FIRST})
         return
     width, height = screen_size(out)
-    emit({**opened, "width": width, "height": height, "next": JEV_FIRST})
+    emit({**opened, "width": width, "height": height, "next": LIVE_FIRST})
 
 
-def live_answer(answer: str) -> str:
+def live_given(state: dict) -> None:
+    """Live mode had its turn in this session (or the app has none): do is open."""
+    state["live_given"] = True
+    save_state(state)
+
+
+def live_answer(state: dict, answer: str) -> str:
     """What a live-mode answer means when it is not its own value."""
     if answer == "bad-op":
+        live_given(state)
         fail("the installed phone app is too old for live mode over the app link; use do instead")
     if answer == "none":
         fail("the banner is not up (none), so nothing was touched")
+    if answer in HELD:
+        hold(load_config(), state, answer)
     return answer
 
 
 def live_op(config: dict, state: dict, op: str, **extras: str) -> str:
     """One live-mode step; over the app's link the Stop and lock rules come from remote_step."""
     if via_app(state):
-        return live_answer(remote_step(state, op, **extras))
-    start = banner_call("start", state["sid"], state["purpose"])
-    beat = banner_call("beat", state["sid"])
+        return live_answer(state, remote_step(state, op, **extras))
+    start = banner_call("start", state["sid"], state["purpose"], look=True)
+    beat = banner_call("beat", state["sid"], look=True)
     script = "\n".join([banner_guard(start, beat),
                         job_call(op, state["sid"], **extras), "echo PA_DONE"])
     out = phone_sh(config, state["serial"], script)
     guard_ok(config, state, out)
     if "PA_DONE" not in out:
         fail("the phone did not finish that step")
-    return live_answer(job_answer(out))
+    return live_answer(state, job_answer(out))
 
 
 def live_words(answer: str) -> tuple[str, str]:
     """The live-status answer as (state word, last words shown)."""
     word, _, said = answer.partition(" | ")
     return word.strip(), said.strip()
+
+
+def live_status(config: dict, state: dict) -> tuple[str, str]:
+    word, said = live_words(live_op(config, state, "live-status"))
+    if word == "paused":
+        hold(config, state, word)
+    return word, said
 
 
 PLAIN_NO = re.compile(r"(no|nope|stop|cancel|don'?t|do not)( (press|pay|send|do) (it|that))?[.!]?", re.I)
@@ -955,7 +1100,7 @@ def cmd_live(args: argparse.Namespace) -> None:
     config = load_config()
     began = time.time()
     if args.say is not None:
-        word, asked = live_words(live_op(config, state, "live-status"))
+        word, asked = live_status(config, state)
         if word == "off":
             if live_op(config, state, "live-start") != "ok":
                 fail("the phone app did not start live mode")
@@ -964,7 +1109,7 @@ def cmd_live(args: argparse.Namespace) -> None:
             deadline = time.time() + 5
             while word == "off" and time.time() < deadline:
                 time.sleep(0.2)
-                word, _ = live_words(live_op(config, state, "live-status"))
+                word, _ = live_status(config, state)
             if word == "off":
                 fail("the phone app did not start live mode")
         elif word == "asking" and not PLAIN_NO.fullmatch(args.say.strip()):
@@ -973,12 +1118,12 @@ def cmd_live(args: argparse.Namespace) -> None:
         save_state(state)
         if live_op(config, state, "live-say", text=args.say) != "ok":
             fail("the phone app did not take that for live mode")
+        live_given(state)
     wait = min(max(args.wait, 0), 240)
     listening, settled = 0, False
     state_word, said = "unknown", ""
     while True:
-        answer = live_op(config, state, "live-status")
-        state_word, said = live_words(answer)
+        state_word, said = live_status(config, state)
         listening = listening + 1 if state_word == "listening" else 0
         elapsed = time.time() - began
         if state_word in ("asking", "off") or (listening >= 2 and elapsed >= 4):
@@ -1030,16 +1175,17 @@ def keep_picture(name: str, image: bytes) -> str:
     return path
 
 
-def app_screen(state: dict, what: str) -> dict:
+def app_screen(state: dict, what: str, look: bool = False, moved: bool = False) -> dict:
     """The screen over the app's own link: text, and the app's own picture as over adb."""
+    fresh = {"for": "look"} if look else {}
     result: dict = {}
     if what == "image":
         own_pictures(state["task"])
         drop_screens()
     else:
-        result = seen_screen(f'data="{remote_step(state, "read")}"', "text", state["task"])
+        result = seen_screen(f'data="{remote_step(state, "read", moved=moved, **fresh)}"', "text", state["task"])
     if what in ("image", "both") or (what == "auto" and sum(1 for i in result["items"] if i["text"]) < 3):
-        answer = remote_step(state, "picture")
+        answer = remote_step(state, "picture", moved=moved, **fresh)
         if answer.startswith("jpeg:"):
             own_pictures(state["task"])
             result["image"] = keep_picture("screen.jpg", base64.b64decode(answer[5:]))
@@ -1067,7 +1213,7 @@ def app_move(args: argparse.Namespace, state: dict, done: dict, op: str, **extra
     answer = remote_step(state, op, **extras)
     if answer != "done":
         fail(APP_REFUSALS.get(answer, f"the phone did not do it ({answer})"))
-    emit({**done, "via": "app", **(app_screen(state, args.then) if args.then else {})})
+    emit({**done, "via": "app", **(app_screen(state, args.then, moved=True) if args.then else {})})
 
 
 def step(args: argparse.Namespace, done: dict, action: str, **how) -> None:
@@ -1085,9 +1231,10 @@ def step(args: argparse.Namespace, done: dict, action: str, **how) -> None:
 def cmd_screen(args: argparse.Namespace) -> None:
     state = live_session(args.task)
     if via_app(state):
-        emit(app_screen(state, args.only))
+        emit(app_screen(state, args.only, look=True))
         return
-    emit(seen_screen(act(args.task, READS[args.only]), args.only, args.task))
+    out = act(args.task, reading(args.only, look=True), look=True)
+    emit(seen_screen(out, args.only, args.task))
 
 
 def mac_steps(args: argparse.Namespace, steps: list[str], values: dict, notes: dict, plain: set) -> dict:
@@ -1136,11 +1283,11 @@ def mac_steps(args: argparse.Namespace, steps: list[str], values: dict, notes: d
 
     def move(kind: str, item: dict | None, text: str | None) -> tuple[str | None, str]:
         if kind in ("back", "enter", "home"):
-            return seen(timed(f"input keyevent {KEYS[kind]}; sleep 0.4", then=read))
+            return seen(timed(f"pa_last; input keyevent {KEYS[kind]}; sleep 0.4", then=read))
         if kind == "recent_apps":
-            return seen(timed(f"input keyevent {KEYS['recents']}; sleep 0.6", then=read))
+            return seen(timed(f"pa_last; input keyevent {KEYS['recents']}; sleep 0.6", then=read))
         if kind in SHADES:
-            return seen(timed(f"cmd statusbar {SHADES[kind]}; sleep 0.6", then=read))
+            return seen(timed(f"pa_last; cmd statusbar {SHADES[kind]}; sleep 0.6", then=read))
         over = covers(last["out"])
         if kind in phone_steps.SWIPES:
             width, height = screen_size(last["out"].rpartition("PA_COVERS")[2])
@@ -1157,7 +1304,7 @@ def mac_steps(args: argparse.Namespace, steps: list[str], values: dict, notes: d
             start, stop = (7, 3) if kind == "scroll_down" else (3, 7)
             start, stop = height * start // 10, height * stop // 10
             x = (free_spot((width // 4, start, width * 3 // 4, start), over) or (width // 2, start))[0]
-            return seen(timed(f"input swipe {x} {start} {x} {stop} 300; sleep 0.4", then=read))
+            return seen(timed(f"pa_last; input swipe {x} {start} {x} {stop} 300; sleep 0.4", then=read))
         spot = free_spot(item["box"], over)
         if spot is None:
             x, y = item["x"], item["y"]
@@ -1171,11 +1318,10 @@ def mac_steps(args: argparse.Namespace, steps: list[str], values: dict, notes: d
             drop = free_spot(item["to"]["box"], over) or (item["to"]["x"], item["to"]["y"])
             drag = {"kind": "drag", "x1": spot[0], "y1": spot[1], "x2": drop[0], "y2": drop[1], "ms": 1500}
             return seen(timed(pointer_command(drag), y=spot[1], then=read))
-        press = f"sleep 0.2; input tap {spot[0]} {spot[1]}; sleep 0.4"
+        press = f"sleep 0.2; pa_last; input tap {spot[0]} {spot[1]}; sleep 0.4"
         if kind == "type":
             # Select what is there first, so the value replaces it.
-            press += ("; sleep 0.3; input keycombination 113 29; input text "
-                      + shlex.quote(text.replace(" ", "%s")) + "; sleep 0.2")
+            press += "; sleep 0.3; pa_last; input keycombination 113 29; " + typed(text) + "; sleep 0.2"
         return seen(timed(press, y=spot[1], then=read))
 
     return phone_steps.run_steps(pa_home(), args.goal, steps, values, look, move, PROGRESS, notes, snap,
@@ -1185,6 +1331,14 @@ def mac_steps(args: argparse.Namespace, steps: list[str], values: dict, notes: d
 # The notification shade and the quick settings, opened as the status bar itself does.
 SHADES = {"notifications": "expand-notifications", "quick_settings": "expand-settings"}
 POINTER_KINDS = {"swipe": "swipe", "hold": "swipe", "drag": "draganddrop"}
+TYPE_PART = 40  # letters typed at once; a pause stops the rest
+
+
+def typed(text: str) -> str:
+    """The shell that types the text, in parts, each after its own look for a pause."""
+    # Cut before the spaces become %s, so that no %s is cut in two.
+    parts = [text[at:at + TYPE_PART] for at in range(0, len(text), TYPE_PART)]
+    return "; ".join("pa_last; input text " + shlex.quote(part.replace(" ", "%s")) for part in parts)
 
 
 def pointer_command(ask: dict) -> str:
@@ -1200,7 +1354,7 @@ def pointer_command(ask: dict) -> str:
         kind = None
     if kind is None or min(x1, y1, x2, y2) < 0 or max(x1, y1, x2, y2) > 20000 or not 50 <= ms <= 5000:
         fail("the phone app asked for a gesture that makes no sense; nothing was touched")
-    return f"sleep 0.2; input {kind} {x1} {y1} {x2} {y2} {ms}; sleep 0.4"
+    return f"sleep 0.2; pa_last; input {kind} {x1} {y1} {x2} {y2} {ms}; sleep 0.4"
 
 
 def summary_job(job_id: str) -> None:
@@ -1311,8 +1465,8 @@ def after_hand_back(task_id: str) -> None:
     """Every phone move goes through Jev (operator, 18 Dec 2026): a direct move only finishes
     a step the last do handed back or left to the assistant, until the next do."""
     if not live_session(task_id).get("jev_handed_back"):
-        fail("phone moves go through Jev: run do with the goal and your steps first; "
-             "tap, type, swipe and key work only after Jev hands a step back")
+        fail("phone moves go through Jev: once live mode could not finish the job, run do with the goal and "
+             "your steps; tap, type, swipe and key work only after Jev hands a step back")
 
 
 def note_outcome(task_id: str, result: dict) -> None:
@@ -1347,7 +1501,14 @@ def cmd_do(args: argparse.Namespace) -> None:
         fail(f"give at most {phone_steps.MAX_STEPS} steps")
 
     state = live_session(args.task)
-    state["jev_handed_back"] = False
+    # Live mode first. A refusal here touches nothing and costs neither the session nor the yes.
+    reason = None if args.not_live is None else " ".join(args.not_live.split())
+    if reason is not None and len(reason) < 10:
+        fail("--not-live needs the reason why live mode cannot do this, at least 10 characters")
+    if reason is None and not state.get("live_given"):
+        fail(f'not yet: {LIVE_FIRST}. If live mode cannot do this at all, add --not-live "why" to do')
+    kept = {} if reason is None else {"not_live": reason}
+    state.update(kept, jev_handed_back=False)
     save_state(state)
     job_id = secrets.token_hex(8)
     summary_job(job_id)
@@ -1370,9 +1531,11 @@ def cmd_do(args: argparse.Namespace) -> None:
         if result.pop("picture_may_help", False):
             result["note"] = "a picture from here needs adb; look with screen and finish the step with do"
         note_outcome(args.task, result)
-        emit(result)
+        emit({**result, **kept})
         return
-    answer = job_answer(act(args.task, job_call("do", state["sid"], job=job)))
+    answer = job_answer(act(args.task, job_call("do", state["sid"], job=job), look=True))
+    if answer in HELD:
+        hold(load_config(), state, answer)
     if answer == "no-key":
         fail("the phone app has no TypeSafe key yet; run jev-key once in this session, then do again")
     if answer == "no-service":
@@ -1383,7 +1546,7 @@ def cmd_do(args: argparse.Namespace) -> None:
     served = None
     while time.time() - began < phone_steps.MAX_SECONDS + 30:
         time.sleep(0.5)
-        raw = job_answer(act(args.task, job_call("do-status", state["sid"])))
+        raw = job_answer(act(args.task, job_call("do-status", state["sid"]), look=True))
         if not raw.startswith("job:"):
             fail(f"the phone app lost the job ({raw})")
         result = json.loads(base64.b64decode(raw[4:]).decode("utf-8"))
@@ -1410,7 +1573,7 @@ def cmd_do(args: argparse.Namespace) -> None:
         PROGRESS["did"] = result.get("did", []) + PROGRESS.get("did", [])
         result = {**result, **here, "on_phone": {k: result[k] for k in ("why", "jev_calls", "phone_ms") if k in result}}
     note_outcome(args.task, result)
-    emit({**result, **{k: v for k, v in PROGRESS.items() if k not in result or k in ("done", "did")}})
+    emit({**result, **{k: v for k, v in PROGRESS.items() if k not in result or k in ("done", "did")}, **kept})
 
 
 def cmd_tap(args: argparse.Namespace) -> None:
@@ -1430,7 +1593,7 @@ def cmd_tap(args: argparse.Namespace) -> None:
     if via_app(state):
         app_move(args, state, {"tapped": [x, y]}, "tap", x=str(x), y=str(y), label=args.text or "")
         return
-    step(args, {"tapped": [x, y]}, f"sleep 0.2; input tap {x} {y}; sleep 0.4", y=y)
+    step(args, {"tapped": [x, y]}, f"sleep 0.2; pa_last; input tap {x} {y}; sleep 0.4", y=y)
 
 
 def cmd_type(args: argparse.Namespace) -> None:
@@ -1444,8 +1607,7 @@ def cmd_type(args: argparse.Namespace) -> None:
     if via_app(state):
         app_move(args, state, {"typed": len(args.text)}, "type", text=args.text)
         return
-    step(args, {"typed": len(args.text)},
-         "input text " + shlex.quote(args.text.replace(" ", "%s")) + "; sleep 0.2")
+    step(args, {"typed": len(args.text)}, typed(args.text) + "; sleep 0.2")
 
 
 def point(raw: str) -> tuple[int, int]:
@@ -1466,7 +1628,7 @@ def cmd_swipe(args: argparse.Namespace) -> None:
                  x=str(x1), y=str(y1), x2=str(x2), y2=str(y2))
         return
     step(args, {"swiped": [x1, y1, x2, y2]},
-         f"sleep 0.2; input swipe {x1} {y1} {x2} {y2} 300; sleep 0.4", y=y1)
+         f"sleep 0.2; pa_last; input swipe {x1} {y1} {x2} {y2} 300; sleep 0.4", y=y1)
 
 
 def cmd_key(args: argparse.Namespace) -> None:
@@ -1477,7 +1639,7 @@ def cmd_key(args: argparse.Namespace) -> None:
     if via_app(state):
         app_move(args, state, {"key": args.name}, "key", name=args.name)
         return
-    step(args, {"key": args.name}, f"input keyevent {KEYS[args.name]}; sleep 0.4")
+    step(args, {"key": args.name}, f"pa_last; input keyevent {KEYS[args.name]}; sleep 0.4")
 
 
 def check_package(name: str) -> str:
@@ -1497,7 +1659,7 @@ def cmd_open(args: argparse.Namespace) -> None:
             fail(f"the phone did not open it ({answer})")
         emit({"opened": True, "via": "app"})
         return
-    action = "am start -a android.intent.action.VIEW -d " + shlex.quote(args.url)
+    action = "pa_last; am start -a android.intent.action.VIEW -d " + shlex.quote(args.url)
     if args.package:
         action += " -p " + check_package(args.package)
     step(args, {"opened": True}, action + "; sleep 2", check_front=False)
@@ -1518,8 +1680,38 @@ def cmd_launch(args: argparse.Namespace) -> None:
     step(args, {"launched": name},
          f"c=$(cmd package resolve-activity --brief {home} {name} | tail -n 1)\n"
          "case \"$c\" in */*) ;; *) echo PA_NO_APP; exit 0;; esac\n"
-         f"am start {home} -f 0x10200000 -n \"$c\" >/dev/null 2>&1; sleep 1.5",
+         f"pa_last; am start {home} -f 0x10200000 -n \"$c\" >/dev/null 2>&1; sleep 1.5",
          check_front=False)
+
+
+def cmd_wait(args: argparse.Namespace) -> None:
+    """Waits for the operator's Go on. Only asks: no guard, so nothing on the phone is renewed or touched."""
+    state = open_session(args.task)  # not live_session: a pause is outside the 15 minutes
+    config = load_config()
+    deadline = time.time() + min(max(args.wait, 0), 240)
+    while True:
+        if via_app(state):
+            answer = remote_call("status", state["sid"], **{"for": "look"})
+        else:
+            answer = banner_state(phone_sh(config, state["serial"],
+                                           banner_call("status", state["sid"], look=True)))
+        if answer not in ("paused", "locked"):
+            break
+        left = deadline - time.time()
+        if left <= 0:
+            emit({"session": "paused", "next": "run wait again, or end to give up"})
+            return
+        time.sleep(min(POLL_SECONDS, left))
+    if answer in ("active", "none"):
+        emit({"session": "open",
+              "next": "run screen before anything else, then go on with the request from what it shows"})
+        return
+    if answer == "stopped":
+        close(config, state, "stopped")
+        fail("stopped: the operator pressed Stop. The session is closed; do not continue.", 3)
+    if answer == "pause-over":
+        hold(config, state, answer)
+    fail(APP_NEVER.get(answer) or f"the phone did not say whether the pause is over ({answer or 'no answer'})")
 
 
 def cmd_end(args: argparse.Namespace) -> None:
@@ -1554,10 +1746,13 @@ def main(argv: list[str] | None = None) -> None:
     for flag in ("--title", "--recap", "--next"):
         ask.add_argument(flag, help="passed on to the question")
     begin = command("begin", cmd_begin, "check the yes and raise the banner")
-    begin.add_argument("--request", required=True, help="the answered question (ir-...)")
+    group = begin.add_mutually_exclusive_group(required=True)
+    group.add_argument("--request", help="the answered question (ir-...)")
+    group.add_argument("--signin", choices=sorted(SIGNIN_NAMES),
+                       help="instead of --request: a sign-in pa handed to you (docs/assistant-signin.md)")
     begin.add_argument("--wait", type=int, default=90,
                        help="seconds to wait while another request has the phone (default 90, max 240)")
-    live = command("live", cmd_live, "first choice: the phone app's own live mode does the request")
+    live = command("live", cmd_live, "always first: the phone app's own live mode does the request")
     live.add_argument("--say", help="the operator's words for live mode (UTF-8); starts live mode when off")
     live.add_argument("--wait", type=int, default=90,
                       help="seconds to wait for asking or listening (default 90, max 240)")
@@ -1583,7 +1778,11 @@ def main(argv: list[str] | None = None) -> None:
     opened.add_argument("--package", help="the app that should open it")
     launch = command("launch", cmd_launch, "open an app")
     launch.add_argument("--package", required=True)
-    steps = command("do", cmd_do, "hand over a goal and its steps; Jev picks each element")
+    steps = command("do", cmd_do, "only when live mode could not finish: hand Jev a goal and its steps")
+    steps.description = ("Only after live mode was given the request in this session (live --say) and could not finish "
+                         "it; otherwise --not-live is needed. Jev picks each element.")
+    steps.add_argument("--not-live", help="why live mode cannot do this (at least 10 characters), "
+                                          "to use do without giving it to live mode first")
     steps.add_argument("--goal", required=True)
     steps.add_argument("--step", action="append",
                        help="one action, naming the control as shown; repeat; leave out to give only the goal")
@@ -1594,6 +1793,8 @@ def main(argv: list[str] | None = None) -> None:
                             "that repeat it stay readable; repeat")
     command("jev-key", cmd_jev_key, "give the phone app the TypeSafe key once (kept encrypted there)")
     command("end", cmd_end, "take the banner down and close the session")
+    waiting = command("wait", cmd_wait, "after \"paused\": wait for the operator's Go on")
+    waiting.add_argument("--wait", type=int, default=240, help="seconds to wait (default and max 240)")
 
     for sub in (tap, typed, swipe, key, opened, launch):
         sub.add_argument("--then", choices=sorted(READS),

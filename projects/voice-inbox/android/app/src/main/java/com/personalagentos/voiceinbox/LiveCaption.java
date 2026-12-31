@@ -93,13 +93,28 @@ final class LiveCaption {
    * touches, so nothing under it is lost. Main thread.
    */
   static void raise() {
-    if (up == null) return;
+    if (up != null) {
+      try {
+        WindowManager windows = up.host.getSystemService(WindowManager.class);
+        windows.removeViewImmediate(up.box);
+        windows.addView(up.box, up.params);
+      } catch (RuntimeException e) {
+        Log.w(TAG, "live mode words raise: " + e.getClass().getSimpleName());
+      }
+    }
+    // Also while there are no words: paused, only the signs are up.
+    LiveControls.raise();
+  }
+
+  /** Clear of live mode's Pause and Stop while they are up. Main thread. */
+  void lift(boolean higher) {
+    int y = Math.round((higher ? 112 : 84) * density);
+    if (params.y == y) return;
+    params.y = y;
     try {
-      WindowManager windows = up.host.getSystemService(WindowManager.class);
-      windows.removeViewImmediate(up.box);
-      windows.addView(up.box, up.params);
+      host.getSystemService(WindowManager.class).updateViewLayout(box, params);
     } catch (RuntimeException e) {
-      Log.w(TAG, "live mode words raise: " + e.getClass().getSimpleName());
+      Log.w(TAG, "live mode words lift: " + e.getClass().getSimpleName());
     }
   }
 

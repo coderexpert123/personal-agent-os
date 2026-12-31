@@ -84,7 +84,7 @@ const USAGE = `Usage:
                 [--stderr-capture] [--clears-cooldown <name[,name...]>] [--quota-re <regex>] [--clean-exit-authed]
                 [--credential-family <name>] [--family-driver] [--auto-relogin]
   pa auth relogin --provider <name> [--tenant <t-id>] [--timeout <seconds>]
-                  [--source manual|auto] [--force] [--requested-by <name>] [--wait] [--json]`;
+                  [--source manual|auto] [--force] [--assistant] [--requested-by <name>] [--wait] [--json]`;
 
 const REQUEST_FLAGS = new Set([
   '--shape',
@@ -140,6 +140,9 @@ const RELOGIN_FLAGS = new Set([
   '--json',
   '--source',
   '--force',
+  // Unattended runs: a real sign-out goes to the assistant, not to a card
+  // (lib/auth/assistant-signin.ts).
+  '--assistant',
   // 2026-09-30 credential-family wave: `--requested-by` names the member that
   // asked (recorded when it is not the family driver); `--wait` joins the live
   // run instead of exiting 3.
@@ -167,6 +170,7 @@ const BOOL_FLAGS = new Set([
   '--stderr-capture',
   '--console-input',
   '--force',
+  '--assistant',
   '--family-driver',
   '--auto-relogin',
   '--clean-exit-authed',
@@ -281,6 +285,9 @@ export interface AuthCommandDeps {
    *  io's mint wrap (and therefore the no-mint page's decision) without a real
    *  ledger. Absent ⇒ the real `mintRequest`. */
   mintRequestFn?: typeof mintRequest;
+  /** 2026-12-31: optional seam so the relogin arm can hand sign-in over to
+   *  the assistant instead of raising a card. */
+  handToAssistantFn?: (provider: string) => Promise<boolean>;
   /** Pid-liveness seams (AI-380 pid-identity): the process-tree snapshot
    *  `verifyRunLive` cross-checks a "live" holder against, and the pid-alive
    *  probe behind it. Absent ⇒ the production `getProcessSnapshot` /
@@ -1297,6 +1304,9 @@ async function reloginSubcommand(args: string[], deps: Partial<AuthCommandDeps>)
   // deliberately NOT the page's input, because that write is best-effort and a
   // lost annotation must never turn a card the operator DID see into a page.
   let mintedCard = false;
+  let handedOver = false;
+  const handOver = async (): Promise<boolean> =>
+    (deps.handToAssistantFn ?? (await import('../lib/auth/assistant-signin.js')).handToAssistant)(runKey);
   const mintFn = deps.mintRequestFn ?? mintRequest;
   // One diagnostic log per run (2026-09-30): child lines + injector results,
   // tagged with the spawn ordinal (the driver's re-drive iteration).
@@ -1337,6 +1347,8 @@ async function reloginSubcommand(args: string[], deps: Partial<AuthCommandDeps>)
       // holder row — fire-and-forget, never awaited here and never allowed to
       // fail the mint it is annotating (`noteMint` swallows its own errors too).
       mintRequest: async (input: Parameters<typeof mintRequest>[0]) => {
+        if (args.includes('--assistant') && !handedOver) handedOver = await handOver();
+        if (handedOver) throw new Error('the assistant is doing this sign-in');
         const minted = await mintFn(input, deps);
         mintedCard = true;
         void noteMint(runKey, process.pid).catch((err: unknown) => {
@@ -1432,7 +1444,11 @@ async function reloginSubcommand(args: string[], deps: Partial<AuthCommandDeps>)
       deps.finishRunFn ??
       (async (p: string, pid: number, o: { status: string; request_id?: string }) =>
         (await import('../lib/auth/relogin-run-state.js')).finishRun(p, pid, o));
-    const terminalStatus = outcomeStatus ?? 'failed';
+    // Nothing the operator could tap (a tool whose sign-in only works on this computer): the assistant's too.
+    if (!mintedCard && !handedOver && NO_MINT_PAGE_STATUSES.has(outcomeStatus ?? 'failed')) {
+      handedOver = await handOver().catch(() => false);
+    }
+    const terminalStatus = handedOver ? 'handed_over' : (outcomeStatus ?? 'failed');
     await finishRunFn(runKey, process.pid, { status: terminalStatus }).catch(() => {});
 
     // 2026-10-05 silent-death wave: the run is over and nothing was ever shown.
@@ -1463,6 +1479,12 @@ async function reloginSubcommand(args: string[], deps: Partial<AuthCommandDeps>)
     // import like the other deps in this file; never throws, failure logged.
     // Only `auth-error` benches clear (2026-10-06): a sign-in proves auth, not quota.
     if (outcomeStatus !== undefined && RELOGIN_SUCCESS_STATUSES.has(outcomeStatus)) {
+      try {
+        (await import('../lib/auth/assistant-signin.js')).clearHandOver(runKey);
+        if (runKey === 'claude') await (await import('../lib/auth/claude-signin.js')).noteSignedIn();
+      } catch (err) {
+        console.error('pa auth relogin: sign-in marks not cleared — ' + (err instanceof Error ? err.message : String(err)));
+      }
       for (const name of profile.clears_cooldown_for ?? []) {
         try {
           const clearFn =

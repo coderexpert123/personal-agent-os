@@ -458,9 +458,33 @@ describe('PWA_WORKER_RULES_MEMBER seam: every taught command line is runnable by
 describe('PWA_WORKER_RULES operator byte-identity (member capabilities wave)', () => {
   // Re-pinned 2026-12-28 for the whole-computer live view (operator vi-c1b15920ba76).
   // Re-pinned 2026-12-30 for the read_page.py bullet for public read-only pages (length 20445).
+  // Re-pinned 2026-12-31 for the shared-browser turn rule (vi-1ef0f8c95c67, length 21183).
+  // Re-pinned 2026-12-31 for the saved-logins rule (length 21629).
   it('has the pinned sha256 hash', () => {
     const hash = createHash('sha256').update(PWA_WORKER_RULES, 'utf8').digest('hex');
-    assert.equal(hash, '59ded339c8d46d9b1a4e9defb185e22e6f870e951bd9b740a7ddec6043085d32');
+    assert.equal(hash, '8d0cb1213824e8c0e64d004222d2e87697c301822d0f46cb9f64760c1ca16624');
+  });
+
+  it('teaches saved logins directly after the Browser tools rule, to the operator only', () => {
+    assert.ok(!PWA_WORKER_RULES_MEMBER!.includes('pa browser fill'), 'members are refused that command');
+    assert.ok(!PWA_WORKER_RULES_MEMBER!.includes('use_saved_login'));
+    const lines = PWA_WORKER_RULES.split('\n');
+    const rule = lines[lines.findIndex((l) => l.startsWith('- Browser tools: Wingman')) + 1];
+    assert.ok(rule.startsWith('- Saved logins:'));
+    for (const part of ['pa browser fill --service <name> --host <host>', 'use_saved_login.py', 'credential_vault.py list']) {
+      assert.ok(rule.includes(part), part);
+    }
+  });
+
+  it('teaches sharing the browser, directly after the browser rule, to the operator only', () => {
+    assert.ok(!PWA_WORKER_RULES_MEMBER!.includes('pa browser turn'), 'the member guard refuses that command');
+    const lines = PWA_WORKER_RULES.split('\n');
+    const i = lines.findIndex((l) => l.startsWith('- For browser work the worker drives'));
+    const rule = lines[i + 1];
+    assert.ok(rule.startsWith('- The browser is shared with other conversations'));
+    for (const part of ['never use --force', '`pa browser turn <host>`', '`pa browser done <host>`', '--minutes 15']) {
+      assert.ok(rule.includes(part), part);
+    }
   });
 
   it('Wingman is the main browser tool, named by the tool it really serves', () => {
@@ -497,7 +521,9 @@ describe('PWA_WORKER_RULES operator byte-identity (member capabilities wave)', (
     // 2026-12-28: the form steps wording (vi-8369ed8fd920) left it at 19499, so the bound is 19500.
     // 2026-12-28: the one-time-code steps (vi-8369ed8fd920) left it at 20107, so the bound is 20200.
     // 2026-12-30: the read_page.py bullet (public read-only pages) left it at 20445, so the bound is 20500.
-    assert.ok(PWA_WORKER_RULES.length <= 20500, `PWA_WORKER_RULES.length ${PWA_WORKER_RULES.length} exceeds 20500`);
+    // 2026-12-31: the shared-browser turn rule left it at 21183, so the bound is 21200.
+    // 2026-12-31: the saved-logins rule left it at 21629, so the bound is 21700.
+    assert.ok(PWA_WORKER_RULES.length <= 21700, `PWA_WORKER_RULES.length ${PWA_WORKER_RULES.length} exceeds 21700`);
   });
 });
 

@@ -362,7 +362,7 @@ async function deliverCardsForAddress(
         // card and acks without a task_id (2026-12-10 peer-turn incident).
         // Member mail has its own skill name for the same reason: it must show.
         skillName: opensTurn ? 'pa-bus-turn' : memberMail ? 'pa-bus-member' : 'pa-bus',
-        quiet: true,
+        quiet: !upkeep?.notify,
         dedupKey: `bus-card:${env.id}`,
         ...(peer ? { short: peerExcerpt(peer.text) } : {}),
         ...(kind === 'conversation' ? { originTask: root } : {}),

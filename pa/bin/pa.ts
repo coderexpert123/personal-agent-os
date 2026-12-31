@@ -51,7 +51,7 @@ import { verifyInstallCommand } from '../src/commands/verify-install.js';
 import { updateCommand } from '../src/commands/update.js';
 import { integrationCommand } from '../src/commands/integration.js';
 import { busCommand } from '../src/commands/bus.js';
-import { browserEnsureCommand, browserStopCommand } from '../src/commands/browser.js';
+import { browserEnsureCommand, browserStopCommand, browserTurnCommand, browserDoneCommand, browserHoldCommand, browserFillCommand } from '../src/commands/browser.js';
 import { typesafeCommand } from '../src/commands/typesafe.js';
 import { routeFilingCommand } from '../src/commands/route-filing.js';
 import { pairCommand } from '../src/commands/pair.js';
@@ -204,7 +204,11 @@ Usage:
   pa ping --title <t> [--body <b>] | --payload-file <path.json> [--cleanup] [--no-toast] [--no-ping]
   pa bgtasks [--json] [--kill <pid>]  List or kill background descendant processes
   pa browser ensure [--headed|--headless] [--port N]   Launch/attach PA's CDP Chrome (prints the handle as JSON)
-  pa browser stop               Kill the pidfile-recorded browser-session Chrome
+  pa browser stop [--force]     Kill the pidfile-recorded browser-session Chrome (refused while others use it)
+  pa browser turn <host> [--wait <s>] [--minutes <1-20>]   Take this conversation's turn on a site
+  pa browser done <host>        Give the turn on a site back
+  pa browser hold               Keep this conversation's tabs and turns from idling out
+  pa browser fill --service <name> --host <host> [--what password|username|code|<field>]   Type a saved login without printing it
   pa ref <refId>              Look up what message produced a Ref ID (e.g. 'pa ref c-a59a')
   pa recall "<q>" [--thread N] [--json]   Full-text search over turns, traces, brains, KB
   pa improvements [--since N] Eval self-improver's applied/rolled-back changes (default 30d)
@@ -586,9 +590,17 @@ async function main(): Promise<void> {
         if (sub === 'ensure') {
           await browserEnsureCommand(args.slice(2));
         } else if (sub === 'stop') {
-          await browserStopCommand();
+          await browserStopCommand(args.slice(2));
+        } else if (sub === 'turn') {
+          await browserTurnCommand(args.slice(2));
+        } else if (sub === 'done') {
+          await browserDoneCommand(args.slice(2));
+        } else if (sub === 'hold') {
+          await browserHoldCommand();
+        } else if (sub === 'fill') {
+          await browserFillCommand(args.slice(2));
         } else {
-          console.log('Usage: pa browser <ensure [--headed|--headless] [--port N]|stop>');
+          console.log('Usage: pa browser <ensure [--headed|--headless] [--port N]|stop [--force]|turn <host>|done <host>|hold|fill>');
         }
         break;
       }

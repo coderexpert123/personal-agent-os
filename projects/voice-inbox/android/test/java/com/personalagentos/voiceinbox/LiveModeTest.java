@@ -204,6 +204,7 @@ public final class LiveModeTest {
     check("and while they are speaking again", t.due(true, due) == null);
     check("then it is done, once", t.due(false, due) == job && t.due(false, due) == null && !t.open());
     check("what is said next is a new request", Arrays.equals(t.heard(9000), new int[]{3, 3}));
+    check("after an answer was given nothing is open, until a piece is heard again: that holds the next job back", t.open());
     t.answered(3, job);
     check("more words take the place of an answer that was waiting", Arrays.equals(t.heard(9500), new int[]{4, 3})
         && t.due(false, 99_000) == null);
@@ -257,6 +258,8 @@ public final class LiveModeTest {
     reply.put("route", "ask");
     check("so is one that wants a yes or no", LiveText.asks(reply));
     Map<String, Object> opened = LiveText.finished("Open Gmail", ""), pay = LiveText.finished("Pay Ravi", "BHIM is open. Finish the payment yourself.");
+    check("what was read aloud keeps its end", LiveText.tail("one two three four", 11).equals("\u2026three four")
+        && LiveText.tail(" one  two ", 600).equals("one two") && LiveText.tail(null, 600).isEmpty());
     check("a bare Done is shown and not read aloud", "Done.".equals(opened.get("show")) && "done".equals(opened.get("route")) && LiveText.aloud(opened).isEmpty());
     check("what they must know at the end is read aloud whole", LiveText.aloud(pay).equals("BHIM is open. Finish the payment yourself."));
     Map<String, Object> told = new LinkedHashMap<String, Object>();
@@ -433,7 +436,7 @@ public final class LiveModeTest {
         && service.contains("if (!over(mine)) newSession();"));
     check("a move decided without the last words is decided again", service.contains("wasAdded() && (i < 2 && moves(reply)"));
     check("each piece goes out with its number and the first one it belongs to", service.contains("body.put(\"seq\", piece[0]);")
-        && service.contains("body.put(\"since\", piece[1]);"));
+        && service.contains("body.put(\"since\", LivePause.since(piece, restSeq, restAsked));"));
     check("nothing heard is dropped", !service.contains("if (waiting.get() >= 2) return;"));
     check("an answer is acted on only when it is due", occurrences(service, "heard(due)") == 1 && occurrences(service, " heard(reply)") == 0);
     check("the assistant gets a request once the person is done talking", service.contains("post(\"send\", body)"));
@@ -459,11 +462,86 @@ public final class LiveModeTest {
     check("a finger only with full access, and one touch for a yes", runner.contains("run.finger = run.fullAccess ? finger : null;")
         && service.contains("if (full) return said(PhoneJobRunner.press(sid, finger, x, y));"));
     check("a PIN is kept in memory, used once and never logged", service.contains("all.remove();") && occurrences(service, "secrets.clear();") == 1
-        && occurrences(service, "forget();") == 2 && service.contains("Log.i(TAG, \"live mode PIN: \" + made);") && !service.contains("putString("));
+        && occurrences(service, "forget();") == 3 && service.contains("Log.i(TAG, \"live mode PIN: \" + made);") && !service.contains("putString("));
     check("what was said for one kind of page goes into no other", runner.contains("!gate.kind.equals(kind) || !gate.takes(value)")
         && service.contains("!gate.kind.equals(LiveText.text(pin, \"kind\")) || !gate.takes(value)"));
     check("without full access Jev does not see a bank", runner.contains("run.keepsOut = job.get(\"full\") != null && !run.fullAccess ||")
         && runner.contains("return job.keepsOut && LiveModeService.isPrivate(service, app);"));
+    check("a voice that waited stays silent in a pause", occurrences(service, "voice.goOn();") == 1
+        && lineAt(service, service.indexOf("voice.goOn();"), 0).contains("!resting"));
+    check("every press looks for a pause first", occurrences(runner, "still();") >= 25);
+    check("the pause is counted before the session knows of it", banner.indexOf("pauses++") >= 0
+        && banner.indexOf("pauses++") < banner.indexOf("SESSION.pause("));
+    int presses = 0;
+    boolean guarded = true;
+    for (int at = service.indexOf("said(PhoneJobRunner"); at >= 0; at = service.indexOf("said(PhoneJobRunner", at + 1)) {
+      presses++;
+      guarded &= lineAt(service, at, -1).trim().equals("if (over(mine)) return PhoneControlSession.PAUSED_WHY;");
+    }
+    check("the press they said yes to is not made after a pause", presses == 4 && guarded);
+    check("nor the backup touch", occurrences(service, "BackupTouch.make(") == 1
+        && lineAt(service, service.indexOf("BackupTouch.make("), -1).contains("calm != PhoneControlReceiver.pauses()"));
+    String backup = read(pkg.resolve("BackupTouch.java")), typing = read(pkg.resolve("PhoneKeyboard.java"));
+    String wake = read(pkg.resolve("WakeService.java"));
+    check("Hey buddy lets the microphone go in any pause", lineAt(wake, wake.indexOf("WakeGate.whyNot("), 0).contains("|| PhoneControlReceiver.resting(), inCall(audio)"));
+    check("nor asks for news in it, nor says what came", lineAt(wake, wake.indexOf("if (LiveModeService.isOn() ||"), 0).contains("|| PhoneControlReceiver.resting() ||")
+        && lineAt(wake, wake.indexOf("private boolean tell("), 2).trim().equals("boolean waited = false;")
+        && lineAt(wake, wake.indexOf("private boolean tell("), 3).contains("while (alive && (PhoneControlReceiver.resting() || waited && inCall("));
+    check("held for a pause, it is not said once Hey buddy is off", wake.contains("if (waited && !alive) return true;"));
+    check("words said after a yes are kept with the request, not with the yes", occurrences(service, "keepToo(request, more, mine);") == 2
+        && service.contains("request = LiveText.text(atWork, \"heard\");"));
+    check("a pause rests for 30 minutes at most, and every end of one ends that", banner.contains("restUntil = now + PhoneControlSession.PAUSE_MS;")
+        && occurrences(banner, "restUntil = 0;") == 1 && occurrences(banner, "rested();") == 4
+        && lineAt(banner, banner.indexOf("SESSION.goOn(now);"), 1).trim().equals("rested();")
+        && lineAt(banner, banner.indexOf("SESSION.liveEnd(sid);"), 1).trim().equals("rested();")
+        && lineAt(banner, banner.indexOf("private static void hide() {"), 1).trim().equals("rested();")
+        && lineAt(banner, banner.indexOf("SESSION.stopByPerson();"), 1).trim().equals("hide();"));
+    check("a backup touch that waited looks for a pause right before it is made", service.contains("BackupTouch.make(LiveModeService.this, calm, ")
+        && occurrences(backup, ".dispatchGesture(") == 1
+        && lineAt(backup, backup.indexOf(".dispatchGesture("), -1).trim().equals("if (calm != PhoneControlReceiver.pauses()) return 2;"));
+    for (String act : new String[]{"line.performContextMenuAction(", "line.commitText("}) {
+      check("nothing is typed once a pause began: " + act, occurrences(typing, act) == 1
+          && lineAt(typing, typing.indexOf(act), -1).trim().equals("if (calm != PhoneControlReceiver.pauses()) return false;"));
+    }
+    check("typing goes by the job's own pause count, not one of its own", typing.contains("String text, boolean all, int calm) {")
+        && !typing.contains("int calm = ") && occurrences(runner, "PhoneKeyboard.type(") == 5 && occurrences(runner, "job.born)") == 5);
+    check("a PIN question goes when they move on, and only a pause keeps its end from clearing the line",
+        service.contains("if (!door.isEmpty() && calm == PhoneControlReceiver.pauses()) answered();")
+        && lineAt(service, service.indexOf("private String through("), 1).trim().equals("final int calm = PhoneControlReceiver.pauses();"));
+    check("a PIN that pays is not kept when a pause fell on it", service.contains("if (calm == PhoneControlReceiver.pauses() && \"done\".equals(made)")
+        && lineAt(service, service.indexOf("PROVEN.put(spot, secret);"), -1).trim().equals("synchronized (rests) {"));
+    check("a press on a yes, a finished job and a typed PIN stand in the request in hand",
+        lineAt(service, service.indexOf("String made = pressIt(press, mine);"), 1).contains("didToo(LivePause.pressed(press, ")
+        && occurrences(service, "jobOver(result, mine);") == 2
+        && lineAt(service, service.indexOf("String made = PhoneJobRunner.pin("), 1).contains("didToo(LivePause.typed(gate.kind, \"done\".equals(made)), \"done\".equals(made), mine);"));
+    check("and what the last job did is put after them", service.contains("LivePause.add(work, now);") && !service.contains("work.put(name, now.get(name))"));
+    String rests = service.substring(service.indexOf("private void rest() {"), service.indexOf("private void goOnNow() {"));
+    String goesOn = service.substring(service.indexOf("private void goOnNow() {"), service.indexOf("private void begin() {"));
+    int cleared = rests.indexOf("unread = false;"), locked = rests.indexOf("synchronized (this) {");
+    check("a pause clears unread under the lock that sets it, once no question stands", locked >= 0 && rests.indexOf("asking = false;") < locked
+        && cleared > locked && cleared < rests.indexOf("}", locked) && service.contains("private synchronized void overMine("));
+    check("a question read out anew after a pause does not count as unread", goesOn.indexOf("unread = false;", goesOn.indexOf("pending = keptPending;")) >= 0
+        && goesOn.indexOf("unread = false;", goesOn.indexOf("pending = keptPending;")) < goesOn.indexOf("aloud(keptLine);"));
+    String answer = service.substring(service.indexOf("private void answer("), service.indexOf("private void stopWork() {"));
+    int lock = answer.lastIndexOf("synchronized (rests) {"), marks = answer.indexOf("unread = asks ? held");
+    check("unread is set with its question, after the look for a pause", lock >= 0 && answer.indexOf("if (resting) {", lock) > lock
+        && marks > answer.indexOf("if (resting) {", lock) && marks < answer.indexOf("pending = LiveText.map("));
+    check("words after a pause are not joined to a yes from before it", service.contains("body.put(\"since\", LivePause.since(piece, restSeq, restAsked));"));
+    String restore = banner.substring(banner.indexOf("private static void restore("), banner.indexOf("static void pauseByPerson("));
+    check("a paused request stays over after a second restart too", restore.contains("SESSION.lostInPause(sid);") && !restore.contains("remove(")
+        && !restore.contains("remember("));
+    String icons = read(pkg.resolve("PhoneControlIcons.java")), controls = read(pkg.resolve("LiveControls.java"));
+    check("the signs have names and a finger's size", icons.contains("setContentDescription(") && icons.contains("48 *"));
+    for (String name : new String[]{"phone_control_pause", "phone_control_go_on", "phone_control_stop"}) {
+      check("both windows have " + name, banner.contains("R.string." + name) && controls.contains("R.string." + name));
+    }
+  }
+
+  /** The line that holds this place, or one so many lines away. */
+  private static String lineAt(String text, int at, int away) {
+    if (at < 0) return "";
+    int line = occurrences(text.substring(0, at), "\n") + away;
+    return line < 0 ? "" : text.split("\n", -1)[line];
   }
 
   /** Every server says elsewhere: each round rules one profile out, so the sending ends (operator, 27 Dec 2026). */

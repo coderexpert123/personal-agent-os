@@ -32,7 +32,8 @@ final class BackupTouch {
   /** From the start of the first tap of two to the start of the second; more than TAP_MS. */
   private static final long SECOND_TAP_MS = 150;
 
-  static synchronized String make(Context context, String kind, int x1, int y1, int x2, int y2, int ms) {
+  /** calm: PhoneControlReceiver.pauses() when the touch was asked for; "unsure" and no touch once it is another. */
+  static synchronized String make(Context context, int calm, String kind, int x1, int y1, int x2, int y2, int ms) {
     if (context == null) return "no-link";
     if (Looper.myLooper() == Looper.getMainLooper()) return "no-link";
     if (!TouchBackupPolicy.supports(kind)) return "no-link";
@@ -68,7 +69,7 @@ final class BackupTouch {
       TouchBackupService service = TouchBackupService.INSTANCE;
       if (service == null) return "no-link";
       if (!allowedNow(dictation)) return "no-link";
-      return send(service, kind, x1, y1, x2, y2, ms);
+      return send(service, calm, kind, x1, y1, x2, y2, ms);
     } finally {
       TouchBackupService.wanted = false;
       TouchBackupService active = TouchBackupService.INSTANCE;
@@ -117,7 +118,7 @@ final class BackupTouch {
     return ok;
   }
 
-  private static String send(AccessibilityService service, String kind,
+  private static String send(AccessibilityService service, int calm, String kind,
       int x1, int y1, int x2, int y2, int ms) {
     long timeoutMs = Math.max(0, ms) + 3_000L;
     if ("drag".equals(kind)) {
@@ -126,7 +127,7 @@ final class BackupTouch {
       GestureDescription holdGesture = new GestureDescription.Builder()
           .addStroke(hold)
           .build();
-      int held = dispatch(service, holdGesture, timeoutMs);
+      int held = dispatch(service, calm, holdGesture, timeoutMs);
       if (held == -1) return "no-link";
       if (held != 1) return "unsure";
       GestureDescription.StrokeDescription move =
@@ -134,7 +135,7 @@ final class BackupTouch {
       GestureDescription moveGesture = new GestureDescription.Builder()
           .addStroke(move)
           .build();
-      int moved = dispatch(service, moveGesture, timeoutMs);
+      int moved = dispatch(service, calm, moveGesture, timeoutMs);
       if (moved == -1) return "unsure";
       return moved == 1 ? "done" : "unsure";
     }
@@ -143,7 +144,7 @@ final class BackupTouch {
           .addStroke(new GestureDescription.StrokeDescription(line(x1, y1, x1, y1), 0, TAP_MS))
           .addStroke(new GestureDescription.StrokeDescription(line(x1, y1, x1, y1), SECOND_TAP_MS, TAP_MS))
           .build();
-      int tapped = dispatch(service, twice, timeoutMs);
+      int tapped = dispatch(service, calm, twice, timeoutMs);
       if (tapped == -1) return "no-link";
       return tapped == 1 ? "done" : "unsure";
     }
@@ -162,7 +163,7 @@ final class BackupTouch {
     GestureDescription gesture = new GestureDescription.Builder()
         .addStroke(new GestureDescription.StrokeDescription(path, 0, duration))
         .build();
-    int result = dispatch(service, gesture, timeoutMs);
+    int result = dispatch(service, calm, gesture, timeoutMs);
     if (result == -1) return "no-link";
     return result == 1 ? "done" : "unsure";
   }
@@ -174,8 +175,8 @@ final class BackupTouch {
     return path;
   }
 
-  /** 1 completed, 2 cancelled, 3 timed out, -1 not dispatched. */
-  private static int dispatch(AccessibilityService service, GestureDescription gesture, long timeoutMs) {
+  /** 1 completed, 2 cancelled or paused, 3 timed out, -1 not dispatched. */
+  private static int dispatch(AccessibilityService service, int calm, GestureDescription gesture, long timeoutMs) {
     final AtomicInteger outcome = new AtomicInteger(0);
     final CountDownLatch latch = new CountDownLatch(1);
     AccessibilityService.GestureResultCallback callback = new AccessibilityService.GestureResultCallback() {
@@ -193,6 +194,7 @@ final class BackupTouch {
     };
     boolean sent;
     try {
+      if (calm != PhoneControlReceiver.pauses()) return 2;
       sent = service.dispatchGesture(gesture, callback, new Handler(Looper.getMainLooper()));
     } catch (Exception e) {
       return -1;

@@ -44,6 +44,8 @@ const PATTERNS = [
 interface TimerAllowlistEntry { file: string; pattern: string; count: number; reason: string; }
 
 export const TIMER_ALLOWLIST: TimerAllowlistEntry[] = [
+  { file: 'pa/src/lib/browser-turns.ts', pattern: 'setInterval', count: 1,
+    reason: 'NOT a schedule (2026-12-31): an unref\'d 2-minute heartbeat renewal for the browser-turn rows held by this live process; it starts nothing, and dies with the process.' },
   { file: 'pa/src/lib/browser-launcher.ts', pattern: 'due-check', count: 1,
     reason: 'NOT a schedule (member capabilities wave, 2026-11-30): the `Date.now() >= deadline` in openMemberProfile is a bounded foreground wait for her Chrome profile window to appear, inside ONE `pa browser ensure` CLI call; it throws on the deadline, uses no setInterval, and leaves nothing running or persisted afterwards. Not a hidden background schedule.' },
   { file: 'pa/src/lib/cli-hop-ledger.ts', pattern: 'setInterval', count: 1,

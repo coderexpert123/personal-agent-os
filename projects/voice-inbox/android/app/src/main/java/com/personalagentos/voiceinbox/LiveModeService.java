@@ -94,6 +94,8 @@ public class LiveModeService extends Service {
   private static final String TAG = "VoiceInbox";
   static final String ACTION_TOGGLE = "com.personalagentos.voiceinbox.action.LIVE_MODE";
   static final String ACTION_STOP = "com.personalagentos.voiceinbox.action.LIVE_MODE_STOP";
+  static final String ACTION_PAUSE = "com.personalagentos.voiceinbox.action.LIVE_MODE_PAUSE";
+  static final String ACTION_GO_ON = "com.personalagentos.voiceinbox.action.LIVE_MODE_GO_ON";
 
   private static final String CHANNEL_ID = "live-mode";
   private static final int NOTIFICATION_ID = 2002;
@@ -266,6 +268,30 @@ public class LiveModeService extends Service {
   /** Requests made while another ran, done one by one after it. */
   private final List<String> later = Collections.synchronizedList(new ArrayList<String>());
 
+  // --- The pause ---
+  /** The person has paused it: nothing is touched, read, heard, said or shown. */
+  private volatile boolean resting;
+  /** Work starts and a pause begins under this lock. Only fields are set under it: no post, no voice, no network. */
+  private final Object rests = new Object();
+  /** What runs, in the form that goes on after a pause; and what goes on. Both only under rests. */
+  private Map<String, Object> atWork, kept;
+  /** The last progress of a job of the present reply; empty once one has started. */
+  private volatile Map<String, Object> progressed;
+  /** The question that is put again after the pause. Main thread. */
+  private boolean asksAgain;
+  private Map<String, Object> keptPending;
+  private String keptLine = "";
+  /** A press was asked about when they paused: its answers do not count, and it is asked anew. */
+  private volatile boolean restAsked;
+  /** The round the pause fell on: only its work adds to what is kept. Under rests. */
+  private int restRound = -1;
+  /** The last piece heard before Go on, and when that was. */
+  private volatile int restSeq = -1;
+  private volatile long goneOnAt;
+  /** What came during the pause. Under rests. */
+  private final List<Map<String, Object>> heldNotes = new ArrayList<Map<String, Object>>();
+  private final List<Map<String, Object>> heldAnswers = new ArrayList<Map<String, Object>>();
+
   private final LiveWords words = new LiveWords();
   private LiveCaption caption;
   /** The words of the last question put up. Main thread. */
@@ -379,7 +405,9 @@ public class LiveModeService extends Service {
 
   /** Read aloud in a hands-free session: an answer, a question, why something failed. Never a progress line. */
   private void aloud(String words) {
-    if (handsFree && on && !words.isEmpty()) WakeService.say(this, words);
+    if (handsFree && on && !resting && !words.isEmpty()) WakeService.say(this, words);
+    // Paused just now: the voice was stopped before these words reached it.
+    if (resting) hushVoice();
   }
 
   /** Marks a reply that is the other assistant's news. */
@@ -389,13 +417,94 @@ public class LiveModeService extends Service {
   private void aloud(Map<String, Object> reply) {
     String words = LiveText.aloud(reply);
     if (!Boolean.TRUE.equals(reply.get(OTHERS_NEWS))) aloud(words);
-    else if (handsFree && on && !words.isEmpty()) WakeService.sayOwn(this, words);
+    else if (handsFree && on && !resting && !words.isEmpty()) WakeService.sayOwn(this, words);
+    if (resting) hushVoice();
   }
 
   /** The person ended it: the voice stops too. */
   private void hushVoice() {
     LiveVoice voice = LiveVoice.peek();
     if (handsFree && voice != null) voice.stop();
+  }
+
+  // --- Talking over it -------------------------------------------------------------------
+
+  private static final String CUT_PREF = "live-cut-in-off";
+
+  /** "live-cut-in": on or off, any other text only reads. Off, it hears nothing while it reads aloud, as before 31 Dec 2026. */
+  static String cutInOverAdb(Context context, String text) {
+    android.content.SharedPreferences prefs = context.getSharedPreferences("live-mode", Context.MODE_PRIVATE);
+    if ("on".equals(text) || "off".equals(text)) prefs.edit().putBoolean(CUT_PREF, "off".equals(text)).apply();
+    return prefs.getBoolean(CUT_PREF, false) ? "off" : "on";
+  }
+
+  private final LiveCutIn cutIn = new LiveCutIn();
+  /** What somebody said over the voice, until it is known whether it was for the phone; the voice waits. */
+  private volatile Over over;
+  /** What it was reading when they cut in: goes with their request once. */
+  private volatile String cutAt = "";
+  /** A question may never have been read out: it came while the voice was held, or the voice stopped while one waited. */
+  private volatile boolean unread;
+  /** What they heard instead. */
+  private volatile String unreadAt = "";
+  private static final String HEARD_LAST = "the last thing it read";
+  /** "More follows", and nothing came for this long. */
+  private static final long OVER_MORE_MS = 2_500;
+
+  private static final class Over {
+    final String said, at;
+    final long since = SystemClock.elapsedRealtime();
+    /** How long the sound went on after the voice stopped; far more than an echo while that is not known. */
+    volatile long tail = Long.MAX_VALUE;
+    /** Pieces of it that are with the listener, and when the last one went or came back. */
+    final AtomicInteger judging = new AtomicInteger();
+    volatile long lastAt = since;
+
+    Over(String said, String at) {
+      this.said = said;
+      this.at = at;
+    }
+  }
+
+  /** Whether they can cut in at all: its own echo cannot be told apart in a car or over Bluetooth, and an old server judges nothing. */
+  private boolean cutInWorks() {
+    if (!listens || CarLink.connected(this) || "off".equals(cutInOverAdb(this, ""))) return false;
+    for (android.media.AudioDeviceInfo device : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+      int type = device.getType();
+      if (type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+          || type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET || type == android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER
+          || type == android.media.AudioDeviceInfo.TYPE_BLE_BROADCAST || type == android.media.AudioDeviceInfo.TYPE_HEARING_AID) return false;
+    }
+    return true;
+  }
+
+  /** It was for the phone: the rest of what it was reading is dropped. */
+  private synchronized void overMine(Over one) {
+    LiveVoice voice = LiveVoice.peek();
+    if (over == one) {
+      over = null;
+      cutIn.mine();
+      Log.i(TAG, "live mode: cut in, for the phone");
+    }
+    cutAt = one.at;
+    if (asking) {
+      unread = true;
+      unreadAt = one.at.isEmpty() ? HEARD_LAST : one.at;
+    }
+    if (voice != null) voice.stop();
+  }
+
+  /** It was not, or it was the voice itself: it reads on. A later piece of the same talk may still be for the phone. */
+  private synchronized void overNot(Over one, boolean echo) {
+    if (over != one || !echo && one.judging.get() > 0) return;
+    over = null;
+    if (echo) cutIn.echo();
+    else cutIn.notMine();
+    Log.i(TAG, "live mode: cut in, " + (echo ? "its own echo" : "not for the phone"));
+    LiveVoice voice = LiveVoice.peek();
+    // It reads on, and with it the question that came meanwhile; nobody can cut in on that.
+    if (voice != null && voice.held()) unread = false;
+    if (voice != null && !resting) voice.goOn();
   }
 
   // --- Switching on and off ---------------------------------------------------------
@@ -445,7 +554,7 @@ public class LiveModeService extends Service {
   /** It works, listens to a sentence or asks the person, or they have only just switched it on: no assistant takes the phone now. Main thread. */
   static boolean busyForPerson() {
     final LiveModeService live = running;
-    return live != null && live.on && (live.working || live.thinks || live.asking || live.talking() || live.waiting.get() > 0
+    return live != null && live.on && (live.resting || live.working || live.thinks || live.asking || live.talking() || live.waiting.get() > 0
         || live.turn.open() || !live.later.isEmpty() || SystemClock.elapsedRealtime() - live.onAt < JUST_ON_MS);
   }
 
@@ -455,12 +564,14 @@ public class LiveModeService extends Service {
 
   /** For a check over adb, where nobody speaks (PhoneControlReceiver, adb shell only). */
   static String overAdb(Context context, String op, String text) {
+    if ("live-cut-in".equals(op)) return cutInOverAdb(context, text);
     if (op.startsWith("live-wake")) return WakeService.overAdb(context, op, text);
     if ("live-full".equals(op)) {
       if ("on".equals(text) || "off".equals(text)) setFullAccess(context, "on".equals(text));
       return fullAccess(context) ? "on" : "off";
     }
     final LiveModeService live = running;
+    if (("live-start".equals(op) || "live-say".equals(op)) && PhoneControlReceiver.paused()) return PhoneControlSession.PAUSED;
     if ("live-start".equals(op)) {
       // The assistant's hand-off: under its session when one is on. What would stop begin() is said now.
       if (live == null && (cannotStart(context) != 0 || !switchOn(context, PhoneControlReceiver.handOffHost()))) {
@@ -476,7 +587,7 @@ public class LiveModeService extends Service {
     if ("live-status".equals(op)) {
       // Thinking, or words still on their way, is not idle: the worker took the job for done (25 Dec 2026).
       boolean busy = live.working || !live.asking && (live.thinks || live.waiting.get() > 0);
-      return (busy ? "working" : live.asking ? "asking" : "listening") + " | "
+      return (live.resting ? "paused" : busy ? "working" : live.asking ? "asking" : "listening") + " | "
           + live.lastSaid.replace('\n', ' ');
     }
     if (!"live-say".equals(op) || text == null || text.trim().isEmpty()) return "bad-op";
@@ -498,17 +609,31 @@ public class LiveModeService extends Service {
     foreground();
   }
 
-  private void foreground() {
-    Intent stop = new Intent(this, LiveModeService.class).setAction(ACTION_STOP);
-    Notification note = new Notification.Builder(this, CHANNEL_ID)
+  private Notification.Action action(int request, String action, int name) {
+    Intent there = new Intent(this, LiveModeService.class).setAction(action);
+    return new Notification.Action.Builder(null, getString(name),
+        PendingIntent.getService(this, request, there, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build();
+  }
+
+  private Notification note() {
+    return new Notification.Builder(this, CHANNEL_ID)
         .setSmallIcon(R.drawable.ic_notify)
         .setContentTitle(getString(R.string.live_mode_label))
-        .setContentText(getString(R.string.live_mode_notification))
+        .setContentText(getString(resting ? R.string.live_mode_paused : R.string.live_mode_notification))
         .setOngoing(true)
-        .addAction(new Notification.Action.Builder(null, getString(R.string.live_mode_off),
-            PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))
-            .build())
+        .addAction(resting ? action(2, ACTION_GO_ON, R.string.phone_control_go_on) : action(1, ACTION_PAUSE, R.string.phone_control_pause))
+        .addAction(action(0, ACTION_STOP, R.string.live_mode_off))
         .build();
+  }
+
+  /** A second startForeground in the background would take the microphone away, so a change is only told. */
+  private void noteAnew() {
+    NotificationManager nm = getSystemService(NotificationManager.class);
+    if (nm != null) nm.notify(NOTIFICATION_ID, note());
+  }
+
+  private void foreground() {
+    Notification note = note();
     try {
       if (Build.VERSION.SDK_INT >= 30) {
         try {
@@ -533,6 +658,12 @@ public class LiveModeService extends Service {
     if (intent != null && ACTION_STOP.equals(intent.getAction())) {
       hushVoice();
       finish("");
+    } else if (intent != null && ACTION_PAUSE.equals(intent.getAction())) {
+      PhoneControlReceiver.pauseByPerson(this);
+      if (!on) stopSelf();
+    } else if (intent != null && ACTION_GO_ON.equals(intent.getAction())) {
+      PhoneControlReceiver.goOnByPerson(this);
+      if (!on) stopSelf();
     } else if (intent != null && ACTION_WAKE.equals(intent.getAction())) {
       Call next = called;
       called = null;
@@ -585,6 +716,120 @@ public class LiveModeService extends Service {
     }
   }
 
+  // --- Pause and Go on -----------------------------------------------------------------
+
+  /** The person paused (PhoneControlReceiver.pauseByPerson, after the session). Main thread. */
+  static void pausedByPerson() {
+    LiveModeService live = running;
+    if (live != null && live.on) live.rest();
+  }
+
+  /** The words for why it cannot go on now, or 0. Main thread. */
+  static int cannotGoOn(Context context) {
+    KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
+    if (keyguard != null && keyguard.isKeyguardLocked()) return R.string.live_mode_locked;
+    LiveModeService live = running;
+    return live != null && live.on && live.inCall() ? R.string.live_mode_go_on_call : 0;
+  }
+
+  /** The person goes on (PhoneControlReceiver.goOnByPerson, after the session). Main thread. */
+  static void goneOnByPerson() {
+    LiveModeService live = running;
+    if (live != null && live.on && live.resting) live.goOnNow();
+  }
+
+  private void rest() {
+    synchronized (rests) {
+      if (resting) return;
+      restAsked = asking && LivePause.presses(pending);
+      kept = working ? atWork : restAsked ? LivePause.afterQuestion(pending, doing) : null;
+      asksAgain = asking && LivePause.again(pending);
+      keptPending = pending;
+      keptLine = askedLine;
+      resting = true;
+      restRound = round;
+      round++;
+      working = false;
+    }
+    thinks = false;
+    wants = "";
+    asking = false;
+    pending = null;
+    touchPage = "";
+    synchronized (this) {
+      over = null;
+      cutAt = "";
+      // Here, as overMine sets it under this lock and only while a question stands.
+      unread = false;
+    }
+    // Stopped, not held: it never reads on after the pause.
+    LiveVoice voice = LiveVoice.peek();
+    if (voice != null) voice.stop();
+    // A backup touch that still waits for its service is not wanted any more.
+    TouchBackupService.wanted = false;
+    forget();
+    dropPay();
+    loudAgain();
+    words.clear();
+    words.busy(false);
+    draw();
+    noteAnew();
+    Log.i(TAG, "live mode: paused");
+  }
+
+  private void goOnNow() {
+    Map<String, Object> was = progressed, now = was == null ? null : progress(PhoneJobRunner.status(sid));
+    if (now == null) now = was;
+    newSession();
+    Map<String, Object> work;
+    List<Map<String, Object>> notes, answers;
+    synchronized (rests) {
+      restSeq = turn.last();
+      goneOnAt = usefulAt = spokenAt = newsAt = askedAt = awakeAt = doingAt = SystemClock.elapsedRealtime();
+      cutAt = "";
+      asking = false;
+      pending = null;
+      unread = false;
+      work = kept;
+      kept = null;
+      LivePause.add(work, now);
+      notes = new ArrayList<Map<String, Object>>(heldNotes);
+      heldNotes.clear();
+      answers = new ArrayList<Map<String, Object>>(heldAnswers);
+      heldAnswers.clear();
+      resting = false;
+    }
+    Log.i(TAG, "live mode: goes on" + (work == null ? "" : ", with the request in hand"));
+    for (Iterator<Map<String, Object>> all = answers.iterator(); all.hasNext(); ) {
+      // An answer that was already being given when they paused may ask about a press on the screen of before.
+      Map<String, Object> one = all.next();
+      int how = LivePause.late(one, restAsked);
+      if (how == LivePause.AS_IS) continue;
+      all.remove();
+      if (how != LivePause.WORK) continue;
+      if (work == null) work = LivePause.kept(one, doing);
+      else tellToo(one);
+    }
+    if (work != null) startWork(work);
+    else if (!asksAgain) show(listening());
+    for (Map<String, Object> one : notes) notes(one);
+    for (Map<String, Object> one : answers) answer(one);
+    if (asksAgain) {
+      pending = keptPending;
+      // It is read out anew, whatever the answers held till now left behind.
+      unread = false;
+      askedAt = SystemClock.elapsedRealtime();
+      asking = true;
+      put(keptLine, true);
+      aloud(keptLine);
+    }
+    asksAgain = false;
+    keptPending = null;
+    keptLine = "";
+    draw();
+    noteAnew();
+  }
+
   private void begin() {
     String problem = null;
     audio = getSystemService(AudioManager.class);
@@ -609,7 +854,9 @@ public class LiveModeService extends Service {
     if (problem != null) {
       if (handsFree) {
         Log.w(TAG, "wake: session not started: " + problem);
-        WakeService.say(this, problem);
+        // Nothing speaks during a pause.
+        if (PhoneControlReceiver.paused()) Toast.makeText(this, problem, Toast.LENGTH_LONG).show();
+        else WakeService.say(this, problem);
         if (call.mic != null) call.mic.release();
       } else {
         Toast.makeText(this, problem, Toast.LENGTH_LONG).show();
@@ -617,6 +864,7 @@ public class LiveModeService extends Service {
       stopSelf();
       return;
     }
+    resting = false;
     on = true;
     running = this;
     deck = LivePanelDeck.get(this);
@@ -625,6 +873,8 @@ public class LiveModeService extends Service {
     screenOff = new BroadcastReceiver() {
       @Override
       public void onReceive(Context context, Intent intent) {
+        // A pause outlasts a dark screen.
+        if (resting) return;
         finish("");
       }
     };
@@ -694,6 +944,7 @@ public class LiveModeService extends Service {
     if (sid != null) PhoneControlReceiver.live("end", host, sid);
     if (caption != null) caption.remove();
     caption = null;
+    LiveControls.update(null, false, false);
     // The notes stay up; under the assistant's session they let touches through again.
     if (deck != null) deck.liveChanged();
     getSystemService(CameraManager.class).unregisterAvailabilityCallback(cameras);
@@ -705,9 +956,7 @@ public class LiveModeService extends Service {
     if (tone != null) tone.release();
     tone = null;
     forget();
-    synchronized (PROVEN) {
-      for (Iterator<String> doors = PROVEN.keySet().iterator(); doors.hasNext(); ) if (doors.next().startsWith("upi ")) doors.remove();
-    }
+    dropPay();
     if (was && handsFree) {
       freeTalk = session;
       freeSeq = turn.last();
@@ -729,6 +978,24 @@ public class LiveModeService extends Service {
     stopSelf();
   }
 
+  /** A PIN that pays is not kept over the end of live mode, nor over a pause. */
+  private static void dropPay() {
+    synchronized (PROVEN) {
+      for (Iterator<String> doors = PROVEN.keySet().iterator(); doors.hasNext(); ) if (doors.next().startsWith("upi ")) doors.remove();
+    }
+  }
+
+  /** One second of a pause: it only asks whether the pause still stands. False when live mode is over. */
+  private boolean rested() {
+    String state = PhoneControlReceiver.live("beat", host, sid);
+    if (PhoneControlSession.PAUSE_OVER.equals(state)) finish(handsFree ? "" : getString(R.string.live_mode_pause_over));
+    else if (!PhoneControlSession.PAUSED.equals(state)) finish(getString(R.string.live_mode_taken));
+    else if (DictationAccessibilityService.INSTANCE == null) finish(getString(R.string.live_mode_need_service));
+    if (!on) return false;
+    draw();
+    return true;
+  }
+
   @Override
   public void onDestroy() {
     if (on) finish("");
@@ -746,6 +1013,10 @@ public class LiveModeService extends Service {
     @Override
     public void run() {
       if (!on) return;
+      if (resting) {
+        if (rested()) main.postDelayed(this, TICK_MS);
+        return;
+      }
       long now = SystemClock.elapsedRealtime();
       boolean mid = talking() || waiting.get() > 0 || turn.open();
       if (handsFree) {
@@ -923,7 +1194,7 @@ public class LiveModeService extends Service {
     main.post(new Runnable() {
       @Override
       public void run() {
-        if (!on) return;
+        if (!on || resting) return;
         long now = SystemClock.elapsedRealtime();
         if (question) {
           askedLine = line;
@@ -943,7 +1214,7 @@ public class LiveModeService extends Service {
   }
 
   private void sound(int kind, int ms) {
-    if (tone == null) return;
+    if (!on || resting || tone == null) return;
     beepUntil = SystemClock.elapsedRealtime() + BEEP_HEARD_MS;
     tone.startTone(kind, ms);
   }
@@ -953,7 +1224,7 @@ public class LiveModeService extends Service {
     main.post(new Runnable() {
       @Override
       public void run() {
-        if (!on) return;
+        if (!on || resting) return;
         words.busy(working || thinks);
         draw();
       }
@@ -980,7 +1251,7 @@ public class LiveModeService extends Service {
     try {
       while (reply != null && "thinking".equals(LiveText.text(reply, "route")) && !dropped.call()) {
         usefulAt = SystemClock.elapsedRealtime();
-        if (usefulAt > ask && !asking && !talking()) {
+        if (usefulAt > ask && !asking && !talking() && !resting) {
           ask = usefulAt + SLOWER_MS;
           Map<String, Object> wait = new LinkedHashMap<String, Object>();
           wait.put("kind", "wait");
@@ -1065,6 +1336,11 @@ public class LiveModeService extends Service {
     });
   }
 
+  /** What was said so far is answered, so nothing holds the job back; words said after that still do, until they are judged. */
+  private void letGo() {
+    if (!turn.open()) PhoneJobRunner.release();
+  }
+
   private final Runnable DRAW = new Runnable() {
     @Override
     public void run() {
@@ -1077,6 +1353,13 @@ public class LiveModeService extends Service {
     main.removeCallbacks(DRAW);
     DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
     if (!on || service == null) return;
+    boolean hands = host.isEmpty() && (resting || working || thinks || asking || !wants.isEmpty()) && !dark();
+    LiveControls.update(service, hands, resting);
+    if (resting) {
+      if (caption != null) caption.remove();
+      caption = null;
+      return;
+    }
     if (handsFree && dark()) {
       // Nothing is written over a dark or locked screen.
       if (caption != null) caption.remove();
@@ -1085,6 +1368,7 @@ public class LiveModeService extends Service {
     }
     if (caption == null || caption.host != service) caption = LiveCaption.over(service);
     if (caption == null) return;
+    caption.lift(hands);
     long now = SystemClock.elapsedRealtime();
     String line = words.at(now);
     // With pending it wants a yes: what would be pressed may stand anywhere in it, so it is shown whole.
@@ -1119,7 +1403,20 @@ public class LiveModeService extends Service {
       Future<Look> look = null;
       boolean media = false;
       String player = "";
+      boolean spoke = false, canCut = false;
       while (on) {
+        if (resting) {
+          // The microphone is free for others, and what was playing is as loud as before.
+          if (mic != null) mic.release();
+          mic = null;
+          handed = woke = false;
+          ahead = null;
+          vad.reset();
+          hearing = spoke = false;
+          loudAgain();
+          SystemClock.sleep(100);
+          continue;
+        }
         boolean old = ahead != null && ahead.hasNext();
         if (!old && mic == null) mic = opened();
         if (!old && handed && (ended || !vad.speaking() && SystemClock.elapsedRealtime() - voiceAt > HANDED_QUIET_MS)) {
@@ -1140,12 +1437,53 @@ public class LiveModeService extends Service {
           hearing = false;
           continue;
         }
-        // While it reads something aloud, and just after, it hears only itself.
         LiveVoice voice = !old && handsFree ? LiveVoice.peek() : null;
-        if (voice != null && voice.busy()) {
+        // Asked before speaks(): goOn() on another thread must not fall between the two.
+        boolean waited = voice != null && voice.held();
+        if (voice != null && voice.speaks()) {
+          // While it reads something aloud, and just after, only somebody who speaks over it is heard (LiveCutIn).
           if (vad.speaking()) vad.reset();
           hearing = false;
+          if (!spoke) {
+            spoke = true;
+            canCut = cutInWorks();
+            cutIn.reply();
+          }
+          // The wake word's microphone does not take the phone's own sound out. And where a press waits for a yes or digits are
+          // wanted, "say yes to send" out of the phone's own mouth must never be the answer.
+          if (handed || !canCut) continue;
+          double loud = voice.loud();
+          // The phone's own engine: nobody can tell when it is really heard, and its silent start, learned as its echo, made it
+          // stop itself (emulator, 31 Dec 2026). So nobody cuts in on it, and nothing is learned from it.
+          if (loud < 0) {
+            voice.low(false);
+            continue;
+          }
+          int heard = cutIn.hears(frame, loud, vad.room(), pending == null && wants.isEmpty());
+          if (heard == LiveCutIn.LOW) voice.low(true);
+          else if (heard == LiveCutIn.BACK) voice.low(false);
+          else if (heard == LiveCutIn.CUT) {
+            Over one = new Over(voice.said(), voice.at());
+            if (!voice.hold()) continue;
+            over = one;
+            vad.begin(cutIn.frames(), cutIn.hits(), cutIn.level());
+            // The voice itself counts as something that plays, so what played before it is asked.
+            media = voice.overMusic();
+            player = player(media);
+            if (media) hush();
+            look = lookSoon();
+            hearing = true;
+            Log.i(TAG, "live mode: cut in, level=" + Math.round(cutIn.level()) + " through=" + Math.round(cutIn.leak() * 1_000));
+          }
           continue;
+        }
+        // Not while it is held: it is the same reply when it goes on, and reply() would forget what was not for the phone.
+        if (!waited) spoke = false;
+        Over cut = over;
+        if (cut != null) {
+          boolean held = voice != null && voice.held();
+          if (!held) over = null;
+          else if (!vad.speaking() && cut.judging.get() == 0 && SystemClock.elapsedRealtime() - cut.lastAt > OVER_MORE_MS) overNot(cut, false);
         }
         // Its own beep starts nothing; a sentence the person is in the middle of goes on.
         if (!old) {
@@ -1164,13 +1502,20 @@ public class LiveModeService extends Service {
           look = room ? null : lookSoon();
           hearing = true;
         } else if (was && (piece != null || !vad.speaking())) {
+          if (cut != null && !vad.speaking() && cut.tail == Long.MAX_VALUE) {
+            cut.tail = SystemClock.elapsedRealtime() - LiveVad.PAUSE_FRAMES * 20L - cut.since;
+          }
+          if (cut != null) cut.lastAt = SystemClock.elapsedRealtime();
           if (piece != null && !othersRecord()) {
             heardAs = "call level=" + Math.round(vad.spoken()) + " room=" + Math.round(vad.room());
-            if (listens) listenTo(LiveVad.wav(piece), vad.goesOn(), media, player, look, woke);
+            if (listens) listenTo(LiveVad.wav(piece), vad.goesOn(), media, player, look, woke, cut);
             else hear(LiveVad.wav(piece), null, media, player, look, false, true, woke, SystemClock.elapsedRealtime());
             noise.piece(SystemClock.elapsedRealtime());
             woke = false;
             if (!vad.goesOn()) ended = true;
+          } else if (cut != null && !vad.speaking()) {
+            // Too short, or for another app that records.
+            overNot(cut, false);
           }
           if (vad.speaking()) {
             look = room ? null : lookSoon();
@@ -1188,6 +1533,9 @@ public class LiveModeService extends Service {
       Log.w(TAG, "live mode microphone: " + e.getClass().getSimpleName() + " " + e.getMessage());
       if (on) finishSoon(getString(R.string.live_mode_no_mic));
     } finally {
+      // The session is over while the voice waits: nobody would let it go on.
+      LiveVoice waits = over == null ? null : LiveVoice.peek();
+      if (waits != null && waits.held()) waits.stop();
       if (mic != null) mic.release();
       loudAgain();
       tellNoise(noise);
@@ -1203,6 +1551,7 @@ public class LiveModeService extends Service {
   /** After the session, on the listening thread: how loud it was, and its last 30 s of sound when it heard nothing. */
   private void tellNoise(LiveNoise noise) {
     Map<String, Object> body = noise.report();
+    if (handsFree) body.put("cut_in", cutIn.report());
     short[] sound = noise.unheard();
     if (sound != null) body.put("audio", Base64.encodeToString(LiveVad.wav(sound), Base64.NO_WRAP));
     body.put("session", session);
@@ -1254,6 +1603,8 @@ public class LiveModeService extends Service {
 
   /** A media key, as a headset has one: it works in every app that plays, at once, beside whatever runs. */
   private void press(final Map<String, Object> reply) {
+    if (resting) return;
+    final int calm = PhoneControlReceiver.pauses();
     final String key = LiveText.text(reply, "key");
     if ("seek".equals(key) || "volume".equals(key)) {
       moveMedia(reply, key);
@@ -1270,6 +1621,7 @@ public class LiveModeService extends Service {
             loudAgain();
             SystemClock.sleep(150);
           }
+          if (calm != PhoneControlReceiver.pauses()) return;
           audio.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
           audio.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
           if (code == KeyEvent.KEYCODE_MEDIA_NEXT || code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
@@ -1282,7 +1634,7 @@ public class LiveModeService extends Service {
             made = audio.isMusicActive() != pauses;
           }
           Log.i(TAG, "live mode media key " + key + ": " + (made ? "done" : "nothing changed"));
-          if (!on) return;
+          if (!on || calm != PhoneControlReceiver.pauses()) return;
           if (made) {
             if (pauses) pausedAt = SystemClock.elapsedRealtime();
             show(LiveText.text(reply, "show"));
@@ -1311,6 +1663,8 @@ public class LiveModeService extends Service {
    * notification access is off, Jev does it on the screen as before.
    */
   private void moveMedia(final Map<String, Object> reply, final String key) {
+    if (resting) return;
+    final int calm = PhoneControlReceiver.pauses();
     try {
       work.execute(new Runnable() {
         @Override
@@ -1319,6 +1673,7 @@ public class LiveModeService extends Service {
           Map<?, ?> move = m instanceof Map ? (Map<?, ?>) m : null;
           Object inner = move == null ? null : move.get(key);
           Map<?, ?> it = inner instanceof Map ? (Map<?, ?>) inner : null;
+          if (calm != PhoneControlReceiver.pauses()) return;
           if ("volume".equals(key)) {
             Object mute = it == null ? null : it.get("mute");
             LiveMedia.volume(LiveModeService.this, num(it, "to", -1), (int) num(it, "by", 0),
@@ -1330,9 +1685,10 @@ public class LiveModeService extends Service {
             loudAgain();
             SystemClock.sleep(150);
           }
+          if (calm != PhoneControlReceiver.pauses()) return;
           String made = LiveMedia.seek(LiveModeService.this, (long) num(it, "to", -1), (long) num(it, "by", 0), num(it, "share", -1));
           Log.i(TAG, "live mode seek: " + made);
-          if (!on) return;
+          if (!on || calm != PhoneControlReceiver.pauses()) return;
           if ("done".equals(made)) {
             show(LiveText.text(reply, "show"));
           } else if (!working) {
@@ -1364,24 +1720,29 @@ public class LiveModeService extends Service {
    * for the rest nothing is shown, held, joined or restarted. When it gives no answer the sound goes on as it is.
    */
   private void listenTo(final byte[] wav, final boolean goesOn, final boolean media, final String player, final Future<Look> look,
-      final boolean woke) {
+      final boolean woke, final Over cut) {
     final long at = SystemClock.elapsedRealtime();
     judging.incrementAndGet();
+    if (cut != null) cut.judging.incrementAndGet();
     try {
       ears.execute(new Runnable() {
         @Override
         public void run() {
+          boolean notOver = false, echoed = false;
           try {
             Look seen = look != null && look.isDone() ? ready(look) : null;
             // Digits for a PIN page are for it, and go to nobody who judges talk.
             if (!wants.isEmpty() || (seen != null && seen.gate != null && !seen.gate.unseen)) {
-              pass(wav, null, media, player, look, woke, at);
+              // Over its own voice nothing but words that were read is taken.
+              if (cut == null) pass(wav, null, media, player, look, woke, at);
+              else notOver = true;
               return;
             }
             Map<String, Object> body = new LinkedHashMap<String, Object>();
             body.put("audio", Base64.encodeToString(wav, Base64.NO_WRAP));
             if (goesOn) body.put("goes_on", true);
             if (woke) body.put("woke", true);
+            if (cut != null) body.put("speaking", LiveText.tail(cut.said, 600));
             if (seen != null) {
               body.put("front_app", seen.app);
               body.put("screen", seen.text);
@@ -1399,27 +1760,46 @@ public class LiveModeService extends Service {
               if ("HTTP 404".equals(e.getMessage())) listens = false;
             }
             if (!on) return;
+            String said = reply == null ? "" : LiveText.text(reply, "heard");
             if (reply == null || Boolean.TRUE.equals(reply.get("lost"))) {
-              pass(wav, null, media, player, look, woke, at);
+              // Nobody could read it. Over the voice it may be the voice itself, so it is not taken for a request.
+              if (cut == null) pass(wav, null, media, player, look, woke, at);
+              else notOver = true;
             } else if (Boolean.TRUE.equals(reply.get("mine"))) {
-              pass(null, LiveText.text(reply, "heard"), media, player, look, woke, at);
+              if (cut != null && (said.isEmpty() || LiveCutIn.echo(said, cut.said, cut.tail))) {
+                echoed = true;
+              } else {
+                if (cut != null) overMine(cut);
+                pass(null, said, media, player, look, woke, at);
+              }
             } else {
               boolean more = Boolean.TRUE.equals(reply.get("more"));
               if (more) turn.more(SystemClock.elapsedRealtime());
               room = !more;
+              notOver = !more;
             }
           } finally {
             judging.decrementAndGet();
+            if (cut != null) {
+              // The time first: the listening thread must never see nothing being judged beside an old time.
+              cut.lastAt = SystemClock.elapsedRealtime();
+              cut.judging.decrementAndGet();
+              if (echoed) overNot(cut, true);
+              else if (notOver) overNot(cut, false);
+            }
           }
         }
       });
     } catch (RejectedExecutionException e) {
       judging.decrementAndGet();
+      if (cut != null) cut.judging.decrementAndGet();
     }
   }
 
   /** It is for the phone, so from here on it counts. */
   private void pass(byte[] wav, String said, boolean media, String player, Future<Look> look, boolean woke, long at) {
+    // Said before Go on, and nobody had judged it.
+    if (resting || at < goneOnAt) return;
     room = false;
     if (!media && !asking && wants.isEmpty()) show("\u2026");
     hear(wav, said, media, player, look, false, true, woke, at);
@@ -1455,8 +1835,16 @@ public class LiveModeService extends Service {
             if (agreed) body.put("agreed", true);
             if (spoken && wav == null) body.put("listened", true);
             if (woke) body.put("woke", true);
+            // They cut in while it was reading this, so "that one" may be in it.
+            if (spoken && !cutAt.isEmpty()) {
+              body.put("cut_in", LiveText.tail(cutAt, 300));
+              cutAt = "";
+            } else if (spoken && unread) {
+              // Said with every piece until the question was put once more: a yes is not for one they never heard.
+              body.put("cut_in", LiveText.tail(unreadAt, 300));
+            }
             body.put("seq", piece[0]);
-            body.put("since", piece[1]);
+            body.put("since", LivePause.since(piece, restSeq, restAsked));
             body.put("busy", working);
             body.put("media", media);
             if (!player.isEmpty()) body.put("player", player);
@@ -1492,6 +1880,8 @@ public class LiveModeService extends Service {
             if (!LiveText.text(reply, "show").isEmpty() && asking && pending == null) answered();
             notes(reply);
             show(LiveText.text(reply, "show"));
+            // Never into what they are saying: the voice would shut the microphone on them.
+            if (!hearing) aloud(LiveText.text(reply, "say"));
             // Talk that may be for somebody else shows no words, and no dots either.
             if (!LiveText.text(reply, "show").isEmpty()) {
               thinks = true;
@@ -1607,6 +1997,7 @@ public class LiveModeService extends Service {
     try {
       Map<String, Object> answer = post("ready", body);
       if (answer != null && left(answer)) away = true;
+      if (answer != null) cutIn.settings(LiveText.map(answer, "cut_in"));
     } catch (Exception e) {
       Log.w(TAG, "live mode ready: " + e.getClass().getSimpleName() + " " + e.getMessage());
     }
@@ -1706,6 +2097,12 @@ public class LiveModeService extends Service {
   /** A reply's note to the screen, once: it is taken out of the reply, which is often looked at twice. Any thread. */
   private void notes(Map<String, Object> reply) {
     if (reply == null || !on) return;
+    synchronized (rests) {
+      if (resting) {
+        heldNotes.add(reply);
+        return;
+      }
+    }
     Object panel = reply.remove("panel");
     Object what = LivePanels.actions(reply.remove("panel_dos"), reply.remove("panel_do"));
     boolean other = Boolean.TRUE.equals(reply.remove(FROM_OTHER));
@@ -1715,11 +2112,24 @@ public class LiveModeService extends Service {
   // --- What the server answered --------------------------------------------------------
 
   private void heard(Map<String, Object> reply) {
+    Object seq = reply.get("seq");
+    if (resting || seq instanceof Number && ((Number) seq).intValue() <= restSeq) {
+      // Said before Go on: nothing of it touches the phone without a fresh look.
+      reply.remove("pins");
+      int how = LivePause.late(reply, restAsked);
+      if (how != LivePause.AS_IS) letGo();
+      if (how == LivePause.WORK) {
+        Map<String, Object> work = LivePause.kept(reply, doing);
+        if (working) tellToo(reply);
+        else if (work != null) startWork(work);
+      }
+      if (how != LivePause.AS_IS) return;
+    }
     keep(reply);
     notes(reply);
     String route = LiveText.text(reply, "route");
     // Not a change to the running job: it goes on. A correction or a stop ends it from runJob instead.
-    if (!"adjust".equals(route) && !"stop_job".equals(route) && !"cancelled".equals(route)) PhoneJobRunner.release();
+    if (!"adjust".equals(route) && !"stop_job".equals(route) && !"cancelled".equals(route)) letGo();
     if (Boolean.TRUE.equals(reply.get("back"))) takeFromOther();
     if (asksToWait() && !"ignore".equals(route)) answered();
     if ("ignore".equals(route)) {
@@ -1880,6 +2290,7 @@ public class LiveModeService extends Service {
 
   /** What the assistant did, in this app: the conversation a tap on its notification opens. */
   private void openWork(Map<String, Object> reply) {
+    if (resting) return;
     if (handsFree && locked(this)) {
       show(getString(R.string.wake_locked));
       aloud(getString(R.string.wake_locked));
@@ -1926,6 +2337,12 @@ public class LiveModeService extends Service {
 
   /** Nothing more to do on the phone: the answer, or the question it waits on. */
   private void answer(Map<String, Object> reply) {
+    synchronized (rests) {
+      if (resting) {
+        heldAnswers.add(reply);
+        return;
+      }
+    }
     notes(reply);
     usefulAt = SystemClock.elapsedRealtime();
     if (offAfter && "done".equals(LiveText.text(reply, "route")) && !LiveText.asks(reply)) {
@@ -1938,10 +2355,24 @@ public class LiveModeService extends Service {
       return;
     }
     boolean asks = LiveText.asks(reply);
-    if (asks) {
-      pending = LiveText.map(reply, "pending");
-      askedAt = usefulAt;
-      asking = true;
+    // It will wait behind the voice, and may be dropped with it. Anything else that is said now has taken the old question's place.
+    LiveVoice voice = LiveVoice.peek();
+    Over cut = over;
+    boolean held = voice != null && voice.held();
+    // Together, so that a pause finds the whole question or none of it.
+    synchronized (rests) {
+      if (resting) {
+        heldAnswers.add(reply);
+        return;
+      }
+      if (asks) unreadAt = cut != null && !cut.at.isEmpty() ? cut.at : HEARD_LAST;
+      // A question that still waits stays unread, whatever else is said meanwhile.
+      unread = asks ? held : unread && asking;
+      if (asks) {
+        pending = LiveText.map(reply, "pending");
+        askedAt = usefulAt;
+        asking = true;
+      }
     }
     put(LiveText.shown(LiveText.text(reply, "show"), asks), asks);
     aloud(reply);
@@ -1965,6 +2396,15 @@ public class LiveModeService extends Service {
       @Override
       public void run() {
         if (!on) return;
+        if (resting) {
+          synchronized (rests) {
+            kept = null;
+          }
+          asksAgain = false;
+          takeAdded();
+          later.clear();
+          return;
+        }
         newSession();
         working = false;
         thinks = false;
@@ -2007,6 +2447,12 @@ public class LiveModeService extends Service {
       @Override
       public void run() {
         if (!on) return;
+        if (resting) {
+          synchronized (rests) {
+            kept = LivePause.kept(reply, doing);
+          }
+          return;
+        }
         newSession();
         startWork(reply);
       }
@@ -2014,6 +2460,46 @@ public class LiveModeService extends Service {
   }
 
   // --- Doing it ------------------------------------------------------------------------
+
+  /** Its words go along with the work that goes on. */
+  private void tellToo(Map<String, Object> reply) {
+    String words = LiveText.text(reply, "heard");
+    if (words.isEmpty()) return;
+    synchronized (added) {
+      added.add(words);
+    }
+  }
+
+  /** What was said during the work is part of the request too, also when a pause falls before the server has it. */
+  private void keepToo(String heard, List<String> more, int mine) {
+    if (more.isEmpty()) return;
+    synchronized (rests) {
+      Map<String, Object> goes = goes(mine);
+      if (goes != null) goes.put("heard", (heard.isEmpty() ? "" : heard + ". ") + String.join(". ", more));
+    }
+  }
+
+  /** The request in hand of this round, also when a pause has just put it aside; else null. Under rests. */
+  private Map<String, Object> goes(int mine) {
+    return !over(mine) ? atWork : resting && mine == restRound ? kept : null;
+  }
+
+  /** Done for the request outside a job's own list, so that after a pause it is not done again. sure: it was made. */
+  private void didToo(String what, boolean sure, int mine) {
+    synchronized (rests) {
+      // Not sure and no pause: the result says why.
+      if (sure || over(mine)) LivePause.did(goes(mine), what);
+    }
+  }
+
+  /** The job has ended, so what it did is the request's; what comes next stands after it. */
+  private void jobOver(Map<String, Object> result, int mine) {
+    synchronized (rests) {
+      if (over(mine) || !result.containsKey("done")) return;
+      LivePause.add(atWork, progressed);
+      progressed = null;
+    }
+  }
 
   private void startWork(final Map<String, Object> first) {
     // A locked phone: no job, launch or press, whatever a reply says.
@@ -2023,8 +2509,19 @@ public class LiveModeService extends Service {
       aloud(getString(R.string.wake_locked));
       return;
     }
-    final int mine = ++round;
-    working = true;
+    final int mine;
+    synchronized (rests) {
+      if (resting) {
+        PhoneJobRunner.release();
+        // The request in hand stays the one that goes on; what came after it is told with it.
+        if (kept == null) kept = LivePause.kept(first, doing);
+        else tellToo(first);
+        return;
+      }
+      atWork = LivePause.kept(first, doing);
+      mine = ++round;
+      working = true;
+    }
     dots();
     // Shown already while the model was at work on them.
     if (!Boolean.TRUE.equals(first.get("seen"))) show(LiveText.heard(LiveText.text(first, "heard")));
@@ -2040,8 +2537,10 @@ public class LiveModeService extends Service {
             last = new LinkedHashMap<String, Object>();
             last.put("show", "I lost the connection to your assistant's computer part way. Nothing more was pressed.");
           }
-          if (!on || mine != round) return;
-          working = false;
+          synchronized (rests) {
+            if (!on || mine != round) return;
+            working = false;
+          }
           dots();
           doingAt = SystemClock.elapsedRealtime();
           if (last != null) answer(last);
@@ -2074,6 +2573,15 @@ public class LiveModeService extends Service {
   private Map<String, Object> workThrough(Map<String, Object> reply, int mine) throws Exception {
     boolean stopsAtPin = true;
     while (true) {
+      String request;
+      synchronized (rests) {
+        if (over(mine)) return null;
+        atWork = LivePause.kept(reply, doing);
+        // The request itself, where the reply's own words are only the yes to a press.
+        request = LiveText.text(atWork, "heard");
+        progressed = null;
+      }
+      boolean back = Boolean.TRUE.equals(reply.get("paused"));
       // It was locked part way.
       if (handsFree && locked(this)) {
         Map<String, Object> stopped = new LinkedHashMap<String, Object>();
@@ -2095,20 +2603,27 @@ public class LiveModeService extends Service {
       // Where the phone's time goes, apart from the job's own parts (27 Dec 2026).
       Map<String, Object> times = new LinkedHashMap<String, Object>();
       long opening = SystemClock.elapsedRealtime();
+      if (over(mine)) return null;
       String unopened = launch.isEmpty() ? "" : open(launch, LiveText.text(reply, "search"));
       if (!launch.isEmpty()) times.put("open_ms", SystemClock.elapsedRealtime() - opening);
-      if (!unopened.isEmpty()) {
+      if (back) {
+        LivePause.tell(result, reply);
+      } else if (!unopened.isEmpty()) {
         result.put("status", "handed_back");
         result.put("why", unopened);
       } else if (press != null) {
-        String made = pressIt(press);
+        String made = pressIt(press, mine);
+        if ("done".equals(made) || made.startsWith(NOT_THROUGH)) didToo(LivePause.pressed(press, "done".equals(made)), "done".equals(made), mine);
         result.put("status", "done".equals(made) ? "done" : "handed_back");
         if (!"done".equals(made)) result.put("why", made);
       } else if (quick != null) {
         result = quickHands(quick, mine);
       }
       if (over(mine)) return null;
-      if (job != null && !"handed_back".equals(result.get("status"))) result = runJob(job, mine, stopsAtPin);
+      if (job != null && !"handed_back".equals(result.get("status"))) {
+        result = runJob(job, mine, stopsAtPin);
+        jobOver(result, mine);
+      }
       Look look = null;
       String stuck = "";
       if (job != null || press != null || mission != null || fullAccess(this)) {
@@ -2116,13 +2631,21 @@ public class LiveModeService extends Service {
         long looking = SystemClock.elapsedRealtime();
         look = look(LiveText.atPlace(result) ? 0 : PhoneScreenReader.SETTLE_LIMIT_MS);
         times.put("look_ms", SystemClock.elapsedRealtime() - looking);
-        for (int i = 0; i < PIN_ROUNDS && !over(mine) && (look.gate != null || LivePin.WHY.equals(result.get("why"))); i++) {
+        // After a pause the page may be the person's own: no PIN goes into it before the server has seen it.
+        for (int i = 0; !back && i < PIN_ROUNDS && !over(mine) && (look.gate != null || LivePin.WHY.equals(result.get("why"))); i++) {
           if (look.gate != null) stuck = through(look.gate, mine);
           if (!stuck.isEmpty()) break;
           // The steps after the PIN are known already.
           if (LivePin.WHY.equals(result.get("why"))) {
             job = LiveText.rest(job, LiveText.list(result, "done").size());
+            synchronized (rests) {
+              if (over(mine)) return null;
+              // Kept with the steps that are left, as they are counted from here on.
+              LivePause.left(atWork, job);
+              progressed = null;
+            }
             result = runJob(job, mine, true);
+            jobOver(result, mine);
           }
           look = look();
         }
@@ -2138,6 +2661,7 @@ public class LiveModeService extends Service {
       String status = LiveText.text(result, "status");
       List<String> more = takeAdded();
       if (!more.isEmpty()) more.addAll(restOfIt(mine));
+      keepToo(request, more, mine);
       if (over(mine)) return null;
       if (mission == null && more.isEmpty() && ("done".equals(status) || "opened".equals(status))) {
         Map<String, Object> done = LiveText.finished(heard, LiveText.text(reply, "after"));
@@ -2158,6 +2682,7 @@ public class LiveModeService extends Service {
       for (int i = 0; !over(mine) && wasAdded() && (i < 2 && moves(reply) || "thinking".equals(LiveText.text(reply, "route"))); i++) {
         more.addAll(takeAdded());
         more.addAll(restOfIt(mine));
+        keepToo(request, more, mine);
         if (over(mine)) return null;
         body.put("steer", more);
         reply = nextStep(body, mine);
@@ -2175,6 +2700,7 @@ public class LiveModeService extends Service {
    * Else they are asked, and it waits while they do it. "" when the way is clear, else why it is not.
    */
   private String through(LivePin first, int mine) {
+    final int calm = PhoneControlReceiver.pauses();
     boolean full = fullAccess(this);
     String door = "", failed = "";
     long began = SystemClock.elapsedRealtime(), until = began + PIN_WAIT_MS;
@@ -2200,9 +2726,13 @@ public class LiveModeService extends Service {
             typed.add(spot);
             show("password".equals(gate.kind) ? "Typing your password" : "code".equals(gate.kind) ? "Typing the code" : "Typing your PIN");
             String made = PhoneJobRunner.pin(sid, secret, gate.kind);
+            if ("done".equals(made) || "stopped".equals(made)) didToo(LivePause.typed(gate.kind, "done".equals(made)), "done".equals(made), mine);
             Log.i(TAG, "live mode PIN: " + made);
-            if ("done".equals(made) && !"code".equals(gate.kind)) PROVEN.put(spot, secret);
-            else PROVEN.remove(spot);
+            // Under rests: a pause forgets the PINs that pay after it.
+            synchronized (rests) {
+              if (calm == PhoneControlReceiver.pauses() && "done".equals(made) && !"code".equals(gate.kind)) PROVEN.put(spot, secret);
+              else PROVEN.remove(spot);
+            }
             failed = "done".equals(made) ? "" : "wrong".equals(made) ? "That did not work. Say it again, or type it."
                 : "I could not type it here. Please type it yourself.";
             door = "";
@@ -2228,7 +2758,7 @@ public class LiveModeService extends Service {
       return "stopped";
     } finally {
       wants = "";
-      if (!door.isEmpty()) answered();
+      if (!door.isEmpty() && calm == PhoneControlReceiver.pauses()) answered();
     }
   }
 
@@ -2290,7 +2820,7 @@ public class LiveModeService extends Service {
     head.put("session", session);
     head.put("full", fullAccess(this));
     if (handsFree) handsFree(this, head);
-    PhoneJobRunner.release();
+    letGo();
     PhoneJobRunner.Quick phone = PhoneJobRunner.quick(sid, finger, fullAccess(this));
     // The job a "stop" just ended needs a moment to notice.
     for (int i = 0; i < 20 && phone == null && !over(mine); i++) {
@@ -2345,8 +2875,8 @@ public class LiveModeService extends Service {
     told.put("full", fullAccess(this));
     told.put("steps", LiveText.onScreen(LiveText.list(job, "steps"), perX, perY));
     String coded = Base64.encodeToString(MiniJson.write(told).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-    // A new job carries what was said already; nothing it holds back is left for it.
-    PhoneJobRunner.release();
+    letGo();
+    if (over(mine)) return result;
     String started = PhoneJobRunner.start(this, mySid, coded, finger);
     // The job a "stop" just ended needs a moment to notice.
     for (int i = 0; i < 20 && "busy".equals(started) && !over(mine); i++) {
@@ -2357,6 +2887,8 @@ public class LiveModeService extends Service {
       result.put("why", "no-key".equals(started) ? "the phone has no key for Jev yet" : "Jev could not start: " + started);
       return result;
     }
+    // From here on the phone's record is this job's, also before the first look at it.
+    progress(mine, new LinkedHashMap<String, Object>());
     List<String> steps = LiveText.list(job, "steps");
     String named = "";
     long until = SystemClock.elapsedRealtime() + JOB_LIMIT_MS;
@@ -2364,6 +2896,7 @@ public class LiveModeService extends Service {
       SystemClock.sleep(250);
       Map<String, Object> now = over(mine) ? null : progress(PhoneJobRunner.status(mySid));
       if (now == null) continue;
+      progress(mine, now);
       List<String> done = LiveText.list(now, "done");
       String step = LiveText.step(steps, done.size());
       if (!step.equals(named)) show(step);
@@ -2409,6 +2942,12 @@ public class LiveModeService extends Service {
     return result;
   }
 
+  private void progress(int mine, Map<String, Object> now) {
+    synchronized (rests) {
+      if (!over(mine)) progressed = now;
+    }
+  }
+
   @SuppressWarnings("unchecked")
   private static Map<String, Object> progress(String status) {
     if (status == null || !status.startsWith("job:")) return null;
@@ -2444,10 +2983,11 @@ public class LiveModeService extends Service {
   }
 
   /** The press the person said yes to, only while that very button is still there. "done", or why not. */
-  private String pressIt(Map<String, Object> press) {
+  private String pressIt(Map<String, Object> press, int mine) {
     Map<String, Object> op = new LinkedHashMap<String, Object>();
     if ("enter".equals(LiveText.text(press, "key"))) {
       op.put("name", "enter");
+      if (over(mine)) return PhoneControlSession.PAUSED_WHY;
       return said(PhoneJobRunner.single(sid, "key", op));
     }
     if (!(press.get("x") instanceof Number) || !(press.get("y") instanceof Number)) return "the button has no place";
@@ -2457,6 +2997,7 @@ public class LiveModeService extends Service {
     if (Boolean.TRUE.equals(press.get("touch"))) {
       if (!full) return "it needs full access";
       if (!LiveText.samePage(touchPage, page())) return "the page is another one now, so nothing was pressed";
+      if (over(mine)) return PhoneControlSession.PAUSED_WHY;
       return said(PhoneJobRunner.press(sid, finger, x, y));
     }
     PhoneSteps.Screen screen = screen(new String[]{""});
@@ -2464,22 +3005,28 @@ public class LiveModeService extends Service {
     for (PhoneSteps.Item item : screen.items) {
       if (!label(item).equals(wanted)) continue;
       if (x < item.box[0] || x > item.box[2] || y < item.box[1] || y > item.box[3]) continue;
+      if (over(mine)) return PhoneControlSession.PAUSED_WHY;
       if (full) return said(PhoneJobRunner.press(sid, finger, x, y));
       op.put("x", x);
       op.put("y", y);
+      if (over(mine)) return PhoneControlSession.PAUSED_WHY;
       return said(PhoneJobRunner.single(sid, "tap", op));
     }
     return "the button " + wanted + " is no longer there, so nothing was pressed";
   }
 
+  private static final String NOT_THROUGH = "the press did not go through (";
+
   private static String said(String made) {
-    return "done".equals(made) ? made : "the press did not go through (" + made + ")";
+    return "done".equals(made) ? made : NOT_THROUGH + made + ")";
   }
 
   /** A real touch, made by the computer over its link to this phone, for what ignores the app's own press (PhoneJobRunner). */
   private final PhoneJobRunner.Finger finger = new PhoneJobRunner.Finger() {
     @Override
     public String make(String kind, int x1, int y1, int x2, int y2, int ms, String text) {
+      final int calm = PhoneControlReceiver.pauses();
+      if (resting) return "unsure";
       Map<String, Object> body = new LinkedHashMap<String, Object>();
       body.put("session", session);
       if (handsFree) handsFree(LiveModeService.this, body);
@@ -2495,7 +3042,8 @@ public class LiveModeService extends Service {
         String answer = client.postJson("api/v1/voice-live/finger", MiniJson.write(body), 10_000);
         Object made = answer == null ? null : ((Map<?, ?>) MiniJson.parse(answer)).get("made");
         if ("no-link".equals(made)) {
-          String result = BackupTouch.make(LiveModeService.this, kind, x1, y1, x2, y2, ms);
+          if (resting || calm != PhoneControlReceiver.pauses()) return "unsure";
+          String result = BackupTouch.make(LiveModeService.this, calm, kind, x1, y1, x2, y2, ms);
           Log.i(TAG, "live mode backup touch kind=" + kind + " result=" + result);
           return result;
         }
@@ -2524,6 +3072,7 @@ public class LiveModeService extends Service {
   }
 
   private boolean started(Intent intent) {
+    if (resting) return false;
     try {
       startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
       return true;
@@ -2574,10 +3123,11 @@ public class LiveModeService extends Service {
 
   private PhoneSteps.Screen screen(String[] front, long most) {
     DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
-    if (service == null) return null;
+    if (service == null || resting) return null;
     String xml = PhoneScreenReader.readForJob(service, PhoneControlReceiver.ourAreas(false),
         new ArrayList<AccessibilityNodeInfo>(), front, most);
-    return xml == null ? null : PhoneSteps.readScreen(xml);
+    // What was in front when they paused is the person's own from then on.
+    return xml == null || resting ? null : PhoneSteps.readScreen(xml);
   }
 
   private String page() {
@@ -2595,6 +3145,10 @@ public class LiveModeService extends Service {
   private Look look(long most) {
     boolean full = fullAccess(this);
     Look seen = new Look();
+    if (resting) {
+      seen.shown = true;
+      return seen;
+    }
     // A locked phone's screen is not read, and nothing of it leaves the phone.
     if (handsFree && locked(this)) {
       seen.hidden = "private";
@@ -2603,6 +3157,10 @@ public class LiveModeService extends Service {
     }
     String[] front = {""};
     PhoneSteps.Screen screen = screen(front, most);
+    if (resting) {
+      seen.shown = true;
+      return seen;
+    }
     String label = knownLabels.get(front[0]);
     seen.app = label == null ? front[0] : label;
     seen.gate = LivePin.on(screen, front[0]);

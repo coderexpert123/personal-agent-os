@@ -45,7 +45,13 @@ export interface FollowupEvidence {
    *  this instead", or the Ask found nothing): Ask is not on offer, the brain
    *  picks between acting now and acting after the running work. */
   actOnly?: boolean;
+  /** Live delivery is on: also ask how urgent a redirect is. Absent/false = the
+   *  request without that question, byte for byte. */
+  askUrgency?: boolean;
 }
+
+/** What a redirect asks for: add to the running work, change it, or stop it now. */
+export type FollowupUrgency = 'add' | 'change' | 'stop';
 
 export interface FollowupDecision {
   kind: FollowupKind;
@@ -55,6 +61,8 @@ export interface FollowupDecision {
   confidence?: number;
   /** ≤ 4 plain words, shown on an automatic decision's status line. */
   reason: string;
+  /** Only on a redirect, and only when the question was asked and answered. */
+  urgency?: FollowupUrgency;
 }
 
 export const FOLLOWUP_REASON: Record<FollowupKind, string> = {
@@ -79,6 +87,22 @@ function cap(text: string, max: number): string {
 }
 
 export const FOLLOWUP_QUESTION_ID = 'followup_kind';
+export const FOLLOWUP_URGENCY_ID = 'followup_urgency';
+
+const URGENCY_CRITERIA: Record<FollowupUrgency, { what: string; examples: string[] }> = {
+  add: {
+    what: 'Adds something to the result of the running work. What the running work is doing now stays right.',
+    examples: ['also add a pricing table to this email', 'include the March numbers in the report too'],
+  },
+  change: {
+    what: 'Changes or corrects what the running work is doing. It should read this soon, but carrying on for another minute does no harm.',
+    examples: ['actually use Postgres, not MySQL', 'only do the first two files', 'it still shows the old title'],
+  },
+  stop: {
+    what: 'Tells the running work to stop, or not to do something it may be doing right now that is hard to undo.',
+    examples: ["stop, don't touch the production database", 'wait, do not send that mail', 'cancel this'],
+  },
+};
 
 export const FOLLOWUP_INSTRUCTIONS_WIDENED =
   'The operator sent STATE.new_message into a conversation while its work (STATE.running_work) is running. ' +
@@ -175,6 +199,11 @@ export function buildFollowupRequest(ev: FollowupEvidence): TypeSafeRequest {
           'If you are torn between ask and queue, choose queue.',
         criteria,
       },
+      ...(ev.askUrgency === true ? { [FOLLOWUP_URGENCY_ID]: {
+        type: 'choice' as const,
+        instructions: 'Read STATE.new_message as a message about STATE.running_work. Decide what it asks of that work. You must choose exactly one option. If you are torn between add and change, choose change. If you are torn between change and stop, choose change.',
+        criteria: URGENCY_CRITERIA,
+      } } : {}),
     },
   };
 }
@@ -199,7 +228,9 @@ export async function classifyFollowup(
       if (kind === 'ask' && ev.widened !== true && (a.confidence ?? 0) < FOLLOWUP_ASK_MIN_CONFIDENCE) {
         kind = 'queue';
       }
-      return { kind, by: 'brain', rung: res.by, confidence: a.confidence, reason: FOLLOWUP_REASON[kind] };
+      const u = res.answers[FOLLOWUP_URGENCY_ID] as TypeSafeChoiceAnswer | undefined;
+      const urgency = kind === 'redirect' && u?.type === 'choice' && Object.hasOwn(URGENCY_CRITERIA, u.choice) ? u.choice as FollowupUrgency : undefined;
+      return { kind, by: 'brain', rung: res.by, confidence: a.confidence, reason: FOLLOWUP_REASON[kind], ...(urgency !== undefined ? { urgency } : {}) };
     }
   }
   return { kind: 'queue', by: 'fallback', reason: FOLLOWUP_FALLBACK_REASON };

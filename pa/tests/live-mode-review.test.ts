@@ -137,13 +137,42 @@ describe('live-mode-review job', () => {
     idle = false;
     session('live-bbbb2222-0002', NOW + 10 * MIN);
     assert.deepEqual((await run(NOW + 13 * MIN)).detail, { skipped: 'busy' });
-    session('live-cccc3333-0003', NOW + 20 * MIN);
-    await run(NOW + 23 * MIN);
+    session('live-cccc3333-0003', NOW + 15 * MIN);
+    await run(NOW + 18 * MIN);
     assert.equal(calls.length, 1);
     idle = true;
-    await run(NOW + 24 * MIN);
+    await run(NOW + 19 * MIN);
     assert.equal(calls.length, 2);
     assert.match(calls[1].prompt, /Sessions: live-bbbb2222-0002 live-cccc3333-0003\.$/);
+  });
+
+  it('a thread still busy 9 minutes after the oldest waiting session ended: nothing starts', async () => {
+    session('live-aaaa1111-0001', NOW - 3 * MIN);
+    await run();
+    idle = false;
+    session('live-bbbb2222-0002', NOW + 10 * MIN);
+    assert.deepEqual((await run(NOW + 19 * MIN)).detail, { skipped: 'busy' });
+    assert.equal(calls.length, 1);
+    assert.deepEqual([state().conversation, state().turns], [CONV, 1]);
+  });
+
+  it('a thread busy for over 10 minutes: one new conversation reviews the waiting sessions (real deliverFollowUp)', async () => {
+    const { seen, deps } = seam(new Set());
+    const busy: LiveModeReviewDeps = { ...deps, idleFn: () => false };
+    session('live-aaaa1111-0001', NOW - 3 * MIN);
+    await run(NOW, deps);
+    // The oldest waiting session counts, not the newest.
+    session('live-bbbb2222-0002', NOW + 10 * MIN);
+    session('live-cccc3333-0003', NOW + 18 * MIN);
+    assert.equal((await run(NOW + 21 * MIN, busy)).touched, 2);
+    // Same title on the same day, yet not refused as a repeat: a second card, and the turn goes into it.
+    assert.equal(seen.cards, 2);
+    assert.deepEqual(seen.turns.map((t) => t.id), [CONV, CONV2]);
+    assert.match(seen.turns[1].prompt, /Sessions: live-bbbb2222-0002 live-cccc3333-0003\.$/);
+    assert.deepEqual([state().conversation, state().turns, state().failures], [CONV2, 2, 0]);
+    assert.deepEqual(state().reviewed, ['live-aaaa1111-0001', 'live-bbbb2222-0002', 'live-cccc3333-0003']);
+    await run(NOW + 22 * MIN, busy);
+    assert.deepEqual([seen.cards, seen.turns.length], [2, 2]);
   });
 
   it('a thread with a task awaiting_input is busy (real idle check); its sessions are not lost', async () => {
@@ -320,6 +349,30 @@ describe('live-mode-review job', () => {
     ]);
     await run();
     assert.equal(calls.length, 0);
+  });
+
+  it('reviews a typed test in which the operator then spoke a request', async () => {
+    const id = 'live-test0000-0004';
+    log([
+      { at: iso(NOW - 6 * MIN), kind: 'utterance', session: id, seq: 1, heard: 'open the maps' },
+      { at: iso(NOW - 5 * MIN), kind: 'utterance', session: id, seq: 2, heard: 'press back', mic: 'call level=600 room=3', route: 'job' },
+      { at: iso(NOW - 4 * MIN), kind: 'noise', session: id, seconds: 60 },
+    ]);
+    await run();
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].prompt, /Sessions: live-test0000-0004\.$/);
+  });
+
+  it('a typed test stays a test when the spoken words after it were ignored', async () => {
+    const id = 'live-test0000-0005';
+    log([
+      { at: iso(NOW - 6 * MIN), kind: 'utterance', session: id, seq: 1, heard: 'open the maps' },
+      { at: iso(NOW - 5 * MIN), kind: 'utterance', session: id, seq: 2, heard: 'press back', mic: 'call level=600 room=3', route: 'ignore' },
+      { at: iso(NOW - 4 * MIN), kind: 'noise', session: id, seconds: 60 },
+    ]);
+    await run();
+    assert.equal(calls.length, 0);
+    assert.deepEqual(state().reviewed, [id]);
   });
 
   it('words without a piece number keep their place: a typed first row stays first', async () => {

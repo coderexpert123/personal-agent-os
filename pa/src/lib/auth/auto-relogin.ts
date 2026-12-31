@@ -58,7 +58,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  *  'busy' is listed per spec §3 (a refused second run never proves the
  *  first went unanswered). 'quota_exhausted' (2026-10-06): the child was
  *  signed in; nothing was asked of the operator. */
-const UNANSWERED_EXEMPT = new Set(['completed', 'already_logged_in', 'quota_exhausted', 'busy']);
+const UNANSWERED_EXEMPT = new Set(['completed', 'already_logged_in', 'quota_exhausted', 'busy', 'handed_over']);
 const TAPPED_ROW_EXEMPT = true;
 
 export interface AutoReloginDeps {
@@ -227,7 +227,7 @@ export async function maybeAutoRelogin(
   // A tap may start any sign-in the phone can finish; an unattended failure
   // only the ones opted in for it.
   const attended = deps.attended === true;
-  const profileOk = profile !== undefined && (attended ? profile.driver !== 'local-only' : profile.driver === 'stdin-answer');
+  const profileOk = profile !== undefined && (attended ? profile.driver !== 'local-only' : profile.driver === 'stdin-answer' || profile.driver === 'device-flow');
   const autoEligible = profile !== undefined && (attended || profile.auto_relogin === true);
   const pending = (deps.pendingRequests ?? (() => listRows()))();
   const credFresh = (deps.credProbe ?? defaultCredProbe)(provider) === 'fresh';
@@ -291,7 +291,7 @@ export async function maybeAutoRelogin(
   try {
     const repoRootFn = deps.repoRootFn ?? (() => repoRootFromModule(__filename));
     const repoRoot = await repoRootFn();
-    const child = spawnFn(process.execPath, [join(repoRoot, 'pa', 'dist', 'bin', 'pa.js'), 'auth', 'relogin', '--provider', provider, '--source', 'auto', '--requested-by', workerName, ...(deps.force ? ['--force'] : [])], {
+    const child = spawnFn(process.execPath, [join(repoRoot, 'pa', 'dist', 'bin', 'pa.js'), 'auth', 'relogin', '--provider', provider, '--source', 'auto', '--requested-by', workerName, ...(deps.force ? ['--force'] : []), ...(attended ? [] : ['--assistant'])], {
       detached: true,
       windowsHide: true,
       stdio: 'ignore',

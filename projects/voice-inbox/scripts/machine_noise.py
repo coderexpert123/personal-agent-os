@@ -160,6 +160,7 @@ OPERATOR_KEEP_CONTAINS = (
 
 # Upkeep alerts: (skill, "start" | "any", needle, what crosses: "title" | "text").
 UPKEEP_CARDS = (
+    ("family-features", "start", "Change request: ", "text"),
     ("pa-notify", "start", "Upkeep hand-over test", "text"),  # noise unless handed over
     ("pa-notify", "start", "The inbox app may lose answers", "text"),
     ("pa-notify", "start", "Human-gated blocker alerts", "title"),

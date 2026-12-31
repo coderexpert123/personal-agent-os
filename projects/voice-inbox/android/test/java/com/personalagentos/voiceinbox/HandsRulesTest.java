@@ -30,6 +30,7 @@ public final class HandsRulesTest {
     sameName();
     words();
     keys();
+    parts();
     lineEnds();
     doublePress();
     longQuestion();
@@ -187,6 +188,60 @@ public final class HandsRulesTest {
 
   // --- The findings of the wall's review --------------------------------------------------
 
+  private static final String KEYS = "the phone's only keys are enter, and escape, which goes back; text goes in with type";
+
+  /** A part of the screen as a picture: what is clipped, refused and reported (31 Dec 2026). */
+  private static void parts() {
+    check("part inside", part(100, 200, 300, 400, 100, 200, 300, 400));
+    check("part over the left and top edge", part(-50, -20, 300, 400, 0, 0, 250, 380));
+    check("part over the right and bottom edge", part(900, 1900, 300, 400, 900, 1900, 100, 100));
+    check("part larger than the screen", part(-10, -10, 5000, 5000, 0, 0, 1000, 2000));
+    check("huge numbers do not wrap round", part(10, 10, 9e18, 9e18, 10, 10, 990, 1990));
+    double[][] none = {{100, 100, 0, 50}, {100, 100, 50, 0}, {100, 100, -5, 50}, {100, 100, 50, -5}, {1000, 0, 10, 10},
+        {0, 2000, 10, 10}, {-20, 0, 20, 10}, {0, -20, 10, 20}};
+    for (double[] b : none) check("no part: " + Arrays.toString(b), HandsRules.part(box(b[0], b[1], b[2], b[3]), 1000, 2000) == null);
+    check("no part: not a box", HandsRules.part("all", 1000, 2000) == null && HandsRules.part(entry("left", 1, "top", 1, "w", 5), 1000, 2000) == null
+        && HandsRules.part(entry("left", "1", "top", 1, "w", 5, "h", 5), 1000, 2000) == null);
+    check("a part is never made larger", HandsRules.scale(800, 100, 60) == 1f && HandsRules.scale(800, 1600, 400) == 0.5f);
+
+    Bench bench = new Bench(screen(button("Go", 0, 0, 100, 100, "")), none());
+    bench.run(op("picture", entry("longest", 800)));
+    Map<String, Object> whole = map(bench.answers.get(0).get("data"));
+    check("a picture without a box is of the whole screen", bench.asked == null && whole != null && at(whole, 0, 0, 1000, 2000)
+        && !whole.containsKey("wide") && !whole.containsKey("high"));
+    check("a wide part is framed to the least height", Arrays.equals(HandsRules.framed(764, 184, 800), new int[]{800, 193, 800, 320}));
+    check("a small part is enlarged", Arrays.equals(HandsRules.framed(214, 214, 800), new int[]{320, 320, 320, 320}));
+    check("a part large enough stays as it is", Arrays.equals(HandsRules.framed(378, 378, 800), new int[]{378, 378, 378, 378}));
+    check("a part too long is made smaller as before", Arrays.equals(HandsRules.framed(1080, 2400, 800), new int[]{360, 800, 360, 800}));
+    check("a strip is made smaller and framed", Arrays.equals(HandsRules.framed(2000, 100, 800), new int[]{800, 40, 800, 320}));
+    check("a tall strip is framed at the sides", Arrays.equals(HandsRules.framed(100, 2000, 800), new int[]{40, 800, 320, 800}));
+    bench = new Bench(screen(button("Go", 0, 0, 100, 100, "")), none());
+    Map<String, Object> cut = bench.run(op("picture", entry("box", box(900, 100, 300, 50))));
+    check("a box is clipped, taken and reported", ok(cut) && Arrays.equals(bench.asked, new int[]{900, 100, 100, 50})
+        && at(map(cut.get("data")), 900, 100, 100, 50));
+    Map<String, Object> part = map(cut.get("data"));
+    check("the size of the picture given is reported with a box", ((Number) part.get("wide")).intValue() == 640
+        && ((Number) part.get("high")).intValue() == 320);
+    bench = new Bench(screen(button("Go", 0, 0, 100, 100, "")), none());
+    Map<String, Object> outside = bench.run(op("picture", entry("box", box(1200, 0, 50, 50))));
+    check("a box outside is refused, and no picture is taken",
+        !ok(outside) && "no such part of the screen".equals(outside.get("why")) && bench.pictures == 0);
+  }
+
+  private static Map<String, Object> box(double left, double top, double w, double h) {
+    return entry("left", left, "top", top, "w", w, "h", h);
+  }
+
+  private static boolean part(double left, double top, double w, double h, int... wanted) {
+    return Arrays.equals(HandsRules.part(box(left, top, w, h), 1000, 2000), wanted);
+  }
+
+  private static boolean at(Map<String, Object> data, int... wanted) {
+    String[] names = {"left", "top", "w", "h"};
+    for (int i = 0; i < names.length; i++) if (((Number) data.get(names[i])).intValue() != wanted[i]) return false;
+    return true;
+  }
+
   private static void keys() {
     String xml = screen(button("Delete", 0, 0, 400, 100, " focused=\"true\""));
     for (String combo : new String[]{"ctrl+m", "ctrl+J", "shift+ctrl+j", "shift+enter"}) {
@@ -195,12 +250,12 @@ public final class HandsRulesTest {
     for (String other : new String[]{" Enter ", "Enter", "enter\n", "\n", "tab", "space", "cmd+enter", "back"}) {
       Bench bench = new Bench(xml, yes(5, "Delete"));
       Map<String, Object> v = bench.run(key(other, names("Delete")));
-      check("1: no such key: " + other.trim(), "no such key on the phone".equals(v.get("why")) && bench.moves.isEmpty());
+      check("1: no such key: " + other.trim(), KEYS.equals(v.get("why")) && bench.moves.isEmpty());
     }
     Bench bench = new Bench(xml, none());
     bench.run(mark(key("escape", null), "nav"), mark(key("home", null), "nav"));
     check("1: escape is back, and a phone has no Home key", bench.moves.equals(Arrays.asList("key back"))
-        && "no such key on the phone".equals(bench.answers.get(1).get("why")));
+        && KEYS.equals(bench.answers.get(1).get("why")));
   }
 
   private static void lineEnds() {
@@ -614,6 +669,9 @@ public final class HandsRulesTest {
     String sends;
     /** The screen after the first answer. */
     String then;
+    /** The part the last picture was asked of, and how many were taken. */
+    int[] asked;
+    int pictures;
 
     Bench(String xml, List<Object> approved) {
       this.xml = xml;
@@ -674,7 +732,13 @@ public final class HandsRulesTest {
     @Override public String key(String name) { return made("key " + name); }
     @Override public String swipe(int x1, int y1, int x2, int y2) { return made("swipe"); }
     @Override public String drag(int x1, int y1, int x2, int y2) { return made("drag"); }
-    @Override public HandsChannel.Picture picture(int longest, boolean png) { return null; }
+    @Override public HandsChannel.Picture picture(int longest, boolean png, int[] part) {
+      asked = part;
+      pictures++;
+      int[] p = part == null ? new int[]{0, 0, 1000, 2000} : part;
+      int[] made = HandsRules.framed(p[2], p[3], longest);
+      return new HandsChannel.Picture(new byte[]{1}, made[0], made[1], p[0], p[1], p[2], p[3], made[2], made[3]);
+    }
     @Override public void end() { }
 
     private String made(String move) {

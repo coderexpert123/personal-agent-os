@@ -1012,6 +1012,14 @@ export const UNAUTHORIZED = { ok: false, error: 'unauthorized' } as const;
  *  operator surfaces that need the private network (passwords, login codes). */
 export const PRIVATE_NETWORK_REQUIRED = 'private network required';
 
+/** Live mode's deps as this request may have them: over the relay they cannot unlock the phone. */
+export function liveDepsFor<T extends { canUnlock?: unknown; unlock?: unknown }>(headers: ApiRequest['headers'], deps: T): T {
+  // The phone's PIN is used only for a request over the private network, as the password pages are (PRIVATE_NETWORK_REQUIRED).
+  if (edgeFactsOf(headers).via !== 'relay') return deps;
+  const { canUnlock: _can, unlock: _unlock, ...rest } = deps;
+  return rest as T;
+}
+
 const EXCHANGE_RATE_LIMIT = 5;
 const EXCHANGE_WINDOW_MS = 60_000;
 /** POST /api/v1/pair's limiter mirrors the exchange limiter (5/min/IP). */
@@ -1961,7 +1969,7 @@ export function createRouter(deps: RouteDeps): Router {
           ? { state: 'done', conversation, text: last.result_short ?? last.result_summary ?? '', more: last.result_summary ?? '' } : { state: 'working', conversation, text: '' };
       };
       const dir = liveDir(deps.db), assistant = { toAssistant, cancel, outcome };
-      return handleVoiceLiveRoute(req, method, rest, tenant.role, defaultLiveDeps(dir, assistant), () => defaultLiveDeps(dir, assistant, undefined, undefined, 'mac'));
+      return handleVoiceLiveRoute(req, method, rest, tenant.role, liveDepsFor(req.headers, defaultLiveDeps(dir, assistant)), () => defaultLiveDeps(dir, assistant, undefined, undefined, 'mac'));
     }
 
     // --- Dictation endpoints (WP-1) -----------------------------------------

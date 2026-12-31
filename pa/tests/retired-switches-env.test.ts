@@ -70,12 +70,12 @@ describe('retired env switches stay inert', () => {
 
   it('RB5 CONDITION_RESUME_WATCH=0 still runs the job', async () => {
     process.env.CONDITION_RESUME_WATCH = '0';
-    const dir = temp('rb5-');
-    const r = await runConditionResumeWatch(
+    let ran = 0;
+    await runConditionResumeWatch(
       { now: Date.parse('2026-10-18T12:00:00Z'), everyMs: 300_000 },
-      { conditionResumeDirFn: () => dir, statePathFn: () => join(dir, 'state.json') },
+      { runnerFn: async () => { ran++; return '{"ok":true,"recovered":[],"gave_up":[],"closed":[],"skipped":[]}'; } },
     );
-    assert.equal((r.detail as { skipped?: string } | undefined)?.skipped, undefined);
+    assert.equal(ran, 1);
   });
 
   it('RB8 PA_VOICE_INBOX_TRANSCRIBE_DRAIN=0 still scans its candidate', async () => {

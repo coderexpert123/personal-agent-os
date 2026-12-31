@@ -32,9 +32,10 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { PANEL_ID, PANEL_MARK, cleanPanels, keepPanel, panelText, panelTitle, type LiveCard } from './live-panels.js';
 import { LIVE_SVG_MOST, cleanSvg } from './live-visual.js';
-import { loadConfig as loadVoiceInboxConfig, paHome } from './config.js';
+import { commandAuditLogPath, loadConfig as loadVoiceInboxConfig, paHome } from './config.js';
 import { phoneControlledBy } from './phone-home.js';
-import { PhoneFinger, type Finger, type FingerLine } from './live-finger.js';
+import { PhoneFinger, PhoneLock, type Finger, type FingerLine } from './live-finger.js';
+import { auditReveal, isValidPasswordService, revealPassword } from './settings-passwords.js';
 import { DRAW_STABLE } from './live-draw.js';
 import { findTalk, keepTalk } from './live-talk.js';
 import { LISTEN_LOOK_MS, LISTEN_STABLE, onTimesOf, type HeardWord, type Reading } from './live-listen.js';
@@ -164,6 +165,7 @@ function cleanPending(raw: unknown): LivePending | undefined {
   const say = p.say.slice(0, 300);
   if (p.kind === 'hand' && mission) return { kind: 'hand', why: typeof p.why === 'string' ? p.why.slice(0, 300) : '', say, mission, ...(p.other === true ? { other: true as const } : {}) };
   if (p.kind === 'wait') return { kind: 'wait', say };
+  if (p.kind === 'unlock' && mission) return { kind: 'unlock', say, mission, ...(typeof p.launch === 'string' && /^[\w.]{3,200}$/.test(p.launch) ? { launch: p.launch } : {}) };
   // What may be pressed is the server's own copy; the app's is not read.
   // The question's id goes back as it came: a yes to an older question is told from one to this one.
   if (p.kind === 'hands') return { kind: 'hands', say, approve: [], ...(typeof p.id === 'string' && /^[\w.:-]{1,40}$/.test(p.id) ? { id: p.id } : {}), ...(mission ? { mission } : {}) };
@@ -271,6 +273,32 @@ export async function handleVoiceLiveRoute(
   return voiceLive(req, method, rest, role, deps, false);
 }
 
+/** Quick hands works while its file is there. With "phone" in the file it works on the phone only, not in live mode on the Mac. */
+function handsOff(mac: boolean): boolean {
+  try {
+    const only = readFileSync(join(liveSettings(), 'hands.on'), 'utf8').trim().toLowerCase();
+    return mac && /^phone\b/.test(only);
+  } catch { return true; }
+}
+
+/** Whether a person may cut in while it reads aloud, and from how loud on: cut-in.json beside the other switches, {"on": false} to switch it off without a new app. */
+function cutInSettings(): { on: boolean; least?: number } {
+  try {
+    const set = JSON.parse(readFileSync(join(liveSettings(), 'cut-in.json'), 'utf8')) as { on?: unknown; least?: unknown } | null;
+    return { on: set?.on !== false, ...(typeof set?.least === 'number' && Number.isFinite(set.least) ? { least: set.least } : {}) };
+  } catch { return { on: true }; }
+}
+
+/** What the app counted while it read aloud: numbers and yes or no only, whatever it sends. */
+function cutInCounts(given: unknown): Record<string, number | boolean> | undefined {
+  if (given === null || typeof given !== 'object' || Array.isArray(given)) return undefined;
+  const kept = ['on', 'seconds', 'through', 'most', 'lows', 'cuts', 'mine', 'others', 'echoes'].flatMap((name) => {
+    const value = (given as Record<string, unknown>)[name];
+    return typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ? [[name, value] as const] : [];
+  });
+  return kept.length > 0 ? Object.fromEntries(kept) : undefined;
+}
+
 async function voiceLive(
   req: ApiRequest, method: string, rest: string[], role: string | null | undefined, deps: LiveDeps, mac: boolean,
 ): Promise<ApiResponse> {
@@ -313,7 +341,7 @@ async function voiceLive(
   const hands = { ...(body.hands_free === true ? { handsFree: true } : {}), ...(body.locked === true ? { locked: true } : {}), ...(body.car === true ? { car: true } : {}) };
   // hands above is the hands-free session; quick is the flag of quick hands, when this request may use them.
   // It is switched on by a file: without that no app gets it, whatever flag it sends.
-  const off = !existsSync(join(liveSettings(), 'hands.on'));
+  const off = handsOff(mac);
   const quick = full && !off && hands.locked !== true ? cleanHands(body.hands) : undefined;
   if (off && deps.hands?.live(body.session)) deps.hands.end(body.session, 'quick hands is switched off');
   const woke = body.woke === true ? { woke: true } : {};
@@ -337,9 +365,11 @@ async function voiceLive(
     const coded = typeof body.audio === 'string' && body.audio.length <= Math.ceil(LIVE_UNHEARD_BYTES / 3) * 4 && /^[A-Za-z0-9+/]+=*$/.test(body.audio) ? body.audio : '';
     const wav = coded ? Buffer.from(coded, 'base64') : null;
     const sound = wav && wav.subarray(0, 4).toString('latin1') === 'RIFF' && wav.length <= LIVE_UNHEARD_BYTES ? deps.keepUnheard?.(body.session, wav) : undefined;
+    const counted = cutInCounts(body.cut_in);
     deps.log({
       kind: 'noise', session: body.session, seconds: whole(body.seconds), pieces: whole(body.pieces), room: whole(body.room),
       room_most: whole(body.room_most), loud_seconds: whole(body.loud_seconds), hinted: body.hinted === true || undefined, sound,
+      ...(counted ? { cut_in: counted } : {}),
     });
     return { status: 200, body: { ok: true } };
   }
@@ -384,7 +414,7 @@ async function voiceLive(
     deps.master?.start?.(body.session);
     const [, last] = await Promise.all([deps.ready?.(full).catch(() => undefined), news(body.session, deps, true)]);
     // left: the assistant still has something, so the app asks for news.
-    return { status: 200, body: { ok: true, left: last.left } };
+    return { status: 200, body: { ok: true, left: last.left, cut_in: cutInSettings() } };
   }
   if (rest[1] === 'news') return { status: 200, body: await news(body.session, deps, false, '', panels, hands.handsFree) };
   if (rest[1] === 'finger') {
@@ -455,7 +485,7 @@ async function voiceLive(
     const pending = cleanPending(body.pending);
     const got = await listenTo({
       session: body.session, audio, goesOn: body.goes_on === true, frontApp, screen, apps, busy: body.busy === true, media: body.media === true,
-      ...(typeof body.doing === 'string' && body.doing !== '' ? { doing: body.doing } : {}), ...(pending ? { pending } : {}), ...woke,
+      ...(typeof body.doing === 'string' && body.doing !== '' ? { doing: body.doing } : {}), ...(typeof body.speaking === 'string' && body.speaking.trim() !== '' ? { speaking: body.speaking } : {}), ...(pending ? { pending } : {}), ...woke,
     }, deps);
     if (body.woke === true && (got.heard === '' || stripWake(got.heard).found)) keep();
     return { status: 200, body: got };
@@ -481,7 +511,7 @@ async function voiceLive(
     const answer = handleUtterance({
       session: body.session, frontApp, screen, apps, ...(panels ? { panels } : {}), busy: body.busy === true, media: body.media === true, ...(body.player === 'playing' || body.player === 'paused' ? { player: body.player } : {}),
       ...(seq !== undefined ? { seq, since: since !== undefined && since <= seq ? since : seq, onWords: known, onProgress: tell } : {}),
-      ...(typeof body.doing === 'string' && body.doing !== '' ? { doing: body.doing } : {}), ...(body.agreed === true ? { agreed: true } : {}), ...(body.listened === true ? { listened: true } : {}), ...(body.typed === true && text !== undefined && text.trim() !== '' && audio === undefined ? { typed: true } : {}), ...access,
+      ...(typeof body.doing === 'string' && body.doing !== '' ? { doing: body.doing } : {}), ...(body.agreed === true ? { agreed: true } : {}), ...(body.listened === true ? { listened: true } : {}), ...(typeof body.cut_in === 'string' && body.cut_in.trim() !== '' ? { cutIn: body.cut_in } : {}), ...(body.typed === true && text !== undefined && text.trim() !== '' && audio === undefined ? { typed: true } : {}), ...access,
       ...asksPin, ...assistantsOf(body.assistants), ...relay(seq !== undefined), ...(Array.isArray(body.told) ? { told: body.told.map(String).slice(0, 5) } : {}), ...(body.undelivered === true ? { undelivered: true } : {}),
       ...(typeof body.mic === 'string' && /^[a-z0-9 +=]{1,80}$/.test(body.mic) ? { mic: body.mic } : {}),
       ...(text !== undefined ? { text } : {}), ...(audio ? { audio } : {}), ...(pending ? { pending } : {}), ...hands, ...woke,
@@ -1527,6 +1557,27 @@ async function fingerLine(): Promise<FingerLine | undefined> {
     : { command: adb, args: ['-s', serial, 'shell'] };
 }
 const phoneFinger = new PhoneFinger(fingerLine);
+/**
+ * The saved password that is the phone's PIN: "pin" in phone-control.json, its name in the vault and never the PIN itself.
+ * Without that line live mode never unlocks the phone.
+ */
+function pinName(): string | undefined {
+  try {
+    const name = (JSON.parse(readFileSync(join(paHome(), 'voice-inbox', 'phone-control.json'), 'utf8')) as { pin?: unknown }).pin;
+    return typeof name === 'string' && isValidPasswordService(name) ? name : undefined;
+  } catch { return undefined; }
+}
+const phoneLock = new PhoneLock({
+  name: pinName,
+  read: async (name) => {
+    const saved = await revealPassword(name);
+    return saved.ok ? saved.reveal.password ?? undefined : undefined;
+  },
+  type: (pin, name) => {
+    auditReveal(commandAuditLogPath(), name, new Date(), 'password.used');
+    return phoneFinger.unlock(pin);
+  },
+});
 
 /**
  * Backup master chain with names and assistant lines stripped, for when the warm master chain is unavailable. Direct
@@ -1801,6 +1852,7 @@ export function defaultLiveDeps(dir: string, assistant: Pick<LiveDeps, 'toAssist
     ...(warm === undefined ? { hands: (liveHands ??= new LiveHands(handsWorld(log, fetchFn))) } : {}),
     ...(device === 'phone' ? { elsewhere: () => phoneControlledBy() } : {}),
     finger: (finger) => phoneFinger.make(finger),
+    ...(device === 'phone' ? { canUnlock: () => phoneLock.can(), unlock: () => phoneLock.unlock() } : {}),
     inUse: (full) => {
       if (full && device === 'phone') void phoneFinger.start();
       void runner().start().catch(() => undefined);

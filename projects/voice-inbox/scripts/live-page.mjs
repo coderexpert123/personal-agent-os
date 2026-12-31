@@ -296,6 +296,26 @@ async function keysAt(frame) {
   return inner ? keysAt(inner) : { field: false, secret: false };
 }
 
+/**
+ * Puts a date or time into the box that has the keys, through frames, whole. Typed key by key it would depend on the
+ * region's order, and a space opens the calendar. False: no such box, or the text names nothing it can hold.
+ */
+async function setWhole(frame, text) {
+  const el = (await frame.evaluateHandle(() => { let e = document.activeElement; while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement; return e; })).asElement();
+  if (!el) return false;
+  const kind = await el.evaluate(e => e.tagName === 'IFRAME' ? 'frame' : e.tagName === 'INPUT' && !e.readOnly && !e.disabled ? e.type : '');
+  if (kind === 'frame') { const inner = await el.contentFrame(); return !!inner && setWhole(inner, text); }
+  if (!/^(date|time|datetime-local|month|week)$/.test(kind)) return false;
+  let value = text.trim();
+  // "1 May 2027", "May 1st, 2027": a day that does not exist would come back as another one.
+  if (kind === 'date' && /[a-z]{3}/i.test(value) && /\b\d{4}\b/.test(value)) {
+    const d = new Date(value.replace(/(\d)(st|nd|rd|th)\b/i, '$1')), two = n => String(n).padStart(2, '0');
+    if (!isNaN(d) && RegExp('\\b0?' + d.getDate() + '(\\D|$)').test(value)) value = d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate());
+  }
+  // Only a text the box cannot hold is typed instead. After a timeout the box may have it already, and the keys may be elsewhere.
+  try { await el.fill(value, { timeout: 1000 }); return true; } catch (e) { return !/malformed value/i.test(e.message); }
+}
+
 /** The select element at a place, through frames, or null. */
 async function selectAt(frame, x, y) {
   const el = (await frame.evaluateHandle(([x, y]) => document.elementFromPoint(x, y), await inFrame(frame, x, y))).asElement();
@@ -391,6 +411,7 @@ function pageOps(page, cdp) {
     type: async m => {
       // As the Mac app does: nothing is typed while a password box has the keyboard.
       if (await page.evaluate(() => { let e = document.activeElement; while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement; return e?.type === 'password'; })) throw Error('a password box has the keyboard');
+      if (m.replace && await setWhole(page.mainFrame(), m.text)) return;
       // The rest as the Mac app does too: new text takes the place of the old, or goes after its end.
       if (m.replace) await page.keyboard.press('ControlOrMeta+A');
       else if ((await keysAt(page.mainFrame())).field) await page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowDown' : 'Control+End');

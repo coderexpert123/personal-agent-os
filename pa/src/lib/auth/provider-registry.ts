@@ -107,6 +107,7 @@ export const CLI_AUTH_PROFILES: Record<string, CliAuthProfile> = {
     status_probe: { argv: ['codex', 'login', 'status'], ok_re: 'Logged in using ChatGPT' },
     url_re: 'https://auth\\.openai\\.com/codex/device',
     code_re: '\\b[A-Z0-9]{4}-[A-Z0-9]{5}\\b',
+    auto_relogin: true,
     prompt_template:
       'Codex re-login — open {url} on any device and enter the code shown below.',
     // 2026-10-16 auth auto-bench: a signed-in outcome clears codex's own

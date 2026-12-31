@@ -33,6 +33,11 @@ import {
   createRequestInterceptor,
   injectOneCommand,
   postFrame,
+  tabOwners,
+  readTabOwners,
+  ownedTargets,
+  fetchOpeners,
+  HOLD_MS,
 } from './screencast_bridge.mjs';
 import { spawn } from 'node:child_process';
 import { existsSync, rmSync } from 'node:fs';
@@ -1044,5 +1049,111 @@ test('e2e: typing, shortcuts, right, double and Shift clicks in a real headless 
     proc.kill();
     await exited;
     rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
+  }
+});
+
+const page = (id) => ({ id, type: 'page', webSocketDebuggerUrl: `ws://127.0.0.1/devtools/page/${id}` });
+const tabRow = (id, agent, ageMs = 0, pid = 100) => ({
+  resource: `browser-tab:${id}`, agent, pid,
+  heartbeat: new Date().toISOString(), used: new Date(Date.now() - ageMs).toISOString(),
+});
+const alive = (pid) => pid === 100;
+
+test('tabOwners: mine newest first; dead, idle and non-tab rows ignored', () => {
+  const owners = tabOwners([
+    tabRow('old', 'me', 60_000), tabRow('new', 'me', 1000), tabRow('theirs', 'you'),
+    tabRow('dead', 'you', 0, 999), tabRow('idle', 'you', 31 * 60_000),
+    { resource: 'browser-site:example.com', agent: 'you', pid: 100, heartbeat: new Date().toISOString() },
+  ], 'me', alive);
+  assert.deepEqual(owners.mine, ['new', 'old']);
+  assert.deepEqual([...owners.others], ['theirs']);
+});
+
+test("ownedTargets: another conversation's newer tab is not chosen, mine is", () => {
+  const targets = [page('theirs'), page('newer-mine'), page('mine')];
+  const owners = tabOwners([tabRow('theirs', 'you'), tabRow('mine', 'me', 5000), tabRow('newer-mine', 'me')], 'me', alive);
+  const free = ownedTargets(targets, owners);
+  assert.equal(pickTarget(free).id, 'newer-mine');
+  assert.deepEqual(tabFollowDecision(free, 'newer-mine'), { action: 'stay' });
+  assert.equal(tabFollowDecision(free, 'mine').target.id, 'newer-mine');
+});
+
+test("ownedTargets: nothing of mine keeps the newest-tab rule without the others' tabs", () => {
+  const owners = tabOwners([tabRow('theirs', 'you')], 'me', alive);
+  assert.equal(pickTarget(ownedTargets([page('theirs'), page('free'), page('free2')], owners)).id, 'free');
+  assert.throws(() => pickTarget(ownedTargets([page('theirs')], owners)), /no page target/);
+});
+
+test('pinned: the named tab is chosen whoever owns it, and is never left', () => {
+  const targets = [page('mine'), page('theirs')];
+  assert.equal(pickTarget(targets, 'theirs').id, 'theirs');
+  assert.deepEqual(tabFollowDecision(targets, 'theirs', 'theirs'), { action: 'stay' });
+});
+
+test('readTabOwners: reads blackboard.json; no caller or a broken file gives nothing', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'screencast-bridge-turns-'));
+  const env = { PA_HOME: dir, PA_WORKER_RESOURCE: 'me' };
+  const empty = { mine: [], others: new Set() };
+  assert.deepEqual(readTabOwners(env), empty);
+  writeFileSync(join(dir, 'blackboard.json'), JSON.stringify({ active_locks: [tabRow('a', 'me', 0, process.pid)] }));
+  assert.deepEqual(readTabOwners(env).mine, ['a']);
+  assert.deepEqual(readTabOwners({ PA_HOME: dir }), empty);
+  writeFileSync(join(dir, 'blackboard.json'), '{broken');
+  assert.deepEqual(readTabOwners(env), empty);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("ownedTargets: a popup follows its opener's owner and is newer than it", () => {
+  const owners = tabOwners([tabRow('mine', 'me', 1000), tabRow('theirs', 'you')], 'me', alive);
+  const openers = new Map([['popup', 'mine'], ['popup2', 'popup'], ['their-popup', 'theirs']]);
+  const targets = [page('their-popup'), page('free'), page('mine'), page('popup'), page('popup2')];
+  assert.equal(pickTarget(ownedTargets(targets, owners, openers)).id, 'popup2');
+  assert.equal(pickTarget(ownedTargets([page('their-popup'), page('free')], owners, openers)).id, 'free');
+  assert.equal(pickTarget(ownedTargets([page('popup'), page('free')], owners, openers)).id, 'popup');
+});
+
+test('ownedTargets: back in the opener after working in its popup, the opener is shown', () => {
+  const openers = new Map([['popup', 'mine']]);
+  const targets = [page('popup'), page('mine')];
+  const pick = (popupAge, mineAge) =>
+    pickTarget(ownedTargets(targets, tabOwners([tabRow('mine', 'me', mineAge), tabRow('popup', 'me', popupAge)], 'me', alive), openers)).id;
+  assert.equal(pick(5000, 1000), 'mine');
+  assert.equal(pick(1000, 5000), 'popup');
+});
+
+test('the hold timer runs every 45 s', () => {
+  assert.equal(HOLD_MS, 45_000);
+});
+
+test('fetchOpeners + ownedTargets follow a real window.open popup', { skip: !CHROME, timeout: 60_000 }, async () => {
+  const port = await pickFreePort();
+  const dir = mkdtempSync(join(tmpdir(), 'screencast-bridge-popup-'));
+  const proc = spawn(CHROME, [
+    '--headless=new', `--remote-debugging-port=${port}`, `--user-data-dir=${dir}`,
+    '--no-first-run', '--no-default-browser-check', '--use-mock-keychain', 'about:blank',
+  ], { stdio: 'ignore' });
+  const exited = new Promise((r) => proc.once('exit', r));
+  try {
+    const opener = await waitForCdpTarget(port, (t) => t.type === 'page');
+    const ws = new WebSocket(opener.webSocketDebuggerUrl);
+    await new Promise((resolve) => ws.addEventListener('open', resolve, { once: true }));
+    ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: "window.open('about:blank#popup')", userGesture: true } }));
+    let openers = new Map();
+    for (let i = 0; i < 100 && openers.size === 0; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      openers = await fetchOpeners(port);
+    }
+    ws.close();
+    assert.equal([...openers.values()][0], opener.id);
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
+    const popup = targets.find((t) => t.url.endsWith('#popup'));
+    const mine = { mine: [opener.id], others: new Set() };
+    assert.equal(pickTarget(ownedTargets(targets, mine, openers)).id, popup.id);
+    const theirs = { mine: [], others: new Set([opener.id]) };
+    assert.deepEqual(ownedTargets(targets, theirs, openers).filter((t) => t.type === 'page'), []);
+  } finally {
+    proc.kill('SIGKILL');
+    await exited;
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

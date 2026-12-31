@@ -62,6 +62,10 @@ $sources = @(
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\PhonePorts.java'),
   # 2026-12-18: live voice control - cutting speech, the words on the screen and how long they stay
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveVad.java'),
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveHighPass.java'),
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveLoudness.java'),
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveCutIn.java'),
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LivePause.java'),
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveNoise.java'),
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveTurn.java'),
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\LiveWords.java'),
@@ -147,6 +151,9 @@ $testClasses = @(
   'WakeTest',
   # 2026-12-28: the server voice
   'LiveVoiceTest',
+  # 2026-12-31: talking over the voice
+  'LiveCutInTest',
+  'LivePauseTest',
   # 2026-12-28: the dictation call-out
   'DictationCalloutTest',
   # 2026-12-29: quick hands, the wall

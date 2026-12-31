@@ -53,8 +53,13 @@ When no label is passed, `Scheduled follow-up` is used instead. The literal
 are load-bearing (scheduled-arms.ts parsing; worker execution).
 
 State lives at `~/.pa/condition-resume/<id>.json`, one file per armed
-condition. Small and human-inspectable; no daemon, no automatic pruning —
-`resolve` marks a row done in place and `list` shows what's outstanding.
+condition. Small and human-inspectable; no automatic pruning — `resolve`
+marks a row done in place and `list` shows what's outstanding.
+
+A check goes on only because the turn it started runs `rearm` or `resolve`.
+A turn that fails, is pushed aside, never starts or ends without either
+leaves the row active with no timer. `recover-stalled` finds such rows and
+sets a new timer; the condition-resume-watch maintenance job runs it.
 
 Member accounts (escalation fence, 2026-11-23): the fired turn runs in the
 tenant that owns the target conversation and `check` hands it the arm's
@@ -81,6 +86,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -180,6 +186,31 @@ def _save_state(state: dict) -> None:
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
     os.replace(tmp_path, _state_path(state["id"]))
+
+
+@contextlib.contextmanager
+def _state_lock(cr_id: str):
+    """One writer per state file: `recover-stalled` runs beside the turns that
+    check, rearm and resolve."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with add_reminder.reminders_store_lock(_state_path(cr_id)):
+        yield
+
+
+def _locked(func):
+    """Run a command that rewrites one state file under that file's lock."""
+    def run(args: argparse.Namespace) -> None:
+        # A malformed id has no state file; the command itself refuses it.
+        if not re.fullmatch(r"cr-[0-9a-f]{4,}", args.id or ""):
+            func(args)
+            return
+        try:
+            with _state_lock(args.id):
+                func(args)
+        except add_reminder.ReminderStoreBusy:
+            print(f"ERROR: {args.id} is being changed by another process; run the same command again", file=sys.stderr)
+            sys.exit(1)
+    return run
 
 
 def _append_progress_event(task_id: str, tenant_id: str, payload: dict) -> None:
@@ -1374,6 +1405,26 @@ def _mint_reminder(state: dict, due_at_iso: str):
     )
 
 
+def _append_schedule_marker(state: dict, due_at_iso: str, root_task_id: str, tenant_id: str, step_text: str) -> None:
+    """The conversation's "next check" marker, behind its Scheduled/Delayed label."""
+    _append_progress_event(root_task_id, tenant_id, {
+        "step": step_text,
+        "scheduled_callback": {
+            "id": state["id"],
+            "label": state["label"],
+            "condition": _truncate(state["condition"], 160),
+            "next_check_at": due_at_iso,
+            "attempt": state["attempt"],
+            "max_attempts": state["max_attempts"],
+        },
+    })
+
+
+def _schedule_step(state: dict, due_at_iso: str) -> str:
+    return (f"Scheduled follow-up: {state['label']}. Checks {_truncate(state['condition'], 160)}. "
+            f"Next check {_humanize_time(due_at_iso)}.")
+
+
 def cmd_arm(args: argparse.Namespace) -> None:
     if args.max_attempts < 1:
         print("ERROR: --max-attempts must be >= 1", file=sys.stderr)
@@ -1461,7 +1512,10 @@ def cmd_arm(args: argparse.Namespace) -> None:
         state["tenant"] = member_tenant
 
     if args.due_at_iso:
-        due_at_iso = args.due_at_iso
+        # With its zone, so every later reader sees the same moment. The mint
+        # refuses a time that cannot be read.
+        due = _parse_time(args.due_at_iso)
+        due_at_iso = due.isoformat() if due else args.due_at_iso
     else:
         first_wait = args.first_check_in_minutes if args.first_check_in_minutes is not None else args.check_in_minutes
         due_at_iso = (now + timedelta(minutes=first_wait)).isoformat()
@@ -1471,26 +1525,13 @@ def cmd_arm(args: argparse.Namespace) -> None:
     # returned — a mint that exits (invalid action, busy store) leaves the
     # state file unwritten, exactly as before this fix.
     state["pending_reminder_id"] = _mint_reminder(state, due_at_iso)
+    state["next_check_at"] = due_at_iso
     _save_state(state)
 
     # Append the scheduled_callback marker AFTER the state save (event-only;
     # never touches the tasks table). Telegram-targeted arms write nothing.
     if conversation_id and ledger_ok and root_task_id and tenant_id:
-        condition_clamped = _truncate(args.condition, 160)
-        readable_time = _humanize_time(due_at_iso)
-        step_text = f"Scheduled follow-up: {args.label}. Checks {condition_clamped}. Next check {readable_time}."
-        payload = {
-            "step": step_text,
-            "scheduled_callback": {
-                "id": cr_id,
-                "label": args.label,
-                "condition": condition_clamped,
-                "next_check_at": due_at_iso,
-                "attempt": 1,
-                "max_attempts": args.max_attempts,
-            },
-        }
-        _append_progress_event(root_task_id, tenant_id, payload)
+        _append_schedule_marker(state, due_at_iso, root_task_id, tenant_id, _schedule_step(state, due_at_iso))
 
     where = f"conversation {conversation_id}" if conversation_id else f"chat {chat_id} thread {thread_id}"
     print(f"SUCCESS: armed {cr_id} (label={args.label!r}) in {where}, first check at {due_at_iso}")
@@ -1502,7 +1543,32 @@ def cmd_check(args: argparse.Namespace) -> None:
         print(f"Condition-resume {state['id']} is already resolved: status={state['status']!r}. Nothing to do.")
         return
 
-    state.setdefault("history", []).append({"event": "checked", "at": now_ist().isoformat()})
+    timer = _last_timer(state) or {}
+    now = now_ist()
+    turns, question, _ = _app_context(state)
+    own = [t for t in turns if _started_by(t["request_text"], state["id"])]
+    due = _parse_time(state.get("next_check_at"))
+    if own and timer.get("event") == "rearmed" and due and due > now and all(_came_late(t, state, timer) for t in own):
+        # The operator's retry did the work while this turn waited behind it.
+        print(f"Condition-resume {state['id']} was run after this turn was created; its next run is set for "
+              f"{state['next_check_at']}. Nothing to do: end your turn without rearm or resolve.")
+        return
+
+    if not question:
+        # The wait is over: a run must rearm or resolve again before it may close.
+        for h in state.get("history") or []:
+            if h.pop("held", None):
+                h["event"] = "waited"
+    checked = {"event": "checked", "at": now.isoformat()}
+    if turns:
+        checked["turns"] = [t["task_id"] for t in turns]
+    state.setdefault("history", []).append(checked)
+    if own and timer.get("event") == "recovered":
+        # The recovery's own run, or the operator's retry before it: the check
+        # is due now, and that timer goes. Any other turn may only be looking.
+        state["next_check_at"] = now.isoformat()
+        _save_state(state)
+        _clear_pending_reminder(state)
     _save_state(state)
 
     attempt = state["attempt"]
@@ -1514,6 +1580,22 @@ def cmd_check(args: argparse.Namespace) -> None:
         f"CONDITION: {state['condition']}",
         f"ACTION IF MET: {state['action']}",
     ]
+    if timer.get("event") == "recovered":
+        lines += [
+            "",
+            f"THIS CHECK RUNS AGAIN because {STOP_REASONS[timer['reason']]}. First read this conversation's",
+            "record and see what the earlier run already did. Never repeat a message, a filing, a",
+            "payment or a deletion that already happened. If its work is done, just resolve it.",
+        ]
+    after_answer = f'    python "{SCRIPT_PATH}" rearm --id {state["id"]} --after-answer'
+    if question and question["task_id"] not in [t["task_id"] for t in turns]:
+        lines += [
+            "",
+            f"A QUESTION WAITS FOR THE OPERATOR, asked by task {question['task_id']}. Read it first. If it is",
+            "about this check, do not ask it again and do not act without the answer. Run only this,",
+            "which lets the check wait for the answer and uses up no attempt, and end your turn:",
+            after_answer,
+        ]
     conversation_id = state.get("conversation_id")
     if conversation_id:
         lines += [
@@ -1522,12 +1604,18 @@ def cmd_check(args: argparse.Namespace) -> None:
             "turn runs inside it. Answer the operator in plain language, and if the check",
             "needs a decision from them, ask it there as a question card and then end the",
             "turn (never leave the question in a terminal):",
-            f'    python "{_voice_inbox_script("task_input.py")}" create --task {conversation_id} '
+            f'    python "{_voice_inbox_script("task_input.py")}" create '
+            f'--task {(own or turns)[-1]["task_id"] if turns else conversation_id} '
             '--kind confirm --prompt "<the yes/no question, in plain language>"',
             "Swap --kind confirm for --kind text to ask in the operator's own words.",
             '--kind choice additionally REQUIRES --param \'options=["<option a>","<option b>"]\'',
             "(1..6 options) and is refused without it, so never print it alone.",
         ]
+        if turns and not own:
+            lines += [
+                "Then run this too, so that the check waits for the answer and does not start again:",
+                after_answer,
+            ]
     lines += [
         "",
         "If the condition is met: perform the action now (respecting any shared-tree claim rules "
@@ -1555,6 +1643,9 @@ def cmd_rearm(args: argparse.Namespace) -> None:
     if state["status"] != "active":
         print(f"ERROR: condition-resume {state['id']} is already resolved: status={state['status']!r}", file=sys.stderr)
         sys.exit(1)
+    if args.after_answer:
+        _wait_for_answer(state)
+        return
     if state["attempt"] >= state["max_attempts"]:
         print(
             f"ERROR: condition-resume {state['id']} has used all {state['max_attempts']} attempts — "
@@ -1564,6 +1655,8 @@ def cmd_rearm(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     state["attempt"] += 1
+    state.pop("recovering_since", None)
+    state.pop("held_until", None)
     now = now_ist()
     state.setdefault("history", []).append({"event": "rearmed", "at": now.isoformat(), "attempt": state["attempt"]})
     due_at_iso = (now + timedelta(minutes=state["check_in_minutes"])).isoformat()
@@ -1572,8 +1665,10 @@ def cmd_rearm(args: argparse.Namespace) -> None:
     # the fire that led here, but remove any stale pending entry best-effort
     # so a resolved-while-pending hole cannot reopen across rearms. The save
     # below persists the cleared (then re-set) key.
+    _find_unnamed_timer(state)
     _clear_pending_reminder(state)
     state["pending_reminder_id"] = _mint_reminder(state, due_at_iso)
+    state["next_check_at"] = due_at_iso
     _save_state(state)
 
     # Append the scheduled_callback marker (rearm = new time/attempt).
@@ -1583,23 +1678,42 @@ def cmd_rearm(args: argparse.Namespace) -> None:
             conversation_id, new_card=False, fail_on_missing_row=False,
         )
         if ledger_ok and root_task_id and tenant_id:
-            condition_clamped = _truncate(state["condition"], 160)
-            readable_time = _humanize_time(due_at_iso)
-            step_text = f"Scheduled follow-up: {state['label']}. Checks {condition_clamped}. Next check {readable_time}."
-            payload = {
-                "step": step_text,
-                "scheduled_callback": {
-                    "id": state["id"],
-                    "label": state["label"],
-                    "condition": condition_clamped,
-                    "next_check_at": due_at_iso,
-                    "attempt": state["attempt"],
-                    "max_attempts": state["max_attempts"],
-                },
-            }
-            _append_progress_event(root_task_id, tenant_id, payload)
+            _append_schedule_marker(state, due_at_iso, root_task_id, tenant_id, _schedule_step(state, due_at_iso))
 
     print(f"SUCCESS: rearmed {state['id']} - attempt {state['attempt']}/{state['max_attempts']}, next check at {due_at_iso}")
+
+
+def _wait_for_answer(state: dict) -> None:
+    """`rearm --after-answer`: a question about the check is open, so the check
+    has no timer until it is closed; then recover-stalled looks after it again.
+    Only this names a question as one about the check: a turn that looked at the
+    check can ask about anything."""
+    turns, open_question, asked_here = _app_context(state)
+    if any(_started_by(t["request_text"], state["id"]) for t in turns):
+        question = open_question or asked_here
+    else:
+        question = asked_here or open_question
+    if question is None:
+        print(f"ERROR: no question about {state['id']} waits for the operator (any more): run check again and follow it", file=sys.stderr)
+        sys.exit(1)
+    if question["request_id"] not in state.setdefault("questions", []):
+        state["questions"].append(question["request_id"])
+    state.pop("held_until", None)
+    # `rearmed` lets a run close (task_complete.py); `held` says that no timer was set.
+    state.setdefault("history", []).append(
+        {"event": "rearmed", "at": now_ist().isoformat(), "attempt": state["attempt"], "held": True})
+    _save_state(state)
+    _find_unnamed_timer(state)
+    _clear_pending_reminder(state)
+    _save_state(state)
+    print(f"SUCCESS: {state['id']} waits for the operator's answer to the question of task {question['task_id']}")
+
+
+def _find_unnamed_timer(state: dict) -> None:
+    """A crash can leave a timer in the store that the state never named."""
+    if not state.get("pending_reminder_id"):
+        with contextlib.suppress(OSError, ValueError, TypeError), open(add_reminder.REMINDERS_FILE, "r", encoding="utf-8") as f:
+            state["pending_reminder_id"] = next((r.get("id") for r in json.load(f) if _timer_owner(r) == state["id"]), None)
 
 
 def _clear_pending_reminder(state: dict) -> bool:
@@ -1643,11 +1757,18 @@ def cmd_resolve(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(1)
-    state["status"] = args.outcome
+    _finish(state, args.outcome, args.note or "")
+    print(f"SUCCESS: {state['id']} resolved as {args.outcome!r}")
+
+
+def _finish(state: dict, outcome: str, note: str, owner: "tuple | None" = None) -> None:
+    """Close one active row. `owner` is the conversation's (root task, tenant)
+    when the caller has already read it from the ledger."""
+    state["status"] = outcome
     state["resolved_at"] = now_ist().isoformat()
-    state["resolution_note"] = args.note or ""
+    state["resolution_note"] = note
     state.setdefault("history", []).append(
-        {"event": "resolved", "at": state["resolved_at"], "outcome": args.outcome}
+        {"event": "resolved", "at": state["resolved_at"], "outcome": outcome}
     )
     _save_state(state)
 
@@ -1665,23 +1786,372 @@ def cmd_resolve(args: argparse.Namespace) -> None:
     # arms (no conversation_id) write nothing.
     conversation_id = state.get("conversation_id")
     if conversation_id:
-        root_task_id, tenant_id, ledger_ok = _try_resolve_root_and_tenant(
+        root_task_id, tenant_id, ledger_ok = (*owner, True) if owner else _try_resolve_root_and_tenant(
             conversation_id, new_card=False, fail_on_missing_row=False,
         )
         if ledger_ok and root_task_id and tenant_id:
-            note = (args.note or "")
             note_clamped = _truncate(note, 120) if note else ""
-            step_text = f"Scheduled follow-up finished ({args.outcome}): {note_clamped}" if note_clamped else f"Scheduled follow-up finished ({args.outcome})"
+            step_text = f"Scheduled follow-up finished ({outcome}): {note_clamped}" if note_clamped else f"Scheduled follow-up finished ({outcome})"
             payload = {
                 "step": step_text,
                 "scheduled_resolved": {
                     "id": state["id"],
-                    "outcome": args.outcome,
+                    "outcome": outcome,
                 },
             }
             _append_progress_event(root_task_id, tenant_id, payload)
 
-    print(f"SUCCESS: {state['id']} resolved as {args.outcome!r}")
+
+# ---- recover-stalled -------------------------------------------------------
+# History events that set a timer, and why a timer's run did not close the check.
+TIMER_EVENTS = ("armed", "rearmed", "recovered")
+STOP_REASONS = {
+    "failed": "its last run failed",
+    "pushed-aside": "another message took the place of its last run",
+    "never-started": "its last run never started",
+    "left-open": "its last run ended without closing it",
+}
+# A timer that just fired needs a moment to become a turn, and a turn that just
+# ended may still be closing the check.
+RECOVER_GRACE = timedelta(minutes=5)
+# Minutes from the stop to the next run; the last value repeats.
+RECOVER_WAITS_MIN = (10, 60, 180, 360, 720)
+# Longer than a weekly usage limit, the longest known stop that ends by itself.
+RECOVER_FOR = timedelta(days=8)
+# How often the conversation of a check that waits for an answer gets a new "Scheduled" time.
+HELD_LABEL_FOR = timedelta(days=1)
+# A run that finished and answered, yet left the check open, is not repeated for days.
+LEFT_OPEN_MAX = 3
+ENDED_TASK_STATES = ("done", "failed", "cancelled", "transcribe_failed")
+# Only the check's own timer: the same id later in a prompt is a quotation.
+_CR_PROMPT_START_RE = re.compile(r"(?:Automatic follow-up|Condition-gated resume) \[(cr-[0-9a-f]{4,})\]")
+
+
+def _parse_time(value) -> "datetime | None":
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=LOCAL_TZ)
+
+
+def _timer_owner(row) -> "str | None":
+    """The check a reminder row belongs to."""
+    action = row.get("resume_action") if isinstance(row, dict) else None
+    own = _CR_PROMPT_START_RE.match(str((action or {}).get("prompt", "")))
+    return own.group(1) if own else None
+
+
+def _ids_with_a_timer() -> set:
+    """Check ids whose timer is still on its way. Read in the order a timer
+    moves (store, claim journal, queue to the app): each step writes the next
+    file before it leaves the last, so a moving timer is always seen. One that
+    could not be sent moves back from the journal to the store, so the store is
+    read again at the end. A file that cannot be read raises: a timer nobody
+    could see is never replaced."""
+    ids = set()
+    for path in (
+        os.path.join(pa_home, "reminders.json"),
+        os.path.join(pa_home, "reminders-inflight.json"),
+        os.path.join(pa_home, "pending-reminder-resume.json"),
+        os.path.join(pa_home, "reminders.json"),
+    ):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                rows = json.load(f)
+        except FileNotFoundError:
+            continue
+        ids.update(map(_timer_owner, rows))
+    return ids - {None}
+
+
+def _ledger_ro():
+    conn = sqlite3.connect(f"{(Path(pa_home) / 'voice-inbox' / 'ledger.sqlite').as_uri()}?mode=ro", uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _started_by(request_text: "str | None", cr_id: str) -> bool:
+    """True for a turn this check's own timer started."""
+    own = _CR_PROMPT_START_RE.match(request_text or "")
+    return own is not None and own.group(1) == cr_id
+
+
+def _own_prompts(cr_id: str) -> tuple:
+    """LIKE patterns of the turns a check's own timer starts."""
+    return f"Automatic follow-up [{cr_id}]%", f"Condition-gated resume [{cr_id}]%"
+
+
+def _turns_that_checked(state: dict) -> list:
+    """Task ids of the turns that ran `check` since the check was last set,
+    whoever started them: the operator can ask for a check in any words and in
+    any conversation."""
+    turns = []
+    for h in reversed(state.get("history") or []):
+        if h.get("event") in ("armed", "rearmed") and not h.get("held"):
+            break
+        turns += h.get("turns", [])
+    return turns
+
+
+def _app_context(state: dict) -> tuple:
+    """(rows of the app turn this process runs in, the open question that holds
+    the check, the newest open question of this turn). pa gives a worker and its
+    task rows one dispatch id; without one there are no rows."""
+    if not state.get("conversation_id"):
+        return [], None, None
+    try:
+        with contextlib.closing(_ledger_ro()) as conn:
+            turns = conn.execute(
+                "SELECT task_id, created_at, request_text FROM tasks WHERE worker_dispatch_id = ?"
+                " ORDER BY julianday(created_at)", (os.environ.get("PA_WORKER_DISPATCH_ID") or "none",)).fetchall()
+            asked_here = conn.execute(
+                f"SELECT request_id, task_id FROM input_requests WHERE status = 'pending'"
+                f" AND task_id IN ({','.join('?' * len(turns))}) ORDER BY rowid DESC LIMIT 1",
+                [t["task_id"] for t in turns]).fetchone()
+            return turns, _open_question(conn, state), asked_here
+    except sqlite3.Error:  # no ledger, or one from before dispatch ids: only a check, no app turn
+        return [], None, None
+
+
+def _came_late(turn, state: dict, rearmed: dict) -> bool:
+    """True for a run that was created before the check was set anew and never
+    looked at it until now. One that did, and asked the operator, comes back
+    with the answer. A `checked` entry without turns could be anybody's."""
+    created = _parse_time(turn["created_at"])
+    return created < _parse_time(rearmed["at"]) and not any(
+        h.get("event") == "checked" and _parse_time(h["at"]) >= created and turn["task_id"] in h.get("turns", [turn["task_id"]])
+        for h in state["history"])
+
+
+def _open_question(conn, state: dict):
+    """The open question that holds the check: one asked by its own run, or one
+    named by `rearm --after-answer`. The question of any other turn does not: a
+    follow-up turn leaves that card alone."""
+    named = state.get("questions") or []
+    return conn.execute(
+        "SELECT i.request_id, t.task_id FROM input_requests i JOIN tasks t ON t.task_id = i.task_id WHERE i.status = 'pending'"
+        " AND ((t.conversation_id = (SELECT COALESCE(NULLIF(conversation_id, ''), task_id) FROM tasks WHERE task_id = ?)"
+        f" AND (t.request_text LIKE ? OR t.request_text LIKE ?)) OR i.request_id IN ({','.join('?' * len(named))})) LIMIT 1",
+        (state["conversation_id"], *_own_prompts(state["id"]), *named),
+    ).fetchone()
+
+
+def _last_run(conn, cr_id: str, since: datetime):
+    """The newest turn this check started since its timer was set, followed to
+    the turn that took over its work. Returns (task row or None, stopped by the operator)."""
+    row = conn.execute(
+        "SELECT * FROM tasks WHERE (request_text LIKE ? OR request_text LIKE ?)"
+        " AND julianday(created_at) >= julianday(?) ORDER BY julianday(created_at) DESC LIMIT 1",
+        (*_own_prompts(cr_id), since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")),
+    ).fetchone()
+    seen = set()
+    while row is not None and row["task_id"] not in seen:
+        seen.add(row["task_id"])
+        follower = row["retried_by"] if row["state"] == "failed" else None
+        if row["state"] == "cancelled":
+            event = conn.execute(
+                "SELECT payload_json FROM events WHERE task_id = ? AND kind = 'task.cancelled'"
+                " ORDER BY event_id DESC LIMIT 1", (row["task_id"],),
+            ).fetchone()
+            why = json.loads(event["payload_json"]) if event else {}
+            follower = why.get("superseded_by") or why.get("redirected_by") or why.get("started_instead_as")
+            if not follower and why.get("by") == "operator":
+                # Stopping the message that pushed the check aside is no word on the check.
+                return row, _started_by(row["request_text"], cr_id)
+        next_row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (follower,)).fetchone() if follower else None
+        if next_row is None:
+            break
+        row = next_row
+    return row, False
+
+
+def _work_goes_on(conn, root_task_id: str, state: dict, now: datetime) -> bool:
+    """True while the conversation works (a new turn would land in the middle),
+    or a turn anywhere that ran `check` does. A row elsewhere that has not
+    changed for a day is dead and holds nothing."""
+    quiet, turns = (*ENDED_TASK_STATES, "awaiting_input"), _turns_that_checked(state)
+    return conn.execute(
+        f"SELECT 1 FROM tasks WHERE state NOT IN ({','.join('?' * len(quiet))}) AND (conversation_id = ?"
+        f" OR (task_id IN ({','.join('?' * len(turns))}) AND julianday(updated_at) > julianday(?) - 1)) LIMIT 1",
+        (*quiet, root_task_id, *turns, now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")),
+    ).fetchone() is not None
+
+
+def _last_timer(state: dict) -> "dict | None":
+    """The history entry that set the newest timer. A run held by a question set none."""
+    return next((h for h in reversed(state.get("history") or [])
+                 if h.get("event") in TIMER_EVENTS and not h.get("held")), None)
+
+
+def _recover_row(conn, state: dict, now: datetime) -> "str | None":
+    """Judge one active row and act on it. Returns 'recovered', 'gave_up',
+    'closed', or None when the row is on its way or must wait."""
+    if state["id"] in _ids_with_a_timer():
+        return None
+    history = state.get("history") or []
+    timer = _last_timer(state)
+    set_at = _parse_time(timer["at"]) if timer else None
+    if set_at is None:
+        raise ValueError("no readable time in the history")
+    owner = conn.execute(
+        "SELECT COALESCE(NULLIF(conversation_id, ''), task_id) AS root, tenant_id FROM tasks WHERE task_id = ?",
+        (state["conversation_id"],),
+    ).fetchone()
+    if owner is None:
+        state["tell_operator"] = True
+        _finish(state, "cancelled", "Its conversation no longer exists")
+        return "gave_up"
+    owner = (owner["root"], owner["tenant_id"])
+    run, stopped_by_operator = _last_run(conn, state["id"], set_at)
+    if not stopped_by_operator and _open_question(conn, state):
+        held_until = _parse_time(state.get("held_until"))
+        if held_until is None or held_until <= now:
+            state.pop("recovering_since", None)  # days of waiting for an answer are not days of failing
+            state["held_until"] = (now + HELD_LABEL_FOR).isoformat()
+            _save_state(state)
+            # The conversation waits for the operator; it is not Delayed.
+            _append_schedule_marker(state, state["held_until"], *owner, step_text=(
+                f"Scheduled follow-up: {state['label']}. It goes on after your answer."))
+        return None
+    if run is not None and run["state"] not in ENDED_TASK_STATES:
+        return None
+    due = _parse_time(state.get("next_check_at")) or set_at
+    if run is None and due > now:
+        # Nothing ran and nothing failed: only the timer is gone, lost or taken
+        # away while a question was open. It is set again for the same time.
+        return _set_recovery_timer(state, due, owner, timer.get("reason"))
+    times = [due, _parse_time(run["updated_at"]) if run is not None else None]
+    times += [_parse_time(h.get("at")) for h in history]
+    stopped_at = max(t for t in times if t is not None)
+    if run is None:
+        # A timer that fired late (the computer was off) is past its time
+        # and has no turn yet for a moment: count from when that was seen.
+        unseen = _parse_time(state.get("no_run_since"))
+        if unseen is None or unseen < stopped_at:
+            state["no_run_since"] = now.isoformat()
+            _save_state(state)
+            return None
+        waited = now - unseen
+    else:
+        waited = now - stopped_at
+    if waited < RECOVER_GRACE or _work_goes_on(conn, owner[0], state, now):
+        return None
+    if stopped_by_operator:
+        _finish(state, "cancelled", "Its run was stopped by the operator", owner)
+        return "closed"
+
+    if run is not None:
+        reason = {"done": "left-open", "cancelled": "pushed-aside"}.get(run["state"], "failed")
+    else:  # no run of its own; one by hand that asked and then left it counts as its last run
+        by_hand = any(h.get("held") or h.get("event") == "waited" for h in history[history.index(timer):])
+        reason = "left-open" if by_hand else "never-started"
+    # A check from before this command existed has no `next_check_at`. One that
+    # stopped long ago is closed and reported, not run with an outdated action.
+    since = _parse_time(state.get("recovering_since")) or (now if state.get("next_check_at") else stopped_at)
+    tries = []
+    for h in reversed(history):
+        if h.get("event") in ("rearmed", "waited"):
+            break
+        if h.get("event") == "recovered":
+            tries.append(h)
+    left_open = sum(h.get("reason") == "left-open" for h in tries)
+    if now - since > RECOVER_FOR or (reason == "left-open" and left_open >= LEFT_OPEN_MAX):
+        state["tell_operator"] = True  # until `recover-stalled --told`
+        _finish(state, "exhausted", f"Given up: {STOP_REASONS[reason]}", owner)
+        return "gave_up"
+
+    if run is None and timer["event"] == "recovered" and not state.get("pending_reminder_id"):
+        reason, wait = timer["reason"], 0  # this recovery is on record, only its timer is missing
+    else:
+        wait = RECOVER_WAITS_MIN[min(len(tries), len(RECOVER_WAITS_MIN) - 1)]
+        state["history"].append({"event": "recovered", "at": now.isoformat(), "attempt": state["attempt"], "reason": reason})
+    state["recovering_since"] = since.isoformat()
+    return _set_recovery_timer(state, max(stopped_at + timedelta(minutes=wait), now + timedelta(minutes=1)), owner, reason)
+
+
+def _set_recovery_timer(state: dict, due_at: datetime, owner: tuple, reason: "str | None") -> str:
+    """Give the check a timer. `reason`: why its work is repeated, None when nothing ran."""
+    due_at_iso = due_at.astimezone(LOCAL_TZ).isoformat()
+    state["next_check_at"] = due_at_iso
+    state.pop("held_until", None)
+    state.pop("pending_reminder_id", None)
+    # On record before the timer exists: a crash in between must not lose the
+    # reason, which is what warns the next run to repeat nothing.
+    _save_state(state)
+    state["pending_reminder_id"] = _mint_reminder(state, due_at_iso)
+    _save_state(state)
+    _append_schedule_marker(state, due_at_iso, *owner, step_text=(
+        f"Scheduled follow-up: {state['label']}. It runs again because {STOP_REASONS[reason]}. "
+        f"Next check {_humanize_time(due_at_iso)}.") if reason else _schedule_step(state, due_at_iso))
+    return "recovered"
+
+
+def cmd_recover_stalled(args: argparse.Namespace) -> None:
+    """Give every active check that has no timer and no running turn a new
+    timer. The last printed line is the JSON report; exit 1 when the ledger
+    could not be read. `gave_up` names a check on every sweep until the caller
+    has told the operator and says so with `--told`, so a lost notice is sent again."""
+    if _is_member_context():
+        _member_refuse()
+    if args.told:
+        for cr_id in args.told:
+            with _state_lock(cr_id):
+                state = _load_state(cr_id)
+                if state.pop("tell_operator", None):
+                    _save_state(state)
+        print(f"SUCCESS: told the operator about {', '.join(args.told)}")
+        return
+    report = {"ok": True, "recovered": [], "gave_up": [], "closed": [], "skipped": []}
+    names = sorted(f for f in os.listdir(STATE_DIR) if f.endswith(".json")) if os.path.isdir(STATE_DIR) else []
+    conn = None
+    try:
+        for name in names:
+            cr_id = name[:-len(".json")]
+            try:
+                with open(_state_path(cr_id), "r", encoding="utf-8") as f:
+                    seen = json.load(f)
+                if seen.get("status") != "active":
+                    if seen.get("tell_operator"):
+                        report["gave_up"].append({"id": cr_id, "label": seen["label"]})
+                    continue
+                if conn is None:
+                    conn = _ledger_ro()
+                with _state_lock(cr_id):
+                    state = _load_state(cr_id)
+                    if state["status"] != "active" or not state.get("conversation_id"):
+                        continue
+                    outcome = _recover_row(conn, state, now_ist())
+                if outcome:
+                    report[outcome].append({"id": cr_id, "label": state["label"]})
+            except sqlite3.Error as e:
+                report.update(ok=False, error=f"ledger: {e}")
+                break
+            except (SystemExit, OSError, ValueError, KeyError, TypeError, AttributeError,
+                    add_reminder.ReminderStoreBusy) as e:
+                # One unreadable row never stops the others.
+                report["skipped"].append({"id": cr_id, "why": f"{type(e).__name__}: {e}"})
+    finally:
+        if conn is not None:
+            conn.close()
+    _mark_skipped_again(report["skipped"])
+    print(json.dumps(report))
+    sys.exit(0 if report["ok"] else 1)
+
+
+def _mark_skipped_again(skipped: list) -> None:
+    """Say of each skipped check whether the last sweep skipped it too. Once can
+    be a busy file. On disk, because the job may be a new process every time."""
+    path = os.path.join(STATE_DIR, "skipped-last-sweep")
+    before = []
+    with contextlib.suppress(OSError, ValueError), open(path, "r", encoding="utf-8") as f:
+        before = json.load(f)
+    for s in skipped:
+        s["again"] = s["id"] in before
+    ids = [s["id"] for s in skipped]
+    if ids != before and os.path.isdir(STATE_DIR):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(ids, f)
 
 
 def cmd_list(_args: argparse.Namespace) -> None:
@@ -1765,17 +2235,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     check = sub.add_parser("check", help="Render instructions for the current attempt (called by the fired reminder).")
     check.add_argument("--id", required=True)
-    check.set_defaults(func=cmd_check)
+    check.set_defaults(func=_locked(cmd_check))
 
     rearm = sub.add_parser("rearm", help="Condition not met yet — schedule the next attempt.")
     rearm.add_argument("--id", required=True)
-    rearm.set_defaults(func=cmd_rearm)
+    rearm.add_argument("--after-answer", action="store_true",
+                       help="A question about this check waits for the operator: no run until it is closed, no attempt used up.")
+    rearm.set_defaults(func=_locked(cmd_rearm))
 
     resolve = sub.add_parser("resolve", help="Mark a condition-resume as done (met / exhausted / cancelled).")
     resolve.add_argument("--id", required=True)
     resolve.add_argument("--outcome", required=True, choices=["met", "exhausted", "cancelled"])
     resolve.add_argument("--note", default="")
-    resolve.set_defaults(func=cmd_resolve)
+    resolve.set_defaults(func=_locked(cmd_resolve))
+
+    recover = sub.add_parser("recover-stalled",
+                             help="Set a new timer for every active check whose run stopped (run by the maintenance job).")
+    recover.add_argument("--told", nargs="+", metavar="ID",
+                         help="Do not sweep; the operator now knows about these given-up checks.")
+    recover.set_defaults(func=cmd_recover_stalled)
 
     lst = sub.add_parser("list", help="List all condition-resume entries.")
     lst.set_defaults(func=cmd_list)

@@ -40,6 +40,7 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
 import { createTempPaHome, cleanup } from './helpers.js';
 import { refreshAuthLink } from '../src/lib/auth/link-refresh.js';
@@ -1378,5 +1379,58 @@ describe('refreshAuthLink — caller-owned link (link_owner=caller)', () => {
     );
     assert.equal(failed.ok, false);
     assert.equal(!failed.ok && failed.status, 'spawn-failed');
+  });
+});
+
+/* closeRequest against the REAL voice-inbox ledger (temp file): the fake above has no task transitions. */
+describe('closeRequest ends a task that only carries the question', () => {
+  const PROMPT = 'Claude re-login needed.';
+  beforeEach(async () => {
+    dir = await createTempPaHome();
+    mkdirSync(join(dir, 'voice-inbox'), { recursive: true });
+    ledgerFile = join(dir, 'voice-inbox', 'ledger.sqlite');
+  });
+  afterEach(async () => {
+    await cleanup(dir);
+  });
+
+  async function closeCard(requestText: string, secondQuestion = false): Promise<{ question: string; task: string }> {
+    const path = join(__dirname, '..', '..', '..', 'projects', 'voice-inbox', 'dist', 'ledger.js');
+    const ledger = await import(pathToFileURL(path).href);
+    const db = ledger.openLedger(ledgerFile);
+    try {
+      const tenant = 't-1';
+      db.prepare('INSERT INTO tenants (tenant_id, telegram_user_id, telegram_chat_id, created_at) VALUES (?,1,1,?)').run(tenant, new Date().toISOString());
+      const task = ledger.createTask(db, tenant, { source: 'text', requestText });
+      ledger.transitionTask(db, tenant, task.task_id, 'routed', { eventKind: 'task.routed' });
+      ledger.transitionTask(db, tenant, task.task_id, 'running', { eventKind: 'task.progress' });
+      const { request } = ledger.createInputRequest(db, tenant, task.task_id, { kind: 'secret', prompt: PROMPT, params: {} });
+      if (secondQuestion) {
+        db.prepare("INSERT INTO input_requests (request_id, task_id, tenant_id, kind, prompt, status, created_at) VALUES ('ir-second',?,?,'text','Another?','pending',?)").run(task.task_id, tenant, new Date().toISOString());
+      }
+      assert.equal(ledger.getTask(db, tenant, task.task_id).state, 'awaiting_input');
+      writeRow({
+        request_id: request.request_id, task_id: task.task_id, tenant_id: tenant, shape: 'S3', provider: 'claude', kind: 'secret',
+        status: 'pending', created_at: new Date().toISOString(), expires_at: new Date(Date.now() + 900_000).toISOString(),
+        state: null, code_verifier: null, redirect_uri: null, auth_id: null, answer_pointer: null, delivered_at: null,
+      } as AuthRequestRow);
+      await closeRequest(request.request_id, 'expired', {
+        repoRootFn: async () => '/fake/repo',
+        loadVoiceInboxModules: async () => ({ ledger, config: { ledgerPath: () => ledgerFile }, bridgeWriter: {}, answerResume: {} }) as any,
+      });
+      return { question: readLedgerRow(request.request_id).status, task: ledger.getTask(db, tenant, task.task_id).state };
+    } finally {
+      db.close();
+    }
+  }
+
+  it('a sign-in card nobody answered stops asking', async () => {
+    assert.deepEqual(await closeCard(PROMPT), { question: 'expired', task: 'cancelled' });
+  });
+  it("a worker's own task is left alone", async () => {
+    assert.deepEqual(await closeCard('Book the tickets'), { question: 'expired', task: 'awaiting_input' });
+  });
+  it('a task with another open question keeps asking', async () => {
+    assert.deepEqual(await closeCard(PROMPT, true), { question: 'expired', task: 'awaiting_input' });
   });
 });

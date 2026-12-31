@@ -456,7 +456,11 @@ Zero or several `self: true` entries mean no self machine, and every cross-machi
 
 ### Upkeep from a family install
 
-A family install's upkeep alerts belong to the operator, not to the family member. The folder `<PA_HOME>/bus/upkeep/` switches this on. The card writer stores each notice there as `<id>.json` and makes no card.
+A family member's change request travels the same way (`projects/family-features/scripts/request_change.py`, title `Change request: ...`): its card says the person asked for it, and it is the one upkeep card that notifies the operator.
+
+A family install's upkeep alerts belong to the operator, not to the family member. The folder `<PA_HOME>/bus/upkeep/` switches this on.
+
+The card writer stores each notice there as `<id>.json` and makes no card.
 
 The id hashes the install, the day, the skill, the title and a random part kept in `upkeep/.salt`. For a row that sends its title only, it also hashes the text with each digit run as `#`, except for the two bus-link pages. The same alert is a repeat while its notice waits or once it was delivered; after a refused or expired one it gets a new id. The stored `full` holds the original title and text, except for an alert with a saved password or a secret pattern, where only a fixed title and line are kept. A damaged `.salt` is replaced.
 

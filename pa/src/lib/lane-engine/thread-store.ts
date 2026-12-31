@@ -84,6 +84,11 @@ export interface PendingItem {
   seq?: number;
   /** The runSeq of the dispatch that took it; absent = not yet delivered. */
   takenRunSeq?: number;
+  /** ISO time that run read it while working (lib/live-inbox.ts); absent = it
+   *  was part of the run's prompt. */
+  liveRead?: string;
+  /** ISO time that run went on working after reading it. */
+  liveActed?: string;
 }
 
 /** Follow-ups v2: one CLI session that worked on a record. */
@@ -925,6 +930,33 @@ export async function settleTakenItems(key: string, id: string, runSeq: number):
   });
 }
 
+/** A running worker read one waiting item, or worked on after reading it
+ *  (lib/live-inbox.ts). Reading is taking: the item is stamped with the run and
+ *  its task ids join the record, as a START take does it. Only for the run that
+ *  is on the record now. Returns whether anything changed. */
+export async function noteLiveItem(
+  key: string, id: string, itemId: string, runSeq: number, stage: 'read' | 'acted', at: string,
+): Promise<boolean> {
+  return withKeyLock(key, async () => {
+    const map = await load(key);
+    const rec = map.get(id);
+    const item = rec?.pendingItems?.find((i) => i.id === itemId);
+    if (!rec || !item || rec.status !== 'running' || rec.runSeq !== runSeq) return false;
+    if (stage === 'read') {
+      if (item.takenRunSeq !== undefined) return false;
+      item.takenRunSeq = runSeq;
+      item.liveRead = at;
+      rec.voiceTaskIds = [...new Set([...item.taskIds, ...(rec.voiceTaskIds ?? [])])].slice(0, storeConfig.maxVoiceTaskIds);
+    } else {
+      if (item.takenRunSeq !== runSeq || item.liveRead === undefined || item.liveActed !== undefined) return false;
+      item.liveActed = at;
+    }
+    rec.updatedAt = new Date().toISOString();
+    await persist(key, map);
+    return true;
+  });
+}
+
 function defaultComposePendingItems(items: readonly PendingItem[]): string {
   return items.map((i) => i.text).join('\n\n');
 }
@@ -967,8 +999,8 @@ function takeItems(rec: ThreadRecord, nextRunSeq: number, redeliver: boolean): {
   // A re-delivering take un-marks what it did not re-select, so a later
   // settle can never drop an item that was not actually delivered.
   rec.pendingItems = keep.map((i) => (ids.has(i.id)
-    ? { ...i, takenRunSeq: nextRunSeq }
-    : redeliver && i.takenRunSeq !== undefined ? { ...i, takenRunSeq: undefined } : i));
+    ? { ...i, takenRunSeq: nextRunSeq, liveRead: undefined, liveActed: undefined }
+    : redeliver && i.takenRunSeq !== undefined ? { ...i, takenRunSeq: undefined, liveRead: undefined, liveActed: undefined } : i));
   // The taken items' task ids join the record (newest first, capped) so the
   // dispatch stamps, covers and closes them.
   const incoming = [...new Set(selected.flatMap((i) => i.taskIds))];

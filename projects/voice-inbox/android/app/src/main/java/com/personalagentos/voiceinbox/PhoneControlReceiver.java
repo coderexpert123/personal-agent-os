@@ -21,7 +21,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.ArrayList;
@@ -63,6 +62,105 @@ public class PhoneControlReceiver extends BroadcastReceiver {
   private static final int GROUND = Color.rgb(156, 39, 16);
   /** How long to wait for the banner to arrive where it was sent. */
   private static final long MOVE_LIMIT_MS = 1000;
+  private static final String PAUSE_PREFS = "phone-control-pause";
+  /** Only counted up: whoever moves the phone keeps the number it began with and stops when it differs. */
+  private static volatile int pauses;
+  /** Set once for each process, by restore. */
+  private static Context app;
+  /** The holder of the paused banner, also in PAUSE_PREFS. */
+  private static String remembered = "";
+
+  /** When a pause ends by itself, elapsedRealtime; 0 when there is none. */
+  private static volatile long restUntil;
+
+  static int pauses() {
+    return pauses;
+  }
+
+  /** The person has paused, live mode or the assistant's own control. Any thread. */
+  static boolean resting() {
+    return SystemClock.elapsedRealtime() < restUntil;
+  }
+
+  /** After whatever may have ended a pause. Main thread. */
+  private static void rested() {
+    if (!paused()) restUntil = 0;
+  }
+
+  /** Main thread. */
+  static boolean paused() {
+    return SESSION.paused(SystemClock.elapsedRealtime());
+  }
+
+  private static void remember(String sid) {
+    if (sid.equals(remembered)) return;
+    remembered = sid;
+    if (app != null) app.getSharedPreferences(PAUSE_PREFS, Context.MODE_PRIVATE).edit().putString("sid", sid).commit();
+  }
+
+  /**
+   * A pause the last process was in is over for that session: it must not come back un-paused. The id stays until the
+   * next pause puts its own there, as the app may be ended again. It holds nobody else up: every begin has a new one.
+   */
+  private static void restore(Context context) {
+    if (app != null) return;
+    app = context.getApplicationContext();
+    android.content.SharedPreferences own = app.getSharedPreferences(PAUSE_PREFS, Context.MODE_PRIVATE);
+    String sid = own.getString("sid", "");
+    if (sid.isEmpty()) return;
+    SESSION.lostInPause(sid);
+  }
+
+  /** The Pause sign or notification action. Main thread. */
+  static void pauseByPerson(Context context) {
+    long now = SystemClock.elapsedRealtime();
+    if (!SESSION.bannerDue(now) || SESSION.paused(now)) return;
+    pauses++;
+    restUntil = now + PhoneControlSession.PAUSE_MS;
+    SESSION.pause(now);
+    if (SESSION.bannerShown(now)) {
+      remember(SESSION.host(now));
+      MAIN.removeCallbacks(WAIT_CHECK);
+      waitingShown = false;
+      rebuild(context);
+    }
+    LiveModeService.pausedByPerson();
+  }
+
+  /** The Go on sign or notification action. Main thread. */
+  static void goOnByPerson(Context context) {
+    long now = SystemClock.elapsedRealtime();
+    if (!SESSION.paused(now)) {
+      rested();
+      if (!SESSION.bannerDue(now)) hide();
+      return;
+    }
+    int cannot = LiveModeService.cannotGoOn(context);
+    if (cannot != 0) {
+      android.widget.Toast.makeText(context, cannot, android.widget.Toast.LENGTH_LONG).show();
+      return;
+    }
+    boolean mine = !SESSION.byLive();
+    SESSION.goOn(now);
+    rested();
+    remember("");
+    if (SESSION.bannerShown(now)) {
+      rebuild(context);
+      commandCame();
+    } else if (mine) {
+      hide();
+    }
+    LiveModeService.goneOnByPerson();
+  }
+
+  /** Both layers anew, in the look of the present state. */
+  private static void rebuild(Context context) {
+    dropTop();
+    if (base != null) base.remove();
+    base = null;
+    boolean up = show(context.getApplicationContext(), null, edge == Gravity.BOTTOM);
+    if (!up) Log.w(TAG, "phone control banner not rebuilt");
+  }
 
   /** One window of the banner and the context it was added through. */
   private static final class Layer {
@@ -72,21 +170,27 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     final TextView title;
     final GradientDrawable ground = new GradientDrawable();
     final WindowManager.LayoutParams params;
+    final boolean paused;
 
     Layer(Context host, int type, String windowTitle) {
       this.host = host;
       purpose = new FitText(host);
       title = new TextView(host);
-      view = build(host, purpose, title, ground);
-      title.setText(R.string.phone_control_title);
-      ground.setColor(GROUND);
+      paused = paused();
+      if (paused) {
+        view = PhoneControlIcons.pill(host, ground, goOnButton(host), stopButton(host));
+      } else {
+        view = build(host, purpose, title, ground);
+        title.setText(R.string.phone_control_title);
+        ground.setColor(GROUND);
+      }
       params = new WindowManager.LayoutParams(
-          WindowManager.LayoutParams.MATCH_PARENT,
+          paused ? WindowManager.LayoutParams.WRAP_CONTENT : WindowManager.LayoutParams.MATCH_PARENT,
           WindowManager.LayoutParams.WRAP_CONTENT,
           type,
           WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
               | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-              | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+              | (paused ? 0 : WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON),
           PixelFormat.TRANSLUCENT);
       params.setTitle(windowTitle);
       // Both layers must land on the same spot. The top one sits above the
@@ -95,17 +199,22 @@ public class PhoneControlReceiver extends BroadcastReceiver {
       if (Build.VERSION.SDK_INT >= 30) {
         params.setFitInsetsTypes(WindowInsets.Type.displayCutout());
       }
-      params.gravity = edge | Gravity.FILL_HORIZONTAL;
+      params.gravity = gravity();
       purpose.setText(shownText());
       host.getSystemService(WindowManager.class).addView(view, params);
     }
 
     void refresh() {
       purpose.setText(shownText());
-      int gravity = edge | Gravity.FILL_HORIZONTAL;
+      int gravity = gravity();
       if (params.gravity == gravity) return;
       params.gravity = gravity;
       host.getSystemService(WindowManager.class).updateViewLayout(view, params);
+    }
+
+    /** Paused, it stands at the top whatever the edge, clear of the keyboard. */
+    private int gravity() {
+      return paused ? Gravity.TOP | Gravity.CENTER_HORIZONTAL : edge | Gravity.FILL_HORIZONTAL;
     }
 
     void remove() {
@@ -134,7 +243,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     @Override
     public void run() {
       long now = SystemClock.elapsedRealtime();
-      if (!SESSION.bannerDue(now) || SESSION.byLive()) return;
+      if (!SESSION.bannerDue(now) || SESSION.byLive() || SESSION.paused(now)) return;
       if (SESSION.waiting(now)) {
         waitingShown = true;
         showText();
@@ -165,22 +274,35 @@ public class PhoneControlReceiver extends BroadcastReceiver {
 
   @Override
   public void onReceive(Context context, Intent intent) {
+    restore(context);
     if (intent == null) return;
     String op = intent.getStringExtra("op");
     String sid = intent.getStringExtra("sid");
     long now = SystemClock.elapsedRealtime();
+    boolean looks = "look".equals(intent.getStringExtra("for"));
     if ("read".equals(op)) {
-      read(sid);
+      read(sid, looks);
       return;
     }
     if ("jev-key".equals(op)) {
       reply(PhoneJobRunner.storeKey(context.getApplicationContext(), intent.getStringExtra("key")));
       return;
     }
+    if ("looked".equals(op)) {
+      reply(SESSION.looked(sid, now));
+      return;
+    }
+    if ("paused-for".equals(op)) {
+      reply(SESSION.pausedFor(sid, now));
+      return;
+    }
     if ("do".equals(op)) {
       String status = SESSION.status(sid, now);
-      reply(PhoneControlSession.ACTIVE.equals(status)
-          ? PhoneJobRunner.start(context.getApplicationContext(), sid, intent.getStringExtra("job")) : status);
+      if (PhoneControlSession.ACTIVE.equals(status)) {
+        status = PhoneJobRunner.start(context.getApplicationContext(), sid, intent.getStringExtra("job"));
+        if ("started".equals(status)) SESSION.looked(sid, now);
+      }
+      reply(status);
       return;
     }
     if ("do-status".equals(op)) {
@@ -193,7 +315,9 @@ public class PhoneControlReceiver extends BroadcastReceiver {
         reply(PhoneControlSession.BUSY); // that live mode is someone else's
         return;
       }
-      reply(LiveModeService.overAdb(context.getApplicationContext(), op, intent.getStringExtra("text")));
+      String answer = LiveModeService.overAdb(context.getApplicationContext(), op, intent.getStringExtra("text"));
+      if ("live-say".equals(op) && "ok".equals(answer)) SESSION.looked(sid, now);
+      reply(answer);
       return;
     }
     if ("do-pointer".equals(op)) {
@@ -223,8 +347,9 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     } else {
       hide();
     }
+    if (!"queue".equals(op) && !"end".equals(op)) result = SESSION.said(result, sid, looks);
     if (isOrderedBroadcast() && PhoneControlSession.ACTIVE.equals(result) && !arrived()) {
-      replyOnArrival(goAsync(), sid, now + MOVE_LIMIT_MS);
+      replyOnArrival(goAsync(), sid, looks, now + MOVE_LIMIT_MS);
       return;
     }
     reply(result);
@@ -255,7 +380,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
    * banner still covers the button it was told to clear (or its own Stop would
    * take the tap). Without an arrival the answer is "not-moved": nothing is tapped.
    */
-  private static void replyOnArrival(PendingResult pending, String sid, long limit) {
+  private static void replyOnArrival(PendingResult pending, String sid, boolean looks, long limit) {
     MAIN.postDelayed(new Runnable() {
       @Override
       public void run() {
@@ -269,6 +394,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
           }
           status = "not-moved";
         }
+        status = SESSION.said(status, sid, looks);
         // The touch follows this answer, not the broadcast it answers: the moment is counted from here.
         if (PhoneControlSession.ACTIVE.equals(status)) touchMayCome();
         pending.setResultData(status);
@@ -285,11 +411,15 @@ public class PhoneControlReceiver extends BroadcastReceiver {
    * final. Main thread only.
    */
   static String remoteBanner(Context context, String op, String sid, String purpose, boolean bottom) {
+    restore(context);
     long now = SystemClock.elapsedRealtime();
     String result;
     if ("held-by-other".equals(op)) {
       return SESSION.heldByOther(sid, now) ? PhoneControlSession.BUSY : PhoneControlSession.NONE;
     }
+    if ("must-look".equals(op)) return SESSION.said(SESSION.status(sid, now), sid, false);
+    if ("looked".equals(op)) return SESSION.looked(sid, now);
+    if ("paused-for".equals(op)) return SESSION.pausedFor(sid, now);
     if ("start".equals(op) || "queue".equals(op)) {
       result = ask(context, op, sid, now);
     } else if ("beat".equals(op)) {
@@ -324,6 +454,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     long now = SystemClock.elapsedRealtime();
     if ("end".equals(op)) {
       SESSION.liveEnd(sid);
+      rested();
       return PhoneControlSession.NONE;
     }
     if (!"start".equals(op)) return SESSION.liveBeat(sid, now);
@@ -349,9 +480,9 @@ public class PhoneControlReceiver extends BroadcastReceiver {
   }
 
   /** The screen as text, off the main thread. Stop pressed meanwhile wins over the text. */
-  private void read(String sid) {
+  private void read(String sid, boolean looks) {
     if (!isOrderedBroadcast()) return;
-    String status = SESSION.status(sid, SystemClock.elapsedRealtime());
+    String status = SESSION.said(SESSION.status(sid, SystemClock.elapsedRealtime()), sid, looks);
     if (!PhoneControlSession.ACTIVE.equals(status)) {
       reply(status);
       return;
@@ -359,6 +490,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
     final List<Rect> over = spots(bannerSpot(), false);
     PendingResult pending = goAsync();
+    final int calm = pauses;
     // Named classes, not lambdas: build_app.mjs compiles against android.jar alone.
     new Thread("phone-screen-read") {
       @Override
@@ -368,6 +500,8 @@ public class PhoneControlReceiver extends BroadcastReceiver {
           @Override
           public void run() {
             String after = SESSION.status(sid, SystemClock.elapsedRealtime());
+            // Paused and gone on during the read: the text is from before.
+            if (PhoneControlSession.ACTIVE.equals(after) && calm != pauses) after = PhoneControlSession.LOOK_FIRST;
             pending.setResultData(PhoneControlSession.ACTIVE.equals(after) ? tree : after);
             pending.finish();
           }
@@ -426,6 +560,8 @@ public class PhoneControlReceiver extends BroadcastReceiver {
   private static List<Rect> spots(Rect banner, boolean forTouch) {
     List<Rect> out = new ArrayList<Rect>();
     out.add(banner);
+    Rect live = LiveControls.spot();
+    if (!live.isEmpty()) out.add(live);
     LivePanelDeck deck = LivePanelDeck.peek();
     if (deck != null) out.addAll(deck.areas(forTouch));
     return out;
@@ -439,6 +575,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
         int how = on ? View.INVISIBLE : View.VISIBLE;
         if (top != null) top.view.setVisibility(how);
         if (base != null) base.view.setVisibility(how);
+        LiveControls.aside(on);
         DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
         if (service != null) service.bubbleAside(on);
         LivePanelDeck deck = LivePanelDeck.peek();
@@ -465,6 +602,12 @@ public class PhoneControlReceiver extends BroadcastReceiver {
   private static boolean show(Context app, String purpose, boolean bottom) {
     if (purpose != null && !purpose.isEmpty()) purposeText = purpose;
     edge = bottom ? Gravity.BOTTOM : Gravity.TOP;
+    // A window of the other look, left by a pause that ran out, is not kept.
+    if (base != null && base.paused != paused()) {
+      dropTop();
+      base.remove();
+      base = null;
+    }
     try {
       if (base == null) {
         base = new Layer(app, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WINDOW_TITLE);
@@ -522,9 +665,11 @@ public class PhoneControlReceiver extends BroadcastReceiver {
   }
 
   private static void hide() {
+    rested();
     MAIN.removeCallbacks(LEASE_CHECK);
     MAIN.removeCallbacks(WAIT_CHECK);
     waitingShown = false;
+    remember("");
     dropTop();
     Layer gone = base;
     base = null;
@@ -557,7 +702,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
 
   /** The assistant has the phone. Main thread. */
   static boolean bannerUp() {
-    return base != null;
+    return base != null && !paused();
   }
 
   private static void tellNotes() {
@@ -602,7 +747,7 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     LinearLayout row = new LinearLayout(app);
     row.setOrientation(LinearLayout.HORIZONTAL);
     row.setGravity(Gravity.CENTER_VERTICAL);
-    row.setPadding(pad, pad / 2, pad / 2, pad / 2);
+    row.setPadding(pad, pad / 2, pad / 2, pad / 2); // 6 dp on the right of the signs
     row.setBackground(ground);
 
     LinearLayout words = new LinearLayout(app);
@@ -616,17 +761,36 @@ public class PhoneControlReceiver extends BroadcastReceiver {
     row.addView(words, new LinearLayout.LayoutParams(
         0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-    Button stop = new Button(app);
-    stop.setText(R.string.phone_control_stop);
-    stop.setOnClickListener(new View.OnClickListener() {
-      @Override
-      public void onClick(View v) {
-        SESSION.stopByPerson();
-        hide();
-        LiveModeService.stoppedByPerson(); // live mode working under this session goes off at once
-      }
-    });
-    row.addView(stop);
+    row.addView(PhoneControlIcons.button(app, R.drawable.phone_pause, R.string.phone_control_pause,
+        new View.OnClickListener() {
+          @Override
+          public void onClick(View v) {
+            pauseByPerson(v.getContext());
+          }
+        }));
+    row.addView(stopButton(app));
     return row;
+  }
+
+  private static View goOnButton(Context host) {
+    return PhoneControlIcons.button(host, R.drawable.phone_play, R.string.phone_control_go_on,
+        new View.OnClickListener() {
+          @Override
+          public void onClick(View v) {
+            goOnByPerson(v.getContext());
+          }
+        });
+  }
+
+  private static View stopButton(Context host) {
+    return PhoneControlIcons.button(host, R.drawable.phone_stop, R.string.phone_control_stop,
+        new View.OnClickListener() {
+          @Override
+          public void onClick(View v) {
+            SESSION.stopByPerson();
+            hide();
+            LiveModeService.stoppedByPerson(); // live mode working under this session goes off at once
+          }
+        });
   }
 }

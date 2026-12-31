@@ -12,7 +12,7 @@ import {
   handleStep, handleUtterance, handOver, news, receive, giveBack, soFar, parsePlan, parseThought, sortQuestions, cleanApps, cleanMission, aboutPaying, hideSecrets, madeUp, misheard, spelled, takeSecrets, ungreeted,
   LIVE_ENGAGED_MS, LIVE_MISSION_TURNS, LIVE_PIN_QUIET, LIVE_QUIET, LIVE_SECRET_MS, LIVE_LOOK_ANYWAY, LIVE_TRAIL_MOST, LIVE_WAITS_LONG, TALK_STABLE, remembered, type LiveAnswers, type LiveDeps, type LiveMission, type LiveOutcome, type LivePending, type LiveReply,
   startedByMistake, LIVE_START_MS, mediaMove, spokenApp, spokenNames, masterEvent, screenNames, relativeVolume, penUnfinished,
-  talkOf, LIVE_TALK_HOLD_MS, webOf, webPlace, isWeakBackup, withBackupNotice, WEAK_BACKUP_PREFIX, CHECKS_LINE, DOUBLE_TAP_LINE,
+  talkOf, LIVE_TALK_HOLD_MS, webOf, webPlace, isWeakBackup, withBackupNotice, WEAK_BACKUP_PREFIX, CHECKS_LINE, DOUBLE_TAP_LINE, reopened,
 } from '../live-mode.js';
 import { fingerCommand } from '../live-finger.js';
 import { findTalk, keepTalk, localDay, LIVE_FOUND_CHARS, type TalkAsk, type TalkLine } from '../live-talk.js';
@@ -650,6 +650,33 @@ describe('live voice control: yes, no and what comes with it', () => {
     assert.equal((await run('send it', ['Type the message', 'Tap Send'], { message: 'write to Kabir' }))[0], 'ask', 'a text they have not seen');
   });
 
+  it('asks again after a pause, whatever was said before it', async () => {
+    const session = fresh();
+    const w = world({ answers: who('adjust', 0.9), thoughts: act({ steps: ['Tap Send'], values: {}, finished: true }) });
+    const r = await handleUtterance(said('Yes, send it.', { session, doing: 'write to Kabir' }), w.deps);
+    const why = 'the person paused this and used the phone themselves; look at the screen afresh and go on with the request';
+    await handleStep(ended({ session, job: r.job!, status: 'handed_back', why }), w.deps);
+    const press = ended({ session, job: r.job!, status: 'needs_you', button: 'Send', x: 1, y: 2 });
+    assert.equal((await handleStep(press, w.deps)).route, 'ask');
+  });
+
+  it('tells the model after a pause that the press they said yes to was made', async () => {
+    const session = fresh();
+    const heard = 'Send the message to Kabir';
+    const why = 'the person paused this and used the phone themselves; look at the screen afresh and go on with the request';
+    const plan = world({ answers: who('planner', 0.98), thoughts: act({ steps: ['Tap Send'], finished: true }) });
+    const r = await handleUtterance(said(heard, { session }), plan.deps);
+    assert.deepEqual([r.job?.steps, r.mission], [['Tap Send'], undefined]);
+    const asks = await handleStep(ended({ session, heard, job: r.job!, status: 'needs_you', button: 'Send', x: 1, y: 2 }), plan.deps);
+    assert.equal((asks.pending as Press).kind, 'press');
+    const yes = await handleUtterance(said('Yes.', { session, pending: asks.pending, doing: heard }), world({ answers: confirm('yes', 0.99) }).deps);
+    assert.deepEqual([yes.route, yes.mission], ['press', undefined]);
+    const next = world({ thoughts: say('It is sent.') });
+    await handleStep(ended({ session, heard, status: 'handed_back', why, did: ['pressed "Send"'] }), next.deps);
+    assert.ok(next.thought[0].turn.includes('Request in hand: "' + heard + '"'), next.thought[0].turn);
+    assert.ok(next.thought[0].turn.includes('It had done: pressed "Send"'), next.thought[0].turn);
+  });
+
   it('asks before an Enter that may send, and takes no other final move for it', async () => {
     const job = { goal: 'send it', steps: ['Press Enter'], values: {}, notes: {}, plain: [] };
     const r = await handleStep(ended({ heard: 'send it', job, status: 'needs_you', key: 'enter' }), world().deps);
@@ -829,6 +856,104 @@ describe('live voice control: working a request out on the phone', () => {
     assert.match(w.thought[8].turn, /- opened Zomato \[done\]\n- Waited for the screen to load \(8 times\)\n/);
   });
 
+  const PIANO = [...APPS, { label: 'Perfect Piano', package: 'com.gamestar.perfectpiano' }, { label: 'Piano', package: 'x.piano' }];
+  const REOPENED = /Perfect Piano was opened again and again/;
+  const STORE = { label: 'Play Store', package: 'com.android.vending' };
+  /** The request worked on the phone, one model reply to each turn. The app in front is another one, as with an ad. */
+  async function worked(thoughts: string[], added: Record<number, string> = {}, frontApp = 'Gemini') {
+    const session = fresh();
+    const w = world({ answers: who('planner', 0.9), thoughts });
+    let reply = await handleUtterance(said('Open the piano app and play Twinkle Twinkle.', { session, apps: [...PIANO, STORE] }), w.deps);
+    for (let turn = 1; turn < thoughts.length; turn++) {
+      reply = await handleStep(ended({
+        session, mission: reply.mission, job: reply.job ?? NO_JOB, status: reply.job ? 'done' : 'opened', done: reply.job?.steps ?? [], frontApp, screen: 'Ask Gemini', apps: [...PIANO, STORE],
+        ...(added[turn] ? { steer: [added[turn]] } : {}),
+      }), w.deps);
+    }
+    return w.thought.map((t) => t.turn);
+  }
+  const OPEN = act({ note: 'Opening Perfect Piano', app: 'Perfect Piano' });
+  const RECENTS = act({ note: 'Gemini keeps coming up; switching through the recent apps', steps: ['Press the key recents'] });
+  const CARD = act({ note: 'Tapping Perfect Piano to bring it back', steps: ['Tap Perfect Piano [e2]'] });
+  const LOOK = act({ note: 'Looking', steps: ['Tap Keyboard'] });
+
+  it('is told that an app opened again and again, with something else still showing, is likely under an ad', async () => {
+    const turns = await worked([OPEN, OPEN, RECENTS, CARD, LOOK]);
+    assert.doesNotMatch(turns[1], REOPENED, 'opened once');
+    assert.match(turns[2], /So far:\n- Opening Perfect Piano -> opened Perfect Piano \[done\]\n- Opening Perfect Piano -> opened Perfect Piano \[done\]/);
+    assert.match(turns[2], REOPENED);
+    assert.match(turns[4], REOPENED);
+    assert.doesNotMatch(turns[4], /^Piano was opened/m, 'the longer name is the one opened');
+  });
+
+  it('counts the card tapped in the recent apps as opening the app again', async () => {
+    const turns = await worked([OPEN, RECENTS, CARD, LOOK]);
+    assert.doesNotMatch(turns[2], REOPENED);
+    assert.match(turns[3], REOPENED);
+  });
+
+  it('counts "Open" on its page in the store, and says it also when the app itself is in front', async () => {
+    const turns = await worked([OPEN, act({ note: 'Looking for it', app: 'Play Store' }), act({ note: 'Its page is showing', steps: ['Tap Open [e9] beside Perfect Piano'] }), LOOK]);
+    assert.doesNotMatch(turns[2], REOPENED);
+    assert.match(turns[3], REOPENED);
+    assert.match((await worked([OPEN, OPEN, LOOK], {}, 'Perfect Piano'))[2], REOPENED, 'an ad inside the app keeps its name in front');
+  });
+
+  it('says nothing of it when the app was opened once, or the person spoke between the two opens', async () => {
+    for (const turn of await worked([OPEN, LOOK, LOOK])) assert.doesNotMatch(turn, /opened again and again/);
+    const turns = await worked([OPEN, OPEN, LOOK], { 1: 'open it again please' });
+    assert.match(turns[1], /The person said: "open it again please"/);
+    for (const turn of turns) assert.doesNotMatch(turn, /opened again and again/);
+  });
+
+  it('reads every way the trail records an app opened or brought back', () => {
+    const apps = [...PIANO, STORE, { label: 'YouTube Music', package: 'x.music' }];
+    const opened = 'Opening it -> opened Perfect Piano [done]';
+    for (const again of [
+      opened,
+      'opened Perfect Piano, then Tap Keyboard (name = "x") [done]',
+      'Looking -> searched Perfect Piano for "twinkle" [done]',
+      'Opened Perfect Piano',
+      'Opened Perfect Piano for a task for quick hands, to give over on its screen: play it [done]',
+    ]) assert.equal(reopened([opened, again], apps), 'Perfect Piano', again);
+    const card = 'Tapping it -> Tap Perfect Piano [e2] [done]';
+    assert.equal(reopened([opened, 'Switching -> Press the key recents [done]', 'Jev stopped: not on this screen', card], apps), 'Perfect Piano');
+    assert.equal(reopened([opened, 'Press the key recents, then Tap Perfect Piano [e2] [done]'], apps), 'Perfect Piano');
+    assert.equal(reopened([opened, "Perfect Piano's Play Store page is showing -> Tap Open [e9] beside Perfect Piano [done]"], apps), 'Perfect Piano');
+    for (const other of [
+      card,
+      'Opening Perfect Piano again -> Tap Keyboard [done]',
+      'Searching -> Type piano_name into the Search box (piano_name = "Perfect Piano") [done]',
+      'Closing it -> Press the key recents, then Tap the close button of Perfect Piano [done]',
+      'A file -> Tap Open beside Perfect Piano [done]',
+      'Another -> opened Piano [done]',
+    ]) assert.equal(reopened([opened, other], apps), '', other);
+    assert.equal(reopened(['opened YouTube [done]', 'opened YouTube Music [done]'], apps), '');
+    assert.equal(reopened([opened, 'The person said: "again"', opened], apps), '');
+    assert.equal(reopened([opened, opened, 'opened WhatsApp', 'opened WhatsApp'], apps), 'WhatsApp', 'the latest');
+  });
+
+  it('takes the name on a tap for the app it opens: the longest that fits, and never the store around it', () => {
+    const apps = [{ label: 'Piano', package: 'x.piano' }, ...PIANO.filter((app) => app.label !== 'Piano'), STORE];
+    const opened = 'Opening it -> opened Perfect Piano [done]';
+    assert.equal(reopened([opened, 'Press the key recents, then Tap Perfect Piano [e2] [done]'], apps), 'Perfect Piano', 'listed after the shorter name');
+    // "Open" on its page in the store opens the app of that page, not the store: the store was opened once.
+    const trail = [opened, opened, 'Looking for it -> opened Play Store [done]'];
+    for (const tap of ['Tap Open [e9] on the Play Store page [done]', 'Tap Open [e9] beside Perfect Piano on the Play Store [done]']) {
+      assert.equal(reopened([...trail, tap], apps), 'Perfect Piano', tap);
+    }
+    // Play Store by its long name leaves no "Google" behind to be opened twice.
+    const google = [...apps, { label: 'Google', package: 'x.google' }];
+    assert.equal(reopened([opened, opened, 'Looking -> opened Google [done]', 'Looking -> opened Play Store [done]', 'Tap Open [e9] on the Google Play Store page [done]'], google), 'Perfect Piano');
+    // A card swiped away, a drag or typing ends the recent apps: a later tap with the name opens nothing. Looking along the cards does not.
+    for (const gone of ['Swipe up on the card', 'Drag 270,300 to 270,20: the card', 'Type the word into the box']) {
+      assert.equal(reopened([opened, 'Closing -> Press the key recents, then ' + gone + ' [done]', 'Then -> Tap Perfect Piano [e2] [done]'], apps), '', gone);
+    }
+    assert.equal(reopened([opened, 'Press the key recents, then Swipe left, then Tap Perfect Piano [e2] [done]'], apps), 'Perfect Piano');
+    // Another button of the store is no opening.
+    assert.equal(reopened([opened, "Its Play Store page is showing -> Tap Uninstall [e3] beside Perfect Piano [done]"], apps), '');
+  });
+
   it('is told when the same trouble came twice, and stops at the third', async () => {
     const trouble = 'Jev stopped after 1 of 2 steps: the last action led to an error on screen';
     const goal = 'put the news in a note. The person added: "why are you asking me"';
@@ -851,6 +976,86 @@ describe('live voice control: working a request out on the phone', () => {
     assert.deepEqual([r.route, w.sent[1]], ['assistant', 'vi-1: whatever you are doing, continue it']);
     await handleUtterance(said('make it shorter', { session, doing: 'another request since' }), w.deps);
     assert.equal(w.thought.length, 2, 'words about another request stay on the phone');
+  });
+
+  it('leaves what is said after a look-up in the background to the planner, and still stops the look-up', async () => {
+    const session = fresh();
+    let sorted = who('planner', 0.95);
+    const w = world({ thoughts: ['{"computer":true,"find":true,"why":"many pages to compare"}', act({ steps: ['Tap the second result'] })] });
+    w.deps.ask = async (_request, purpose) => (purpose === 'live-sort' ? sorted : null);
+    w.deps.toAssistant = async (text, continues) => { w.sent.push((continues ?? 'new') + ': ' + text); return 'vi-1'; };
+    w.deps.cancel = async (id) => { w.sent.push('cancel ' + id); return true; };
+    const gone = await handleUtterance(said('which jobs got no invitations', { session, handsFree: true }), w.deps);
+    assert.deepEqual([gone.route, w.sent.length], ['assistant', 1]);
+    sorted = who('adjust', 0.9);
+    const next = await handleUtterance(said('open the second one', { session, handsFree: true, doing: gone.doing }), w.deps);
+    assert.deepEqual([next.route, next.job?.steps, w.sent.length, w.thought.length], ['job', ['Tap the second result'], 1, 2]);
+
+    const stopped = world({ answers: who('planner', 0.95), thoughts: '{"computer":true,"find":true,"why":"many pages"}' });
+    stopped.deps.toAssistant = async () => 'vi-2';
+    stopped.deps.cancel = async (id) => { stopped.sent.push('cancel ' + id); return true; };
+    const other = fresh();
+    const looking = await handleUtterance(said('which trains run at night', { session: other, handsFree: true }), stopped.deps);
+    const stop = await handleUtterance(said('stop', { session: other, handsFree: true, doing: looking.doing }), stopped.deps);
+    assert.deepEqual([stop.route, stopped.sent], ['cancelled', ['cancel vi-2']]);
+  });
+
+  /** A session whose first request went to the assistant as a look-up. */
+  const lookingUp = async (thoughts: string[], more: Partial<Parameters<typeof handleUtterance>[0]> = {}) => {
+    const session = fresh();
+    let sorted = who('planner', 0.95);
+    const w = world({ thoughts: ['{"computer":true,"find":true,"why":"many pages"}', ...thoughts] });
+    w.deps.ask = async (_request, purpose) => (purpose === 'live-sort' ? sorted : purpose === 'live-whose' ? { whose: { choice: 'other', probabilities: { other: 0.99 } } } : null);
+    w.deps.toAssistant = async (text, continues) => { w.sent.push((continues ?? 'new') + ': ' + text); return 'vi-' + w.sent.length; };
+    w.deps.cancel = async (id) => { w.sent.push('cancel ' + id); return true; };
+    const gone = await handleUtterance(said('which phone plans give most data', { session, handsFree: true, ...more }), w.deps);
+    const next = (text: string, who_ = 'adjust', also: Partial<Parameters<typeof handleUtterance>[0]> = {}) => {
+      sorted = who(who_, 0.9);
+      return handleUtterance(said(text, { session, handsFree: true, doing: gone.doing, ...more, ...also }), w.deps);
+    };
+    return { w, session, gone, next };
+  };
+
+  it('tells the planner about the running look-up and sends it the words that are for it', async () => {
+    const { w, next } = await lookingUp(['{"computer":true,"find":true,"why":"more of it"}', act({ steps: ['Tap the second result'] })]);
+    const more = await next('also check the price');
+    assert.match(w.thought[1].turn, /Your assistant is looking this up in the background: "which phone plans give most data"/);
+    assert.deepEqual([more.route, w.sent.length, w.sent[1]], ['assistant', 2, 'vi-1: also check the price']);
+    const here = await next('open the second one');
+    assert.deepEqual([here.route, w.sent.length], ['job', 2]);
+  });
+
+  it('leaves the words after a look-up on the other computer to the planner', async () => {
+    const { gone, next } = await lookingUp([act({ steps: ['Tap the second result'] })], { assistants: { open: 'Work', other: 'Personal' } });
+    assert.equal(gone.route, 'give');
+    assert.equal((await next('open the second one')).route, 'job');
+  });
+
+  /** What one utterance came to, and all that was sent to the assistant or cancelled. */
+  const came = (w: World, r: LiveReply) => ({ route: r.route, show: r.show, sent: w.sent.slice(1) });
+  const computer = '{"computer":true,"why":"the report is long"}';
+
+  it('after a look-up, words that go on from "Shall I pass it on?" reach no further than without it', async () => {
+    const { w, next } = await lookingUp([computer, computer]);
+    const asks = await next('write the yearly report for Meera', 'planner', { doing: '' });
+    const got = await next('yes but keep it to two pages', 'adjust', { doing: asks.doing, pending: asks.pending });
+    assert.deepEqual([asks.route, got.route, got.show], ['ask', 'assistant', 'Your assistant has it now: write the yearly report for Meera']);
+    assert.equal(w.sent.length, 2);
+    assert.match(w.sent[1], /^new: write the yearly report for Meera\. The person added: "yes but keep it to two pages"/);
+  });
+
+  it('after a look-up, a correction of a phone payment reaches no further than without it', async () => {
+    const { w, next } = await lookingUp([act({ steps: ['Tap Pay'] }), computer]);
+    const paying = await next('pay Ravi five hundred', 'planner', { doing: '' });
+    const got = await next('no, the exact amount on his invoice', 'adjust', { doing: paying.doing });
+    assert.deepEqual([paying.route, came(w, got)], ['job', { route: 'ask', show: 'This needs your assistant on the computer: the report is long. Shall I pass it on?', sent: [] }]);
+  });
+
+  it('after a look-up, "never mind" to the question of the phone leaves the look-up going on', async () => {
+    const { w, next } = await lookingUp([say('Which Ravi do you mean?', true)]);
+    const asks = await next('message Ravi I am late', 'planner', { doing: '' });
+    const got = await next('never mind', 'stop_job', { doing: asks.doing });
+    assert.deepEqual([asks.route, came(w, got)], ['done', { route: 'stop_job', show: 'Stopped', sent: [] }]);
   });
 
   it('takes a request back from the assistant and does it here, or drops it', async () => {

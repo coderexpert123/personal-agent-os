@@ -325,7 +325,9 @@ CREATE TABLE IF NOT EXISTS followups (
   attempts        INTEGER NOT NULL DEFAULT 0,
   last_error      TEXT,
   created_at      TEXT NOT NULL,
-  updated_at      TEXT NOT NULL
+  updated_at      TEXT NOT NULL,
+  urgency         TEXT,                    -- v39: add | change | stop (a redirect; NULL = change)
+  live_json       TEXT                     -- v39: JSON {dispatch, uuid, at}: the run it was sent to while that run worked
 );
 CREATE INDEX IF NOT EXISTS followups_conv ON followups(tenant_id, conversation_id, seq);
 CREATE INDEX IF NOT EXISTS followups_open ON followups(state);

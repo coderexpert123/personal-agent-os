@@ -23,9 +23,10 @@ final class PhoneKeyboard {
 
   /**
    * all: instead of what is in the box, else at the cursor. field: the box with the cursor, or null when the page does
-   * not show it. False when it did not arrive, so that the caller puts it in from outside.
+   * not show it. False when it did not arrive, so that the caller puts it in from outside; also once a pause began, which
+   * the caller looks for itself before that. calm: PhoneControlReceiver.pauses() when the caller's job began.
    */
-  static boolean type(DictationAccessibilityService service, String app, AccessibilityNodeInfo field, String text, boolean all) {
+  static boolean type(DictationAccessibilityService service, String app, AccessibilityNodeInfo field, String text, boolean all, int calm) {
     if (Build.VERSION.SDK_INT < 33) return false;
     allow(service, true);
     InputMethod.AccessibilityInputConnection line = null;
@@ -35,7 +36,9 @@ final class PhoneKeyboard {
     }
     if (line == null) return false;
     String was = textOf(field);
+    if (calm != PhoneControlReceiver.pauses()) return false;
     if (all) line.performContextMenuAction(android.R.id.selectAll);
+    if (calm != PhoneControlReceiver.pauses()) return false;
     line.commitText(text, 1, null);
     if (field == null) return true;
     for (int i = 0; i < SHOWN_TRIES; i++) {
@@ -67,7 +70,10 @@ final class PhoneKeyboard {
     EditorInfo box = keys.getCurrentInputEditorInfo();
     InputMethod.AccessibilityInputConnection line = keys.getCurrentInputConnection();
     if (box == null || line == null || !app.equals(box.packageName)) return null;
-    if (field == null) return secret(box.inputType) ? null : line;
+    // A tap can move the cursor into a password box while the job still holds the box it tapped: nothing is typed there
+    // (emulator, 31 Dec 2026: both boxes got the text). The caller then sets the text of its own box from outside.
+    if (secret(box.inputType) && (field == null || !field.isPassword())) return null;
+    if (field == null) return line;
     SurroundingText near = line.getSurroundingText(2000, 2000, 0);
     if (near == null) return line;
     String has = textOf(field).trim(), got = String.valueOf(near.getText()).trim();

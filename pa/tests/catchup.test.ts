@@ -19,7 +19,7 @@ import { flushLog } from '../src/lib/log.js';
 
 /** The topic-less passes below run the WHOLE registry; claude-cli-refresh
  *  (2026-12-22) spawns the real `claude` CLI, so every config here disables it. */
-const NO_CLAUDE_REFRESH = { 'claude-cli-refresh': { enabled: false }, 'claude-signin-check': { enabled: false } };
+const NO_CLAUDE_REFRESH = { 'claude-cli-refresh': { enabled: false }, 'claude-signin-check': { enabled: false }, 'saved-password-scrub': { enabled: false } };
 
 describe('catchupCommand: blackboard-based locking', () => {
   let dir: string;

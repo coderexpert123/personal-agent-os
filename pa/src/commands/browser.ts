@@ -5,6 +5,7 @@ import {
   ensureBrowserChrome,
   openMemberProfile,
   stopBrowserChrome,
+  browserUsedByOthers,
   DEFAULT_BROWSER_CDP_PORT,
   type EnsureBrowserChromeOptions,
   type BrowserChromeHandle,
@@ -14,6 +15,8 @@ import {
 import { isMemberRole, MEMBER_REFUSAL_TEXT } from '../lib/member-gate.js';
 import { memberTenantId } from '../lib/member-scope.js';
 import { log } from '../lib/log.js';
+import { endTurn, holdTurns, takeTurn, workerPid } from '../lib/browser-turns.js';
+import { browserFill, type BrowserFillDeps } from '../lib/browser-fill.js';
 
 /** Test seams for the member branch (member capabilities wave, 2026-11-30). */
 export interface BrowserEnsureDeps {
@@ -87,6 +90,7 @@ export async function browserEnsureCommand(args: string[] = [], deps: BrowserEns
       mode: handle.mode,
       startedByUs: handle.startedByUs,
       modeOverride: handle.modeOverride === true,
+      inUseByOthers: handle.inUseByOthers === true,
     }));
   } catch (err: any) {
     console.log(JSON.stringify({ ok: false, error: err?.message ?? String(err) }));
@@ -171,12 +175,134 @@ async function memberBrowserEnsure(
 }
 
 /**
- * `pa browser stop` — kill the Chrome recorded in ~/.pa/browser-chrome.pid
+ * `pa browser stop [--force]` — kill the Chrome recorded in ~/.pa/browser-chrome.pid
  * (PID tree only, never by image name — D6) and print {"ok":true,"killed":[pids]}.
  * Chrome normally persists across tasks; this is the manual teardown for
- * freeing the port / resetting the profile session.
+ * freeing the port / resetting the profile session. Refused without --force
+ * while other conversations work in the browser.
  */
-export async function browserStopCommand(): Promise<void> {
+export async function browserStopCommand(args: string[] = []): Promise<void> {
+  if (!args.includes('--force')) {
+    let configPort: number | undefined;
+    try {
+      configPort = (await loadConfig()).browser?.cdp_port;
+    } catch {}
+    if (await browserUsedByOthers(configPort)) {
+      console.log(JSON.stringify({ ok: false, inUseByOthers: true, error: 'Another conversation is using the browser. Leave it open; it is shared.' }));
+      process.exitCode = 1;
+      return;
+    }
+  }
   const killed = await stopBrowserChrome();
   console.log(JSON.stringify({ ok: true, killed }));
+}
+
+const TURN_USAGE = 'Usage: pa browser turn <host> [--wait <seconds, max 540>] [--minutes <1-20>]';
+const DONE_USAGE = 'Usage: pa browser done <host>';
+
+/** A host name, or the hostname of a full web address; undefined when unusable. */
+function hostArg(raw: string | undefined): string | undefined {
+  let host = raw ?? '';
+  if (host.includes('://')) {
+    try {
+      host = new URL(host).hostname;
+    } catch {
+      return undefined;
+    }
+  }
+  return /^[a-z0-9.-]+$/i.test(host) ? host : undefined;
+}
+
+function usage(text: string): void {
+  console.error(text);
+  process.exitCode = 2;
+}
+
+/**
+ * `pa browser turn <host>` — take (or wait for) this conversation's turn on a
+ * site, for scripts that drive Chrome themselves. The row carries the worker CLI
+ * that ran the command (workerPid), which outlives it.
+ * A coordination error fails open: it never stops browser work.
+ */
+export async function browserTurnCommand(args: string[]): Promise<void> {
+  const host = hostArg(args[0]);
+  let waitSeconds = 60;
+  let holdMs: number | undefined;
+  for (let i = 1; i < args.length; i += 2) {
+    const n = /^\d+$/.test(args[i + 1] ?? '') ? Number(args[i + 1]) : NaN;
+    if (args[i] === '--wait' && n >= 0) waitSeconds = Math.min(n, 540);
+    else if (args[i] === '--minutes' && n >= 1 && n <= 20) holdMs = n * 60_000;
+    else return usage(TURN_USAGE);
+  }
+  if (!host) return usage(TURN_USAGE);
+  try {
+    const turn = await takeTurn(host, {
+      pid: await workerPid(),
+      waitMs: waitSeconds * 1000,
+      holdMs,
+    });
+    if (!turn.ok) {
+      console.log(JSON.stringify({ ok: false, error: `Another conversation is working on ${host}.` }));
+      process.exitCode = 1;
+      return;
+    }
+  } catch {}
+  console.log(JSON.stringify({ ok: true }));
+}
+
+/** `pa browser done <host>` — give the turn on a site back. */
+export async function browserDoneCommand(args: string[]): Promise<void> {
+  const host = hostArg(args[0]);
+  if (!host) return usage(DONE_USAGE);
+  try {
+    await endTurn(host);
+  } catch {}
+  console.log(JSON.stringify({ ok: true }));
+}
+
+/** `pa browser hold` — keep this conversation's tabs and turns from idling out. */
+export async function browserHoldCommand(): Promise<void> {
+  let held = 0;
+  try {
+    held = await holdTurns();
+  } catch {}
+  console.log(JSON.stringify({ ok: true, held }));
+}
+
+const FILL_USAGE = 'Usage: pa browser fill --service <name> --host <host> [--what password|username|code|<field>] [--tab <target id>] [--field <css selector>] [--new-site]';
+
+/**
+ * `pa browser fill` — type a saved login into the caller's tab. Prints one JSON
+ * line, never the value. Exit 0 done, 1 not done, 2 usage.
+ */
+export async function browserFillCommand(args: string[], deps: BrowserFillDeps = {}): Promise<void> {
+  if (isMemberRole(deps.env ?? process.env)) {
+    console.error(MEMBER_REFUSAL_TEXT);
+    process.exitCode = 2;
+    return;
+  }
+  const flags: Record<string, string> = {};
+  let newSite = false;
+  let bad = false;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--new-site') { newSite = true; continue; }
+    const name = /^--(service|host|what|tab|field)$/.exec(args[i])?.[1];
+    const value = args[i + 1];
+    if (!name || !value || value.startsWith('--')) { bad = true; break; }
+    flags[name] = value;
+    i++;
+  }
+  const { service, host } = flags;
+  if (bad || !service || !host || !/^([a-z0-9.-]+|\[[0-9a-f:]+\])$/i.test(host)) {
+    // The arguments are not echoed: a mistyped call may carry a secret.
+    console.log(JSON.stringify({ ok: false, error: FILL_USAGE }));
+    process.exitCode = 2;
+    return;
+  }
+  const result = await browserFill(
+    { service, host, what: flags.what ?? 'password', tab: flags.tab, field: flags.field, newSite },
+    deps,
+  );
+  console.log(JSON.stringify(result));
+  if (!result.ok) process.exitCode = 1;
 }

@@ -41,6 +41,7 @@ import {
   type FollowupRequested,
   type FollowupRow,
   type FollowupState,
+  type FollowupUrgency,
   type PublicFollowup,
 } from './followups.js';
 import {
@@ -75,6 +76,7 @@ import {
   type SearchChunk,
 } from './conversation-context.js';
 import { deliveredParts } from './turn-parts.js';
+import { liveStep, parseLive, readNotActed, type FollowupLiveDeps } from './followup-live.js';
 // Member-tenant leak fence WP-6 (2026-11-18, spec §6 WP-6): the routed_to
 // derivation below must yield the tenant-partitioned STORE key, so her
 // follow-up records land in HER lane store. pa's lane-key helper is imported
@@ -96,6 +98,8 @@ export interface FollowupEvidence {
   widened?: boolean;
   /** Mirrors pa FollowupEvidence.actOnly: an Ask is not on offer. */
   actOnly?: boolean;
+  /** Mirrors pa FollowupEvidence.askUrgency (live delivery is on). */
+  askUrgency?: boolean;
 }
 export interface FollowupDecision {
   kind: FollowupKind;
@@ -103,6 +107,7 @@ export interface FollowupDecision {
   rung?: string;
   confidence?: number;
   reason: string;
+  urgency?: FollowupUrgency;
 }
 /** Mirrors pa `FollowupAnswerEvidence` / `FollowupAnswer` (model-router/followup-answer.ts). */
 export interface FollowupAnswerEvidence {
@@ -155,6 +160,9 @@ export interface FollowupEngineDeps {
   ownsOrphans?: () => boolean;
   /** Stop the run ONLY when its dispatch id still matches (pa stopWorkerByResource). */
   stopWorker: (resource: string, dispatchId: string) => Promise<number>;
+  /** Hand a message to the running helper without stopping it (followup-live.ts).
+   *  Absent or switched off = every redirect stops the run. */
+  live?: FollowupLiveDeps;
   /** Claim + fire a lane's startable records (pumpPwaThreads). */
   pump: (key: string) => Promise<void>;
   /** Fire already-running records (firePwaRecords) — the redirect refire. */
@@ -268,10 +276,11 @@ const PWA_LANE_KEY_RE = /^0_\d+$/;
 const ITEM_STATES: ReadonlySet<FollowupState> = new Set<FollowupState>(['queued', 'redirect_waiting', 'redirecting', 'redirected']);
 
 /** Answered while parked (2026-12-01): the states a waiting message can be
- *  taken off the queue from. `redirecting` / `redirected` are left out on
- *  purpose — a stop-and-continue is in flight there. */
+ *  taken off the queue from. `redirecting` counts for a message the running
+ *  helper took live (task_complete.py closes no other one in that state);
+ *  `redirected` is left out — a stop-and-continue is in flight there. */
 const COVERED_FROM: ReadonlySet<FollowupState> = new Set<FollowupState>([
-  'new', 'deciding', 'decided', 'queued', 'redirect_waiting', 'answering',
+  'new', 'deciding', 'decided', 'queued', 'redirect_waiting', 'redirecting', 'answering',
 ]);
 
 const STATES_OWNING_TASK: ReadonlySet<FollowupState> = new Set<FollowupState>([
@@ -870,6 +879,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       const kind: FollowupKind = row.requested === 'work_now' || row.requested === 'redo_now' ? 'redirect' : row.requested;
       transitionFollowup(db, row.tenant_id, row.task_id, ['new', 'deciding'], {
         state: 'decided', kind, decided_by: 'operator', reason: null, target_key: key, lease_until: null,
+        urgency: kind !== 'redirect' ? null : row.requested === 'redirect' ? 'change' : 'stop',
       });
       return;
     }
@@ -886,6 +896,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       rung: decision.rung ?? null,
       confidence: decision.confidence ?? null,
       reason: decision.reason,
+      urgency: decision.urgency ?? null,
       target_key: key,
       lease_until: null,
     });
@@ -918,6 +929,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       ...(ev.waiting ? { waitingQuestion: { prompt: ev.waiting.prompt, answerable: ev.waiting.answerable } } : {}),
       ...(widened ? { widened: true } : {}),
       ...(actOnly ? { actOnly: true } : {}),
+      ...(liveOn() !== undefined ? { askUrgency: true } : {}),
     };
     let decision: FollowupDecision;
     try {
@@ -943,7 +955,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       : undefined;
     const moved = transitionFollowup(db, leased.tenant_id, leased.task_id, ['answering'], {
       state: 'decided', kind: pick?.kind ?? 'queue', decided_by: 'brain', rung: pick?.rung ?? null,
-      confidence: pick?.confidence ?? null, reason, attempts: 0, lease_until: null,
+      confidence: pick?.confidence ?? null, urgency: pick?.urgency ?? null, reason, attempts: 0, lease_until: null,
     });
     log('info', `ask handed to the worker: ${pick?.kind ?? 'queue'} (${reason})`, { task_id: leased.task_id, applied: moved !== undefined });
     if (moved !== undefined) await applyDecided(moved);
@@ -981,7 +993,12 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     }
     const rec = await deps.store.getThread(placed.key, placed.recId);
     const from = rec?.lineage?.[0]?.worker ?? rec?.session?.worker ?? null;
-    if (row.decided_by === 'operator') {
+    // Nothing is stopped by a message the running helper can take, so there is
+    // nothing to undo first; "stop" must not wait.
+    const live = liveOn();
+    const dispatch = runningDispatch(rec);
+    const noUndo = live !== undefined && (row.urgency === 'stop' || (dispatch !== undefined && !ownModel(row, rec) && live.supports(dispatch)));
+    if (row.decided_by === 'operator' || noUndo) {
       const moved = transitionFollowup(db, row.tenant_id, row.task_id, ['decided'], {
         state: 'redirecting', target_key: placed.key, target_record: placed.recId,
         continued_on: from !== null ? JSON.stringify({ from }) : null,
@@ -996,6 +1013,66 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
       continued_on: from !== null ? JSON.stringify({ from }) : null,
     }, row.version);
     if (waiting === undefined) await lost();
+  }
+
+  /** The live-delivery surface while it is switched on. */
+  function liveOn(): FollowupLiveDeps | undefined {
+    return deps.live?.enabled() === true ? deps.live : undefined;
+  }
+
+  /** The dispatch working on a record right now, once it has reported itself. */
+  function runningDispatch(rec: ThreadRecord | undefined): string | undefined {
+    if (rec?.status !== 'running' || rec.runState?.runSeq !== rec.runSeq) return undefined;
+    return rec.runState.dispatchId || undefined;
+  }
+
+  /** The message came with a model of its own and the running turn has another:
+   *  only a new run can use it. */
+  function ownModel(row: FollowupRow, rec: ThreadRecord | undefined): boolean {
+    const pick = getTask(db, row.tenant_id, row.task_id)?.manual_select ?? null;
+    const newest = rec?.voiceTaskIds?.[0];
+    return pick !== null && newest !== undefined && (getTask(db, row.tenant_id, newest)?.manual_select ?? null) !== pick;
+  }
+
+  /** The graceful way first (live delivery): 'handled' = nothing is stopped now;
+   *  'stop' = the run must be stopped; 'none' = this row has nothing to do with it. */
+  function liveFirst(row: FollowupRow, rec: ThreadRecord, item: PendingItem | undefined): 'handled' | 'stop' | 'none' {
+    const live = liveOn();
+    const dispatchId = runningDispatch(rec);
+    if (live === undefined || item === undefined || dispatchId === undefined) return 'none';
+    const sent = parseLive(row.live_json);
+    if (sent === null && item.takenRunSeq === undefined && ownModel(row, rec)) return 'none';
+    let step = liveStep({ urgency: row.urgency, item, runSeq: rec.runSeq, dispatchId, live: sent, nowMs: now() });
+    if (step === 'delivered') return 'none';
+    if (step === 'send') {
+      // The record lists its newest task first; the turn is led by its oldest.
+      const open = [...(rec.voiceTaskIds ?? [])].reverse().filter((id) => {
+        const t = id !== row.task_id ? getTask(db, row.tenant_id, id) : undefined;
+        return t !== undefined && !TERMINAL_TASK_STATES.has(t.state);
+      });
+      const text = composeFollowupItems([{ kind: 'redirect', text: item.text }])
+        + (open.length > 0 ? `\n\n${live.contract([...open, row.task_id])}` : '');
+      const res = live.send(dispatchId, { id: row.task_id, text });
+      if (res.status !== 'unsupported') {
+        transitionFollowup(db, row.tenant_id, row.task_id, ['redirecting'], {
+          live_json: JSON.stringify(res.status === 'sent'
+            ? { dispatch: dispatchId, uuid: res.uuid, at: res.at }
+            : { dispatch: dispatchId, at: new Date(now()).toISOString() }),
+        });
+        log('info', `redirect: ${res.status === 'sent' ? 'sent to the running helper' : 'the run is finishing, next turn'}`, { task_id: row.task_id, dispatch: dispatchId });
+        return 'handled';
+      }
+      step = 'stop';
+    }
+    if (step === 'wait') return 'handled';
+    // Stopping is the fallback here: an automatic one can still be undone first.
+    if (row.decided_by !== 'operator' && row.urgency !== 'stop' && row.undo_until === null) {
+      transitionFollowup(db, row.tenant_id, row.task_id, ['redirecting'], {
+        state: 'redirect_waiting', undo_until: new Date(now() + deps.undoMs).toISOString(),
+      });
+      return 'handled';
+    }
+    return 'stop';
   }
 
   /** Stop the run (dispatch-id-proven) so its record continues with the
@@ -1022,7 +1099,9 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     }
     const { rec, item } = where;
     const key = row.target_key as string;
-    if (item === undefined || item.takenRunSeq !== undefined) {
+    const first = liveFirst(row, rec, item);
+    if (first === 'handled') return;
+    if (first !== 'stop' && (item === undefined || item.takenRunSeq !== undefined)) {
       // Already with a worker: the run ended and drained it, a refire took it,
       // or the record was minted with this message as its goal — the record
       // IS the correction, so nothing is stopped (a minted one still queued
@@ -1070,7 +1149,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
         deps.clearInterrupt(resource, rec.runSeq);
       } catch { /* advisory */ }
       transitionFollowup(db, row.tenant_id, row.task_id, ['redirecting'], {
-        state: 'redirected', target_record: rec.id, target_run_seq: rec.runSeq, target_dispatch: dispatchId,
+        state: 'redirected', target_record: rec.id, target_run_seq: rec.runSeq, target_dispatch: dispatchId, live_json: null,
       });
       log('info', `redirect: stopped ${resource} (a run adopted after a restart) — the restart watcher continues it with the correction`, { task_id: row.task_id, resource });
       return;
@@ -1113,7 +1192,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
         await ensureDelivery(key, rec.id);
       }
       transitionFollowup(db, row.tenant_id, row.task_id, ['redirecting'], {
-        state: 'redirected', target_record: rec.id, target_run_seq: rec.runSeq, target_dispatch: dispatchId,
+        state: 'redirected', target_record: rec.id, target_run_seq: rec.runSeq, target_dispatch: dispatchId, live_json: null,
       });
       log('info', killed > 0
         ? `redirect: stopped ${resource} and continued it with the correction`
@@ -1478,6 +1557,18 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
   async function advanceItem(row: FollowupRow): Promise<void> {
     const task = getTask(db, row.tenant_id, row.task_id);
     if (task === undefined) return;
+    if ((row.state === 'redirecting' || row.state === 'redirect_waiting') && task.state === 'running' && row.urgency !== 'add' && liveOn() !== undefined) {
+      // Read by the running helper: done only once it worked on after that.
+      const where = await locateItem(row);
+      if (where !== undefined && where.rec.status === 'running' && readNotActed(where.item, where.rec.runSeq)) {
+        if (row.state === 'redirecting') return performRedirect(row);
+        // The stop for it can still be undone.
+        if (row.undo_until !== null && now() < Date.parse(row.undo_until)) return;
+        const due = transitionFollowup(db, row.tenant_id, row.task_id, ['redirect_waiting'], { state: 'redirecting' });
+        if (due !== undefined) await performRedirect(due);
+        return;
+      }
+    }
     if (['running', 'awaiting_input', 'done', 'failed'].includes(task.state)) {
       const cont = row.continued_on ? (JSON.parse(row.continued_on) as { from?: string }) : {};
       const to = task.worker_cli ?? undefined;
@@ -1858,9 +1949,18 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
     if (row.state === 'covered') return refusal(409, 'already answered with the reply above', row);
     const task = getTask(db, tenantId, taskId);
     const text = task ? messageText(task) : '';
+    const sent = parseLive(row.live_json)?.uuid !== undefined;
+    if (sent && (req.action === 'remove' || req.action === 'edit' || (req.action === 'make' && req.to === 'ask'))) {
+      return refusal(409, 'already sent to the running work', row);
+    }
     switch (req.action) {
       case 'undo': {
         if (row.state !== 'redirect_waiting') return refusal(409, row.state === 'redirecting' || row.state === 'redirected' || row.state === 'picked_up' ? 'already redirected' : 'nothing to undo', row);
+        if (sent) {
+          // Only the stop can be undone: the helper has the message.
+          const kept = transitionFollowup(db, tenantId, taskId, ['redirect_waiting'], { state: 'redirecting', urgency: 'add', undo_until: null });
+          return kept !== undefined ? result(kept) : refusal(409, 'already redirected', getFollowup(db, tenantId, taskId));
+        }
         // The state moves FIRST (compare-and-set): once it is `queued` the undo
         // timer can no longer start the redirect; only then does the item lose
         // its correction framing. The reverse order let a stop already under
@@ -1878,7 +1978,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
           return refusal(409, row.state === 'picked_up' ? 'already picked up' : `cannot redirect a follow-up that is ${row.state}`, row);
         }
         if (row.state === 'decided') {
-          const moved = transitionFollowup(db, tenantId, taskId, ['decided'], { kind: 'redirect', decided_by: 'operator' });
+          const moved = transitionFollowup(db, tenantId, taskId, ['decided'], { kind: 'redirect', decided_by: 'operator', urgency: 'change' });
           if (moved === undefined) return refusal(409, 'changed meanwhile', getFollowup(db, tenantId, taskId));
           if (row.kind !== 'redirect') logCorrection(row, 'redirect', text);
           // The stop can take seconds (the stopped run must exit before the
@@ -1887,7 +1987,7 @@ export function createFollowupEngine(deps: FollowupEngineDeps): FollowupEngine {
           return result(getFollowup(db, tenantId, taskId));
         }
         const moved = transitionFollowup(db, tenantId, taskId, ['queued', 'redirect_waiting'], {
-          state: 'redirecting', kind: 'redirect', decided_by: 'operator', undo_until: null,
+          state: 'redirecting', kind: 'redirect', decided_by: 'operator', undo_until: null, urgency: 'change',
         });
         if (moved === undefined) return refusal(409, 'changed meanwhile', getFollowup(db, tenantId, taskId));
         // 'taken' = the run ended and took it as an after-this message: it is
