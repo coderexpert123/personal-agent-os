@@ -143,6 +143,8 @@ export interface HandsEngine {
   /** The log of the running program so far, and how many of its lines were left out. */
   sofar?(): string[];
   left?(): number;
+  /** The running program has read the news itself since the line of what came was logged. */
+  readNews?(): boolean;
   /** The running program gets no further answer and its run() ends 'stopped'. Memory is kept. */
   stop(): void;
   /** Kills the child. */

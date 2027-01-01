@@ -95,6 +95,7 @@ function ask(name, id, text) {
   // Only code of the run now going acts. A loop that goes on asking is left waiting, so it cannot hold up the next run.
   if (!j || running.getStore() !== j.run) return ++late > LATE ? undefined : 'this program is over: it can no longer act';
   if (name === 'log') return note(text);
+  if (name === 'read_news') { if (j.news) out({ read_news: j.run }); return; }
   if (name === 'end') {
     if (id !== j.run) return;
     const { ok, result } = JSON.parse(text);
@@ -152,7 +153,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (typeof m.stop === 'number') { if (job?.run === m.stop) finish(job); return; }
   if (typeof m.run !== 'number' || typeof m.program !== 'string') return;
   if (job) finish(job);
-  job = { run: m.run, lines: 0, timers: new Set(), tail: Number.isInteger(m.tail) && m.tail > 0 ? Math.min(m.tail, LINES) : 0, last: [], told: 0, due: undefined };
+  job = { run: m.run, lines: 0, timers: new Set(), tail: Number.isInteger(m.tail) && m.tail > 0 ? Math.min(m.tail, LINES) : 0, last: [], told: 0, due: undefined, news: m.news === true };
   late = 0;
   running.run(m.run, () => inside.run(m.run, m.program, JSON.stringify(m.values ?? {}), JSON.stringify(m.lacks ?? []), typeof m.shown === 'string' ? m.shown : ''));
 }).on('close', () => process.exit(0));

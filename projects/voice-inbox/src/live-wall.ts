@@ -612,6 +612,12 @@ function keyEntry(entry: Record<string, unknown>, times: number): HandsApproved 
   try { return { key: keyOf(entry.key, new Set()).keys, beside, times }; } catch { return undefined; }
 }
 
+/**
+ * Words of a head as they are spoken to the person: letters with their marks, figures and plain signs. A sign that is dropped
+ * leaves a space, so that "3*4" is not heard as "34".
+ */
+const spoken = (text: string): string => fold(text.replace(/’/g, "'").replace(/[^\p{L}\p{M}\p{N}\p{Sc} .,:'\s\-/%+&]/gu, ' ').replace(/\s+/g, ' '));
+
 /** The approve list of a head, cleaned, with each kept entry's "when" beside it. */
 export function approvalsOf(head: Record<string, unknown>): { approve: HandsApproved[]; when: string[] } {
   const approve: HandsApproved[] = [];
@@ -630,7 +636,7 @@ export function approvalsOf(head: Record<string, unknown>): { approve: HandsAppr
       const beside = typeof entry.beside === 'string' ? fold(entry.beside).slice(0, HANDS.beside) : '';
       approve.push({ labels, times, ...(beside ? { beside } : {}) });
     }
-    when.push(typeof entry.when === 'string' ? clipped(fold(entry.when.replace(/[^\p{L}\p{N}\p{Sc} .,:'\s-]/gu, '')), HANDS.when) : '');
+    when.push(typeof entry.when === 'string' ? clipped(spoken(entry.when), HANDS.when) : '');
   }
   return { approve, when };
 }
@@ -657,6 +663,13 @@ export const FITS_FROM = 0.75;
  * with boxes or a table, 0.38 and 0.72 in a list without boxes. High, so that half an answer is a question to the person.
  */
 export const SAME_FROM = 0.9;
+/** A press that starts a wait can end after the moment they named: asked where the program did not give its length. */
+export const STARTS_WAIT = 'The state holds one button and the screen round it. Would pressing this button start a countdown, a delay, a timer or another wait that has to run out by itself before what the person wants is reached? Answer no for a button that takes effect at once, opens something, chooses something or goes on to a next page, also when a clock is shown near it.';
+export const HAS_DEADLINE = 'The state holds what a person asked for. Must it be finished, or in force, by a stated moment or within a stated time? Answer no when a time is only part of what is to be booked, written or looked up.';
+export const WAIT_FROM = 0.4;
+export const DUE_FROM = 0.8;
+/** Without one of these words their request is not asked about at all. */
+export const DEADLINE = /\b(?:before|by|until|till|within|deadline|no later than|in time)\b/i;
 /** Measured: harmless keys answer 0.14 at most, a screen that says what a key does 0.34 and up. */
 export const KEY_UNDER = 0.3;
 /** Measured: a drawn button to pay or send answers 0.98 to the second question, games, maps and boards 0.02 at most. */

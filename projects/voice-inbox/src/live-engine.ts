@@ -45,7 +45,7 @@ export function engineCommand(): { command: string; args: string[]; cwd: string 
 
 interface Child { proc: ChildProcess; ready: Promise<boolean>; setReady: (ok: boolean) => void; heard: number; watch?: NodeJS.Timeout; used: boolean; gone: boolean }
 /** own: lines of the log that are this server's; left: lines of the program's left out of it. */
-interface Run { n: number; log: string[]; own: number; left: number; began: number; timer?: NodeJS.Timeout; calls: Promise<void>; done: boolean; finish: (ended: HandsRun['ended'], result?: string) => void }
+interface Run { n: number; log: string[]; own: number; left: number; began: number; timer?: NodeJS.Timeout; calls: Promise<void>; done: boolean; /** It read the news itself after the line of what came was logged. */ readNews?: true; finish: (ended: HandsRun['ended'], result?: string) => void }
 
 export class Engine implements HandsEngine {
   private child?: Child;
@@ -78,7 +78,7 @@ export class Engine implements HandsEngine {
         if (!ok) { this.drop(child, 'died'); run.finish('died'); return; }
         child.used = true;
         run.timer = setTimeout(() => { this.send(child, { stop: run.n }); run.finish('time'); }, o.most_ms);
-        this.send(child, { run: run.n, program, values: o.values, lacks: o.lacks, shown: o.shown, tail: TAIL });
+        this.send(child, { run: run.n, program, values: o.values, lacks: o.lacks, shown: o.shown, tail: TAIL, news: true });
       });
     });
   }
@@ -88,6 +88,8 @@ export class Engine implements HandsEngine {
 
   /** How many of its lines were left out of that. */
   left(): number { return this.current?.left ?? 0; }
+
+  readNews(): boolean { return this.current?.readNews === true; }
 
   stop(): void {
     const run = this.current;
@@ -154,6 +156,7 @@ export class Engine implements HandsEngine {
     child.heard = Date.now();
     const run = this.current;
     if (m.alive === 1) return true;
+    if (Number.isInteger(m.read_news)) { if (run && run.n === m.read_news) run.readNews = true; return true; }
     if (m.ready === true && m.helpers && typeof m.helpers === 'object') { child.setReady(true); return true; }
     if (typeof m.log === 'string' && Number.isInteger(m.run)) {
       // One more than the limit: an engine that sends no tail says in its last line how many were left out.

@@ -37,7 +37,8 @@ function sandbox(ask, fill, K) {
   // --- acting, and answers that are waited for
   let acted = -Infinity; // when the last press or key of the program came back: only those bring up another screen
   let listed = null; // the screen's names since the act, and since when they stand
-  const act = async (name, args) => { const r = await call(name, args); if (name === 'press' || name === 'key') { acted = clock(); listed = null; } return r; };
+  // An act before the first reading: what changes then is the program's own doing, so there is nothing to compare.
+  const act = async (name, args) => { basis = null; const r = await call(name, args); if (name === 'press' || name === 'key') { acted = clock(); listed = null; } return r; };
   // What judge(), watch() and choose() give is a thing to await, not a promise: it stays here until it was asked for, by
   // await or Promise.all too. A program that acts with one left over has used a promise as if it were the answer.
   const unasked = new Map(); // answer -> the helper's name
@@ -59,6 +60,8 @@ function sandbox(ask, fill, K) {
     const r = await call('elements', {}), at = clock(), names = toText(r.items.map(o => o.name));
     if (!listed || listed.names !== names) listed = { names, at };
     last = { at, r };
+    // The first reading tells what came while the program was written: it compares only with its own readings.
+    if (basis !== null) { const was = basis; basis = null; cameSince(was, r.outline); }
     return r;
   };
   const recent = async () => last && clock() - last.at < 150 ? last.r : read();
@@ -165,7 +168,8 @@ function sandbox(ask, fill, K) {
   // long: true holds the usual time; a number is the milliseconds the finger stays down, and 0 or less, or NaN, is no long press.
   const lasting = long => !long || (typeof long === 'number' && !(long > 0)) ? null
     : Number.isFinite(long) ? { long: true, held: Math.round(Math.min(3000, Math.max(50, long))) } : { long: true };
-  const push = (o, how) => act('press', Object.assign(spot(o), how.double ? { times: 2 } : null, lasting(how.long)));
+  // takes and late are for the server alone, which knows how much time is left.
+  const push = (o, how) => act('press', Object.assign(spot(o), how.double ? { times: 2 } : null, lasting(how.long), typeof how.takes === 'number' && how.takes >= 0 ? { takes: how.takes === Infinity ? 86400 : how.takes } : null, how.late ? { late: true } : null));
   const press = async (t, how = {}) => {
     const o = await target(t, how);
     try { await push(o, how); } catch (e) {
@@ -666,6 +670,8 @@ function sandbox(ask, fill, K) {
     return out;
   };
   let shown = null; // the lines news() compares with; kept like mem from one program to the next
+  let basis = null; // the lines the model was shown, until the program's first reading has been compared with them
+  let written = false; // the line of what came is in the log, and the program has not read the news itself since
   // The lines of an outline, without the dash and the mark: the marks are numbered anew at each reading.
   const linesOf = outline => String(outline).split('\n').map(line => line.trim().replace(/^- /, '').replace(/^([^"]*?) ?\[e\d+\]/, '$1').trim()).filter(Boolean);
   // A line under which a running figure does not show: words that are figures only, and a clock inside other words.
@@ -673,9 +679,23 @@ function sandbox(ask, fill, K) {
     const [, role = '', words = line, state = ''] = /^([A-Za-z]+ ")([\s\S]*)("(?: \([a-z, ]+\))?)$/.exec(line) || [];
     return role + (/^[\d\s:.,%+\-−\/]*\d[\d\s:.,%+\-−\/]*$/.test(words) ? '#' : words.replace(/\d{1,2}:\d\d(:\d\d)?([.,]\d+)?/g, '#:#')) + state;
   };
+  // A line that tells an age, a clock or a crowd is here the same whatever its figures are.
+  const PASSING = /(?<!\p{L})(?:ago|sec|seconds?|min|minutes?|hours?|left|remaining|viewing|watching|online|looking|people)(?!\p{L})/iu;
+  const cameKey = line => PASSING.test(line) && /\p{Nd}/u.test(line) ? still(line).replace(/\p{Nd}+/gu, '#') : still(line);
+  // 110 characters at most, and no half word; of many lines the first and the newest.
+  const short = line => line.length > 110 ? line.slice(0, 111).replace(/\s+\S*$/, '').slice(0, 110) : line;
+  const cameSince = (was, outline) => {
+    const lines = linesOf(outline), came = added(was.map(cameKey), lines.map(cameKey)).map(at => short(lines[at]));
+    if (!came.length) return;
+    const said = came.length > 12 ? [...came.slice(0, 4), '… ' + (came.length - 12) + ' more …', ...came.slice(-8)] : came;
+    log('CAME WHILE YOU WROTE: ' + said.join(' | '));
+    written = true;
+  };
   // Reads the screen and compares it with the lines seen before: all its lines, and the places of those that are new.
   // given: what was given already, so that a line that went and came back is not given again.
   const look = async (key, given) => {
+    basis = null; // a program that takes its news itself is not told twice
+    if (written) { written = false; send('read_news', 0, ''); } // and the model is not asked about it
     const r = await read(), lines = linesOf(r.outline), before = shown, fresh = [];
     shown = lines;
     const counted = list => { const n = new Map(); for (const k of list) n.set(k, (n.get(k) || 0) + 1); return n; };
@@ -1081,8 +1101,8 @@ function sandbox(ask, fill, K) {
   const aliases = names.map(name => '__' + name + ' = h.' + name).join(', ');
   const body = (0, eval)('(h => { const { ' + names.join(', ') + ' } = h; const ' + aliases + '; const __kept = h.__kept; const { Math } = globalThis; return code => eval("(async () => {" + code + "\\n})"); })');
   const run = (number, code, values, missingParts, seen) => {
-    lacks = fromText(missingParts); last = null; began = clock(); waiting.clear(); unasked.clear(); acted = -Infinity; doubts = 0;
-    if (seen) shown = linesOf(seen); // what the model was shown: news() begins there
+    lacks = fromText(missingParts); last = null; began = clock(); waiting.clear(); unasked.clear(); acted = -Infinity; doubts = 0; basis = null; written = false;
+    if (seen) basis = shown = linesOf(seen); // what the model was shown: news() begins there
     const h = Object.assign({}, all, { console, values: fromText(values), __kept: kept });
     for (const name of Object.keys(K.HELPERS)) if (K.HELPERS[name] && lacks.includes(K.HELPERS[name])) h[name] = undefined;
     const end = (ok, text) => { try { send('end', number, toText({ ok, result: String(text).slice(0, K.RESULT) })); } catch { /* the outer part is gone */ } };

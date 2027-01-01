@@ -580,6 +580,20 @@ try {
   check('with all of it', now('judge')[0]?.context.includes('Reading room, half past ten'), JSON.stringify(now('judge')));
   app.page.lines = null;
 
+  // --- what came while the program was written, said once at its first reading
+  const cameLines = got => got.log.filter(l => l.includes('CAME WHILE YOU WROTE: ')).map(l => l.replace(/^[\d.]+s /, ''));
+  app.page.lines = lines('a', 'b');
+  got = await run('await ui(); await ui(); return 1', { shown: texts('a') });
+  check('the first ui() says what came while it was written, once', cameLines(got).join('~') === 'CAME WHILE YOU WROTE: Text "b"', JSON.stringify(got.log));
+  got = await run('await news(); await ui(); return 1', { shown: texts('a') });
+  check('a program that takes its news first gets no such line', got.ended === 'done' && cameLines(got).length === 0, JSON.stringify(got.log));
+  const twenty = Array.from({ length: 20 }, (_, i) => 'n' + i);
+  app.page.lines = lines('a', ...twenty);
+  got = await run('await ui(); return 1', { shown: texts('a') });
+  const asText = t => t.map(n => 'Text "' + n + '"');
+  check('of 20 new lines the first 4 and the last 8 are said and the others counted', cameLines(got).join('~') === 'CAME WHILE YOU WROTE: ' + [...asText(twenty.slice(0, 4)), '… 8 more …', ...asText(twenty.slice(-8))].join(' | '), JSON.stringify(got.log));
+  app.page.lines = null;
+
   // --- the plain words of the screen. What scripts/phone_steps.py read_screen gives for a made-up chat: items, outline.
   const CHAT = [
     {"id":"e1","name":"Reserve","role":"Button","x":105,"y":70,"w":190,"h":40},

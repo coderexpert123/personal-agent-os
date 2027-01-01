@@ -82,6 +82,29 @@ test('a program that logs in a tight loop costs 40 lines and one message a secon
   }
 });
 
+test('a run without the news flag, as a server from before it sends it, never gets a message it does not know', async () => {
+  const { engineCommand } = await import('../live-engine.js');
+  const { command, args, cwd } = engineCommand();
+  const known = ['ready', 'alive', 'log', 'tail', 'call', 'end'];
+  for (const news of [undefined, true]) {
+    const child = spawn(command, args, { cwd, env: {}, stdio: ['pipe', 'pipe', 'ignore'] });
+    const got: any[] = [];
+    createInterface({ input: child.stdout! }).on('line', (line) => {
+      const said = JSON.parse(line);
+      got.push(said);
+      // Every reading shows a line that the model was not shown: only then does news() tell the server that it was read.
+      if (said.call !== undefined) child.stdin!.write(JSON.stringify({ answer: said.call, ok: true, data: { app: 'a', w: 1, h: 1, items: [], outline: '- text "old"\n- text "just came"' } }) + '\n');
+    });
+    try {
+      child.stdin!.write(JSON.stringify({ run: 1, program: 'await ui(); await news(); return 1', values: {}, lacks: [], shown: '- text "old"', ...(news ? { news } : {}) }) + '\n');
+      for (let i = 0; i < 400 && !got.some((m) => m.end === 1); i++) await new Promise((r) => setTimeout(r, 25));
+      assert.equal(got.find((m) => m.end === 1)?.result, '1');
+      assert.deepEqual(got.filter((m) => 'read_news' in m), news ? [{ read_news: 1 }] : []);
+      if (!news) assert.deepEqual(got.filter((m) => !known.some((key) => key in m)), []);
+    } finally { child.kill('SIGKILL'); }
+  }
+});
+
 // --- the helpers that wait, judge and watch, through the real engine against a made-up screen
 
 type Row = { line: string; name?: string; role?: string; disabled?: boolean };

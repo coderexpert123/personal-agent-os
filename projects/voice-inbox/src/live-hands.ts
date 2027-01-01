@@ -13,7 +13,7 @@ import {
 import {
   AGAINST, AGAINST_FROM, AGAINST_HALF, FITS_FROM, AGAINST_UNDER, approvalsOf, ASK_MOST, FITS, keyLines, roundAll, rowsApart, shown, BUTTONS, changed, clipped, codeInput, dangerLines, DOUBT,
   ENDLESS, ENTER_SET, entryName, entryText, figureless, fold, FULL, fullName, holds, inside, ITS_ONE, itsBox, KEY_ASKS, KEY_UNDER, keyOf, keysIn, lie,
-  LINE_END, sameText, lineNames, listed, MODIFIERS, moneyShown, nearLines, newWords, MOVES, movesKeys, NO_PICTURE, opening, PASSWORD, PICTURED, PICTURED_FROM,
+  LINE_END, DEADLINE, HAS_DEADLINE, STARTS_WAIT, WAIT_FROM, DUE_FROM, sameText, lineNames, listed, MODIFIERS, moneyShown, nearLines, newWords, MOVES, movesKeys, NO_PICTURE, opening, PASSWORD, PICTURED, PICTURED_FROM,
   ASKS as WAITS, ASKS_CALM, ASKS_FROM, ASKS_ONE, CALM_MS, PLACE_CALM_OFFERS, PLACE_NEUTRAL_FROM, PLACE_PLAIN, PLACE_PLAIN_FROM, SETTLE_MS, cutOut, movesPage, PHONE_KEY, PICTURE_LEAST, PLACE_ACTS, PLACE_UNDER, PLACE_WORDS, PLACES, PLACES_FROM, PLACES_MS, question, QUIET, QUIET_UNDER, quietRole, record, ROW_MOST, rowHolds, rowOf, rowsAlike, same,
   SAME_FROM, SAME_ONE, screenText, secureShown, SELECT_KEYS, SETS, shares, SHORTCUTS, STRAYED, tile, TWICE, waysApart, namedGone, wentOver, wordsOnly, type EntryKind, type Key,
   typedText, UNNAMED_THING, UNSEEN_FIELD, weighty, wordsOf, writes, whole,
@@ -45,7 +45,7 @@ It is the body of an async function. Write await before every helper call, ui(),
 ui({words}) - the items now, only what can be pressed or typed into: [{id, role, name, value, on, disabled, focused, x, y, w, h}], x, y the middle; with words: true also plain words, in reading order, as {role, name} without id or place
 text() - the screen now as text
 news({wait, figures}) - the lines that came onto the screen since the screen you were shown, also while you wrote, or since the last news(); a clock or counter that only runs on is left out unless figures is true. With wait it waits up to that many milliseconds for something
-press(t, {double, long, wait}) - presses; waits up to 2 seconds until the thing is there and can be pressed; type and select wait too, so no sleep is needed before them. {wait: 0} when you try one thing or another. When the next page has a button of the same name, first wait for something only the next page has. Never double on a final button. long may be the ms to hold, 50-3000
+press(t, {double, long, wait, takes}) - presses; waits up to 2 seconds until the thing is there and can be pressed; type and select wait too, so no sleep is needed before them. {wait: 0} when you try one thing or another. When the next page has a button of the same name, first wait for something only the next page has. Never double on a final button. long may be the ms to hold, 50-3000
 type(t, text, {add, enter}) - puts the text into the field in place of what it holds, with add behind it, and throws when the field did not take it; enter presses Enter afterwards
 select(t, option) - opens a list or menu, scrolls it when needed, and presses the entry
 seek(t, most) - scrolls until t is on the screen, returns it or null
@@ -72,16 +72,15 @@ BEFORE THE MOMENT
 When a fact you need is not on the screen, find it before anything else: open the note, the details, the settings, scroll.
 When asked for a total or a limit, or what may stay running, first see what is there already: in a cart, a list, or still pending. What is done already counts: add only the difference. If something still pending would push the total past what they asked, take it back and see it gone before you add. A place or booking that could be lost is the other way round: keep it until the new one is certain. Unless the task says otherwise.
 Know beforehand where to delete, refuse, undo or take back what you may have to, and what other ways there are if the first fails: look into that menu or view once, when that changes nothing.
-Before you press anything that starts a clock, plan all of it and do beforehand what can be.
 Wait until a page has loaded before you read or measure.
-Do the sum for a deadline at once: the last moment for your press is the deadline, minus your own reply, minus every wait that still follows. When it is near, have the whole way ready in one program, and use a shortcut the screen offers only if it costs and risks nothing.
+Only when something must be finished by a moment, add "by": <the seconds left on the screen you were shown> to the first line at once. A press that starts a countdown, a delay or another wait gets {takes: its seconds}, and is refused when it would end too late. So do beforehand what can be, choose all that makes the wait shorter, and have the whole way ready in one program. Use a shortcut only if it costs and risks nothing.
 Take names and states from what is really on the screen, without figures that can change, such as a counter in a name. Try a condition once against the screen as it is now, before you rely on it. One that never matches costs the moment. One that matches already checks nothing: the same words may stand in a list or on another button too, so look at the one line or item that shows the state.
 WAITING AND ACTING
 Two ways; the choice matters most.
 Whenever 3 seconds do not matter, as with a message, an order, a request or a change you have to understand first, this is the way: one line waits, return await news({wait: 50000}); you read what came, decide, and the next short program acts. It stays the way: after each thing that came, act or let it pass, and wait again with that line. Do not write a program that takes the screen apart and judges it, also not because the line worked or nothing came: you understand it better.
 For a shorter moment, as when a slot, a button or an offer is soon gone: prepare a program that waits with until(...) or news(), or with watch where meaning counts, on the task's exact condition, and acts at once by itself.
 You do not know yet how a thing that has not appeared will be written. So there a pattern may say yes, but never no: where it does not find a part it looks for, let judge() decide with the whole condition and the whole text of that one item, and log both.
-Start watching within the first seconds, and do not end the watch because something was unclear: log it and watch on, for the moment may come while you think. What came while you wrote is only in news(): a program that compares screens by itself misses it.
+Start watching within the first seconds. When something was unclear, log it and watch on. What came while you wrote is in news(); when a waiting program does not read it, you are asked.
 Steps you can foresee go into one short program, with checks on the way. Two things can come: handle both. When something is not where you thought, the program itself tries the next likely view, menu or tab: coming back to you costs about 4 seconds. End it when you must see what you cannot foresee.
 The screen can change while you wait, and others may work on it too. So directly before the press that counts, check in the same program that nothing the press depends on has changed (who or what is current, what is chosen, the values), set right what is not, then press.
 
@@ -103,7 +102,7 @@ See on the screen that the result is really there, and watch a little longer if 
 export type HandsReply =
   | { done: string; finished: boolean }
   | { wait: true }
-  | { approve: HandsApproved[]; when: string[]; note: string; most_s: number; meanwhile?: true; program: string };
+  | { approve: HandsApproved[]; when: string[]; note: string; most_s: number; meanwhile?: true; by?: number; program: string };
 
 /** before: the reading before this one; a progress line with a figure that stood there too is a meter, not a load. */
 const stillLoading = (outline: string, before?: string): boolean => {
@@ -261,7 +260,7 @@ export function handsMarker(raw: Record<string, unknown>): { task: string; movin
 }
 
 /** A head that does not stand first has one of these, and starts a line within so many characters. */
-const HEAD_KEYS = ['approve', 'note', 'most_s', 'done', 'finished', 'wait', 'meanwhile'];
+const HEAD_KEYS = ['approve', 'note', 'most_s', 'done', 'finished', 'wait', 'meanwhile', 'by'];
 const HEAD_WITHIN = 600;
 const startOf = (text: string): number => /^\s*(?:```[^\n]*\n\s*)?/.exec(text)![0].length;
 
@@ -315,6 +314,8 @@ export function parseHandsReply(text: string): HandsReply | null {
     note: typeof head.note === 'string' ? fold(head.note).slice(0, HANDS.note) : '',
     most_s: whole(head.most_s, 1, HANDS.most_s, 60),
     ...(head.meanwhile === true ? { meanwhile: true as const } : {}),
+    // Seconds left, on the screen the model was shown, until it has to be finished.
+    ...(typeof head.by === 'number' && Number.isFinite(head.by) && head.by >= 0 && head.by <= 86_400 ? { by: head.by } : {}),
     program,
   };
 }
@@ -352,12 +353,17 @@ const ENDED = {
 const LOOKS: readonly HandsCall[] = ['elements', 'picture', 'judge', 'choose'];
 /** Under a program the model is asked to look at while it runs. */
 const LOOK_LINE = 'It goes on by itself. Answer {"wait": true} when it does well. When the log or the picture shows it failing or missing something, answer with a better program, which takes over what works (mem stays).';
+/** What the engine writes into a program's log about lines that came before its first reading. */
+const CAME = 'CAME WHILE YOU WROTE: ';
+const CAME_LINE = 'It goes on without what came while you wrote. If that changes what is to be done, answer with the program for it: it takes this one\'s place, and a yes not used yet stays good. If not, answer {"wait": true}.';
 /** So many questions to the small model in one run, and judged ahead at once. */
 const ASKS = 200;
 const AHEAD = 6;
 const CONTEXT = 6_000;
 /** How sure the small model must be for judge() to be yes; measured on labelled everyday moments: look-alikes reached 0.75. */
 const SURE_YES = 0.8;
+/** So long a press waits to hear whether it starts a wait. */
+const WAIT_ANSWER_MS = 700;
 /** After an act: how old it may be for the screen still to be waited on, the gap between two readings, and the longest wait. */
 const SETTLE = { after_ms: 2_000, gap_ms: 150, most_ms: 2_000, loading_ms: 4_000 } as const;
 /**
@@ -385,7 +391,7 @@ type Whens = Map<HandsApproved, string>;
 /** A place that is cleared. */
 interface Spot { x?: number; y?: number; twice?: boolean; press?: boolean }
 /** doubt: the yes answers a press that seemed to go against what was agreed. */
-interface Kept extends Allowed { reply: Promise<HandsReply | null>; doubt?: Place }
+interface Kept extends Allowed { reply: Promise<HandsReply | null>; doubt?: Place; /** The program that ran while the reply was asked for, and what it had done by then. */ told?: Run; before?: Before; came?: boolean }
 /** A yes that is not used up: the entry with the count left, where it holds, and when it was given. listed: "when" as the program had it, where they heard less. */
 interface Yes { entry: HandsApproved; when: string; listed?: string; app: string; at: number }
 /** One press: the button, or Enter in a field and what that holds, with all that stands in its row or, without a row, near it. */
@@ -449,9 +455,20 @@ interface Run extends Allowed {
   replaced?: boolean;
   /** Pictures it took, whether it steered, and whether it did anything but look. */
   pictures: number; steered?: boolean; acted?: boolean;
+  /** Acts of it that went out and that the app did not say it left undone. */
+  sent: number;
+  /** The texts that fill a pair of quotes in the program, folded, in small letters. */
+  quoted: Set<string>;
 }
 /** A program that may run on while the next one is written; done: it has ended and is in the report. */
-interface Running { run: Run; since: number; done: Promise<void> }
+interface Running {
+  run: Run; since: number; done: Promise<void>;
+  /** It did not read what came while the model wrote, so the model is asked once. */ came?: true;
+}
+/** What was done when the screen the model saw was read: presses with a yes that had gone out, and acts of the program that ran. */
+interface Before { outs: number; acts: number }
+/** came: the question is the extra one for what came. stale: a yes was used since the model was asked, so the reply is dropped. */
+interface Turn { reply: HandsReply; allowed: Allowed; told?: Run; before?: Before; came?: boolean; stale?: true }
 interface Task {
   session: string;
   o: HandsBegin;
@@ -473,6 +490,11 @@ interface Task {
   reading?: HandsReading;
   /** Answers of a model, and yeses, so far. */
   answers: number;
+  /** When it has to be finished, by the server's clock. */ by?: number;
+  /** Presses asked about as starting a wait, by app and label. */ clocks: Map<string, Promise<boolean>>;
+  /** Whether their request has a deadline; id: the words that were asked about. */
+  due?: { id: string; answer: Promise<boolean> };
+  /** A press that starts a wait went back once without its length. */ unclocked?: true;
   /** When the app last answered an operation that touches the screen, or said that live mode itself pressed. */
   touchedAt?: number;
   /** Something was done on the screen since it was read. */
@@ -510,6 +532,9 @@ interface Task {
   held: Set<string>;
   /** Labels a yes was used for in this task, in small letters. */
   pressed: Set<string>;
+  /** Presses with a yes that were sent, or counted here, so far; and that number, with the acts of the running program, when the screen was last read for the model. */
+  outs: number;
+  read?: Before;
   kept?: Kept;
   yeses: Yes[];
   ask?: { job: string; say: string; approve: HandsApproved[] };
@@ -542,6 +567,8 @@ const words = (value: unknown, most: number): string => {
   if (typeof value !== 'string' || value.length > most) throw new Error('a text is missing or too long');
   return value;
 };
+/** What fills a pair of quotes in a program, on one line. */
+const quotedIn = (program: string): Set<string> => new Set([...program.matchAll(/(["'`])((?:\\.|(?!\1)[^\\\n])*)\1/g)].map((found) => fold(found[2]!).toLowerCase()));
 const pressedBefore = (label: string): Error => new Error('"' + label + '" was pressed already with their yes; list it in approve to press it again');
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -586,8 +613,8 @@ export class LiveHands implements HandsDeps {
     const task: Task = {
       session: o.session, o, effort: o.moving ? HANDS.moving_effort : 'low', engine: undefined as unknown as HandsEngine,
       down: new Set(), saying: Promise.resolve(), job: this.newJob(), runs: 0, turns: 0, reported: 0, opIds: 0, strikes: 0,
-      notes: [], story: [], judged: new Map(), keys: new Map(), quiet: new Map(), doubts: new Map(), agreed: [], returned: [], held: new Set(), pressed: new Set(), yeses: [], note: '', shown: '',
-      dead: false, times: { decided_ms: now }, link: { n: 0, sum: 0 }, moves: o.moving, looks: 0, answers: 0,
+      notes: [], story: [], judged: new Map(), keys: new Map(), quiet: new Map(), doubts: new Map(), agreed: [], returned: [], held: new Set(), pressed: new Set(), outs: 0, yeses: [], note: '', shown: '',
+      dead: false, times: { decided_ms: now }, link: { n: 0, sum: 0 }, moves: o.moving, looks: 0, answers: 0, clocks: new Map(),
     };
     this.tasks.set(o.session, task);
     this.world.log({ kind: 'hands-task', session: o.session, began: true, ...(o.moving ? { moving: true } : {}) });
@@ -638,7 +665,12 @@ export class LiveHands implements HandsDeps {
       task.kept = undefined;
       task.ask = undefined;
       // Their yes covered this press: a later program lists it, or does not make it.
-      if (o.button) task.pressed.add(fold(o.button).toLowerCase());
+      if (o.button) {
+        task.pressed.add(fold(o.button).toLowerCase());
+        // A yes to this very button that is left over would be one for a second press.
+        const left = task.yeses.find((one) => holds(one.entry, o.button!));
+        if (left) this.forget(task, left.app, { what: o.button }, false);
+      }
       task.notes.push(note);
       this.tell(task, note);
       task.job = this.newJob();
@@ -907,11 +939,14 @@ export class LiveHands implements HandsDeps {
    * run: an operation of a program, which goes out only while that program runs.
    * most: after so long without an answer it counts as failed, and an answer that comes later is dropped.
    */
-  private op(task: Task, job: Job, name: HandsOpName, args: HandsOp['args'], run?: Run, most?: number, free?: HandsFree[]): Promise<HandsAnswer> {
+  private op(task: Task, job: Job, name: HandsOpName, args: HandsOp['args'], run?: Run, most?: number, free?: HandsFree[], sent?: () => void): Promise<HandsAnswer> {
     const result = job.chain.then(() => new Promise<HandsAnswer>((resolve, reject) => {
       if (!this.alive(task, job) || (run && (task.run !== run || run.stopped))) return reject(new Error(STOPPED));
       const op: HandsOp = { id: ++task.opIds, name, args, ...(free?.length ? { free } : {}) };
       if (run) run.ops++;
+      // Operations go one at a time, so what went out before this reading was answered before it.
+      else if (name === 'elements') task.read = { outs: task.outs, acts: task.running?.run.sent ?? 0 };
+      sent?.();
       const out: Out = { op, resolve, reject };
       job.out = out;
       job.mail.push({ op });
@@ -932,19 +967,23 @@ export class LiveHands implements HandsDeps {
   // --- the work of a job ---
 
   private async work(task: Task, job: Job, kept?: Kept): Promise<void> {
-    let next: { reply: HandsReply; allowed: Allowed; told?: Run } | undefined;
+    let next: Turn | undefined;
     if (kept) {
       const reply = await kept.reply;
       if (!this.alive(task, job)) return;
-      if (reply) next = { reply, allowed: kept };
+      if (reply) next = { reply, allowed: kept, told: kept.told, before: kept.before, came: kept.came };
     }
     while (this.alive(task, job)) {
       next ??= await this.turn(task, job);
       if (!next || !this.alive(task, job)) return;
-      const { reply, allowed, told } = next;
+      const { reply, allowed, told, before, came, stale } = next;
       next = undefined;
+      if (stale) {
+        await this.stopRunning(task, job);
+        continue;
+      }
       if ('wait' in reply) {
-        const looks = task.moves && task.looks < HANDS.looks;
+        const looks = !came && task.moves && task.looks < HANDS.looks;
         if (looks) {
           task.looks++;
           task.turns--;
@@ -952,7 +991,8 @@ export class LiveHands implements HandsDeps {
         // The program it waits for is over: it is asked at once.
         if (told && task.running?.run !== told) continue;
         const goes = task.running?.done;
-        if (goes) await (task.moves && !looks ? goes : this.within(goes, looks ? HANDS.look_wait_ms : HANDS.wait_ms));
+        // One the model was asked about for what came is not asked about again.
+        if (goes) await (task.running!.came || (task.moves && !looks) ? goes : this.within(goes, looks ? HANDS.look_wait_ms : HANDS.wait_ms));
         continue;
       }
       if ('done' in reply) {
@@ -961,6 +1001,13 @@ export class LiveHands implements HandsDeps {
       }
       await this.stopRunning(task, job);
       if (!this.alive(task, job)) return;
+      // It used a yes, or for what came did anything, after the model was asked: this reply does not know of it. No
+      // program runs now, so the reply to the next question is not dropped.
+      if (told && before && (task.outs > before.outs || (came === true && told.sent > before.acts))) {
+        // What they just said yes to stays good: the next reply that lists it is not asked about again.
+        this.remember(task, allowed);
+        continue;
+      }
       await this.program(task, job, reply, allowed);
     }
   }
@@ -975,19 +1022,25 @@ export class LiveHands implements HandsDeps {
     await job.chain;
   }
 
-  /** Until it is done, at most so long; no timer is left behind. */
-  private async within(done: Promise<unknown>, ms: number): Promise<void> {
+  /** Until it is done, at most so long, then late; no timer is left behind. */
+  private async within<T>(done: Promise<T>, ms: number, late?: T): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
-    await Promise.race([done, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
+    const got = await Promise.race([done, new Promise<T>((resolve) => { timer = setTimeout(() => resolve(late as T), ms); })]);
     clearTimeout(timer);
+    return got;
   }
 
   private spentTurns(task: Task): boolean {
-    return task.turns >= HANDS.turns || task.o.turns + task.turns >= HANDS.turns;
+    return this.turnsLeft(task) <= 0;
+  }
+
+  private turnsLeft(task: Task): number {
+    return HANDS.turns - task.o.turns - task.turns;
   }
 
   /** Asks the model for one reply; undefined when the job or the task ended, or a question is to be asked. */
-  private async turn(task: Task, job: Job): Promise<{ reply: HandsReply; allowed: Allowed; told?: Run } | undefined> {
+  private async turn(task: Task, job: Job): Promise<Turn | undefined> {
+    const turns = task.turns;
     if (task.held.size && !task.running) await this.letGo(task, job);
     if (!this.alive(task, job)) return undefined;
     let read = await this.op(task, job, 'elements', {});
@@ -1006,10 +1059,19 @@ export class LiveHands implements HandsDeps {
       settle_ms = this.world.now() - began;
     }
     const reading = this.took(task, read.data);
+    // As the reading was taken: what a running program does from here on, the model does not see.
+    const atReading = task.running ? task.read : undefined;
     let picture: HandsPicture | undefined;
     let pictured = false;
     // What of the report and the notes a message of this turn carried, and which program it said still runs.
-    let sent: { report: number; notes: number; runs?: Run } = { report: 0, notes: 0 };
+    let sent: { report: number; notes: number; runs?: Run; before?: Before; came?: boolean } = { report: 0, notes: 0 };
+    // The extra question for what came, when it fails, is a wait: the running program goes on, and no turn is counted.
+    const waited = (): Turn => {
+      task.turns = turns;
+      task.strikes = 0;
+      task.wrong = undefined;
+      return { reply: { wait: true }, allowed: { approved: [], whens: new Map(), app: reading.app, shown: reading.outline }, told: sent.runs ?? task.running?.run, came: true };
+    };
     while (this.alive(task, job)) {
       if (this.spentTurns(task)) {
         this.over(task, 'Quick hands stopped after ' + task.turns + ' turns: ' + task.note);
@@ -1020,6 +1082,7 @@ export class LiveHands implements HandsDeps {
       const conv = await this.conversation(task);
       if (!this.alive(task, job)) return undefined;
       if (!conv) {
+        if (sent.came ?? task.running?.came) return waited();
         this.over(task, NO_MODEL);
         return undefined;
       }
@@ -1040,7 +1103,8 @@ export class LiveHands implements HandsDeps {
       const text = clean(retry
         ? 'Your last message could not be used: ' + task.wrong + '. Answer again: one line of JSON, then the program.'
         : this.message(task, conv.fresh, reading, shown)).replace(/@/g, '(at)');
-      if (!retry) sent = { report: task.report?.length ?? 0, notes: task.notes.length, runs: task.running?.run };
+      const running = task.running;
+      if (!retry) sent = { report: task.report?.length ?? 0, notes: task.notes.length, runs: running?.run, ...(running ? { before: atReading, came: running.came === true } : {}) };
       task.turns++;
       conv.sent += text.length;
       conv.fresh = false;
@@ -1085,9 +1149,11 @@ export class LiveHands implements HandsDeps {
         if (answer === null) this.lost(task, conv);
         task.wrong = wrong;
         if (wrong) {
-          if (++task.strikes >= 2) this.over(task, 'Quick hands gave no usable program');
+          if (++task.strikes >= 2 && !sent.came) this.over(task, 'Quick hands gave no usable program');
         } else if (reply) {
           task.strikes = 0;
+          // Counted from the screen this turn showed, not from when the answer came.
+          if ('program' in reply && reply.by !== undefined) task.by = reply.by === 0 ? undefined : worked(reading).at + reply.by * 1000;
           // A program that ended while the model wrote is in the report behind what was sent.
           task.report = task.report?.slice(sent.report);
           task.notes = task.notes.slice(sent.notes);
@@ -1108,13 +1174,20 @@ export class LiveHands implements HandsDeps {
         allowed.approved = covered;
         asked.approve.forEach((entry, i) => allowed.whens.set(entry, asked.when[i]));
         heard.forEach((words, entry) => allowed.whens.set(entry, words));
+        // A yes was used since the model was asked, up to the last wait here: the question would rest on yeses that are gone.
+        if (left.length && sent.before && task.outs > sent.before.outs) {
+          const late = took(await said, true);
+          if (!this.alive(task, job)) return undefined;
+          if (!late) continue;
+          return { reply: late, allowed, told: sent.runs, before: sent.before, came: sent.came, ...('wait' in late ? {} : { stale: true as const }) };
+        }
         if (left.length) {
           const reply = said.then((answer) => took(answer, true));
           const put = question(opening(task.o.task, task.o.say ?? ''), reading.app, left, when, task.pressed, this.said(task));
           // Their yes is for what they heard. An entry that was cut down to fit is a new object, made of the first one.
           const listed: Whens = new Map(put.approve.map((entry) => [entry, when[Math.max(0, left.indexOf(entry))]]));
           put.approve.forEach((entry, i) => allowed.whens.set(entry, put.when[i]));
-          task.kept = { approved: [...covered, ...put.approve], asked: put.approve, whens: allowed.whens, listed, app: reading.app, shown: reading.outline, reply };
+          task.kept = { approved: [...covered, ...put.approve], asked: put.approve, whens: allowed.whens, listed, app: reading.app, shown: reading.outline, reply, told: sent.runs, before: sent.before, came: sent.came };
           task.ask = { job: job.id, say: put.say, approve: put.approve };
           task.times.asked_ms = this.world.now();
           this.endJob(task, { status: 'done' });
@@ -1125,7 +1198,11 @@ export class LiveHands implements HandsDeps {
       task.answers++;
       if (!this.alive(task, job)) return undefined;
       const reply = took(answer);
-      if (reply && this.alive(task, job)) return { reply, allowed, told: sent.runs };
+      if (!this.alive(task, job)) return undefined;
+      if (sent.came && !reply && (answer === null || task.strikes >= 2)) return waited();
+      if (!reply) continue;
+      if (sent.came && 'wait' in reply) task.turns = turns;
+      return { reply, allowed, told: sent.runs, before: sent.before, came: sent.came };
     }
     return undefined;
   }
@@ -1177,6 +1254,7 @@ export class LiveHands implements HandsDeps {
       running.run.seen = linesOf(log, task.engine.left?.());
       lines.push('YOUR PROGRAM ' + running.run.n + ' STILL RUNS, since ' + ((this.world.now() - running.since) / 1000).toFixed(1) + ' s.', ...(log.length ? ['LOG:', ...log] : []));
       if (task.moves) lines.push(LOOK_LINE);
+      if (running.came) lines.push(CAME_LINE);
     }
     if (first) {
       lines.push('THE PERSON ASKED: "' + o.request + '"');
@@ -1190,7 +1268,10 @@ export class LiveHands implements HandsDeps {
     } else {
       lines.push(...(task.report ?? []), ...task.notes);
     }
-    lines.push('TIME NOW: ' + timeNow(this.world.now()));
+    // As of the reading shown: "by" in the answer is counted from it.
+    const at = worked(reading).at;
+    lines.push('TIME NOW: ' + timeNow(at));
+    if (task.by !== undefined) lines.push('TIME LEFT: ' + Math.max(0, Math.round((task.by - at) / 1000)) + ' s');
     lines.push('IN FRONT: ' + reading.app + (reading.title ? ', "' + reading.title + '"' : '') + ', ' + reading.w + 'x' + reading.h + ' pixels');
     if (picture) lines.push('A picture of the screen comes with this message, ' + picture.width + 'x' + picture.height + ' pixels: multiply its places by ' + (picture.w / picture.width).toFixed(2) + '.');
     const needs = this.needing(task, reading);
@@ -1215,6 +1296,47 @@ export class LiveHands implements HandsDeps {
     task.acted = false;
     task.focusStale = false;
     return reading;
+  }
+
+  // --- the time left ---
+
+  /** A wait that would end after the moment is not started, unless the program says that too late is still better. */
+  private tooLate(task: Task, takes: unknown, late: unknown): void {
+    if (task.by === undefined || typeof takes !== 'number' || !Number.isFinite(takes) || takes < 0 || late === true) return;
+    const left = (task.by - this.world.now()) / 1000;
+    if (takes + 1 > left) throw new Error('not pressed: it takes ' + takes + ' s and only ' + Math.max(0, Math.floor(left)) + ' s are left, with one second kept to spare. Look for what makes it shorter, or another way. Only if too late is still better than not at all: press with {late: true}');
+  }
+
+  /**
+   * Does a press of this button start a wait that has to run out, in a task with a deadline? One answer per app and label.
+   * Without "by" it is asked first, once in a task, whether their request has one at all, and only where it has a word for it.
+   */
+  private async startsWait(task: Task, reading: HandsReading, label: string): Promise<boolean> {
+    if (task.by === undefined && !(DEADLINE.test(task.o.request + ' ' + task.o.task) && await this.hasDeadline(task))) return false;
+    const id = [reading.app, fold(label).toLowerCase()].join('\0');
+    let had = task.clocks.get(id);
+    if (!had) {
+      had = this.nouls(task, { q: STARTS_WAIT }, { request: task.o.request, task: task.o.task, button: label, screen: this.near(task, reading, label) }).then((numbers) => {
+        if (!numbers) return false;
+        const holds = numbers.q! >= WAIT_FROM;
+        this.checked(task, 'WAIT', numbers, holds);
+        return holds;
+      });
+      task.clocks.set(id, had);
+    }
+    return had;
+  }
+
+  private hasDeadline(task: Task): Promise<boolean> {
+    const id = task.o.request + '\0' + task.o.task;
+    if (task.due?.id !== id) {
+      task.due = { id, answer: this.nouls(task, { q: HAS_DEADLINE }, { request: task.o.request, task: task.o.task }).then((numbers) => {
+        const holds = numbers !== null && numbers.q! >= DUE_FROM;
+        this.checked(task, 'DUE', numbers ?? {}, holds);
+        return holds;
+      }) };
+    }
+    return task.due.answer;
   }
 
   // --- the yes ---
@@ -1583,7 +1705,7 @@ export class LiveHands implements HandsDeps {
     const since = this.world.now();
     const run: Run = {
       n: ++task.runs, program: reply.program, approved: allowed.approved, whens: allowed.whens, app: allowed.app, shown: allowed.shown,
-      unlabelled: 0, ops: 0, presses: 0, asks: 0, judging: 0, spent: [], used: new Map(), pictures: 0,
+      unlabelled: 0, ops: 0, presses: 0, asks: 0, judging: 0, spent: [], used: new Map(), pictures: 0, sent: 0, quoted: quotedIn(reply.program),
     };
     task.run = run;
     task.actedAt = undefined;
@@ -1612,7 +1734,20 @@ export class LiveHands implements HandsDeps {
       task.running = { run, since, done };
       return this.within(done, HANDS.meanwhile_ms);
     }
-    if (!task.moves || task.looks >= HANDS.looks || this.spentTurns(task)) return done;
+    if (!task.moves) {
+      // It is awaited. One that did not read what came while the model wrote has the model asked, once it rests.
+      while (!this.spentTurns(task)) {
+        await this.within(done, HANDS.meanwhile_ms);
+        if (run.stopped || task.run !== run) return done;
+        // Two turns are left at least: the question, and the one after the program.
+        if (this.turnsLeft(task) >= 2 && !task.engine.readNews?.() && task.engine.sofar?.().some((line) => line.includes(CAME)) && this.world.now() - Math.max(since, task.actedAt ?? 0) >= HANDS.meanwhile_ms - 50) { // a timer can end a little early
+          task.running = { run, since, done, came: true };
+          return;
+        }
+      }
+      return done;
+    }
+    if (task.looks >= HANDS.looks || this.spentTurns(task)) return done;
     // From here on it is one that runs on while the model is asked. One that waits for its moment is left alone.
     do {
       await this.within(done, HANDS.look_ms);
@@ -1680,7 +1815,23 @@ export class LiveHands implements HandsDeps {
 
   /** One operation of a program: its data, or what went wrong as the program's error. */
   private async send(task: Task, job: Job, run: Run, name: HandsOpName, args: HandsOp['args'], at: At = {}, free?: HandsFree[], retry = false): Promise<unknown> {
-    const answer = await this.op(task, job, name, args, run, undefined, free);
+    // A press that uses a yes: on a button with a yes of its own, or an Enter in a field with one.
+    const uses = at.field !== undefined || (at.button !== undefined && listed(run.approved, fold(at.button)));
+    const acts = name !== 'elements' && name !== 'picture';
+    let out = false;
+    let answer: HandsAnswer;
+    try {
+      answer = await this.op(task, job, name, args, run, undefined, free, () => {
+        out = true;
+        if (uses) task.outs++;
+        if (acts) run.sent++;
+      });
+    } catch (error) {
+      // Sent, and its answer thrown away: the app may have pressed.
+      if (uses && out) this.usedUp(task, run, at);
+      throw error;
+    }
+    if (acts && out && !answer.ok && (answer.moved || answer.refused)) run.sent--;
     if (name !== 'elements' && name !== 'picture') task.touchedAt = this.world.now();
     if (answer.moved && retry && !run.stopped) return MOVED;
     if (answer.ok) {
@@ -1714,6 +1865,12 @@ export class LiveHands implements HandsDeps {
     throw new Error(answer.why ?? 'that did not work');
   }
 
+  /** A press that used a yes went out and the app did not say what became of it: that yes is used up. */
+  private usedUp(task: Task, run: Run, at: At): void {
+    task.pressed.add(fold(at.button!).toLowerCase());
+    this.forget(task, run.app, at.field !== undefined ? { kind: 'enter', what: at.field } : { what: at.button }, false);
+  }
+
   /** A final press that no yes covers: the job ends and the person is asked. */
   private needsYes(task: Task, run: Run, at: Pick<HandsEnd, 'button' | 'x' | 'y' | 'key'>): never {
     run.stopped = true;
@@ -1728,6 +1885,8 @@ export class LiveHands implements HandsDeps {
     for (const item of reading.items) {
       const label = fold(item.name);
       if (label === '' || item.endless || (!item.final && !(label.length > 1 && text.includes(label.toLowerCase())))) continue;
+      // Asked ahead whether it starts a wait, so that the press need not; a text field is no button.
+      if (!task.unclocked && item.role !== 'TextInput' && run.quoted.has(label.toLowerCase())) this.ahead(task, () => this.startsWait(task, reading, label));
       if (listed(run.approved, label)) {
         if (run.app === reading.app) this.ahead(task, () => this.against(task, run, reading, label, item, undefined, true));
         continue;
@@ -1935,11 +2094,29 @@ export class LiveHands implements HandsDeps {
   private press(task: Task, job: Job, run: Run, args: Record<string, unknown>): Promise<unknown> {
     const spot = { x: num(args.x), y: num(args.y) };
     const label = typeof args.label === 'string' && fold(args.label) !== '' ? args.label : undefined;
-    let counted = false;
+    let counted = false, clocked = false;
     return this.aimed(task, job, run, 'press', async () => {
       // A place says nothing of what is there: after the program acted, the words around it are read before they are judged by.
       if (label === undefined && task.acted && task.reading!.items.some((item) => fold(item.name) !== '' && inside(item, spot.x, spot.y))) await this.look(task, job, run);
-      const cleared = await this.cleared(task, job, run, spot, label, { twice: args.times === 2, press: true });
+      // Where its length was not given, beside the clearing, so that it costs no time of its own; not anew in a second try.
+      const asks = !clocked && label !== undefined && args.takes === undefined && args.late !== true && !task.unclocked;
+      clocked = true;
+      const [cleared, waits] = await Promise.all([
+        this.cleared(task, job, run, spot, label, { twice: args.times === 2, press: true }),
+        // No answer in time counts as no for this press; the answer is kept when it comes.
+        asks ? this.within(this.startsWait(task, task.reading!, label!), WAIT_ANSWER_MS, false) : false,
+      ]);
+      // Back to the model once in a task, with nothing pressed and no yes used.
+      if (waits && !task.unclocked) {
+        this.still(task, job, run);
+        task.unclocked = true;
+        run.stopped = true;
+        task.engine.stop();
+        const note = '"' + label + '" was not pressed: it seems to start a wait, and the time for this is limited. Give "by" and press it with {takes: its seconds}, or, if it starts none, press it again as it was.';
+        task.notes.push(note);
+        this.tell(task, note);
+        throw new Error(note);
+      }
       if (!counted && cleared.unnamed && ++run.unlabelled > HANDS.unlabelled) {
         run.failed = UNNAMED_MANY;
         run.stopped = true;
@@ -1952,6 +2129,7 @@ export class LiveHands implements HandsDeps {
       task.pointer = cleared.spot;
       // The time of a chosen hold (prelude.mjs), for an app that can; without it the press is a long one of the usual time.
       const held = args.long === true && Number.isInteger(args.held) && num(args.held) >= 50 && num(args.held) <= 3000 && !task.o.lacks.includes('held') ? num(args.held) : undefined;
+      this.tooLate(task, args.takes, args.late);
       return {
         args: { ...cleared.spot, ...(label !== undefined ? { label } : {}), ...(args.times === 2 ? { times: 2 as const } : {}), ...(args.long === true ? { long: true as const } : {}), ...(held !== undefined ? { held } : {}), names: cleared.names },
         free: cleared.free, at: cleared.button !== undefined ? { button: cleared.button } : {},
@@ -2047,6 +2225,7 @@ export class LiveHands implements HandsDeps {
     const used = run.used.get(id) ?? 0;
     if (used >= entry.times) throw pressedBefore(what);
     run.used.set(id, used + 1);
+    task.outs++;
     run.spent.push(what);
     this.forget(task, run.app, 'in' in entry ? { kind: entry.key as EntryKind, what: entry.in } : 'key' in entry ? { kind: 'key', what: entry.key } : {}, false);
   }
@@ -2061,6 +2240,7 @@ export class LiveHands implements HandsDeps {
   /** Any operation may use a yes: a press, a click before typing, a key on a button, the end of a drag. */
   private spent(task: Task, run: Run, name: HandsOpName, data: unknown, at: At): void {
     if (record(data)?.spent !== true) return;
+    task.outs++;
     const label = record(data)?.label;
     const button = typeof label === 'string' && label !== '' ? label : at.button;
     run.spent.push(button ?? 'a ' + name);
@@ -2128,6 +2308,7 @@ export class LiveHands implements HandsDeps {
             if (!(run.app === reading.app && listed(run.approved, label)) || task.pressed.has(label.toLowerCase())) this.needsYes(task, run, { button: other.name });
             // The app cannot tell which one an arrow chose, so the yes counts as used here.
             task.pressed.add(label.toLowerCase());
+            task.outs++;
             this.forget(task, run.app, { what: label }, false);
           }
         }

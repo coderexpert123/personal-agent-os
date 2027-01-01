@@ -13,7 +13,7 @@ import {
 } from '../live-hands-types.js';
 import { Engine } from '../live-engine.js';
 import { Conversation } from '../live-master.js';
-import { ASK_MOST, codeField, nearLines, question, rowsApart, sameText, FITS_FROM, namedGone, wentOver } from '../live-wall.js';
+import { ASK_MOST, approvalsOf, codeField, nearLines, question, rowsApart, sameText, FITS_FROM, namedGone, wentOver } from '../live-wall.js';
 import { askedAnyway, heavyLabel } from '../live-words.js';
 import { pressFree } from '../live-mode.js';
 import { cleanHands } from '../live-mode-route.js';
@@ -249,7 +249,7 @@ const DONE = reply({ done: 'two seats are booked', finished: true });
 const screens = (made: { asks: unknown[] }): number => made.asks.filter((one) => 'places' in (one as any).request.questions).length;
 
 interface Made { hands: LiveHands; logs: Record<string, any>[]; engines: StandIn[]; asks: unknown[]; judged: string[] }
-function make(providers: HandsProvider[], o: { noul?: number; places?: number; words?: number; against?: number; quiet?: number; same?: number; its?: number; keys?: number; fits?: number; acts?: number; offers?: number; asks?: number; one?: number; plain?: number; mute?: boolean; silent?: boolean; real?: boolean } = {}): Made {
+function make(providers: HandsProvider[], o: { noul?: number; places?: number; words?: number; against?: number; quiet?: number; same?: number; its?: number; keys?: number; starts?: number; due?: number; fits?: number; acts?: number; offers?: number; asks?: number; one?: number; plain?: number; mute?: boolean; silent?: boolean; real?: boolean } = {}): Made {
   const made: Made = { logs: [], engines: [], asks: [], judged: [] } as unknown as Made;
   const world: HandsWorld = {
     providers: () => providers,
@@ -263,7 +263,10 @@ function make(providers: HandsProvider[], o: { noul?: number; places?: number; w
         const asked = String((question as { instructions?: string }).instructions);
         const usual = name === 'acts' ? o.acts ?? 0.01 : name === 'offers' ? o.offers ?? 0.01 : name === 'fits' ? o.fits ?? 0.99 : name === 'places' ? o.places ?? 0.9 : name === 'words' ? o.words ?? 0.01 : asked.includes('keys in the state') ? o.keys ?? 0.9
           : asked.startsWith('Several buttons') ? o.same ?? 0.99 : asked.startsWith('A person agreed to one press') ? o.its ?? 0.99 : asked.includes('what their yes to one press') ? o.against ?? 0.01 : o.quiet ?? 0.9;
-        return [name, { noul: asking(name) ?? o.noul ?? usual }];
+        // The two questions about waits are told apart by their text; unless a case says so, nothing starts a wait.
+        const clock = asked.startsWith('The state holds one button and the screen round it.') ? o.starts ?? 0.01
+          : asked.startsWith('The state holds what a person asked for.') ? o.due ?? 0.01 : undefined;
+        return [name, { noul: clock ?? asking(name) ?? o.noul ?? usual }];
       }));
     },
     clean: async () => (text) => text,
@@ -3475,4 +3478,675 @@ describe('quick hands: on a phone, and a closer look at one place', () => {
     assert.deepEqual([got.presses, got.looks], [1, 2]);
   });
 
+});
+
+describe('quick hands: what came while the model wrote', () => {
+  const CAME = 'CAME WHILE YOU WROTE: ';
+  const CAME_LINE = 'It goes on without what came while you wrote. If that changes what is to be done, answer with the program for it: it takes this one\'s place, and a yes not used yet stays good. If not, answer {"wait": true}.';
+  const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const NEW_LINE = 'Text "b: please stop it"';
+  /** It keeps its own first reading and waits for a later difference. */
+  const OWN = 'const first = await text(); await until(async () => (await text()) !== first, 20000); return "saw a change";';
+  const runs = (made: Made): [number, string][] => made.logs.filter((l) => l.kind === 'hands-run').map((l) => [l.run, l.ended]);
+  /** One task on a page that shows "a"; while the first program is written, `then` comes onto it. */
+  async function play(program: string, then: string, next: Say[] = [DONE], line = 'a') {
+    const page = new App();
+    page.words = '\n- Text "' + line + '"';
+    const times = { wrote: 0, asked: 0 };
+    const model = new Model('first', [
+      async () => { await delay(100); if (then) page.words = then; times.wrote = Date.now(); return reply({}, program); },
+      ...next.map((say, n): Say => async (onText) => { if (n === 0) times.asked = Date.now(); return typeof say === 'string' ? say : say(onText); }),
+    ]);
+    const made = make([model], { real: true });
+    await page.drive(made.hands, begin(made));
+    made.hands.end(SESSION, 'over');
+    return { made, model, page, times };
+  }
+  const B = '\n- Text "a"\n- Text "b: please stop it"';
+
+  it('asks the model at once when a program does not read it, and the answer takes its place', async () => {
+    const { made, model, times } = await play(OWN, B, [reply({}, 'return "second";'), DONE]);
+    assert.ok(times.asked - times.wrote < 4_000, String(times.asked - times.wrote));
+    assert.match(model.asked[1]!, /^YOUR PROGRAM 1 STILL RUNS/);
+    assert.ok(model.asked[1]!.includes(CAME + NEW_LINE), model.asked[1]);
+    assert.ok(model.asked[1]!.includes(CAME_LINE), model.asked[1]);
+    assert.deepEqual(runs(made), [[1, 'stopped'], [2, 'done']]);
+    assert.doesNotMatch(model.asked[2]!, /PROGRAM 1 ENDED/);
+  });
+
+  it('says nothing of it to a program that takes its news itself', async () => {
+    const { model } = await play('return await news({wait: 5000});', B);
+    assert.equal(model.asked.length, 2);
+    assert.match(model.asked[1]!, /^YOUR PROGRAM 1 ENDED: it returned/);
+    assert.match(model.asked[1]!, /RETURNED: \["Text \\"b: please stop it\\""\]/);
+    assert.ok(!model.asked[1]!.includes(CAME));
+  });
+
+  it('asks nothing extra when nothing came, or only a clock went on', async () => {
+    for (const [then, line] of [['', 'a'], ['\n- Text "12:02"', '12:01']] as const) {
+      const { model } = await play('await ui(); await sleep(1800); return 1;', then, [DONE], line);
+      assert.equal(model.asked.length, 2, line);
+      assert.match(model.asked[1]!, /^YOUR PROGRAM 1 ENDED: it returned/, line);
+      assert.ok(!model.asked[1]!.includes(CAME), line);
+    }
+  });
+
+  it('does not ask while the program presses, and tells it in the log at the end', async () => {
+    const { model } = await play('for (let i = 0; i < 10; i++) { await press("Email"); await sleep(300); } return "pressed";', B);
+    assert.equal(model.asked.length, 2);
+    assert.match(model.asked[1]!, /^YOUR PROGRAM 1 ENDED: it returned/);
+    assert.ok(model.asked[1]!.includes(CAME + NEW_LINE), model.asked[1]);
+  });
+
+  it('asks at most once for one program, however long it goes on after {"wait": true}', async () => {
+    const settings = HANDS as { meanwhile_ms: number; wait_ms: number };
+    const usual = [settings.meanwhile_ms, settings.wait_ms] as const;
+    [settings.meanwhile_ms, settings.wait_ms] = [200, 60];
+    const times2 = { end: 0 };
+    try {
+      const { model, times } = await play('await ui(); await sleep(1500); return "late";', B, ['{"wait": true}', async () => { times2.end = Date.now(); return DONE; }]);
+      assert.equal(model.asked.length, 3);
+      assert.ok(model.asked[1]!.includes(CAME_LINE), model.asked[1]);
+      assert.match(model.asked[2]!, /YOUR PROGRAM 1 ENDED: it returned[^\n]*\nRETURNED: late/);
+      assert.ok(times2.end - times.wrote >= 1_500, String(times2.end - times.wrote));
+    } finally { [settings.meanwhile_ms, settings.wait_ms] = usual; }
+  });
+
+  it('counts what came between the screen in the message and their yes', async () => {
+    const page = new App();
+    const model = new Model('first', [reply(ASK, 'await ui(); return 1;'), DONE]);
+    const made = make([model], { real: true });
+    const open = begin(made);
+    await page.drive(made.hands, open);
+    page.words = '\n- Text "b: please stop it"';
+    assert.ok(step(made, open.job, 'done').ask);
+    await page.drive(made.hands, agree(made));
+    assert.ok(model.asked[1]!.includes(CAME + NEW_LINE), model.asked[1]);
+    made.hands.end(SESSION, 'over');
+  });
+});
+
+describe('quick hands: a countdown that would end too late', () => {
+  const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const ARM = 'await press("Arm"); return "armed";';
+  const runs = (made: Made): [number, string][] => made.logs.filter((l) => l.kind === 'hands-run').map((l) => [l.run, l.ended]);
+  const pressArgs = (page: App): any[] => page.ops.filter((op) => op.name === 'press').map((op) => op.args);
+  const STARTS = 'The state holds one button and the screen round it.';
+  const askedStarts = (made: Made): number => made.asks.filter((one) => Object.values((one as any).request.questions).some((q: any) => String(q.instructions).startsWith(STARTS))).length;
+  async function play(says: Say[], o: Parameters<typeof make>[1] = {}, extra: Partial<HandsBegin> = {}) {
+    const model = new Model('first', says);
+    const made = make([model], { real: true, ...o });
+    const page = new App([item('Arm', 40)]);
+    await page.drive(made.hands, begin(made, { free: async () => true, ...extra }));
+    made.hands.end(SESSION, 'over');
+    return { made, model, page };
+  }
+
+  it('does not press what would end too late, tells the model, and presses the quicker way', async () => {
+    const { made, model, page } = await play([reply({ by: 30 }, 'await press("Arm", {takes: 43}); return "went";'), reply({}, 'await press("Arm", {takes: 20}); return "armed";'), DONE]);
+    const left = Number(/ and only (\d+) s are left, with one second/.exec(model.asked[1]!)?.[1]);
+    assert.ok(left >= 20 && left <= 30, model.asked[1]);
+    assert.match(model.asked[1]!, /ERROR: not pressed: it takes 43 s and only \d+ s are left, with one second kept to spare\. Look for what makes it shorter, or another way\. Only if too late is still better than not at all: press with \{late: true\}/);
+    assert.deepEqual(page.pressed, ['Arm']);
+    assert.ok(pressArgs(page).every((args) => !('takes' in args) && !('late' in args)));
+    assert.ok(made.logs.filter((l) => l.kind === 'hands').every((l) => l.ok === true && l.wrong === undefined));
+  });
+
+  it('presses with {late: true}, and without "by" takes changes nothing', async () => {
+    const late = await play([reply({ by: 10 }, 'await press("Arm", {takes: 43, late: true}); return 1;'), DONE]);
+    assert.deepEqual(late.page.pressed, ['Arm']);
+    assert.ok(pressArgs(late.page).every((args) => !('takes' in args) && !('late' in args)));
+    const none = await play([reply({}, 'await press("Arm", {takes: 43}); return 1;'), DONE]);
+    assert.deepEqual(none.page.pressed, ['Arm']);
+    assert.equal(askedStarts(none.made), 0);
+  });
+
+  it('counts "by" from the screen the model was shown', async () => {
+    const slow = (by: number): Say => async () => { await delay(1000); return reply({ by }, 'await press("Arm", {takes: 0.3}); return 1;'); };
+    const tight = await play([slow(2), DONE]);
+    assert.deepEqual(tight.page.pressed, []);
+    // Less than one second of the two is left; counted from the answer it would be two, and the press would go.
+    assert.match(tight.model.asked[1]!, /ERROR: not pressed: it takes 0\.3 s and only 0 s are left/);
+    assert.deepEqual((await play([slow(5), DONE])).page.pressed, ['Arm']);
+  });
+
+  it('says how much time is left, and "by": 0 takes it away', async () => {
+    const { model } = await play([reply({ by: 30 }, 'return 1;'), reply({ by: 0 }, 'return 2;'), DONE]);
+    assert.doesNotMatch(model.asked[0]!, /TIME LEFT/);
+    const left = Number(/\nTIME NOW: [^\n]*\nTIME LEFT: (\d+) s\n/.exec(model.asked[1]!)?.[1]);
+    assert.ok(left >= 20 && left <= 30, model.asked[1]);
+    assert.doesNotMatch(model.asked[2]!, /TIME LEFT/);
+  });
+
+  const DUE = { request: 'arm the alarm before 7:42', heard: 'arm the alarm before 7:42', task: 'arm the alarm' };
+
+  it('holds back the first press that seems to start a wait when the length was not given', async () => {
+    const { made, model, page } = await play([reply({}, ARM), reply({}, ARM), DONE], { starts: 0.95, due: 0.95 }, DUE);
+    assert.ok(model.asked[1]!.includes('"Arm" was not pressed: it seems to start a wait, and the time for this is limited. Give "by" and press it with {takes: its seconds}, or, if it starts none, press it again as it was.'), model.asked[1]);
+    assert.deepEqual(page.pressed, ['Arm']);
+    assert.deepEqual(runs(made), [[1, 'stopped'], [2, 'done']]);
+    assert.equal(askedStarts(made), 1);
+    assert.ok(made.logs.some((l) => l.kind === 'hands-check' && l.question === 'WAIT' && l.decided === 'asked'));
+  });
+
+  it('presses at once when either answer is unsure, or there is none', async () => {
+    for (const o of [{ starts: 0.39, due: 0.95 }, { starts: 0.95, due: 0.79 }, { silent: true }]) {
+      const { made, model, page } = await play([reply({}, ARM), DONE], o, DUE);
+      assert.deepEqual(page.pressed, ['Arm'], JSON.stringify(o));
+      assert.deepEqual(runs(made), [[1, 'done']], JSON.stringify(o));
+      assert.doesNotMatch(model.asked[1]!, /was not pressed/);
+    }
+  });
+
+  it('asks the small model nothing new where there is no deadline', async () => {
+    const plain = await play([reply({}, ARM), DONE], { starts: 0.95, due: 0.95 });
+    assert.deepEqual([plain.made.asks.length, plain.page.pressed], [0, ['Arm']]);
+    const due = await play([reply({}, ARM), DONE], {}, DUE);
+    assert.ok(due.made.asks.length > 0);
+  });
+
+  it('keeps their yes good for a final press that was refused as too late', async () => {
+    const book = (takes: number): string => reply({ ...ASK, by: 30 }, 'await press("Book now", {takes: ' + takes + '}); return "booked";');
+    const page = new App();
+    const model = new Model('first', [book(43), book(5), DONE]);
+    const made = make([model], { real: true });
+    const open = begin(made);
+    await page.drive(made.hands, open);
+    assert.ok(step(made, open.job, 'done').ask);
+    const again = agree(made);
+    await page.drive(made.hands, again);
+    assert.match(model.asked[1]!, /ERROR: not pressed: it takes 43 s/);
+    assert.deepEqual(page.pressed, ['Book now']);
+    assert.equal(step(made, again.job, 'done').ask, undefined);
+    made.hands.end(SESSION, 'over');
+  });
+});
+
+// --- a yes by name is one press ---
+
+/** A page of a site with some buttons. Every one is final for the app, which lets one go only when it was told so. */
+class Shop extends App {
+  /** Instead of the press with this number. */
+  instead?: (press: number, op: HandsOp) => HandsAnswer | undefined;
+  tries = 0;
+  constructor(words: string, buttons: string[]) {
+    super(buttons.map((label, i) => item(label, 40 + 40 * i, { final: true })));
+    this.words = words;
+    this.app = 'tickets.example';
+  }
+  override answer(op: HandsOp): HandsAnswer {
+    if (op.name !== 'press') return super.answer(op);
+    const label = String((op.args as { label?: string }).label ?? '');
+    const other = this.instead?.(++this.tries, op);
+    if (other) { this.ops.push(op); return other; }
+    const start = this.messages.filter((m) => 'start' in m).at(-1) as { start: { approved: HandsApproved[] } };
+    const free = (op.free ?? []).some((one) => 'label' in one && one.label === label && one.app === this.app);
+    if (!free && !start.start.approved.some((one) => 'labels' in one && one.labels.includes(label))) { this.ops.push(op); return { id: op.id, ok: false, ms: 0, refused: { kind: 'final', button: label } }; }
+    const went = super.answer(op);
+    // A yes by the button's name is counted in the app, which says so.
+    return went.ok && !free ? { ...went, data: { label, spent: true } } : went;
+  }
+}
+
+/** The scripted model ends the task behind its last reply, so a press that goes by mistake fails a test and hangs none. */
+const shopping = (says: string[], o: Parameters<typeof make>[1] = {}): { made: Made; model: Model } => {
+  const model = new Model('first', [...says, DONE]);
+  return { made: make([model], o), model };
+};
+type Shopping = ReturnType<typeof shopping>;
+/** Until a question or the end: what was asked, or how the job ended. */
+async function until(made: Made, page: App, open: HandsOpen): Promise<{ ask?: string; end: { status: string; button?: string } }> {
+  const { end } = await page.drive(made.hands, open) as { end: { status: string; button?: string } };
+  return end.status === 'needs_you' ? { end } : { ask: step(made, open.job, 'done').ask?.say, end };
+}
+const press = (...labels: string[]): string => labels.map((label) => 'await press(' + JSON.stringify(label) + ');').join(' ') + ' return "went";';
+
+// --- repairs after the check of "came while you wrote" and the countdown clock ---
+
+describe('quick hands: repairs', () => {
+  const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const CAME = 'CAME WHILE YOU WROTE: ';
+  const STARTS = 'The state holds one button and the screen round it.';
+  const DUE_Q = 'The state holds what a person asked for.';
+  const WAITS_OPEN = 'await ui(); await until(async () => (await text()).includes("OPEN"), 20000); ';
+  const lines = (...all_: string[]): string => all_.map((one) => '\n- Text "' + one + '"').join('');
+  const runs = (made: Made): [number, string][] => made.logs.filter((l) => l.kind === 'hands-run').map((l) => [l.run, l.ended]);
+  const asksOf = (made: Made, start: string): Record<string, string>[] => made.asks
+    .filter((one) => Object.values((one as any).request.questions).some((q: any) => String(q.instructions).startsWith(start)))
+    .map((one) => (one as any).request.state);
+  /** The first screen shows "a"; while the first program is written, "b came" comes onto it. */
+  const comes = (page: App, head: Record<string, unknown>, ...program: string[]): Say => async () => { await delay(50); page.words = lines('a', 'b came'); return reply(head, ...program); };
+  const shows = (): App => { const page = new App(); page.words = lines('a'); return page; };
+
+  // --- 1: a reply written while the older program used a yes, or acted
+  it('drops a reply written while the older program used the yes, and asks again with the report (probe 1)', async () => {
+    const page = shows();
+    const model: Model = new Model('first', [
+      comes(page, ASK, WAITS_OPEN + 'await press("Book now"); return "booked";'),
+      async (onText) => {
+        const first = JSON.stringify(ASK) + '\n';
+        onText(first);
+        await delay(300);
+        page.words = lines('a', 'b came', 'OPEN');
+        await delay(1500);
+        return first + 'await press("Book now"); return "booked again";';
+      }, DONE]);
+    const made = make([model], { real: true });
+    const open = begin(made);
+    await page.drive(made.hands, open);
+    assert.ok(step(made, open.job, 'done').ask);
+    const again = agree(made);
+    const { end } = await page.drive(made.hands, again);
+    assert.deepEqual(page.pressed, ['Book now']);
+    assert.equal((end as { status: string }).status, 'done');
+    assert.equal(model.asked.length, 3);
+    assert.match(model.asked[2]!, /PRESSED WITH THEIR YES: "Book now"/);
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('drops it too where the older program runs on with meanwhile (probe 1m)', async () => {
+    const page = shows();
+    const model = new Model('first', [
+      reply({ ...ASK, meanwhile: true }, WAITS_OPEN + 'await press("Book now"); return "booked";'),
+      async (onText) => { const first = JSON.stringify(ASK) + '\n'; onText(first); await delay(300); page.words += lines('OPEN'); await delay(1500); return first + 'await press("Book now"); return "booked again";'; }, DONE]);
+    const made = make([model], { real: true });
+    await page.drive(made.hands, begin(made));
+    await page.drive(made.hands, agree(made));
+    assert.deepEqual(page.pressed, ['Book now']);
+    assert.equal(model.asked.length, 3);
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('drops the reply to a came question when the older program acted, without a yes too (probe 10)', async () => {
+    const page = new App([item('Add one', 40)]); page.words = lines('a');
+    const model: Model = new Model('first', [
+      comes(page, {}, WAITS_OPEN + 'await press("Add one"); return "added";'),
+      async () => { await delay(300); page.words += lines('OPEN'); await delay(1500); return reply({}, WAITS_OPEN + 'await press("Add one"); return "added";'); }, DONE]);
+    const made = make([model], { real: true });
+    await page.drive(made.hands, begin(made, { free: async () => true }));
+    assert.deepEqual(page.pressed, ['Add one']);
+    assert.equal(model.asked.length, 3);
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('drops it after a press by a yes for one press: one press in all, and a second one is asked', async () => {
+    const page = new Shop(lines('a'), ['Pay']);
+    const PAY = { approve: [{ labels: ['Pay'], when: 'the fee' }] };
+    const program = (said: string): string => 'await press("Pay"); return "' + said + '";';
+    const shop = shopping([
+      reply({ ...PAY, meanwhile: true }, WAITS_OPEN + program('first')),
+      (async (onText: (text: string) => void) => { const first = JSON.stringify(PAY) + '\n'; onText(first); await delay(300); page.words = lines('a', 'OPEN'); await delay(1500); return first + program('second'); }) as unknown as string,
+      reply({ approve: [{ labels: ['Pay'], when: 'paying again' }] }, program('third')),
+    ], { real: true });
+    assert.ok((await until(shop.made, page, begin(shop.made))).ask);
+    const { ask } = await until(shop.made, page, agree(shop.made));
+    assert.deepEqual(page.pressed, ['Pay']);
+    assert.equal(shop.model.asked.length, 3, 'asked again');
+    assert.match(shop.model.asked[2]!, /PRESSED WITH THEIR YES: "Pay"/);
+    assert.match(ask ?? '', /^Shall I press "Pay" by myself/, 'the second press is asked');
+    assert.deepEqual(shop.made.logs.filter((l) => l.kind === 'hands-start').map((l) => /return "(\w+)"/.exec(l.program)![1]), ['first'], 'the dropped program never ran');
+    assert.doesNotMatch(shop.model.asked[2]!, /ERROR/);
+    shop.made.hands.end(SESSION, 'over');
+  });
+
+  // --- 2: the extra question fails, the running program goes on
+  const WELL = 'await ui(); await sleep(2500); await press("Accept"); return "went well";';
+  const well = async (bad: Say[], o: { gone?: boolean } = {}) => {
+    const page = new App([item('Accept', 40)]); page.words = lines('a');
+    const model: Model = new Model('first', [
+      async () => {
+        const made_ = (made.hands as any).tasks.get(SESSION);
+        await delay(50);
+        page.words = lines('a', 'b came');
+        if (o.gone) { model.down = true; made_.talk.talk.close(); }
+        return reply({}, WELL);
+      }, ...bad, DONE, DONE]);
+    const second = new Model('second', o.gone ? [] : [DONE, DONE]);
+    const made = make(o.gone ? [model] : [model, second], { real: true });
+    await page.drive(made.hands, begin(made, { free: async () => true }));
+    const over = made.logs.find((l) => l.kind === 'hands-run');
+    return { made, model, second, page, over };
+  };
+
+  it('takes two unusable answers to the extra question for a wait (probe 12)', async () => {
+    const { made, model, page } = await well(['what?', 'what?']);
+    assert.deepEqual(page.pressed, ['Accept']);
+    assert.deepEqual(runs(made), [[1, 'done']]);
+    assert.match(model.asked[3]!, /^YOUR PROGRAM 1 ENDED: it returned[^\n]*\nRETURNED: went well/, 'the report, not "answer again"');
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('takes no answer to the extra question for a wait', async () => {
+    const { made, second, page } = await well([async () => null]);
+    assert.deepEqual(page.pressed, ['Accept']);
+    assert.deepEqual(runs(made), [[1, 'done']]);
+    assert.equal(second.asked.length, 1);
+    // A conversation that starts anew gets the end of the program as part of the story.
+    assert.match(second.asked[0]!, /Program 1: it returned, returned went well/);
+    made.hands.end(SESSION, 'over');
+  });
+
+  it('takes no model left for the extra question for a wait', async () => {
+    const { made, model, page } = await well([], { gone: true });
+    assert.deepEqual(page.pressed, ['Accept']);
+    assert.deepEqual(runs(made), [[1, 'done']]);
+    assert.equal(model.asked.length, 1);
+    made.hands.end(SESSION, 'over');
+  });
+
+  // --- 3: the extra question and the turns
+  it('counts no turn for an extra question whose answer is wait', async () => {
+    for (const answers of [['{"wait": true}'], ['what?', '{"wait": true}'], ['what?', 'what?']]) {
+      const page = shows();
+      const model = new Model('first', [comes(page, {}, 'await ui(); await sleep(2500); return "result";'), ...answers, DONE]);
+      const made = make([model], { real: true });
+      const open = begin(made);
+      await page.drive(made.hands, open);
+      assert.equal(model.asked.length, 2 + answers.length, answers.join());
+      assert.equal(step(made, open.job, 'done').turns, 2, answers.join());
+      made.hands.end(SESSION, 'over');
+    }
+  });
+
+  it('asks nothing extra when fewer than two turns are left (probe 2)', async () => {
+    const page = shows();
+    const model = new Model('first', [comes(page, {}, 'await ui(); await sleep(2500); return "result";'), DONE]);
+    const made = make([model], { real: true });
+    const open = begin(made, { turns: HANDS.turns - 2 });
+    const { end } = await page.drive(made.hands, open);
+    assert.equal(model.asked.length, 2);
+    assert.match(model.asked[1]!, /^YOUR PROGRAM 1 ENDED/);
+    assert.equal((end as { status: string }).status, 'done');
+    made.hands.end(SESSION, 'over');
+  });
+
+  // --- 4
+  it('has no "by" in the example line, and gives it only for what must be finished by a moment', () => {
+    assert.doesNotMatch(HANDS_STABLE, /"by": 90/);
+    assert.ok(HANDS_STABLE.includes('Only when something must be finished by a moment, add "by": <the seconds left on the screen you were shown> to the first line at once. A press that starts'));
+    assert.ok(HANDS_STABLE.length <= 13_228, String(HANDS_STABLE.length));
+  });
+
+  // --- 5
+  it('says the time as of the reading shown, also to the next provider (probe 9)', async () => {
+    const page = new App([item('Arm', 40)]);
+    const one_ = new Model('first', [reply({ by: 30 }, 'return 1;'), async () => { await delay(2100); return null; }]);
+    const two = new Model('second', [DONE]);
+    const made = make([one_, two], { real: true });
+    await page.drive(made.hands, begin(made));
+    const times = (text: string): string[] => [/TIME NOW: [^\n]*/.exec(text)![0], /TIME LEFT: [^\n]*/.exec(text)![0]];
+    assert.deepEqual(times(two.asked[0]!), times(one_.asked[1]!));
+    made.hands.end(SESSION, 'over');
+  });
+
+  // --- 6
+  it('lets a press wait 700 ms at most for the wait question, and keeps the late answer (probe 7)', async () => {
+    const page = new App([item('Arm', 40)]);
+    const model = new Model('first', [reply({}, 'await press("Arm"); await sleep(1500); await press("Arm"); return 1;'), DONE]);
+    const made = make([model], { real: true, starts: 0.95, due: 0.95 });
+    const world = (made.hands as any).world, ask = world.ask;
+    world.ask = async (...a: any[]) => { if (JSON.stringify(a[0].questions).includes(STARTS)) await delay(1500); return ask(...a); };
+    let read = 0, pressed = 0;
+    const real = page.answer.bind(page);
+    page.answer = (op) => { if (op.name === 'elements' && !read) read = Date.now(); if (op.name === 'press' && !pressed) pressed = Date.now(); return real(op); };
+    await page.drive(made.hands, begin(made, { free: async () => true, request: 'arm it before 7:42' }));
+    assert.deepEqual(page.pressed, ['Arm']);
+    assert.match(model.asked[1]!, /"Arm" was not pressed: it seems to start a wait/, 'the late answer holds the second press');
+    assert.ok(pressed - read < 1_400, String(pressed - read));
+    made.hands.end(SESSION, 'over');
+  });
+
+  // --- 7
+  it('asks once for the deadline, about a wait only where there is one, and ahead only for quoted labels (probe 5)', async () => {
+    const names = ['One way', 'Return', 'On', 'Continue', 'Morning'];
+    const program = 'for (const n of ["Continue", "Morning"]) await press(n); await press("Continue"); return "on return";';
+    for (const due of [0.01, 0.95]) {
+      const page = new App(names.map((name, i) => item(name, 40 + 40 * i)));
+      const model = new Model('first', [reply({}, program), DONE]);
+      const made = make([model], { real: true, due });
+      const request = 'book me a ticket to Graz by bus';
+      await page.drive(made.hands, begin(made, { free: async () => true, request, heard: request }));
+      assert.equal(page.pressed.length, 3);
+      assert.equal(asksOf(made, DUE_Q).length, 1, 'once per task');
+      assert.deepEqual(asksOf(made, STARTS).map((state) => state.button).sort(), due < 0.5 ? [] : ['Continue', 'Morning']);
+      made.hands.end(SESSION, 'over');
+    }
+  });
+
+  // --- 8
+  const cameFor = async (was: string[], now: string[]): Promise<string> => {
+    const page = new App(); page.words = lines(...was);
+    const model = new Model('first', [async () => { await delay(50); page.words = lines(...now); return reply({}, 'await ui(); return 1;'); }, DONE]);
+    const made = make([model], { real: true });
+    await page.drive(made.hands, begin(made));
+    made.hands.end(SESSION, 'over');
+    return /CAME WHILE YOU WROTE: [^\n]*/.exec(model.asked[1]!)?.[0] ?? '';
+  };
+
+  it('takes a line of an age, a clock or a crowd for the same when only its figures changed', async () => {
+    const told = (n: number): string[] => ['Updated ' + n + ' seconds ago', 'Sent ' + n + 'min ago', n + ' people look at this', n + ' viewing now', n + ' watching', n + ' online',
+      n + ' looking', n + ' hours left', 'Posted 1 minute and ' + n + ' sec', n + ' mins remaining'];
+    assert.equal(await cameFor(told(3), told(9)), '');
+  });
+
+  it('keeps the figures of all other lines: a price, a code, a count of items', async () => {
+    const now = ['Price ₹4,499', 'Your code is 7719', '4 items in the cart', 'admin 6', 'Order 18 of minimum'];
+    const came = await cameFor(['Price ₹4,999', 'Your code is 1234', '3 items in the cart', 'admin 5', 'Order 17 of minimum'], now);
+    assert.equal(came, CAME + now.map((one) => 'Text "' + one + '"').join(' | '));
+  });
+
+  // --- 9
+  it('says each new line to 110 characters and no half word, and of many the first 4 and the last 8', async () => {
+    const long = (i: number): string => 'msg' + i + ' ' + 'word '.repeat(70).trim();
+    const came = await cameFor(['a'], ['a', ...Array.from({ length: 20 }, (_, i) => long(i + 1))]);
+    const parts = came.slice(CAME.length).split(' | ');
+    assert.deepEqual(parts.map((part) => /msg(\d+)/.exec(part)?.[1] ?? part), ['1', '2', '3', '4', '… 8 more …', '13', '14', '15', '16', '17', '18', '19', '20']);
+    for (const part of parts) assert.ok(part.length <= 110 && (part.startsWith('…') || part.endsWith(' word')), part);
+    assert.ok(('99.9s ' + came).length <= HANDS.line, String(came.length));
+    assert.equal(await cameFor(['a'], ['a', 'x'.repeat(90) + ' Mira Longname Street went home']), CAME + 'Text "' + 'x'.repeat(90) + ' Mira Longname');
+  });
+
+  // --- 10
+  it('takes takes only for a finite number of 0 or more, and Infinity for 86400 (probe 6)', async () => {
+    for (const how of ['NaN', '"43 s"', '"43"', '-5', 'null', '""', '-Infinity', 'Infinity']) {
+      const page = new App([item('Arm', 40)]);
+      const model = new Model('first', [reply({ by: 10 }, 'await press("Arm", {takes: ' + how + '}); return 1;'), DONE]);
+      const made = make([model], { real: true, starts: 0.95 });
+      await page.drive(made.hands, begin(made, { free: async () => true }));
+      assert.deepEqual(page.pressed, [], how);
+      assert.match(model.asked[1]!, how === 'Infinity' ? /not pressed: it takes 86400 s/ : /"Arm" was not pressed: it seems to start a wait/, how);
+      made.hands.end(SESSION, 'over');
+    }
+  });
+
+  // --- 11
+  it('takes no change of its own for news: an act before the first reading (probe 13)', async () => {
+    for (const first of ['await scroll(500);', 'await key("escape");', 'await keyDown("a"); await keyUp("a");', 'await press({x: 100, y: 40});']) {
+      const page = new App([item('Accept', 40)]); page.words = lines('a');
+      const real = page.answer.bind(page);
+      page.answer = (op) => { if (op.name !== 'elements' && op.name !== 'picture') page.words = lines('further down'); return real(op); };
+      const model = new Model('first', [reply({}, first + ' await ui(); return 1;'), DONE]);
+      const made = make([model], { real: true });
+      await page.drive(made.hands, begin(made, { free: async () => true }));
+      assert.match(model.asked[1]!, /^YOUR PROGRAM 1 ENDED: it returned/, first);
+      assert.ok(!model.asked[1]!.includes(CAME), first + model.asked[1]);
+      made.hands.end(SESSION, 'over');
+    }
+  });
+
+  // --- 12
+  it('asks nothing extra once the program reads the news itself after the line was written (probe 18)', async () => {
+    for (const read of ['await news();', 'await watch("is it there?", {ms: 100});']) {
+      const page = shows();
+      const model = new Model('first', [comes(page, {}, 'await ui(); ' + read + ' await sleep(2500); return 1;'), DONE]);
+      const made = make([model], { real: true });
+      await page.drive(made.hands, begin(made));
+      assert.equal(model.asked.length, 2, read + model.asked[1]);
+      assert.match(model.asked[1]!, /^YOUR PROGRAM 1 ENDED/);
+      assert.ok(model.asked[1]!.includes(CAME), 'the line stays in the log');
+      made.hands.end(SESSION, 'over');
+    }
+  });
+
+  // --- 15
+  it('waits from 0.4 for a wait, and from 0.8 for a deadline', async () => {
+    for (const [starts, due, held] of [[0.4, 0.8, true], [0.39, 0.8, false], [0.4, 0.79, false]] as const) {
+      const page = new App([item('Arm', 40)]);
+      const model = new Model('first', [reply({}, 'await press("Arm"); return 1;'), DONE]);
+      const made = make([model], { real: true, starts, due });
+      await page.drive(made.hands, begin(made, { free: async () => true, request: 'arm it before 7:42' }));
+      assert.deepEqual(page.pressed, held ? [] : ['Arm'], starts + ' ' + due);
+      made.hands.end(SESSION, 'over');
+    }
+  });
+});
+
+describe('quick hands: a yes by name is one press', () => {
+  const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const lines = (...all_: string[]): string => all_.map((one) => '\n- Text "' + one + '"').join('');
+  const NAMED_PAY = [{ labels: ['Pay now'], when: 'the fee' }];
+  /** Says yes to every question and gives all of them. */
+  const through = async (shop: Shopping, page: App, extra: Partial<HandsBegin> = {}): Promise<string[]> => {
+    const asks: string[] = [];
+    let open = begin(shop.made, extra);
+    for (let i = 0; i < 6; i++) {
+      const got = await until(shop.made, page, open);
+      if (got.ask === undefined) break;
+      asks.push(got.ask);
+      open = agree(shop.made);
+    }
+    shop.made.hands.end(SESSION, 'over');
+    return asks;
+  };
+  /** The head of a reply comes after this long, its program behind it. */
+  const slowly = (before: number, after: number, head: Record<string, unknown>, program: string): string =>
+    (async (onText: (text: string) => void) => { await wait(before); onText(JSON.stringify(head) + '\n'); await wait(after); return reply(head, program); }) as unknown as string;
+  const paid = (page: App): number => page.pressed.filter((one) => one === 'Pay now').length;
+
+  it('pays once where two programs run with one yes (probe 11)', async () => {
+    const shop = shopping([reply({ approve: NAMED_PAY }, 'return "looked";'), reply({ approve: NAMED_PAY, meanwhile: true }, 'await sleep(2200); await press("Pay now"); return "paid";'),
+      slowly(0, 1800, { approve: NAMED_PAY }, press('Pay now'))]);
+    const page = new Shop(lines('a'), ['Pay now']);
+    await through(shop, page);
+    assert.equal(paid(page), 1);
+  });
+
+  it('tries once where the app gives no answer to the press (probe 11c)', async () => {
+    const shop = shopping([reply({ approve: NAMED_PAY }, 'return "looked";'), reply({ approve: NAMED_PAY, meanwhile: true }, 'await sleep(2200); try { await press("Pay now"); } catch {} return "paid?";'),
+      slowly(0, 1800, { approve: NAMED_PAY }, press('Pay now'))]);
+    const page = new Shop(lines('a'), ['Pay now']);
+    page.instead = (n, op) => (n === 1 ? { id: op.id, ok: false, ms: 0, why: 'no answer came' } : undefined);
+    await through(shop, page);
+    assert.equal(page.tries, 1);
+  });
+
+  it('pays once where the yes is used while the small model is asked about a second entry (probe 12)', async () => {
+    const later = { approve: [...NAMED_PAY, { labels: ['Confirm'], when: 'the seats' }] };
+    const shop = shopping([reply({ approve: NAMED_PAY }, 'return "looked";'), reply({ approve: NAMED_PAY, meanwhile: true }, 'await sleep(2200); await press("Pay now"); return "paid";'),
+      slowly(0, 1800, later, press('Pay now', 'Confirm'))]);
+    // "Confirm" is not on the screen, so it is judged only when the reply lists it, and that answer comes late.
+    let held = 0;
+    const page = new Shop(lines('a'), ['Pay now']);
+    await through(shop, page, { free: async (q) => { if (q.label === 'Confirm') { held++; await wait(1500); } return false; } });
+    assert.ok(held > 0, 'the second entry was asked about');
+    assert.equal(paid(page), 1);
+  });
+
+  /** The app's answer to a press comes late: the question may be put while the press is out. */
+  const lateAnswers = (shop: Shopping): void => {
+    const post = shop.made.hands.post.bind(shop.made.hands);
+    let out = false;
+    shop.made.hands.post = (async (session: string, body: Parameters<typeof post>[1], off: boolean) => {
+      // The app says how long it took, so that the link does not count as slow.
+      if (out && body.answer) { out = false; body.answer.ms = 900; await wait(900); }
+      const message = await post(session, body, off);
+      if ('op' in message && message.op.name === 'press') out = true;
+      return message;
+    }) as typeof shop.made.hands.post;
+  };
+
+  it('pays once where the press is still out as the question is put, and asks before another (probe 15)', async () => {
+    const later = { approve: [...NAMED_PAY, { labels: ['Confirm'], when: 'the seats' }] };
+    const shop = shopping([reply({ approve: NAMED_PAY, meanwhile: true }, 'await sleep(1600); await press("Pay now"); return "paid";'), slowly(400, 400, later, press('Pay now', 'Confirm')),
+      reply({ approve: NAMED_PAY }, press('Pay now'))]);
+    const page = new Shop(lines('a'), ['Pay now', 'Confirm']);
+    lateAnswers(shop);
+    assert.ok((await until(shop.made, page, begin(shop.made))).ask);
+    const { ask } = await until(shop.made, page, agree(shop.made));
+    // A question that names only what else there is: their yes to it must not bring "Pay now" along.
+    if (ask && !/"Pay now"/.test(ask)) await until(shop.made, page, agree(shop.made));
+    assert.equal(paid(page), 1);
+    assert.match(ask ?? '', /"Pay now"/, 'the yes that went out is used up');
+    shop.made.hands.end(SESSION, 'over');
+  });
+
+  /** One program waits for "OPEN" and uses the yes; the reply written meanwhile asks for the same again, its head first. */
+  const twice = async (page: App, head: Record<string, unknown>, act: string, words: string[]): Promise<Model> => {
+    const waits = 'await ui(); await until(async () => (await text()).includes("OPEN"), 20000); ';
+    page.words = lines(...words);
+    const model = new Model('first', [
+      reply({ ...head, meanwhile: true }, waits + act + ' return "first";'),
+      async (onText) => { const first = JSON.stringify(head) + '\n'; onText(first); await wait(300); page.words = lines(...words, 'OPEN'); await wait(1500); return first + act + ' return "second";'; },
+      DONE]);
+    const made = make([model], { real: true, keys: 0.9 });
+    await until(made, page, begin(made));
+    await until(made, page, agree(made));
+    made.hands.end(SESSION, 'over');
+    return model;
+  };
+  const keys = (page: App): number => page.ops.filter((op) => op.name === 'key').length;
+
+  it('sends one Enter in a field where two programs run with one yes', async () => {
+    const page = new App([item('Reply', 40, { role: 'TextInput', focused: true, value: 'on my way' })]);
+    const model = await twice(page, { approve: [{ key: 'enter', in: 'Reply', when: 'the answer' }] }, 'await key("enter");', ['a']);
+    assert.equal(keys(page), 1);
+    assert.equal(model.asked.length, 3, 'the reply that did not know of it is dropped');
+  });
+
+  it('sends one key with a yes where two programs run with it', async () => {
+    const page = new App([]);
+    const model = await twice(page, { approve: [{ key: 'ctrl+d', beside: 'Delete: ctrl+d', when: 'the old draft' }] }, 'await key("ctrl+d");', ['Delete: ctrl+d']);
+    assert.equal(keys(page), 1);
+    assert.equal(model.asked.length, 3, 'the reply that did not know of it is dropped');
+  });
+
+  it('drops the reply behind a question when the older program acted while it was written, and keeps that yes', async () => {
+    const page = new App([item('Add one', 40), item('Book now', 80, { final: true })]);
+    const BOOK = { approve: [{ labels: ['Book now'], when: 'the two seats' }] };
+    const opens = 'await until(async () => (await text()).includes("OPEN"), 20000); await press("Add one"); return "added";';
+    const model: Model = new Model('first', [
+      async () => { await wait(50); page.words = '\n- Text "a"\n- Text "b came"'; return reply({}, 'await ui(); ' + opens); },
+      async () => { await wait(300); page.words += '\n- Text "OPEN"'; await wait(1500); return reply(BOOK, 'await press("Add one"); await press("Book now"); return "booked";'); },
+      reply(BOOK, 'await press("Book now"); return "booked";'), DONE]);
+    const made = make([model], { real: true });
+    const open = begin(made, { free: async (q) => q.label === 'Add one' });
+    await page.drive(made.hands, open);
+    assert.match(step(made, open.job, 'done').ask!.say, /"Book now"/);
+    await page.drive(made.hands, agree(made));
+    assert.deepEqual(page.pressed, ['Add one', 'Book now']);
+    assert.equal(model.asked.length, 4, 'asked again, and no second question');
+    made.hands.end(SESSION, 'over');
+  });
+
+  // Z4: live mode's own press is the one press their yes was for.
+  it('uses up the yes by name with a press that live mode made', async () => {
+    const NAMED = { approve: [{ labels: ['Pay now'], when: 'the fee' }] };
+    const both = { approve: [{ labels: ['Send'], when: 'the message' }, ...NAMED.approve] };
+    const shop = shopping([reply(both, press('Delete')), reply(NAMED, press('Pay now'))]);
+    const page = new Shop(lines('a'), ['Send', 'Pay now', 'Delete']);
+    assert.ok((await until(shop.made, page, begin(shop.made))).ask);
+    assert.equal((await until(shop.made, page, agree(shop.made))).end.button, 'Delete');
+    const open = shop.made.hands.step(SESSION, { status: 'done', why: '', locked: false, button: 'Pay now' }).open!;
+    assert.match((await until(shop.made, page, open)).ask ?? '', /^Shall I press "Pay now" by myself.* I pressed "Pay now" already\./);
+    assert.deepEqual(page.pressed, []);
+    shop.made.hands.end(SESSION, 'over');
+  });
+
+  it('keeps the signs of a sum, a share and a date in what is heard, and parts the rest by a space', () => {
+    const said = (when: string): string => approvalsOf({ approve: [{ labels: ['Send'], when }] }).when[0]!;
+    for (const [when, is] of [['1/2 kg of cheese', '1/2 kg of cheese'], ['dinner on 12/01/2027 at 19:30', 'dinner on 12/01/2027 at 19:30'], ['a deposit of 50%', 'a deposit of 50%'], ['seats A+B', 'seats A+B'],
+      ['flat 12 & garage', 'flat 12 & garage'], ['3*4 tiles', '3 4 tiles'], ['flat #12', 'flat 12'], ['a "lamp" <for> Mira', 'a lamp for Mira'], ['Mira’s lamp', "Mira's lamp"], ['दो टिकट', 'दो टिकट']] as const) {
+      assert.equal(said(when), is, when);
+    }
+  });
 });
