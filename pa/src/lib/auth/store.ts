@@ -70,6 +70,8 @@ export interface AuthRequestRow {
   auth_id: string | null;
   answer_pointer: string | null;
   delivered_at: string | null;
+  /** Newest touch on the shared page that a wait already reported (ISO). */
+  page_use_seen?: string;
   /** Set by voice-inbox for a browser sign-in: the return is refused without it, so a rewrite here must keep it. */
   browser_nonce?: string;
 }
@@ -92,6 +94,7 @@ function orderRow(row: AuthRequestRow): AuthRequestRow {
     auth_id: row.auth_id,
     answer_pointer: row.answer_pointer,
     delivered_at: row.delivered_at,
+    ...(row.page_use_seen !== undefined ? { page_use_seen: row.page_use_seen } : {}),
     ...(row.browser_nonce !== undefined ? { browser_nonce: row.browser_nonce } : {}),
   };
 }

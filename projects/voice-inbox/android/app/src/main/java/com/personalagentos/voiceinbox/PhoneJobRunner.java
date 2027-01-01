@@ -119,6 +119,8 @@ final class PhoneJobRunner {
     final int born = PhoneControlReceiver.pauses();
     volatile int pointerAsked = 0;
     volatile int pointerDone = 0;
+    /** A picture for words just said is no move: it does not wait for those very words to be judged. */
+    boolean unheld;
 
     Job(String sid) {
       this.sid = sid;
@@ -218,11 +220,13 @@ final class PhoneJobRunner {
   }
 
   /** The whole screen as the person sees it, for the model that decides in live mode; null when Android refuses. */
-  static Shot see(String sid) {
+  static Shot see(String sid, boolean forWords) {
     DictationAccessibilityService service = DictationAccessibilityService.INSTANCE;
     if (service == null) return null;
     try {
-      OnPhone phone = new OnPhone(service, sid, new Job(sid));
+      Job job = new Job(sid);
+      job.unheld = forWords;
+      OnPhone phone = new OnPhone(service, sid, job);
       // A floating note stays out of the picture by taking the app's window alone (27 Dec 2026). Where that window is
       // not the whole screen its places would be shifted, so the whole screen is taken with the notes hidden.
       LivePanelDeck deck = LivePanelDeck.peek();
@@ -1000,7 +1004,7 @@ final class PhoneJobRunner {
       still();
       // New words are being judged: the next move waits for them, so a correction lands before the old line of work
       // presses again (20 Dec 2026: the old name was typed into X 4 s after "no, not that one").
-      while (SystemClock.elapsedRealtime() < heldUntil) {
+      while (!job.unheld && SystemClock.elapsedRealtime() < heldUntil) {
         SystemClock.sleep(50);
         still();
         if (!PhoneControlSession.ACTIVE.equals(PhoneControlReceiver.renewForJob(sid))) break;

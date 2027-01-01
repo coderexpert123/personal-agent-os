@@ -1,0 +1,2 @@
+- To connect with a note: More, then "Personalize invite", type the note (200 characters at most), then Connect. "Connect" in the More menu sends the invitation at once, without a note, and it cannot be added afterwards: never press it when a note is wanted.
+- Search: type the name and tap the suggestion; Enter is held back here.

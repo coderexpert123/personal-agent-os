@@ -460,9 +460,10 @@ describe('PWA_WORKER_RULES operator byte-identity (member capabilities wave)', (
   // Re-pinned 2026-12-30 for the read_page.py bullet for public read-only pages (length 20445).
   // Re-pinned 2026-12-31 for the shared-browser turn rule (vi-1ef0f8c95c67, length 21183).
   // Re-pinned 2026-12-31 for the saved-logins rule (length 21629).
+  // Re-pinned 2027-01-01 for questions about a shared page (vi-d4b53a635cbb, length 22249).
   it('has the pinned sha256 hash', () => {
     const hash = createHash('sha256').update(PWA_WORKER_RULES, 'utf8').digest('hex');
-    assert.equal(hash, '8d0cb1213824e8c0e64d004222d2e87697c301822d0f46cb9f64760c1ca16624');
+    assert.equal(hash, '981f8e1600f57e285f04fc686cf94aa22592ec8ff1b0f5ab848ac5fed8b82daf');
   });
 
   it('teaches saved logins directly after the Browser tools rule, to the operator only', () => {
@@ -523,7 +524,8 @@ describe('PWA_WORKER_RULES operator byte-identity (member capabilities wave)', (
     // 2026-12-30: the read_page.py bullet (public read-only pages) left it at 20445, so the bound is 20500.
     // 2026-12-31: the shared-browser turn rule left it at 21183, so the bound is 21200.
     // 2026-12-31: the saved-logins rule left it at 21629, so the bound is 21700.
-    assert.ok(PWA_WORKER_RULES.length <= 21700, `PWA_WORKER_RULES.length ${PWA_WORKER_RULES.length} exceeds 21700`);
+    // 2027-01-01: questions about a shared page left it at 22249, so the bound is 22300.
+    assert.ok(PWA_WORKER_RULES.length <= 22300, `PWA_WORKER_RULES.length ${PWA_WORKER_RULES.length} exceeds 22300`);
   });
 });
 

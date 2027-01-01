@@ -1,0 +1,3 @@
+- An ad may cover the start: Dismiss, top right.
+- A film's showtimes, "near" some area: tap the nameless magnifier at the top right of the showtimes page and type an area or cinema name; it shows only the cinemas with that word in their name. Do not scroll the list to read it: times come without their cinema's name.
+- Set the day first; it opens on today.

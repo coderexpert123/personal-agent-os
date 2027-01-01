@@ -74,6 +74,7 @@ describe('auth broker store — cross-package shape pin (pa vs voice-inbox)', ()
       'auth_id',
       'answer_pointer',
       'delivered_at',
+      'page_use_seen',
       'browser_nonce',
     ]);
   });

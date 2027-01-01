@@ -44,7 +44,7 @@ last 12 hours, S2 lasts 15 minutes, S3 and S4 last 1 hour.
 pa auth request --shape S1|S2|S3|S4|S5 --provider <name> [--prompt <text>]
                 [--url <https url>] [--code <user code>] [--option <label>]...
                 [--task <vi-id>] [--tenant <t-id>] [--expires <seconds>]
-                [--confirmable] [--json]
+                [--confirmable] [--page-checked] [--json]
 pa auth wait <request-id> [--timeout <seconds>] [--json]
 pa auth answer --request <request-id> [--tenant <t-id>]      # value on stdin, never argv
 pa auth learn --provider <name> --shape S1..S5 --command <text>
@@ -63,18 +63,18 @@ pa auth relogin --provider <name> [--tenant <t-id>] [--timeout <seconds>] [--jso
 `pa auth request` mints the widget and, when the caller passes no `--task`, files it into
 a standing per-tenant conversation instead of a floating request with nowhere to render.
 `pa auth wait` polls every 2 seconds until the request is answered, expires, or the
-timeout (default 300 seconds) elapses. `pa auth answer` reads the value from stdin, never
-from an argument — an argument would land in shell history and process listings. `pa auth
-learn` records how to satisfy a provider for next time, in `~/.pa/auth-profiles.yaml`; it
-does not itself run anything.
+timeout (default 300 seconds) elapses. It can end early with a
+`reason` (see `WaitRequestResult`). `pa auth answer` reads the value from stdin, never
+from an argument — arguments land in shell history and process lists. `pa auth
+learn` only records how to satisfy a provider, in `~/.pa/auth-profiles.yaml`.
 
 Exit codes follow the same contract as `pa watch`. `0` is success, `2` is a usage or
 argument error. `3` means a validator or a missing precondition rejected the request, and
 `4` means `wait` timed out or the request expired.
 
 `--url` has one deliberate use: an S2 "display" request has no callback of its own, so a
-caller that already has a URL to show passes it here. Everything else that touches a real
-secret goes through stdin or the typed widget, never a flag.
+caller that already has a URL to show passes it here. Any real secret goes through
+stdin or the typed widget, never a flag.
 
 `relogin` extends the exit-code contract: `0` is success including `already_logged_in`
 and `quota_exhausted` (both signed in), `3` covers an unknown provider,

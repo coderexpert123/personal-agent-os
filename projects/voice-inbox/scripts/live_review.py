@@ -166,7 +166,8 @@ def request_times(rows):
 
 
 def print_session(session, rows, heard_first):
-    print('=== %s (%s) ===' % (session, 'operator' if is_operator(rows) else 'test'))
+    on_mac = ' on the Mac' if any(row.get('device') == 'mac' for row in rows) else ''
+    print('=== %s (%s)%s ===' % (session, 'operator' if is_operator(rows) else 'test', on_mac))
     print('Start %s  end %s  length %s' % (stamp(rows[0]['_t']), stamp(rows[-1]['_t']), length_of(rows)))
     noise = noise_row(rows)
     fields = ('seconds', 'pieces', 'room', 'room_most', 'loud_seconds', 'sound')

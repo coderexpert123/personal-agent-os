@@ -195,6 +195,8 @@ export interface AuthRequestRow {
   auth_id: string | null;
   answer_pointer: string | null;
   delivered_at: string | null;
+  /** Newest touch on the shared page that a wait already reported (ISO); pa writes it, a rewrite here must keep it. */
+  page_use_seen?: string;
   /** Login rows: the value of the cookie set on the browser that started the sign-in. */
   browser_nonce?: string;
 }
@@ -262,6 +264,7 @@ export function writeAuthRequestRow(row: AuthRequestRow): void {
     auth_id: row.auth_id,
     answer_pointer: row.answer_pointer,
     delivered_at: row.delivered_at,
+    ...(row.page_use_seen !== undefined ? { page_use_seen: row.page_use_seen } : {}),
     ...(row.browser_nonce !== undefined ? { browser_nonce: row.browser_nonce } : {}),
   };
   const target = authRequestPath(row.request_id);

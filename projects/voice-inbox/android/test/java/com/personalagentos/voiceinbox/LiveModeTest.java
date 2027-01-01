@@ -457,8 +457,11 @@ public final class LiveModeTest {
     check("a PIN that worked is kept in memory only, the one that pays until live mode ends", !service.contains("PROVEN.toString")
         && service.contains("if (!on) PROVEN.clear();") && service.contains("startsWith(\"upi \")) doors.remove();")
         && service.contains("!\"code\".equals(gate.kind)) PROVEN.put(spot, secret);") && service.contains("!typed.contains(spot)"));
-    check("a page that asks for a PIN is never in a picture, nor any page without full access", service.contains("if (!shown && gate == null) shot = PhoneJobRunner.see(sid);")
+    check("a page that asks for a PIN is never in a picture, nor any page without full access", service.contains("if (!shown && gate == null) shot = PhoneJobRunner.see(sid, forWords);")
         && service.indexOf("if (!fullAccess(this)) return body;") < service.indexOf("body.put(\"picture\"") && occurrences(service, "PhoneJobRunner.see(") == 1);
+    check("the picture for words just said does not wait for them to be judged, a job's moves still do",
+        runner.contains("while (!job.unheld && SystemClock.elapsedRealtime() < heldUntil) {") && occurrences(runner, ".unheld = ") == 1
+        && occurrences(service, "now.forWords = true;") == 2 && runner.contains("job.unheld = forWords;"));
     check("a finger only with full access, and one touch for a yes", runner.contains("run.finger = run.fullAccess ? finger : null;")
         && service.contains("if (full) return said(PhoneJobRunner.press(sid, finger, x, y));"));
     check("a nameless press sends no finger onto the keyboard", runner.contains(

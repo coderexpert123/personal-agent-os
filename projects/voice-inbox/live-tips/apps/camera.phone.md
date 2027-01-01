@@ -1,0 +1,2 @@
+- Press the shutter and the switch to the front camera by their place in the picture ("Touch x,y"): pressing them by name often finds nothing.
+- Only a press on the shutter takes a photo.

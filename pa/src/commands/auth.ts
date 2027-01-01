@@ -71,7 +71,7 @@ const USAGE = `Usage:
   pa auth request --shape S1|S2|S3|S4|S5 --provider <name> [--prompt <text>]
                   [--url <https url>] [--code <user code>] [--option <label>]...
                   [--task <vi-id>] [--conversation <vi-id>] [--tenant <t-id>]
-                  [--expires <seconds>] [--confirmable] [--json]
+                  [--expires <seconds>] [--confirmable] [--page-checked] [--json]
   pa auth wait <request-id> [--timeout <seconds>] [--json]
   pa auth answer --request <request-id> [--tenant <t-id>]      # value on stdin, never argv
   pa auth learn --provider <name> --shape S1..S5 --command <text>
@@ -98,6 +98,7 @@ const REQUEST_FLAGS = new Set([
   '--tenant',
   '--expires',
   '--confirmable',
+  '--page-checked',
   '--json',
 ]);
 const WAIT_FLAGS = new Set(['--timeout', '--json']);
@@ -165,6 +166,7 @@ const RELOGIN_SUCCESS_STATUSES = new Set(['completed', 'already_logged_in', 'quo
 /** Flags that take NO value — `parseFlags` must not let them swallow the
  * next argument (a bare `--force` used to eat whatever followed it). */
 const BOOL_FLAGS = new Set([
+  '--page-checked',
   '--confirmable',
   '--json',
   '--stderr-capture',
@@ -340,6 +342,7 @@ async function requestSubcommand(args: string[], deps: Partial<AuthCommandDeps>)
         tenantId: parsed.values['--tenant'],
         expiresSeconds: expiresFlag !== undefined ? Number(expiresFlag) : undefined,
         refuseIfCodePending: shape === 'S3' ? true : undefined,
+        refuseIfPageInUse: parsed.values['--page-checked'] === undefined ? true : undefined,
       },
       deps
     );
@@ -372,7 +375,12 @@ function printWaitResult(
     return;
   }
   if (result.ok === false) {
-    console.log(`pa auth: request ${requestId} ${result.status as string}.`);
+    const why = result.reason === 'page_used'
+      ? ' The person worked on the shared page (page_used): read it now. The question is still open.'
+      : result.reason === 'newer_message'
+        ? ` A newer message closed the question (newer_message); task ${result.newer_task as string} runs now.`
+        : '';
+    console.log(`pa auth: request ${requestId} ${result.status as string}.${why}`);
     return;
   }
   if (result.kind === 'secret') {
@@ -431,7 +439,7 @@ async function waitSubcommand(args: string[], deps: Partial<AuthCommandDeps>): P
 
   let res: WaitRequestResult;
   try {
-    res = await waitRequest(requestId, timeoutSeconds, deps);
+    res = await waitRequest(requestId, timeoutSeconds, deps, { wakeOnPageUse: true });
   } catch (err) {
     console.error(`pa auth: ${err instanceof Error ? err.message : String(err)}`);
     return 3;
@@ -462,7 +470,12 @@ async function waitSubcommand(args: string[], deps: Partial<AuthCommandDeps>): P
   // of a superseded poll, and this CLI never sends a signal, so it cannot
   // appear here; the printed shape is identical either way, which is why no
   // printer arm was added for it.
-  printWaitResult(asJson, { ok: false, status: res.status }, requestId, undefined);
+  printWaitResult(asJson, {
+    ok: false,
+    status: res.status,
+    ...(res.reason ? { reason: res.reason } : {}),
+    ...(res.newerTask ? { newer_task: res.newerTask } : {}),
+  }, requestId, undefined);
   return 4;
 }
 

@@ -1,0 +1,1 @@
+- Typing in a note always goes after what is there, also when all of it is selected. To rewrite a note: hold its text, touch 'Select all', touch 'Cut', see that the box is empty, then type the whole new text once.

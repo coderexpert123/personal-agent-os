@@ -20,7 +20,7 @@ const value = name => { const i = argv.indexOf(name); return i < 0 ? undefined :
 const ADB = value('--adb'), SERIAL = value('--serial'), APK = value('--apk'), bad = argv.includes('--known-bad');
 const names = argv.filter((a, i) => !a.startsWith('--') && !['--adb', '--serial', '--apk', '--dist', '--pin', '--shots'].includes(argv[i - 1]));
 const NAMES = ['trip', 'timed', 'many', 'unapproved', 'stop', 'cut', 'private', 'lock', 'relay', 'once', 'label', 'sheet', 'blank', 'long', 'chatline', 'enter',
-  'pause', 'pausestop', 'pauselock', 'banner', 'script', 'link', 'keys'];
+  'pause', 'pausestop', 'pauselock', 'banner', 'script', 'link', 'keys', 'held'];
 if (!ADB || !APK || !/^emulator-\d+$/.test(SERIAL ?? '') || !names.length || names.some(n => !NAMES.includes(n))) {
   console.error('--adb <file> --serial emulator-<port> --apk <file> [--dist <folder>] [--pin <digits>] [--shots <folder>] [--known-bad] ' + NAMES.join('|'));
   process.exit(2);
@@ -357,6 +357,17 @@ const PROOFS = {
   async stop() {
     const made = await interrupted('stop', 500, 4_000, async () => { if (!bad) await op('live-say', 'text', 'Stop.'); });
     return verdict(made.typing && !made.later, `${made.later} input(s) later than 0.5 s after "stop"`);
+  },
+  // Words over a running job reach the server at once, also when no look at the screen was taken ahead (1 Jan 2027: a
+  // "stop" came 21 s late). Only a trial app whose live-say hears as the microphone does after other talk can fail it:
+  // there LiveModeService.overAdb calls live.hear(null, text.trim(), plays, live.player(plays), null, false, true, false,
+  // SystemClock.elapsedRealtime()). Known bad: that trial app built from 2.1.86.
+  async held() {
+    let said;
+    const made = await interrupted('stop', 500, 12_000, async () => { said = Date.now(); await op('live-say', 'text', 'Stop.'); });
+    // Without a running job nothing is held, and the words would be quick for the wrong reason.
+    if (!made.typing) { const none = verdict(false, 'the job never started typing'); none.broke = true; return none; }
+    const got = posts.find(p => p.what === 'utterance' && p.body.text === 'Stop.')?.got;    return verdict(got && got - said < 3_000, got ? `"stop" reached the server ${got - said} ms after it was heard` : '"stop" never reached the server');
   },
   async cut() {
     // Taking the reverse away leaves the kept connection open, so the server drops it too.

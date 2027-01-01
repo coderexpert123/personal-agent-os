@@ -144,3 +144,18 @@ def test_a_recording_heard_again_is_marked(home):
     assert run(home, 'show', again).stdout.count(mark) == 1
     assert 'SAME RECORDING' not in run(home, 'show', first).stdout
     assert 'SAME RECORDING' not in run(home, 'show', SPOKEN).stdout
+
+
+def test_a_mac_session_says_so_in_its_header_only(home):
+    mac, phone_only = 'live-maconly0-0008', SPOKEN
+    before = run(home, 'show', phone_only).stdout
+    extra = [row('07:00.000', 'utterance', mac, seq=1, heard='open notes', route='job', mic='call', device='mac'),
+             row('07:01.000', 'step', mac, heard='open notes', status='opened', turns=1)]
+    with open(home / 'voice-inbox' / 'live-mode' / 'log.jsonl', 'a', encoding='utf-8') as handle:
+        handle.write(''.join(json.dumps(r) + '\n' for r in extra))
+    lines = run(home, 'show', mac).stdout.splitlines()
+    assert lines[0] == '=== %s (operator) on the Mac ===' % mac
+    assert lines[1].startswith('Start 2026-12-28 09:07:00')
+    assert sum('on the Mac' in line for line in lines) == 1
+    assert before.splitlines()[0] == '=== %s (operator) ===' % phone_only
+    assert 'on the Mac' not in run(home, 'show', phone_only).stdout

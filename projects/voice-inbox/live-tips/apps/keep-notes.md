@@ -1,0 +1,1 @@
+- A new list goes into a new note, unless they name an existing one.

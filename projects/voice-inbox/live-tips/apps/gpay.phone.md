@@ -1,0 +1,1 @@
+- Refuses to pay while live mode may use the phone; pay with another payment app instead.

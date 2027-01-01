@@ -499,6 +499,22 @@ describe('hands-free: unlocking on their word (31 Dec 2026)', () => {
   const tell = (t: ReturnType<typeof phone>, text: string, more: Record<string, unknown> = {}, session = fresh()): Promise<LiveReply> =>
     post('utterance', { session, text, ...full, ...more }, t.w.deps);
   const carried = (got: LiveReply): LivePending => JSON.parse(JSON.stringify(got.pending)) as LivePending;
+
+  it('starts no second PIN try for words sent on top of the ones that failed, and tries again for new ones', async () => {
+    const t = phone({ made: 'refused', answers: answered('yes', who('planner', 0.99)) });
+    const session = fresh();
+    // A numbered piece may be answered "thinking" first, and the reply is then asked for.
+    const say = async (seq: number, since: number): Promise<LiveReply> => {
+      const got = await tell(t, 'unlock the phone', { seq, since }, session);
+      return got.route === 'thinking' ? post('answer', { session, seq }, t.w.deps) : got;
+    };
+    const first = await say(1, 1);
+    const on = await say(2, 1);
+    assert.deepEqual([t.tried.times, on.route, on.show], [1, 'done', first.show]);
+    assert.match(on.show, /did not open with the PIN/);
+    await say(3, 3);
+    assert.equal(t.tried.times, 2);
+  });
   const whatsApp = who('open_app', 0.99, { app: { choice: 'a0', probabilities: { a0: 0.97 } } });
   /** The sorter as given, and the answer to a waiting question. */
   const answered = (confirm: 'yes' | 'no' | 'other', sort: LiveAnswers) => (purpose: string): LiveAnswers | null =>

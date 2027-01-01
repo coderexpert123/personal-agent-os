@@ -111,6 +111,9 @@ export interface MintRequestInput {
    *  stored url instead of looking for a relogin run. Absent for the relogin
    *  driver, whose links are published on its run record. */
   linkOwnedByCaller?: boolean;
+  /** Refuse while the person is using a page shared into the task's
+   *  conversation: they may just have done what the question asks for. */
+  refuseIfPageInUse?: boolean;
 }
 
 export interface MintRequestResult {
@@ -132,6 +135,11 @@ export interface WaitRequestResult {
    *  in the relogin driver. Same outward "not resolved" class as
    *  `timeout` everywhere the status is printed. */
   status: 'answered' | 'expired' | 'timeout' | 'aborted';
+  /** Why an unanswered wait ended early: a newer message closed the question,
+   *  or the person worked on the shared page (the question stays open). */
+  reason?: 'newer_message' | 'page_used';
+  /** With `newer_message`: the task that holds the conversation now. */
+  newerTask?: string;
   kind?: string;
   value?: string;
   approved?: boolean;
@@ -159,6 +167,54 @@ function defaultPromptForShape(shape: AuthShape): string {
       return 'Please respond.';
     default:
       return 'Authorization needed.';
+  }
+}
+
+/** They paused this long after a touch, so the page can be read. Longer than
+ *  the 10 s between two logged scrolls (voice-inbox routes-live.ts). */
+const PAGE_SETTLED_MS = 12_000;
+/** A touch this recent may have been the very step a new question asks for. */
+const PAGE_IN_USE_MS = 60_000;
+
+/** The task at the end of the "replaced by a newer message" chain that starts
+ *  at `task`, inside its conversation; undefined when nothing replaced it. */
+function successorOf(modules: VoiceInboxLedgerModules, db: any, tenantId: string, task: any): any {
+  let current = task;
+  for (let hops = 0; hops < 20 && current?.state === 'cancelled'; hops++) {
+    let next: unknown;
+    try {
+      const row = db
+        .prepare(
+          `SELECT payload_json FROM events WHERE tenant_id = ? AND task_id = ? AND kind = 'task.cancelled'
+           ORDER BY event_id DESC LIMIT 1`
+        )
+        .get(tenantId, current.task_id) as { payload_json: string } | undefined;
+      const by = row ? (JSON.parse(row.payload_json) as Record<string, unknown>) : {};
+      next = by.superseded_by ?? by.redirected_by ?? by.started_instead_as;
+    } catch {
+      break;
+    }
+    const found = typeof next === 'string' ? modules.ledger.getTask(db, tenantId, next) : undefined;
+    if (!found || found.conversation_id !== task.conversation_id) break;
+    current = found;
+  }
+  return current === task ? undefined : current;
+}
+
+/** When the person last touched a page shared into this conversation (ms). */
+function lastPageUse(db: any, tenantId: string, conversationId: string): number | undefined {
+  try {
+    const row = db
+      .prepare(
+        `SELECT MAX(ts) AS ts FROM events
+         WHERE task_id IN (SELECT task_id FROM tasks WHERE tenant_id = ? AND conversation_id = ?)
+           AND kind = 'task.progress' AND payload_json LIKE '{"live_input"%'`
+      )
+      .get(tenantId, conversationId) as { ts: string | null } | undefined;
+    const at = Date.parse(row?.ts ?? '');
+    return Number.isFinite(at) ? at : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -259,6 +315,22 @@ async function resolveMintTarget(
     if (task.state === 'running') {
       return { taskId: input.taskId, conversationId: task.conversation_id };
     }
+    // Replaced by a newer message: the run goes on under that one, so the
+    // question belongs there, not on an extra message in the thread.
+    const successor = successorOf(modules, db, tenantId, task);
+    if (successor?.state === 'running') {
+      return { taskId: successor.task_id, conversationId: successor.conversation_id };
+    }
+    // An extra message would close the question that is already open there.
+    const holder = successor ?? task;
+    const open = holder.state === 'awaiting_input' &&
+      db.prepare(`SELECT 1 FROM input_requests WHERE tenant_id = ? AND task_id = ? AND status = 'pending' LIMIT 1`)
+        .get(tenantId, holder.task_id) !== undefined;
+    if (open) {
+      throw new Error(
+        `pa auth: task ${holder.task_id} already has an open question. Wait on that one, or close it first with ` +
+        `task_input.py cancel --task ${holder.task_id}.`);
+    }
     // Found but finished — pin the fresh mint to the finished task's own
     // conversation (fall through to the run-scoped path below).
     return mintIntoConversation(modules, db, tenantId, task.conversation_id, prompt);
@@ -355,6 +427,15 @@ export async function mintRequest(input: MintRequestInput, deps: BrokerDeps = {}
     }
 
     const prompt = input.prompt ?? defaultPromptForShape(input.shape);
+    if (input.refuseIfPageInUse && input.taskId) {
+      const conversation = modules.ledger.getTask(db, tenantId, input.taskId)?.conversation_id;
+      const ago = conversation ? Date.now() - (lastPageUse(db, tenantId, conversation) ?? -Infinity) : Infinity;
+      if (ago < PAGE_IN_USE_MS) {
+        throw new Error(
+          `pa auth: the person used the shared page ${Math.max(0, Math.round(ago / 1000))} s ago and may have done this already. ` +
+          'Read the page now; if the question is still needed, ask again with --page-checked.');
+      }
+    }
     if (input.refuseIfCodePending) {
       // Held until this request's row is written, so two askers cannot both find nobody waiting.
       mkdirSync(requestsDir(), { recursive: true });
@@ -528,7 +609,7 @@ export async function waitRequest(
   requestId: string,
   timeoutSeconds: number = 300,
   deps: BrokerDeps = {},
-  opts: { signal?: AbortSignal } = {}
+  opts: { signal?: AbortSignal; wakeOnPageUse?: boolean } = {}
 ): Promise<WaitRequestResult> {
   const brokerRow = readRow(requestId);
   if (!brokerRow) {
@@ -539,6 +620,10 @@ export async function waitRequest(
   try {
     const deadline = Date.now() + timeoutSeconds * 1000;
     const expiresAtMs = Date.parse(brokerRow.expires_at);
+    const asked = opts.wakeOnPageUse
+      ? modules.ledger.getTask(db, brokerRow.tenant_id, brokerRow.task_id)
+      : undefined;
+    const pageSeenMs = Date.parse(brokerRow.page_use_seen ?? brokerRow.created_at);
 
     for (;;) {
       if (opts.signal?.aborted) return { status: 'aborted' };
@@ -574,12 +659,27 @@ export async function waitRequest(
           };
         }
         // 'expired' / 'cancelled' on the ledger row — same outward shape as a
-        // broker-side expiry (§3.8 defines no third variant).
-        return { status: 'expired' };
+        // broker-side expiry (§3.8 defines no third variant); `reason` says
+        // when it was a newer message that closed it.
+        const newer = ir.status === 'cancelled'
+          ? successorOf(modules, db, brokerRow.tenant_id, modules.ledger.getTask(db, brokerRow.tenant_id, brokerRow.task_id))
+          : undefined;
+        return newer
+          ? { status: 'expired', reason: 'newer_message', newerTask: newer.task_id }
+          : { status: 'expired' };
       }
       // After the ledger read: an answer typed in time counts, also when this wait looks later.
       if (Number.isFinite(expiresAtMs) && Date.now() >= expiresAtMs) {
         return { status: 'expired' };
+      }
+
+      if (asked) {
+        const used = lastPageUse(db, brokerRow.tenant_id, asked.conversation_id);
+        if (used !== undefined && used > pageSeenMs && Date.now() - used >= PAGE_SETTLED_MS) {
+          const row = readRow(requestId);
+          if (row) writeRow({ ...row, page_use_seen: new Date(used).toISOString() });
+          return { status: 'timeout', reason: 'page_used' };
+        }
       }
 
       if (Date.now() >= deadline) {

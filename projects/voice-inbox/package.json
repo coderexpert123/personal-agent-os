@@ -25,5 +25,8 @@
     "@types/proper-lockfile": "^4.1.4",
     "@types/ws": "^8.5.10",
     "typescript": "^5.7.0"
+  },
+  "optionalDependencies": {
+    "sherpa-onnx-node": "2.0.4"
   }
 }

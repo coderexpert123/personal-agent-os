@@ -30,3 +30,4 @@ Gotchas for authoring/editing TS tests and running can-fail/mutation proofs (aut
 - **Sliced code built with `new Function` must use the sync constructor**: the async one returns a Promise and every call on the sliced API fails with "X is not a function". A body run through `AsyncFunction` returns a microtask later, so flush after each tick before asserting synchronous counters.
 - **Idempotency end-to-end tests start one real server per case**, so row and route-line counts are scoped by construction; one `FormData` instance can be posted twice with the same fields and files.
 - `channel-engine-fresh-kick` EK3 runs the real transcribe drain from `pa/dist`: build pa first when the change pairs with one there.
+- **A test removes only folders it made with `mkdtempSync`, never `tmpdir()` itself** (1 Jan 2027): a test that ran `rmSync(tmpdir(), {recursive: true})` deleted the Mac user's temp files, and its EPERM failures looked harmless.

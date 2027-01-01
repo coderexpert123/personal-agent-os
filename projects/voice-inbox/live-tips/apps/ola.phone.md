@@ -1,0 +1,1 @@
+- The fare list can load empty: search once more before saying none was found.

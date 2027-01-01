@@ -1,0 +1,1 @@
+- Cancel sits in the ride's own menu or trip details, not on the main screen.

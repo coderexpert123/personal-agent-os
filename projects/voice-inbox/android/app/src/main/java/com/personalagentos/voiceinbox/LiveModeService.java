@@ -3095,10 +3095,12 @@ public class LiveModeService extends Service {
     /** The same screen as a picture, with full access. shown: it was taken, or is left out on purpose. */
     PhoneJobRunner.Shot shot;
     boolean shown;
+    /** Looked at for words just said, so its picture does not wait for them to be judged (1 Jan 2027). */
+    boolean forWords;
 
     /** A page that asks for a PIN or a password is never in a picture. */
     Look withPicture(String sid) {
-      if (!shown && gate == null) shot = PhoneJobRunner.see(sid);
+      if (!shown && gate == null) shot = PhoneJobRunner.see(sid, forWords);
       shown = true;
       return this;
     }
@@ -3110,6 +3112,7 @@ public class LiveModeService extends Service {
         @Override
         public Look call() {
           Look now = look();
+          now.forWords = true;
           return fullAccess(LiveModeService.this) ? now.withPicture(sid) : now;
         }
       });
@@ -3199,7 +3202,14 @@ public class LiveModeService extends Service {
       }
     }
     // While a job runs, "stop" must not wait for a look at the screen.
-    if (look != null || ready == null || !working) return look != null ? look : look();
+    if (look != null) return look;
+    if (ready == null || !working) {
+      // No look was taken ahead, as after talk that was not for the phone. Its picture is taken while sending, and a
+      // wait there for the job's hold would keep these words, a "stop" too, back for as long as the hold lasts.
+      Look now = look();
+      now.forWords = true;
+      return now;
+    }
     Look none = new Look();
     none.shown = true;
     return none;
