@@ -34,6 +34,32 @@ final class PhoneScreenReader {
   private static final int MAX_DEPTH = 60;
   private static final int MAX_TEXT = 300;
 
+  /** A settled read older than this is read afresh. */
+  private static final long KNOWN_MS = 20_000;
+
+  /** The last screen that was seen to rest, and when. One object, so the two always belong together. */
+  static final class Settled {
+    final String xml;
+    final long at = SystemClock.elapsedRealtime();
+    /** After a pause the person had the phone: the screen from before is then worth nothing. */
+    private final int pauses = PhoneControlReceiver.pauses();
+
+    private Settled(String xml) {
+      this.xml = xml;
+    }
+  }
+
+  static volatile Settled settled;
+  /** Counts up before whatever changes the screen, so that a read begun before it is not kept after it. */
+  private static volatile int changes;
+
+  static void unsettle() {
+    changes++;
+    settled = null;
+  }
+  /** How long the last single read of a window took. */
+  static volatile long readMs = PhoneSteps.READ_MS_FIRST;
+
   private int nodes = 0;
   private int texts = 0;
   private final StringBuilder out = new StringBuilder(16_384);
@@ -88,11 +114,26 @@ final class PhoneScreenReader {
   /** most: how long a screen that keeps moving may take to rest. 0 takes it as it is. */
   static String readForJob(DictationAccessibilityService service, java.util.List<Rect> over,
       java.util.List<AccessibilityNodeInfo> nodes, String[] front, long most) {
+    return readForJob(service, over, nodes, front, most, false);
+  }
+
+  /**
+   * known: a first read equal to the screen that rested a moment ago needs no second one; the held text itself
+   * is returned then, so the caller can tell.
+   */
+  static String readForJob(DictationAccessibilityService service, java.util.List<Rect> over,
+      java.util.List<AccessibilityNodeInfo> nodes, String[] front, long most, boolean known) {
     if (service == null) return null;
+    Settled held = known ? settled : null;
+    if (held != null && held.pauses != PhoneControlReceiver.pauses()) held = null;
+    int seen = changes;
+    // An empty first read leaves last empty too, so "first" is its own flag.
+    boolean first = true;
     long limit = SystemClock.elapsedRealtime() + most;
     String last = "";
     try {
       while (true) {
+        long began = SystemClock.elapsedRealtime();
         if (Build.VERSION.SDK_INT >= 33) service.clearCache();
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
         String now = "";
@@ -105,15 +146,25 @@ final class PhoneScreenReader {
           one.out.append("<hierarchy>");
           one.node(root, 0);
           now = one.out.append("</hierarchy>").toString();
+          readMs = SystemClock.elapsedRealtime() - began;
         }
         boolean late = SystemClock.elapsedRealtime() >= limit;
+        if (held != null && first && now.equals(held.xml)) {
+          long age = SystemClock.elapsedRealtime() - held.at;
+          if (age >= SETTLE_GAP_MS && age <= KNOWN_MS) {
+            nodes.addAll(kept);
+            return held.xml;
+          }
+        }
         // The numbers differ between looks only through the nodes themselves.
         if (!now.isEmpty() && (now.equals(last) || late)) {
+          if (now.equals(last) && seen == changes) settled = new Settled(now);
           nodes.addAll(kept);
           return now;
         }
         if (late) return null;
         last = now;
+        first = false;
         SystemClock.sleep(SETTLE_GAP_MS);
       }
     } catch (Exception e) {

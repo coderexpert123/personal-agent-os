@@ -111,6 +111,13 @@ final class PhoneJobRunner {
     volatile boolean pointer;
     /** For live mode only: see PhoneSteps.Phone. */
     boolean stopsAtPin, fullAccess, keepsOut;
+    /** The server lets this job cut a wait short where the screen is clearly another one (1 Jan 2027). */
+    boolean brisk;
+    /** How often it did, how much time that left out, and whether the first look needed no second read. */
+    int waitsCut;
+    long waitsCutMs;
+    int looksShort;
+    boolean looked;
     /** The assistant that sent the job over the app's link; null over adb and in live mode. */
     PhoneRemote.Server from;
     /** Live mode with full access: makes a real touch, over the computer's link to this phone. */
@@ -629,6 +636,7 @@ final class PhoneJobRunner {
       run = current = new Job(sid);
     }
     run.pointer = Boolean.TRUE.equals(job.get("pointer"));
+    run.brisk = Boolean.TRUE.equals(job.get("brisk"));
     run.stopsAtPin = Boolean.TRUE.equals(job.get("stops_at_pin"));
     run.fullAccess = Boolean.TRUE.equals(job.get("full")) && LiveModeService.fullAccess(context);
     run.keepsOut = job.get("full") != null && !run.fullAccess || from != null && !LiveModeService.fullAccess(context);
@@ -655,6 +663,11 @@ final class PhoneJobRunner {
           result.put("status", "handed_back");
         }
         result.put("phone_ms", SystemClock.elapsedRealtime() - run.began);
+        if (run.brisk) {
+          result.put("waits_cut", run.waitsCut);
+          result.put("waits_cut_ms", run.waitsCutMs);
+          result.put("looks_short", run.looksShort);
+        }
         result.put("spent", run.spent.all());
         PhoneKeyboard.end(service);
         run.result = result;
@@ -751,6 +764,10 @@ final class PhoneJobRunner {
     int[] shotFrom = {0, 0};
     List<AccessibilityNodeInfo> nodes = new ArrayList<AccessibilityNodeInfo>();
     String app = "";
+    /** The XML the last look returned: what a wait is measured against. */
+    private String shown;
+    /** What a cut rest left out: the look after it may take that much longer for a page that still moves. */
+    private long owed;
 
     final Job job;
 
@@ -997,16 +1014,23 @@ final class PhoneJobRunner {
 
     /** Directly before every press, gesture and typing: nothing of an old job after a pause. */
     private void still() throws PhoneSteps.Stopped {
+      // Whatever comes next may change the screen, so the one that rested is no longer known.
+      PhoneScreenReader.unsettle();
+      unpaused();
+    }
+
+    /** The same check where nothing is about to be pressed. */
+    private void unpaused() throws PhoneSteps.Stopped {
       if (gone()) throw new PhoneSteps.Stopped(PhoneControlSession.PAUSED_WHY);
     }
 
     private void alive() throws PhoneSteps.Stopped {
-      still();
+      unpaused();
       // New words are being judged: the next move waits for them, so a correction lands before the old line of work
       // presses again (20 Dec 2026: the old name was typed into X 4 s after "no, not that one").
       while (!job.unheld && SystemClock.elapsedRealtime() < heldUntil) {
         SystemClock.sleep(50);
-        still();
+        unpaused();
         if (!PhoneControlSession.ACTIVE.equals(PhoneControlReceiver.renewForJob(sid))) break;
       }
       String status = PhoneControlReceiver.renewForJob(sid);
@@ -1038,9 +1062,16 @@ final class PhoneJobRunner {
       alive();
       List<AccessibilityNodeInfo> kept = new ArrayList<AccessibilityNodeInfo>();
       String[] front = {""};
-      String xml = PhoneScreenReader.readForJob(service, PhoneControlReceiver.ourAreas(false), kept, front, most);
+      PhoneScreenReader.Settled held = job.brisk && !job.looked ? PhoneScreenReader.settled : null;
+      job.looked = true;
+      // The limit of a moving page ends when it did before: a shorter rest must not bring it forward.
+      if (most > 0) most += owed;
+      owed = 0;
+      String xml = PhoneScreenReader.readForJob(service, PhoneControlReceiver.ourAreas(false), kept, front, most, held != null);
+      if (held != null && xml == held.xml) job.looksShort++;
       nodes = kept;
       app = front[0];
+      shown = xml;
       return xml;
     }
 
@@ -1084,7 +1115,7 @@ final class PhoneJobRunner {
         still();
         String made = touched ? "covered" : finger(nodeOf(item));
         if (!landed(made)) throw new PhoneSteps.Unable("no-link".equals(made) ? NO_LINK : "");
-        SystemClock.sleep(300);
+        rest(300);
         return look();
       }
       return touch(x, y, false);
@@ -1105,7 +1136,9 @@ final class PhoneJobRunner {
       String made = byFinger("tap", x, y, x, y, 0);
       Log.i(TAG, "live mode touch at a place: " + made);
       if (landed(made)) {
-        SystemClock.sleep(300);
+        // quick: the page is read once, unrested, for the next touch at a place, so the wait stays whole.
+        if (quick) SystemClock.sleep(300);
+        else rest(300);
         return look(quick ? 0 : TOUCHED_MS);
       }
       // Without the link: whatever can be pressed under that spot, as far as Android lets this app press it.
@@ -1134,7 +1167,7 @@ final class PhoneJobRunner {
       String made = byFinger("hold", x, y, x, y, HOLD_MS);
       Log.i(TAG, "live mode hold at a place: " + made);
       if (!landed(made)) throw new PhoneSteps.Unable(NO_LINK);
-      SystemClock.sleep(300);
+      rest(300);
       return look(TOUCHED_MS);
     }
 
@@ -1153,7 +1186,7 @@ final class PhoneJobRunner {
       String made = byFinger("double", x, y, x, y, 0);
       Log.i(TAG, "live mode double tap at a place: " + made);
       if (!landed(made)) throw new PhoneSteps.Unable(NO_LINK);
-      SystemClock.sleep(300);
+      rest(300);
       return look(TOUCHED_MS);
     }
 
@@ -1451,6 +1484,7 @@ final class PhoneJobRunner {
 
     private String byFingerNow(String kind, int x1, int y1, int x2, int y2, int ms) {
       if (job.finger == null) return "no-link";
+      PhoneScreenReader.unsettle();
       // Both ends of a swipe or a drag.
       if (!mine(x1, y1) && !mine(x2, y2)) {
         if (gone()) return "unsure";
@@ -1707,7 +1741,13 @@ final class PhoneJobRunner {
         still();
         if (at != null) at.performAction(AccessibilityNodeInfo.ACTION_CLICK);
       }
-      SystemClock.sleep(250);
+      // Typing, Enter and a list or finger that moves keep their full rest: half of the change is no new page.
+      if ("type".equals(kind) || "enter".equals(kind) || "scroll_down".equals(kind) || "scroll_up".equals(kind)
+          || PhoneSteps.SWIPES.contains(kind) || "drag".equals(kind)) {
+        SystemClock.sleep(250);
+      } else {
+        rest(250);
+      }
       return look();
     }
 
@@ -1716,6 +1756,56 @@ final class PhoneJobRunner {
       job.spent.enter("pause");
       try {
         pauseNow(ms);
+      } finally {
+        job.spent.exit();
+      }
+    }
+
+    /** The rest after a press: all of it, or less once the screen is clearly another one. */
+    // Known limit: a page that changed by itself since the last look ends the rest although the press did nothing.
+    private void rest(long most) throws PhoneSteps.Stopped {
+      if (!job.brisk || shown == null) SystemClock.sleep(most);
+      else untilAnother(most, shown);
+    }
+
+    /** Reads beside the job's own looks, so nodes, app and shown stay as they were. */
+    private void untilAnother(long most, String was) throws PhoneSteps.Stopped {
+      long until = SystemClock.elapsedRealtime() + most;
+      SystemClock.sleep(Math.min(PhoneSteps.REST_FIRST_MS, most));
+      while (true) {
+        still();
+        long left = until - SystemClock.elapsedRealtime();
+        // A read takes time of its own: one that could outlast the wait would add to it.
+        if (!PhoneSteps.canRead(left, PhoneScreenReader.readMs)) {
+          if (left > 0) SystemClock.sleep(left);
+          return;
+        }
+        String now = PhoneScreenReader.readForJob(service, PhoneControlReceiver.ourAreas(false),
+            new ArrayList<AccessibilityNodeInfo>(), new String[]{""}, 0);
+        if (PhoneSteps.another(was, now)) {
+          long saved = until - SystemClock.elapsedRealtime();
+          if (saved > 0) {
+            owed = saved;
+            job.waitsCut++;
+            job.waitsCutMs += saved;
+          }
+          return;
+        }
+        left = until - SystemClock.elapsedRealtime();
+        if (left > 0) SystemClock.sleep(Math.min(PhoneSteps.REST_STEP_MS, left));
+      }
+    }
+
+    @Override
+    public void pauseUntilAnother(long ms, String was) throws PhoneSteps.Stopped {
+      if (!job.brisk || was == null) {
+        pause(ms);
+        return;
+      }
+      job.spent.enter("pause");
+      try {
+        untilAnother(ms, was);
+        alive();
       } finally {
         job.spent.exit();
       }

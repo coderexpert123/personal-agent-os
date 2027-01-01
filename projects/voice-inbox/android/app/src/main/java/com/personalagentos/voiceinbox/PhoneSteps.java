@@ -1131,6 +1131,11 @@ final class PhoneSteps {
 
     void pause(long ms) throws Stopped;
 
+    /** A pause that may end early once the screen is clearly another one than was (the XML of look()). */
+    default void pauseUntilAnother(long ms, String was) throws Stopped {
+      pause(ms);
+    }
+
     long now();
 
     /** Live mode waits where a PIN or a finger is asked for, so the job stops there at once (LivePin). */
@@ -1307,6 +1312,44 @@ final class PhoneSteps {
     return text.replaceAll("[^\\p{L}\\p{M}\\p{N}]+", " ").trim();
   }
 
+  /** How long a wait that may be cut rests before its first read, and between reads. */
+  static final int REST_FIRST_MS = 80, REST_STEP_MS = 40;
+  /** How long a read of the screen is taken to last before one was timed. */
+  static final int READ_MS_FIRST = 120;
+
+  /** A read is started only when it ends before the wait would: an unchanged page is never waited for longer. */
+  static boolean canRead(long left, long readMs) {
+    return left >= readMs + 20;
+  }
+
+  private static final java.util.regex.Pattern SAYS = java.util.regex.Pattern.compile(" (?:text|content-desc|hint)=\"([^\"]*)\"");
+  private static final java.util.regex.Pattern DIGITS = java.util.regex.Pattern.compile("\\p{Nd}+");
+
+  /** The texts of a screen without their digits, so that a clock or a counter that ticks changes nothing. */
+  private static Set<String> said(String screen) {
+    Set<String> out = new java.util.HashSet<String>();
+    Matcher m = SAYS.matcher(screen);
+    while (m.find()) {
+      String one = DIGITS.matcher(m.group(1)).replaceAll("").trim();
+      if (!one.isEmpty()) out.add(one);
+    }
+    return out;
+  }
+
+  /**
+   * Whether now is clearly another page than was: at least five new texts, at least half as many as are gone, and
+   * most of the old ones gone. Counting all texts let a loading page beside a kept browser toolbar pass.
+   */
+  static boolean another(String was, String now) {
+    if (was == null || now == null) return false;
+    Set<String> after = said(now);
+    Set<String> before = said(was);
+    int kept = 0;
+    for (String one : before) if (after.contains(one)) kept++;
+    int fresh = after.size() - kept, gone = before.size() - kept;
+    return fresh >= 5 && fresh * 2 >= gone && (before.isEmpty() || kept * 2 < before.size());
+  }
+
   private static String textOf(String screen) {
     return screen == null ? "" : readScreen(screen).outline;
   }
@@ -1314,7 +1357,7 @@ final class PhoneSteps {
   /** The screen once its text is another one, or after a moment when it stays as it was. */
   private static String reacted(Phone phone, String was, String now, int waits) throws Stopped {
     for (int i = 0; i < waits && textOf(now).equals(was); i++) {
-      phone.pause(TOUCH_WAIT_MS);
+      phone.pauseUntilAnother(TOUCH_WAIT_MS, now);
       now = phone.look();
     }
     return now;
@@ -1783,7 +1826,7 @@ final class PhoneSteps {
           String result = after.outline.equals(seen.outline) ? NOTHING : CHANGED;
           if (NOTHING.equals(result) && touches && !"type".equals(kind)) {
             // The text is the same: a slow page, a choice shown by its look alone, or a press that failed.
-            phone.pause(RECHECK_MS);
+            phone.pauseUntilAnother(RECHECK_MS, screen);
             screen = phone.look();
             after = screen == null ? new Screen() : readScreen(screen);
             result = after.outline.equals(seen.outline) ? NOTHING : CHANGED;

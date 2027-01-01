@@ -126,7 +126,7 @@ function phoneTimes(body: Record<string, unknown>): Record<string, number> | und
   const spent = body.spent && typeof body.spent === 'object' ? body.spent as Record<string, unknown> : {};
   const said: Array<[string, unknown]> = [
     ...['jev', 'screen', 'picture', 'pause', 'finger', 'press'].map((key): [string, unknown] => [key, spent[key]]),
-    ...['phone_ms', 'open_ms', 'look_ms', 'jev_calls', 'checks_failed', 'load_waits'].map((key): [string, unknown] => [key, body[key]]),
+    ...['phone_ms', 'open_ms', 'look_ms', 'jev_calls', 'checks_failed', 'load_waits', 'waits_cut', 'waits_cut_ms', 'looks_short'].map((key): [string, unknown] => [key, body[key]]),
     // "checks" in the body says the app can check, so their count comes under another name.
     ['checks', body.checks_made],
   ];
@@ -275,7 +275,15 @@ export async function handleVoiceLiveRoute(
       return typeof body?.show === 'string' ? { ...made, body: macReply(body) } : made;
     }
   }
-  return voiceLive(req, method, rest, role, deps, false);
+  return brisk(await voiceLive(req, method, rest, role, deps, false));
+}
+
+/** A job for the phone may cut a wait short where the page is clearly another one; waits.off beside the other switch files stops that. */
+function brisk(made: ApiResponse): ApiResponse {
+  const body = made.body as LiveReply | undefined;
+  // By what the reply holds, not by path: a slow planner's job goes out through 'answer'. Quick hands' "job" is a name, not a list.
+  if (made.status !== 200 || !Array.isArray(body?.job?.steps) || existsSync(join(paHome(), 'live-mode', 'waits.off'))) return made;
+  return { ...made, body: { ...body, job: { ...body!.job!, brisk: true } } };
 }
 
 /** Quick hands works while its file is there. With "phone" in the file it works on the phone only, not in live mode on the Mac. */

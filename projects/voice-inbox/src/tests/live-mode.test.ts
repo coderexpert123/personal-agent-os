@@ -4341,6 +4341,53 @@ describe('live voice control: step lists with checkpoints (27 Dec 2026)', () => 
     assert.equal((await post('timing', { session }, w.deps, 'member')).status, 403);
   }));
 
+  it('lets the phone cut its waits on a job it hands over, unless waits.off is there', () => atHome(async (home) => {
+    const answers = who('planner', 0.98);
+    const turn = async (): Promise<LiveReply> =>
+      (await post('utterance', { session: fresh(), text: 'show me the theme', apps: APPS }, world({ answers, thoughts: route }).deps)).body as LiveReply;
+    const stepped = async (): Promise<LiveReply> =>
+      (await post('step', { session: fresh(), heard: 'x', job: sent((await turn()).job), status: 'handed_back', done: [], front_app: 'WhatsApp', screen: 'x', apps: APPS }, world({ thoughts: route }).deps)).body as LiveReply;
+    const brisk = (r: LiveReply): unknown => (r.job as { brisk?: boolean } | undefined)?.brisk;
+    assert.equal(brisk(await turn()), true);
+    assert.equal(brisk(await stepped()), true);
+    mkdirSync(join(home, 'live-mode'), { recursive: true });
+    writeFileSync(join(home, 'live-mode', 'waits.off'), '');
+    const off = await turn();
+    assert.ok(off.job);
+    assert.equal('brisk' in off.job!, false);
+    rmSync(join(home, 'live-mode', 'waits.off'));
+    assert.equal(brisk(await turn()), true, 'read each time');
+  }));
+
+  it('marks the job brisk too when it is fetched later or follows a yes to a press', () => atHome(async (home) => {
+    const fetched = async (): Promise<LiveReply> => {
+      const session = fresh();
+      const { deps } = world({ answers: who('planner', 0.98), thoughts: route });
+      const first = (await post('utterance', { session, seq: 1, since: 1, text: 'show me the theme', apps: APPS }, deps)).body as LiveReply;
+      assert.equal(first.route, 'thinking');
+      return (await post('answer', { session, seq: 1 }, deps)).body as LiveReply;
+    };
+    const yes = async (): Promise<LiveReply> => {
+      const pending = { kind: 'press', x: 1, y: 1, label: 'Send', say: 'Shall I press Send?', rest: { goal: 'send it', steps: ['Go back'], values: {}, notes: {}, plain: [] } };
+      return (await post('utterance', { session: fresh(), text: 'yes', pending, apps: APPS }, world({ answers: confirm('yes', 0.95) }).deps)).body as LiveReply;
+    };
+    const brisk = (r: LiveReply): unknown => (r.job as { brisk?: boolean } | undefined)?.brisk;
+    assert.equal(brisk(await fetched()), true);
+    assert.equal(brisk(await yes()), true);
+    mkdirSync(join(home, 'live-mode'), { recursive: true });
+    writeFileSync(join(home, 'live-mode', 'waits.off'), '');
+    for (const off of [await fetched(), await yes()]) {
+      assert.ok(off.job);
+      assert.equal('brisk' in off.job!, false);
+    }
+  }));
+
+  it('logs how much of its waiting the phone cut', () => atHome(async () => {
+    const w = world();
+    await post('timing', { session: fresh(), status: 'done', waits_cut: 4, waits_cut_ms: 1210.4, looks_short: 1 }, w.deps);
+    assert.deepEqual(w.logged.find((entry) => entry.kind === 'timing')!.phone, { waits_cut: 4, waits_cut_ms: 1210, looks_short: 1 });
+  }));
+
   it('sends a final press that has a check without the rest of the job, and the planner looks after it', async () => {
     const job = { goal: 'message Priya', steps: ['Type the message', 'Tap Send', 'Go back'], expect: ['', 'the message is sent', 'the chat list'], values: { message: 'hi' }, notes: {}, plain: ['message'] };
     const kept = { goal: 'message Priya', turns: 2, trail: ['opened WhatsApp -> Tap the chat Priya'] };

@@ -1622,6 +1622,7 @@ public class LiveModeService extends Service {
             SystemClock.sleep(150);
           }
           if (calm != PhoneControlReceiver.pauses()) return;
+          PhoneScreenReader.unsettle();
           audio.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
           audio.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
           if (code == KeyEvent.KEYCODE_MEDIA_NEXT || code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
@@ -2784,7 +2785,8 @@ public class LiveModeService extends Service {
   }
 
   /** What a finished job says about its time and its checks. */
-  private static final String[] TIMED = {"spent", "phone_ms", "jev_calls", "checks_made", "checks_failed", "load_waits"};
+  private static final String[] TIMED = {"spent", "phone_ms", "jev_calls", "checks_made", "checks_failed", "load_waits",
+      "waits_cut", "waits_cut_ms", "looks_short"};
 
   private static void timed(Map<String, Object> to, Map<String, Object> from) {
     for (String name : TIMED) if (from.containsKey(name)) to.put(name, from.get(name));
@@ -3074,6 +3076,8 @@ public class LiveModeService extends Service {
 
   private boolean started(Intent intent) {
     if (resting) return false;
+    // A slow app leaves the old screen up: one read of it must not pass for the new one.
+    PhoneScreenReader.unsettle();
     try {
       startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
       return true;

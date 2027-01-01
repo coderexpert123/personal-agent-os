@@ -755,6 +755,109 @@ public final class PhoneStepsTest {
     }
   }
 
+  /** Keeps apart the waits that may be cut short from the ones that may not. */
+  static class Timed extends Pretend {
+    final List<Long> pauses = new ArrayList<Long>();
+    final List<Long> untilAnother = new ArrayList<Long>();
+    final List<String> was = new ArrayList<String>();
+    boolean full;
+
+    Timed(String screen) {
+      super(screen, null);
+    }
+
+    @Override
+    public void pause(long ms) {
+      pauses.add(ms);
+    }
+
+    @Override
+    public void pauseUntilAnother(long ms, String before) {
+      untilAnother.add(ms);
+      was.add(before);
+    }
+
+    @Override
+    public boolean guided() {
+      return full;
+    }
+
+    @Override
+    public String touch(int x, int y, boolean quick) {
+      return screen;
+    }
+  }
+
+  private static String lines(String... texts) {
+    String[] nodes = new String[texts.length];
+    for (int i = 0; i < texts.length; i++) nodes[i] = node("TextView", texts[i], "", 100 + 120 * i);
+    return page(nodes);
+  }
+
+  /** A page of toolbar texts that stay, then others; named by letters, as digits do not count. */
+  private static String kept(int toolbar, String other, int others) {
+    String[] texts = new String[toolbar + others];
+    for (int i = 0; i < texts.length; i++) {
+      texts[i] = (i < toolbar ? "bar " + (char) ('a' + i) : other + " " + (char) ('a' + i - toolbar));
+    }
+    return lines(texts);
+  }
+
+  /** Shorter waits (1 Jan 2027): only a page that is clearly another one ends a wait early. */
+  private static void waits() {
+    String a = lines("Alpha", "Bravo", "Charlie", "Kilo", "Lima");
+    String b = lines("Delta", "Echo", "Foxtrot", "Golf", "Hotel");
+    check("a page with other texts is another", PhoneSteps.another(a, b));
+    check("nothing is another than no screen", !PhoneSteps.another(null, b) && !PhoneSteps.another(a, null) && !PhoneSteps.another(null, null));
+    check("the same page is not another", !PhoneSteps.another(a, a));
+    check("a changed digit is no other page",
+        !PhoneSteps.another(lines("12:01", "Alarm", "Timer"), lines("12:02", "Alarm", "Timer")));
+    check("one changed line of six is no other page",
+        !PhoneSteps.another(lines("a", "b", "c", "d", "e", "f"), lines("a", "b", "c", "d", "e", "g")));
+    check("a new page with only two texts is not clear enough", !PhoneSteps.another(a, lines("Delta", "Echo")));
+    check("a list of ten that keeps six is no other page", !PhoneSteps.another(
+        lines("a", "b", "c", "d", "e", "f", "g", "h", "i", "j"),
+        lines("a", "b", "c", "d", "e", "f", "k", "l", "m", "n", "o")));
+    check("one that keeps exactly half is no other page", !PhoneSteps.another(
+        lines("a", "b", "c", "d", "e", "f", "g", "h"), lines("a", "b", "c", "d", "v", "w", "x", "y", "z")));
+    String full = lines("a", "b", "c", "d", "e", "f", "g", "h");
+    check("a page with under half as many texts may be a skeleton", !PhoneSteps.another(full, lines("Loading", "Wait", "Cancel")));
+    check("five new texts for eight gone is another", PhoneSteps.another(full, b));
+    check("a loading page beside a kept toolbar is no other page",
+        !PhoneSteps.another(kept(6, "old", 12), kept(6, "load", 3)));
+    check("nor when half as many texts show", !PhoneSteps.another(kept(6, "old", 7), kept(6, "load", 3)));
+    check("a kept toolbar beside twelve new texts is another", PhoneSteps.another(kept(6, "old", 7), kept(6, "new", 12)));
+    String blank = page(node("ImageView", "", "", 300));
+    check("from a page with no text to one with four is not clear",
+        !PhoneSteps.another(blank, lines("Delta", "Echo", "Foxtrot", "Golf")));
+    check("from a page with no text to one with five", PhoneSteps.another(blank, b));
+    check("digits alone and spaces are no texts",
+        !PhoneSteps.another(blank, lines("12", "  ", "Echo", "Foxtrot", "Golf", "Hotel")));
+    String described = page(node("ImageView", "", "content-desc=\"Delta\"", 100), node("EditText", "", "hint=\"Echo\"", 300),
+        node("TextView", "Foxtrot", "", 500),
+        node("TextView", "Golf", "", 700), node("TextView", "Hotel", "", 900));
+    check("what a thing is called and its hint count too", PhoneSteps.another(a, described));
+
+    Timed tap = new Timed(button("Display"));
+    run(tap, new Plan().add("action", "tap", "target", "e1"), "Tap Display");
+    check("a tap that changes nothing waits only until another page", tap.untilAnother.contains(PhoneSteps.RECHECK_MS)
+        && !tap.pauses.contains(PhoneSteps.RECHECK_MS) && button("Display").equals(tap.was.get(0)));
+    Timed place = new Timed(button("Display"));
+    place.full = true;
+    run(place, new Plan().add("irreversible", 0.0), "Touch 540,300: Display");
+    check("and so does a touch at a place", place.untilAnother.equals(Arrays.asList(400L)) && place.pauses.isEmpty()
+        && button("Display").equals(place.was.get(0)));
+    Timed loading = new Timed(page("<node class=\"android.view.View\" clickable=\"true\" bounds=\"[0,300][1080,400]\" />"));
+    loading.full = true;
+    run(loading, new Plan(), "Tap the account");
+    check("a loading screen is still waited for in full", loading.pauses.contains(PhoneSteps.LOAD_WAIT_MS) && loading.untilAnother.isEmpty());
+    check("the first rest and its steps", PhoneSteps.REST_FIRST_MS == 80 && PhoneSteps.REST_STEP_MS == 40);
+    check("before a read was timed it is taken to be slow", PhoneSteps.READ_MS_FIRST == 120);
+    check("a read that ends before the wait does is made", PhoneSteps.canRead(140, 120) && PhoneSteps.canRead(70, 30));
+    check("one that could outlast it is not", !PhoneSteps.canRead(139, 120) && !PhoneSteps.canRead(200, 300)
+        && !PhoneSteps.canRead(0, 0));
+  }
+
   static Map<String, Object> run(Pretend phone, Plan jev, Map<String, String> values, Set<String> plain,
       String... steps) {
     return PhoneSteps.run("use the clock", Arrays.asList(steps), values, new LinkedHashMap<String, String>(), plain,
@@ -1335,6 +1438,7 @@ public final class PhoneStepsTest {
     checkFixes();
     guided();
     ordinaryWords();
+    waits();
 
     // Answers that were not offered are refused.
     Map<String, Object> qs = PhoneSteps.questionsFor(s.items, none, plainText, "");
